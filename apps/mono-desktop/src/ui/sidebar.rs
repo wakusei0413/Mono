@@ -1,8 +1,7 @@
 use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarMenu, SidebarMenuItem,
+    Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem,
 };
-use gpui_kit::component::{ActiveTheme, Icon, IconName, h_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::{ActiveTheme, Icon, IconName};
 use gpui_kit::*;
 use mono_core::{PlaylistSummary, ProviderId};
 
@@ -125,32 +124,6 @@ impl MonoApp {
             }
         }
 
-        let active = route == Route::Settings;
-        let theme = cx.theme();
-        let state = state.clone();
-        sidebar.footer(
-            SidebarFooter::new().child(
-                h_flex()
-                    .id("nav-settings")
-                    .w_full()
-                    .px_2()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(theme.radius)
-                    .cursor_pointer()
-                    .text_sm()
-                    .when(active, |d| {
-                        d.bg(theme.sidebar_accent)
-                            .text_color(theme.sidebar_accent_foreground)
-                    })
-                    .hover(|d| d.bg(theme.sidebar_accent))
-                    .child(Icon::new(IconName::Settings))
-                    .child("设置与音源")
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.navigate(Route::Settings, cx))
-                    }),
-            ),
-        )
+        sidebar
     }
 }
