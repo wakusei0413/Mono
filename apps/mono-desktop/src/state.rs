@@ -12,7 +12,7 @@ use gpui_kit::*;
 use mono_audio::{LoadRequest, PlaybackState, Player, Status};
 use mono_core::{
     HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue, PlaylistSummary, ProviderId, Quality,
-    Track, UserProfile, storage,
+    SearchKind, SearchPage, SearchResults, Track, UserProfile, storage,
 };
 use mono_provider_netease::NetEaseProvider;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,8 @@ pub enum Route {
     Daily(ProviderId),
     Playlist(ProviderId, String),
     Search(String),
+    Album(ProviderId, String),
+    Artist(ProviderId, String),
     /// Settings and music source (account) management.
     Settings,
 }
@@ -60,6 +62,8 @@ pub struct TrackPage {
     pub subtitle: String,
     pub cover_url: Option<String>,
     pub is_liked_list: bool,
+    /// Draw the cover as a circle (artist pages).
+    pub round_cover: bool,
     pub tracks: Arc<Vec<Track>>,
 }
 
@@ -138,6 +142,9 @@ pub struct AppState {
 
     pub home: Load<Vec<HomeSection>>,
     pages: HashMap<Route, Load<TrackPage>>,
+    searches: HashMap<(String, SearchKind), Load<SearchPage>>,
+    /// Active tab on the search page.
+    pub search_kind: SearchKind,
 
     pub route: Route,
     back_stack: Vec<Route>,
@@ -200,6 +207,8 @@ impl AppState {
             player,
             home: Load::Idle,
             pages: HashMap::new(),
+            searches: HashMap::new(),
+            search_kind: SearchKind::Tracks,
             route: Route::Home,
             back_stack: Vec::new(),
             queue,
@@ -408,6 +417,7 @@ impl AppState {
         self.pages.clear();
         // Leave pages that belong to the signed-out account.
         let stale = |r: &Route| matches!(r, Route::Daily(p) | Route::Playlist(p, _) if *p == id);
+        self.searches.clear();
         self.back_stack.retain(|r| !stale(r));
         if stale(&self.route) {
             self.route = Route::Home;
@@ -441,6 +451,9 @@ impl AppState {
         if route == self.route {
             cx.notify();
             return;
+        }
+        if matches!(route, Route::Search(_)) {
+            self.search_kind = SearchKind::Tracks;
         }
         let prev = std::mem::replace(&mut self.route, route.clone());
         self.back_stack.push(prev);
@@ -508,7 +521,9 @@ impl AppState {
             return;
         }
         let provider_id = match route {
-            Route::Daily(p) | Route::Playlist(p, _) => *p,
+            Route::Daily(p) | Route::Playlist(p, _) | Route::Album(p, _) | Route::Artist(p, _) => {
+                *p
+            }
             _ => self.primary(),
         };
         let Some(p) = self.provider(provider_id) else {
@@ -549,6 +564,7 @@ impl AppState {
                         subtitle: format!("根据你的音乐口味生成 · {} 首", tracks.len()),
                         cover_url: tracks.first().and_then(|t| t.album.cover_url.clone()),
                         is_liked_list: false,
+                        round_cover: false,
                         tracks: Arc::new(tracks),
                     })
                 },
@@ -574,26 +590,120 @@ impl AppState {
                         subtitle,
                         cover_url: pl.summary.cover_url,
                         is_liked_list: pl.summary.is_liked,
+                        round_cover: false,
                         tracks: Arc::new(pl.tracks),
                     })
                 },
                 done,
             ),
-            Route::Search(keyword) => self.io(
+            Route::Search(keyword) => {
+                // Search results live in `searches`, keyed by tab.
+                self.pages.remove(route);
+                let kind = self.search_kind;
+                self.load_search(keyword, kind, force, cx);
+            }
+            Route::Album(_, id) => self.io(
                 cx,
                 async move {
-                    let tracks = p.search_tracks(&keyword, 0, 100).await?;
+                    let (album, tracks) = p.album(&id).await?;
                     Ok(TrackPage {
-                        title: format!("“{keyword}”"),
-                        subtitle: format!("搜索结果 · {} 首单曲", tracks.len()),
-                        cover_url: None,
+                        title: album.name,
+                        subtitle: format!("专辑 · {} · {} 首", album.artist_name, tracks.len()),
+                        cover_url: album.cover_url,
                         is_liked_list: false,
+                        round_cover: false,
+                        tracks: Arc::new(tracks),
+                    })
+                },
+                done,
+            ),
+            Route::Artist(_, id) => self.io(
+                cx,
+                async move {
+                    let (artist, tracks) = p.artist(&id).await?;
+                    Ok(TrackPage {
+                        title: artist.name,
+                        subtitle: format!(
+                            "歌手 · 热门 {} 首 · {} 张专辑",
+                            tracks.len(),
+                            artist.album_count
+                        ),
+                        cover_url: artist.avatar_url,
+                        is_liked_list: false,
+                        round_cover: true,
                         tracks: Arc::new(tracks),
                     })
                 },
                 done,
             ),
         }
+    }
+
+    // ----------------------------------------------------------------- search
+
+    pub fn search_result(&self, keyword: &str, kind: SearchKind) -> Load<SearchPage> {
+        self.searches
+            .get(&(keyword.to_string(), kind))
+            .cloned()
+            .unwrap_or(Load::Idle)
+    }
+
+    pub fn set_search_kind(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
+        self.search_kind = kind;
+        if let Route::Search(keyword) = self.route.clone() {
+            self.load_search(keyword, kind, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_search(
+        &mut self,
+        keyword: String,
+        kind: SearchKind,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (keyword.clone(), kind);
+        if !force
+            && matches!(
+                self.searches.get(&key),
+                Some(Load::Ready(_) | Load::Loading)
+            )
+        {
+            return;
+        }
+        let Some(p) = self.provider(self.primary()) else {
+            return;
+        };
+        self.searches.insert(key.clone(), Load::Loading);
+        let limit = if kind == SearchKind::Tracks { 100 } else { 60 };
+        self.io(
+            cx,
+            async move { p.search(&keyword, kind, 0, limit).await },
+            move |this, res, cx| {
+                let autoplay = kind == SearchKind::Tracks
+                    && this.autoplay_route == Some(Route::Search(key.0.clone()));
+                if let (
+                    true,
+                    Ok(SearchPage {
+                        results: SearchResults::Tracks(tracks),
+                        ..
+                    }),
+                ) = (autoplay, &res)
+                {
+                    this.autoplay_route = None;
+                    let tracks = tracks.clone();
+                    this.play_list(&tracks, 0, cx);
+                }
+                this.searches.insert(
+                    key,
+                    match res {
+                        Ok(page) => Load::Ready(page),
+                        Err(e) => Load::Failed(e.to_string()),
+                    },
+                );
+            },
+        );
     }
 
     // --------------------------------------------------------------- settings
@@ -606,7 +716,7 @@ impl AppState {
         self.settings.primary = id;
         self.save_settings();
         self.home = Load::Idle;
-        self.pages.retain(|r, _| !matches!(r, Route::Search(_)));
+        self.searches.clear();
         self.load_home(cx);
         cx.emit(AppEvent::Notify(format!("首页与搜索改用 {}", id.name())));
         cx.notify();
@@ -645,6 +755,18 @@ impl AppState {
 
     /// Play a route's tracks now, or as soon as they finish loading.
     pub fn play_route_when_ready(&mut self, route: Route, cx: &mut Context<Self>) {
+        if let Route::Search(keyword) = &route {
+            if let Load::Ready(SearchPage {
+                results: SearchResults::Tracks(tracks),
+                ..
+            }) = self.search_result(keyword, SearchKind::Tracks)
+            {
+                self.play_list(&tracks, 0, cx);
+            } else {
+                self.autoplay_route = Some(route.clone());
+            }
+            return;
+        }
         if let Some(Load::Ready(page)) = self.pages.get(&route).cloned() {
             self.play_list(&page.tracks, 0, cx);
         } else {

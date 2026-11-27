@@ -1,0 +1,301 @@
+//! Search page: `搜索 <keyword>` with 单曲 / 歌单 / 专辑 / 歌手 tabs.
+
+use std::sync::Arc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{
+    ActiveTheme, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use mono_core::{AlbumSummary, ArtistSummary, ProviderId, SearchKind, SearchPage, SearchResults};
+
+use super::MonoApp;
+use super::home::{GAP, grid_metrics, page_error, playlist_card};
+use super::tracks::{column_header, track_row};
+use super::widgets::{cover, cover_round, own_icon, sz};
+use crate::assets::own;
+use crate::state::{AppState, Load, Route};
+
+pub struct SearchListState {
+    list: ListState,
+    key: Option<(String, SearchKind, usize)>,
+}
+
+impl Default for SearchListState {
+    fn default() -> Self {
+        Self {
+            list: ListState::new(0, ListAlignment::Top, sz(600.)),
+            key: None,
+        }
+    }
+}
+
+impl SearchListState {
+    fn sync(&mut self, keyword: &str, kind: SearchKind, items: usize) {
+        let key = (keyword.to_string(), kind, items);
+        if self.key.as_ref() != Some(&key) {
+            self.list.reset(items);
+            self.key = Some(key);
+        }
+    }
+}
+
+impl MonoApp {
+    pub(super) fn render_search(
+        &mut self,
+        keyword: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = self.state.clone();
+        let s = self.state.read(cx);
+        let kind = s.search_kind;
+        let provider = s.primary();
+        let result = s.search_result(&keyword, kind);
+        let (_, card) = grid_metrics(window);
+
+        // Item 0 is the header; then one row per track, or one grid item.
+        let body_items = match &result {
+            Load::Ready(page) => match &page.results {
+                SearchResults::Tracks(t) => t.len(),
+                _ => usize::from(!page.is_empty()),
+            },
+            _ => 1,
+        };
+        self.search_list.sync(&keyword, kind, 1 + body_items);
+
+        let result = Arc::new(result);
+        // Shared once so a row click can queue the whole result list.
+        let tracks: Option<Arc<Vec<mono_core::Track>>> = match &*result {
+            Load::Ready(SearchPage {
+                results: SearchResults::Tracks(t),
+                ..
+            }) => Some(Arc::new(t.clone())),
+            _ => None,
+        };
+        list(self.search_list.list.clone(), move |ix, _, cx| {
+            if ix == 0 {
+                return header(&state, &keyword, kind, &result, cx).into_any_element();
+            }
+            match &*result {
+                Load::Ready(page) => {
+                    match &page.results {
+                        SearchResults::Tracks(_) => match &tracks {
+                            Some(tracks) => {
+                                track_row(&state, tracks, ix - 1, cx).into_any_element()
+                            }
+                            None => div().into_any_element(),
+                        },
+                        SearchResults::Playlists(items) => grid(items.iter().map(|p| {
+                            playlist_card(&state, p.clone(), card, cx).into_any_element()
+                        })),
+                        SearchResults::Albums(items) => {
+                            grid(items.iter().map(|a| {
+                                album_card(&state, provider, a, card, cx).into_any_element()
+                            }))
+                        }
+                        SearchResults::Artists(items) => grid(items.iter().map(|a| {
+                            artist_card(&state, provider, a, card, cx).into_any_element()
+                        })),
+                    }
+                }
+                Load::Failed(err) => page_error(&state, err.clone(), cx).into_any_element(),
+                Load::Idle | Load::Loading => div()
+                    .py_20()
+                    .flex()
+                    .justify_center()
+                    .child(Spinner::new().large())
+                    .into_any_element(),
+            }
+        })
+        .size_full()
+        .into_any_element()
+    }
+}
+
+fn grid(cards: impl Iterator<Item = AnyElement>) -> AnyElement {
+    div()
+        .px_8()
+        .pt_4()
+        .pb_10()
+        .child(div().flex().flex_wrap().gap(sz(GAP)).children(cards))
+        .into_any_element()
+}
+
+fn header(
+    state: &Entity<AppState>,
+    keyword: &str,
+    kind: SearchKind,
+    result: &Arc<Load<SearchPage>>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let total = match &**result {
+        Load::Ready(page) => Some(page.total),
+        _ => None,
+    };
+    let tracks = match &**result {
+        Load::Ready(SearchPage {
+            results: SearchResults::Tracks(t),
+            ..
+        }) => Some(Arc::new(t.clone())),
+        _ => None,
+    };
+
+    let tabs = h_flex()
+        .gap(sz(36.))
+        .children(SearchKind::ALL.into_iter().map(|k| {
+            let active = k == kind;
+            let state = state.clone();
+            v_flex()
+                .id(SharedString::from(format!("tab-{}", k.label())))
+                .items_center()
+                .gap(sz(6.))
+                .cursor_pointer()
+                .text_lg()
+                .when(active, |d| d.font_bold().text_color(theme.foreground))
+                .when(!active, |d| {
+                    d.text_color(theme.muted_foreground)
+                        .hover(|d| d.text_color(theme.foreground))
+                })
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_search_kind(k, cx)))
+                .child(k.label())
+                .child(
+                    div()
+                        .h(sz(3.))
+                        .w(sz(20.))
+                        .rounded_full()
+                        .when(active, |d| d.bg(theme.primary)),
+                )
+        }));
+
+    v_flex()
+        .w_full()
+        .px_8()
+        .pt_4()
+        .gap_5()
+        .child(
+            h_flex()
+                .gap_2()
+                .text_2xl()
+                .font_bold()
+                .child("搜索")
+                .child(div().text_color(theme.primary).child(keyword.to_string())),
+        )
+        .child(tabs)
+        .child(
+            h_flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(match total {
+                            Some(n) => format!("找到 {n} 个结果"),
+                            None => "搜索中…".to_string(),
+                        }),
+                )
+                .when_some(tracks.clone(), |h, tracks| {
+                    let state = state.clone();
+                    let empty = tracks.is_empty();
+                    h.child(
+                        Button::new("search-play-all")
+                            .primary()
+                            .icon(own_icon(own::PLAY))
+                            .label("播放全部")
+                            .disabled(empty)
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |s, cx| s.play_list(&tracks, 0, cx))
+                            }),
+                    )
+                }),
+        )
+        .when(kind == SearchKind::Tracks, |d| d.child(column_header(cx)))
+        .when(total == Some(0), |d| {
+            d.child(
+                div()
+                    .py_16()
+                    .text_center()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("没有找到相关内容"),
+            )
+        })
+}
+
+fn album_card(
+    state: &Entity<AppState>,
+    provider: ProviderId,
+    a: &AlbumSummary,
+    size: f32,
+    cx: &App,
+) -> impl IntoElement {
+    let state = state.clone();
+    let id = a.id.clone();
+    v_flex()
+        .id(SharedString::from(format!("album-{}", a.id)))
+        .w(sz(size))
+        .gap_1()
+        .cursor_pointer()
+        .group("card")
+        .on_click(move |_, _, cx| {
+            let id = id.clone();
+            state.update(cx, |s, cx| s.navigate(Route::Album(provider, id), cx))
+        })
+        .child(cover(a.cover_url.as_deref(), size, cx))
+        .child(
+            div()
+                .mt_1()
+                .text_sm()
+                .line_clamp(2)
+                .group_hover("card", |s| s.text_color(cx.theme().primary))
+                .child(a.name.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .truncate()
+                .text_color(cx.theme().muted_foreground)
+                .child(a.artist_name.clone()),
+        )
+}
+
+fn artist_card(
+    state: &Entity<AppState>,
+    provider: ProviderId,
+    a: &ArtistSummary,
+    size: f32,
+    cx: &App,
+) -> impl IntoElement {
+    let state = state.clone();
+    let id = a.id.clone();
+    v_flex()
+        .id(SharedString::from(format!("artist-{}", a.id)))
+        .w(sz(size))
+        .gap_1()
+        .items_center()
+        .cursor_pointer()
+        .group("card")
+        .on_click(move |_, _, cx| {
+            let id = id.clone();
+            state.update(cx, |s, cx| s.navigate(Route::Artist(provider, id), cx))
+        })
+        .child(cover_round(a.avatar_url.as_deref(), size * 0.86, cx))
+        .child(
+            div()
+                .mt_2()
+                .text_sm()
+                .truncate()
+                .group_hover("card", |s| s.text_color(cx.theme().primary))
+                .child(a.name.clone()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("{} 张专辑", a.album_count)),
+        )
+}

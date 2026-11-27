@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    HomeSection, Lyrics, MusicProvider, Playlist, PlaylistSummary, ProviderId, QrLogin, QrStatus,
-    Quality, StreamInfo, Track, UserProfile,
+    AlbumSummary, ArtistSummary, HomeSection, Lyrics, MusicProvider, Playlist, PlaylistSummary,
+    ProviderId, QrLogin, QrStatus, Quality, SearchKind, SearchPage, SearchResults, StreamInfo,
+    Track, UserProfile,
 };
 use parking_lot::Mutex;
 use reqwest::header::{self, HeaderMap, HeaderValue};
@@ -188,6 +189,18 @@ impl NetEaseProvider {
         let v = self.read_json(resp).await?;
         check_code(&v, path)?;
         Ok(v)
+    }
+
+    /// Raw weapi call, for probing endpoints in examples/tests.
+    #[doc(hidden)]
+    pub async fn raw_weapi(&self, path: &str, data: Value) -> Result<Value> {
+        self.weapi(path, data).await
+    }
+
+    /// Raw eapi call, for probing endpoints in examples/tests.
+    #[doc(hidden)]
+    pub async fn raw_eapi(&self, path: &str, data: Value) -> Result<Value> {
+        self.eapi(path, data).await
     }
 
     async fn song_details(&self, ids: &[String]) -> Result<Vec<Track>> {
@@ -383,14 +396,59 @@ impl MusicProvider for NetEaseProvider {
         })
     }
 
-    async fn search_tracks(&self, keyword: &str, offset: u32, limit: u32) -> Result<Vec<Track>> {
+    async fn search(
+        &self,
+        keyword: &str,
+        kind: SearchKind,
+        offset: u32,
+        limit: u32,
+    ) -> Result<SearchPage> {
+        let ty = match kind {
+            SearchKind::Tracks => 1,
+            SearchKind::Albums => 10,
+            SearchKind::Artists => 100,
+            SearchKind::Playlists => 1000,
+        };
+        // weapi `/cloudsearch/get/web` is rejected (50000005); the desktop
+        // client's eapi endpoint works.
         let v = self
             .eapi(
                 "/cloudsearch/pc",
-                json!({ "s": keyword, "type": 1, "limit": limit, "offset": offset, "total": true }),
+                json!({ "s": keyword, "type": ty, "limit": limit, "offset": offset, "total": true }),
             )
             .await?;
-        Ok(parse::tracks(&v["result"]["songs"]))
+        let r = &v["result"];
+        let count = |k: &str| r[k].as_u64().unwrap_or(0);
+        Ok(match kind {
+            SearchKind::Tracks => SearchPage {
+                total: count("songCount"),
+                results: SearchResults::Tracks(parse::tracks(&r["songs"])),
+            },
+            SearchKind::Albums => SearchPage {
+                total: count("albumCount"),
+                results: SearchResults::Albums(parse::albums(&r["albums"])),
+            },
+            SearchKind::Artists => SearchPage {
+                total: count("artistCount"),
+                results: SearchResults::Artists(parse::artists(&r["artists"])),
+            },
+            SearchKind::Playlists => SearchPage {
+                total: count("playlistCount"),
+                results: SearchResults::Playlists(parse::playlists(&r["playlists"])),
+            },
+        })
+    }
+
+    async fn album(&self, id: &str) -> Result<(AlbumSummary, Vec<Track>)> {
+        let v = self.weapi(&format!("/v1/album/{id}"), json!({})).await?;
+        let album = parse::album(&v["album"]).ok_or_else(|| anyhow!("专辑不存在"))?;
+        Ok((album, parse::tracks(&v["songs"])))
+    }
+
+    async fn artist(&self, id: &str) -> Result<(ArtistSummary, Vec<Track>)> {
+        let v = self.weapi(&format!("/v1/artist/{id}"), json!({})).await?;
+        let artist = parse::artist(&v["artist"]).ok_or_else(|| anyhow!("歌手不存在"))?;
+        Ok((artist, parse::tracks(&v["hotSongs"])))
     }
 
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo> {

@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_identity;
 mod assets;
 mod media;
 mod runtime;
@@ -18,6 +19,9 @@ fn main() {
         env_logger::Env::default().default_filter_or("info,naga=warn,wgpu=warn"),
     )
     .init();
+
+    // Must run before any window exists.
+    app_identity::register();
 
     gpui_kit::application()
         .with_assets(assets::Assets)

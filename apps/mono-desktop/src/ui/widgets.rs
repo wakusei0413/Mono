@@ -1,6 +1,7 @@
 //! Small presentational helpers shared by several views.
 
 use gpui_kit::component::{ActiveTheme, Icon};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -69,6 +70,25 @@ pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
             .child(placeholder())
             .into_any_element(),
     }
+}
+
+/// Circular artwork (artists).
+pub fn cover_round(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
+    let muted = cx.theme().muted;
+    div()
+        .size(sz(size))
+        .flex_none()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(muted)
+        .when_some(url.map(str::to_string), |d, url| {
+            d.child(
+                img(thumb(&url, size * scale()))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+        })
+        .into_any_element()
 }
 
 /// A Lucide icon outside gpui-kit's default set (bundled in `assets.rs`).

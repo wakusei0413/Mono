@@ -146,6 +146,82 @@ pub struct Playlist {
     pub tracks: Vec<Track>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumSummary {
+    pub id: String,
+    pub name: String,
+    pub cover_url: Option<String>,
+    pub artist_name: String,
+    pub track_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistSummary {
+    pub id: String,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub album_count: u64,
+    pub description: Option<String>,
+}
+
+/// What a search looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SearchKind {
+    #[default]
+    Tracks,
+    Playlists,
+    Albums,
+    Artists,
+}
+
+impl SearchKind {
+    pub const ALL: [SearchKind; 4] = [
+        SearchKind::Tracks,
+        SearchKind::Playlists,
+        SearchKind::Albums,
+        SearchKind::Artists,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchKind::Tracks => "单曲",
+            SearchKind::Playlists => "歌单",
+            SearchKind::Albums => "专辑",
+            SearchKind::Artists => "歌手",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchResults {
+    Tracks(Vec<Track>),
+    Playlists(Vec<PlaylistSummary>),
+    Albums(Vec<AlbumSummary>),
+    Artists(Vec<ArtistSummary>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    /// Total matches on the server (may exceed what was returned).
+    pub total: u64,
+    pub results: SearchResults,
+}
+
+impl SearchPage {
+    pub fn len(&self) -> usize {
+        match &self.results {
+            SearchResults::Tracks(v) => v.len(),
+            SearchResults::Playlists(v) => v.len(),
+            SearchResults::Albums(v) => v.len(),
+            SearchResults::Artists(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// Server-driven home page building blocks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeSection {

@@ -17,6 +17,18 @@ pub fn player_bar_height() -> Pixels {
     sz(80.)
 }
 
+/// Linear blend of two colors (in RGB space), `t` in 0..=1.
+fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    Hsla::from(Rgba {
+        r: l(a.r, b.r),
+        g: l(a.g, b.g),
+        b: l(a.b, b.b),
+        a: l(a.a, b.a),
+    })
+}
+
 impl MonoApp {
     pub(super) fn render_player_bar(
         &mut self,
@@ -40,6 +52,13 @@ impl MonoApp {
             PlaybackState::Playing | PlaybackState::Loading
         );
         let state = self.state.clone();
+        let cover_in_flight = self.lyrics_anim.is_some();
+        let bar_cover_bounds = self.bar_cover_bounds.clone();
+        // 0 = normal bar, 1 = fully immersed in the lyrics page.
+        let p = self.lyrics_progress;
+        let fg = blend(theme.foreground, white(), p);
+        let muted = blend(theme.muted_foreground, white().opacity(0.62), p);
+        let border = theme.border.opacity(1.0 - p);
 
         let mode_icon = match mode {
             PlayMode::RepeatAll => lucide("repeat"),
@@ -55,9 +74,10 @@ impl MonoApp {
         v_flex()
             .w_full()
             .flex_none()
-            .bg(theme.background)
+            .bg(theme.background.opacity(1.0 - p))
             .border_t_1()
-            .border_color(theme.border)
+            .border_color(border)
+            .text_color(fg)
             // Thin progress slider across the full width.
             .child(
                 div()
@@ -81,21 +101,63 @@ impl MonoApp {
                             .gap_3()
                             .items_center()
                             .when_some(track.clone(), |this, t| {
+                                // In the lyrics page the big artwork is shown, so the
+                                // small cover collapses and the title slides left.
+                                let cover_w = 52. * (1.0 - p);
                                 let state = state.clone();
                                 let state_like = state.clone();
                                 let t_like = t.clone();
                                 this.child(
                                     div()
                                         .id("now-cover")
+                                        .flex_none()
+                                        .w(sz(cover_w))
+                                        .mr(sz(-12. * p))
+                                        .overflow_hidden()
+                                        .opacity(1.0 - p)
+                                        .relative()
+                                        .group("now-cover")
                                         .cursor_pointer()
                                         .rounded_md()
+                                        .tooltip(|window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                "打开歌词页 (Ctrl+L)",
+                                            )
+                                            .build(window, cx)
+                                        })
                                         .on_click(move |_, _, cx| {
                                             state.update(cx, |s, cx| {
                                                 s.show_lyrics = !s.show_lyrics;
                                                 cx.notify();
                                             })
                                         })
-                                        .child(cover(t.album.cover_url.as_deref(), 52., cx)),
+                                        // Hidden while it "flies" to/from the lyrics page.
+                                        .when(cover_in_flight, |d| d.opacity(0.))
+                                        .child(cover(t.album.cover_url.as_deref(), 52., cx))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .rounded(sz(6.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(black().opacity(0.35))
+                                                .text_color(white())
+                                                .invisible()
+                                                .group_hover("now-cover", |d| d.visible())
+                                                .child(Icon::new(if show_lyrics {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronUp
+                                                })),
+                                        )
+                                        // Record the resting position for the cover flight.
+                                        .when(p == 0.0 && !cover_in_flight, |d| {
+                                            d.child(super::lyrics::measure_bar(
+                                                bar_cover_bounds.clone(),
+                                            ))
+                                        }),
                                 )
                                 .child(
                                     v_flex()
@@ -107,7 +169,7 @@ impl MonoApp {
                                             div()
                                                 .text_xs()
                                                 .truncate()
-                                                .text_color(theme.muted_foreground)
+                                                .text_color(muted)
                                                 .child(t.artist_names()),
                                         ),
                                 )
@@ -122,7 +184,7 @@ impl MonoApp {
                                                         .text_color(theme.primary),
                                                 )
                                             } else {
-                                                b.icon(IconName::Heart)
+                                                b.icon(IconName::Heart).text_color(fg)
                                             }
                                         })
                                         .tooltip(if liked { "取消喜欢" } else { "喜欢" })
@@ -151,6 +213,7 @@ impl MonoApp {
                             .child(
                                 Button::new("mode")
                                     .ghost()
+                                    .text_color(fg)
                                     .icon(mode_icon)
                                     .tooltip(mode.label())
                                     .on_click({
@@ -161,6 +224,7 @@ impl MonoApp {
                             .child(
                                 Button::new("prev")
                                     .ghost()
+                                    .text_color(fg)
                                     .icon(own_icon(own::PREV))
                                     .disabled(!has_track)
                                     .tooltip("上一首 (Ctrl+←)")
@@ -197,6 +261,7 @@ impl MonoApp {
                             .child(
                                 Button::new("next")
                                     .ghost()
+                                    .text_color(fg)
                                     .icon(own_icon(own::NEXT))
                                     .disabled(!has_track)
                                     .tooltip("下一首 (Ctrl+→)")
@@ -208,6 +273,7 @@ impl MonoApp {
                             .child(
                                 Button::new("queue")
                                     .ghost()
+                                    .text_color(fg)
                                     .icon(lucide("list-music"))
                                     .selected(show_queue)
                                     .tooltip("播放队列")
@@ -230,50 +296,38 @@ impl MonoApp {
                             .justify_end()
                             .gap_2()
                             .items_center()
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                format!(
-                                    "{} / {}",
-                                    format_duration(status.position.as_millis() as u64),
-                                    format_duration(status.duration.as_millis() as u64)
-                                ),
-                            ))
+                            .child(div().text_xs().text_color(muted).child(format!(
+                                "{} / {}",
+                                format_duration(status.position.as_millis() as u64),
+                                format_duration(status.duration.as_millis() as u64)
+                            )))
                             .child(
                                 div()
                                     .px_1p5()
                                     .py(sz(1.))
                                     .rounded_sm()
                                     .border_1()
-                                    .border_color(theme.muted_foreground.opacity(0.6))
-                                    .text_color(theme.muted_foreground)
+                                    .border_color(muted.opacity(0.6))
+                                    .text_color(muted)
                                     .text_xs()
                                     .child(quality.label()),
                             )
                             .child(
-                                Button::new("lyrics")
+                                Button::new("mute")
                                     .ghost()
-                                    .icon(lucide("mic-vocal"))
-                                    .selected(show_lyrics)
-                                    .disabled(!has_track)
-                                    .tooltip("歌词 (Ctrl+L)")
+                                    .text_color(fg)
+                                    .icon(volume_icon)
                                     .on_click({
                                         let state = state.clone();
                                         move |_, _, cx| {
                                             state.update(cx, |s, cx| {
-                                                s.show_lyrics = !s.show_lyrics;
-                                                cx.notify();
+                                                let v =
+                                                    if s.settings.volume > 0.0 { 0.0 } else { 0.8 };
+                                                s.set_volume(v, cx)
                                             })
                                         }
                                     }),
                             )
-                            .child(Button::new("mute").ghost().icon(volume_icon).on_click({
-                                let state = state.clone();
-                                move |_, _, cx| {
-                                    state.update(cx, |s, cx| {
-                                        let v = if s.settings.volume > 0.0 { 0.0 } else { 0.8 };
-                                        s.set_volume(v, cx)
-                                    })
-                                }
-                            }))
                             .child(div().w(sz(90.)).child(Slider::new(&self.volume))),
                     ),
             )

@@ -1,6 +1,9 @@
 //! JSON -> domain model mapping.
 
-use mono_core::{Album, Artist, PlaylistSummary, ProviderId, Track, TrackKey, UserProfile};
+use mono_core::{
+    Album, AlbumSummary, Artist, ArtistSummary, PlaylistSummary, ProviderId, Track, TrackKey,
+    UserProfile,
+};
 use serde_json::Value;
 
 pub fn id(v: &Value) -> Option<String> {
@@ -93,5 +96,48 @@ pub fn playlist(v: &Value) -> Option<PlaylistSummary> {
 pub fn playlists(v: &Value) -> Vec<PlaylistSummary> {
     v.as_array()
         .map(|a| a.iter().filter_map(playlist).collect())
+        .unwrap_or_default()
+}
+
+pub fn album(v: &Value) -> Option<AlbumSummary> {
+    let artist_name = v["artists"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| s(&x["name"]))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
+        .or_else(|| s(&v["artist"]["name"]))
+        .unwrap_or_default();
+    Some(AlbumSummary {
+        id: id(&v["id"])?,
+        name: s(&v["name"]).unwrap_or_default(),
+        cover_url: s(&v["picUrl"]).or_else(|| s(&v["blurPicUrl"])),
+        artist_name,
+        track_count: num(&v["size"]).unwrap_or(0),
+    })
+}
+
+pub fn albums(v: &Value) -> Vec<AlbumSummary> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(album).collect())
+        .unwrap_or_default()
+}
+
+pub fn artist(v: &Value) -> Option<ArtistSummary> {
+    Some(ArtistSummary {
+        id: id(&v["id"])?,
+        name: s(&v["name"]).unwrap_or_default(),
+        avatar_url: s(&v["picUrl"]).or_else(|| s(&v["img1v1Url"])),
+        album_count: num(&v["albumSize"]).unwrap_or(0),
+        description: s(&v["briefDesc"]),
+    })
+}
+
+pub fn artists(v: &Value) -> Vec<ArtistSummary> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(artist).collect())
         .unwrap_or_default()
 }

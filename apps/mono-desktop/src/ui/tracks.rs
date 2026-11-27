@@ -14,7 +14,7 @@ use gpui_kit::*;
 use mono_core::{Track, format_duration};
 
 use super::MonoApp;
-use super::widgets::{cover, own_icon, sz};
+use super::widgets::{cover, cover_round, own_icon, sz};
 use crate::assets::own;
 use crate::state::{AppState, Load, Route, TrackPage};
 
@@ -120,6 +120,7 @@ fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl Int
                         .text_color(white())
                         .child(own_icon(own::HEART_FILL).size(sz(72.)))
                         .into_any_element(),
+                    (Some(url), _) if page.round_cover => cover_round(Some(url), 200., cx),
                     (Some(url), _) => cover(Some(url), 200., cx),
                     (None, _) => div()
                         .size(sz(200.))
@@ -179,22 +180,7 @@ fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl Int
                         ),
                 ),
         )
-        .child(
-            h_flex()
-                .w_full()
-                .h_9()
-                .px_2()
-                .gap_4()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .border_b_1()
-                .border_color(theme.border)
-                .child(div().w(sz(36.)).text_center().child("#"))
-                .child(div().flex_1().child("标题"))
-                .child(div().w(sz(240.)).child("专辑"))
-                .child(div().w(sz(40.)).text_center().child("喜欢"))
-                .child(div().w(sz(56.)).child("时长")),
-        )
+        .child(column_header(cx))
         .when(empty, |this| {
             this.child(
                 div()
@@ -207,7 +193,26 @@ fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl Int
         })
 }
 
-fn track_row(
+/// `# 标题 专辑 喜欢 时长` header shared by every track list.
+pub(super) fn column_header(cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    h_flex()
+        .w_full()
+        .h_9()
+        .px_2()
+        .gap_4()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(div().w(sz(36.)).text_center().child("#"))
+        .child(div().flex_1().child("标题"))
+        .child(div().w(sz(240.)).child("专辑"))
+        .child(div().w(sz(40.)).text_center().child("喜欢"))
+        .child(div().w(sz(56.)).child("时长"))
+}
+
+pub(super) fn track_row(
     state: &Entity<AppState>,
     tracks: &Arc<Vec<Track>>,
     ix: usize,
@@ -328,17 +333,56 @@ fn track_row(
                                 .when(track.vip, |h| {
                                     h.child(Tag::danger().outline().xsmall().child("VIP"))
                                 })
-                                .child(div().truncate().child(track.artist_names())),
+                                .child({
+                                    let state = state.clone();
+                                    let artist = track.artists.first().map(|a| a.id.clone());
+                                    let provider = track.key.provider;
+                                    div()
+                                        .id("artist")
+                                        .truncate()
+                                        .when(artist.as_ref().is_some_and(|a| !a.is_empty()), |d| {
+                                            d.cursor_pointer()
+                                                .hover(|d| d.text_color(theme.foreground))
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(id) =
+                                                artist.clone().filter(|a| !a.is_empty())
+                                            {
+                                                cx.stop_propagation();
+                                                state.update(cx, |s, cx| {
+                                                    s.navigate(Route::Artist(provider, id), cx)
+                                                });
+                                            }
+                                        })
+                                        .child(track.artist_names())
+                                }),
                         ),
                 )
-                .child(
-                    div()
-                        .w(sz(240.))
-                        .text_sm()
-                        .truncate()
-                        .text_color(theme.muted_foreground)
-                        .child(track.album.name.clone()),
-                )
+                .child({
+                    let state = state.clone();
+                    let album = track.album.id.clone();
+                    let provider = track.key.provider;
+                    div().w(sz(240.)).min_w_0().child(
+                        div()
+                            .id("album")
+                            .text_sm()
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .when(!album.is_empty(), |d| {
+                                d.cursor_pointer().hover(|d| d.text_color(theme.foreground))
+                            })
+                            .on_click(move |_, _, cx| {
+                                if !album.is_empty() {
+                                    cx.stop_propagation();
+                                    let id = album.clone();
+                                    state.update(cx, |s, cx| {
+                                        s.navigate(Route::Album(provider, id), cx)
+                                    });
+                                }
+                            })
+                            .child(track.album.name.clone()),
+                    )
+                })
                 .child(
                     div()
                         .id("like")

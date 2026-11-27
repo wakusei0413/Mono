@@ -1,5 +1,7 @@
 //! Full-window "now playing" page with spring-scrolled lyrics.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -14,6 +16,61 @@ use super::player_bar::player_bar_height;
 use super::widgets::{cover, sz, thumb};
 use crate::state::Load;
 use crate::theme::MonoTheme;
+
+const OPEN_DURATION: Duration = Duration::from_millis(420);
+const CLOSE_DURATION: Duration = Duration::from_millis(320);
+const BIG_COVER: f32 = 340.;
+
+/// Shared slot an element writes its window-space bounds into while painting.
+pub type BoundsCell = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// Bounds of the player-bar cover plus the window height at measure time
+/// (the bar is bottom-anchored, so a later resize shifts it vertically).
+pub type BarCoverCell = Rc<Cell<Option<(Bounds<Pixels>, Pixels)>>>;
+
+pub fn measure_bar(cell: BarCoverCell) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| cell.set(Some((bounds, window.viewport_size().height))),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Opening / closing transition of the lyrics page.
+pub struct LyricsAnim {
+    start: Instant,
+    opening: bool,
+}
+
+impl LyricsAnim {
+    pub fn new(opening: bool) -> Self {
+        Self {
+            start: Instant::now(),
+            opening,
+        }
+    }
+
+    /// `(visible fraction 0..=1, finished)`.
+    pub fn progress(&self) -> (f32, bool) {
+        let total = if self.opening {
+            OPEN_DURATION
+        } else {
+            CLOSE_DURATION
+        };
+        let t = (self.start.elapsed().as_secs_f32() / total.as_secs_f32()).min(1.0);
+        // Ease-out quart: fast start, soft landing (Apple-like).
+        let e = 1.0 - (1.0 - t).powi(4);
+        let p = if self.opening { e } else { 1.0 - e };
+        (p, t >= 1.0)
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
 
 /// How long auto-follow pauses after the user scrolls the lyrics manually.
 const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(3);
@@ -79,8 +136,58 @@ impl LyricsScroll {
 }
 
 impl MonoApp {
+    /// The artwork travelling between the player bar and the lyrics page
+    /// while the page slides (shared-element transition).
+    pub(super) fn render_cover_flight(
+        &self,
+        progress: f32,
+        window: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let (mut from, height_then) = self.bar_cover_bounds.get()?;
+        from.origin.y += window.viewport_size().height - height_then;
+        let to = self.lyrics_cover_bounds.get()?;
+        let url = self
+            .state
+            .read(cx)
+            .current_track()?
+            .album
+            .cover_url
+            .clone()?;
+        let x = lerp(from.origin.x.as_f32(), to.origin.x.as_f32(), progress);
+        let y = lerp(from.origin.y.as_f32(), to.origin.y.as_f32(), progress);
+        let size = lerp(from.size.width.as_f32(), to.size.width.as_f32(), progress);
+        let radius = lerp(6., 16., progress) * super::widgets::scale();
+        Some(
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .size(px(size))
+                .rounded(px(radius))
+                .overflow_hidden()
+                .shadow_xl()
+                // Small thumbnail is already cached (player bar); the large one
+                // fades in on top as soon as it is available.
+                .child(
+                    img(thumb(&url, 52. * super::widgets::scale()))
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(
+                    img(thumb(&url, BIG_COVER * super::widgets::scale()))
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn render_lyrics(
         &mut self,
+        progress: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -157,13 +264,19 @@ impl MonoApp {
         };
 
         let backdrop = track.album.cover_url.clone();
-        div()
+        // Slides up from the bottom edge.
+        // Full window: the player bar turns transparent on top of it.
+        let page_h = window.viewport_size().height;
+        let offset = page_h * (1.0 - progress);
+        let in_flight = self.lyrics_anim.is_some();
+        let cover_cell = self.lyrics_cover_bounds.clone();
+        let page = div()
             .id("lyrics-page")
             .absolute()
-            .top_0()
+            .top(offset)
             .left_0()
             .right_0()
-            .bottom(player_bar_height())
+            .h(page_h)
             .overflow_hidden()
             .bg(rgb(0x1f2326))
             .occlude()
@@ -191,6 +304,7 @@ impl MonoApp {
                 h_flex()
                     .relative()
                     .size_full()
+                    .pb(player_bar_height())
                     .px_16()
                     .gap_16()
                     // Left: artwork
@@ -200,11 +314,30 @@ impl MonoApp {
                             .h_full()
                             .items_center()
                             .justify_center()
-                            .child(div().rounded(sz(16.)).shadow_2xl().child(cover(
-                                track.album.cover_url.as_deref(),
-                                340.,
-                                cx,
-                            ))),
+                            .child(
+                                div()
+                                    .relative()
+                                    .rounded(sz(16.))
+                                    .shadow_2xl()
+                                    .when(in_flight, |d| d.opacity(0.))
+                                    .child(cover(track.album.cover_url.as_deref(), BIG_COVER, cx))
+                                    // Record the resting position (minus the slide offset).
+                                    .child(
+                                        canvas(
+                                            move |b, _, _| {
+                                                cover_cell.set(Some(Bounds {
+                                                    origin: point(b.origin.x, b.origin.y - offset),
+                                                    size: b.size,
+                                                }))
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full(),
+                                    ),
+                            ),
                     )
                     // Right: title + lyrics
                     .child(
@@ -263,7 +396,15 @@ impl MonoApp {
                             ),
                         ),
                 ),
-            )
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(page_h)
+            .overflow_hidden()
+            .child(page)
             .into_any_element()
     }
 }

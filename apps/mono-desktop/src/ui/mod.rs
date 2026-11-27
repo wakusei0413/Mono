@@ -3,6 +3,7 @@ mod login;
 mod lyrics;
 mod player_bar;
 mod queue;
+mod search;
 mod settings;
 mod sidebar;
 mod title_bar;
@@ -54,7 +55,17 @@ pub struct MonoApp {
     seeking: bool,
     home_scroll: ScrollHandle,
     track_list: tracks::TrackListState,
+    search_list: search::SearchListState,
     lyrics: lyrics::LyricsScroll,
+    /// Lyrics page slide / cover transition in progress.
+    lyrics_anim: Option<lyrics::LyricsAnim>,
+    /// Whether the lyrics page was shown on the previous frame.
+    lyrics_shown: bool,
+    bar_cover_bounds: lyrics::BarCoverCell,
+    /// Visible fraction of the lyrics page this frame (drives the player bar's
+    /// immersive styling).
+    lyrics_progress: f32,
+    lyrics_cover_bounds: lyrics::BoundsCell,
     queue_scroll: ScrollHandle,
     /// System media controls (SMTC on Windows); `None` if unavailable.
     media: Option<crate::media::MediaKeys>,
@@ -148,7 +159,13 @@ impl MonoApp {
             seeking: false,
             home_scroll: ScrollHandle::new(),
             track_list: tracks::TrackListState::default(),
+            search_list: search::SearchListState::default(),
             lyrics: lyrics::LyricsScroll::default(),
+            lyrics_anim: None,
+            lyrics_shown: false,
+            bar_cover_bounds: Default::default(),
+            lyrics_progress: 0.,
+            lyrics_cover_bounds: Default::default(),
             queue_scroll: ScrollHandle::new(),
             media: crate::media::MediaKeys::new(window),
             _media_poll: media_poll,
@@ -221,6 +238,7 @@ impl MonoApp {
         match route {
             Route::Home => self.render_home(window, cx),
             Route::Settings => self.render_settings(window, cx),
+            Route::Search(keyword) => self.render_search(keyword, window, cx),
             route => self.render_track_page(route, window, cx),
         }
     }
@@ -241,6 +259,30 @@ impl Render for MonoApp {
 
         // UI scale: rem-based sizes (text, components) follow the rem size.
         window.set_rem_size(sz(16.));
+
+        // Lyrics page transition: start one whenever visibility flips.
+        if show_lyrics != self.lyrics_shown {
+            self.lyrics_shown = show_lyrics;
+            self.lyrics_anim = Some(lyrics::LyricsAnim::new(show_lyrics));
+        }
+        let lyrics_progress = match &self.lyrics_anim {
+            Some(anim) => {
+                let (p, done) = anim.progress();
+                if done {
+                    self.lyrics_anim = None;
+                } else {
+                    window.request_animation_frame();
+                }
+                p
+            }
+            None => f32::from(u8::from(show_lyrics)),
+        };
+        let lyrics_mounted = show_lyrics || self.lyrics_anim.is_some();
+        let flight = self
+            .lyrics_anim
+            .as_ref()
+            .and_then(|_| self.render_cover_flight(lyrics_progress, window, cx));
+        self.lyrics_progress = lyrics_progress;
 
         v_flex_full()
             .id("mono-app")
@@ -285,11 +327,14 @@ impl Render for MonoApp {
                             .child(self.render_content(window, cx)),
                     ),
             )
+            // The lyrics page sits *under* the player bar, which turns
+            // transparent and blends into it.
+            .when(lyrics_mounted, |this| {
+                this.child(self.render_lyrics(lyrics_progress, window, cx))
+            })
             .child(self.render_player_bar(window, cx))
             .when(show_queue, |this| this.child(self.render_queue(window, cx)))
-            .when(show_lyrics, |this| {
-                this.child(self.render_lyrics(window, cx))
-            })
+            .children(flight)
     }
 }
 

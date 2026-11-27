@@ -2,7 +2,7 @@ use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _, Icon, IconName, Selectable as _, TitleBar, h_flex,
+    ActiveTheme, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar, h_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -110,6 +110,7 @@ impl MonoApp {
                                     .items_center()
                                     .child(
                                         Avatar::new()
+                                            .small()
                                             .name(name.clone())
                                             .when_some(avatar, |a, url| a.src(thumb(&url, 32.))),
                                     )

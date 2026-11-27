@@ -2,8 +2,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::{
-    HomeSection, Lyrics, Playlist, PlaylistSummary, ProviderId, Quality, StreamInfo, Track,
-    UserProfile,
+    AlbumSummary, ArtistSummary, HomeSection, Lyrics, Playlist, PlaylistSummary, ProviderId,
+    Quality, SearchKind, SearchPage, StreamInfo, Track, UserProfile,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +42,16 @@ pub trait MusicProvider: Send + Sync {
     async fn daily_tracks(&self) -> Result<Vec<Track>>;
     async fn user_playlists(&self, user_id: &str) -> Result<Vec<PlaylistSummary>>;
     async fn playlist(&self, id: &str) -> Result<Playlist>;
-    async fn search_tracks(&self, keyword: &str, offset: u32, limit: u32) -> Result<Vec<Track>>;
+    async fn search(
+        &self,
+        keyword: &str,
+        kind: SearchKind,
+        offset: u32,
+        limit: u32,
+    ) -> Result<SearchPage>;
+    async fn album(&self, id: &str) -> Result<(AlbumSummary, Vec<Track>)>;
+    /// An artist and their popular tracks.
+    async fn artist(&self, id: &str) -> Result<(ArtistSummary, Vec<Track>)>;
 
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo>;
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics>;

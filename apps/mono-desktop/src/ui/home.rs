@@ -13,7 +13,18 @@ use crate::state::{AppState, Load, Route};
 use crate::theme::MonoTheme;
 
 const CARD_MIN: f32 = 168.;
-const GAP: f32 = 24.;
+pub(super) const GAP: f32 = 24.;
+
+/// Responsive card grid for the content area: `(columns, card size)` in
+/// design units (before UI scale; `sz()` scales at draw time).
+pub(super) fn grid_metrics(window: &Window) -> (usize, f32) {
+    let avail = (window.viewport_size().width - super::sidebar::sidebar_width()).as_f32()
+        / super::widgets::scale()
+        - 64.;
+    let cols = ((avail + GAP) / (CARD_MIN + GAP)).floor().clamp(2., 8.) as usize;
+    let card = ((avail - GAP * (cols as f32 - 1.)) / cols as f32).floor();
+    (cols, card)
+}
 
 impl MonoApp {
     pub(super) fn render_home(
@@ -24,13 +35,7 @@ impl MonoApp {
         let state = self.state.clone();
         let home = self.state.read(cx).home.clone();
 
-        // Responsive grid: as many columns as fit, cards stretch to fill.
-        // Work in design units (before UI scale); `sz()` scales at draw time.
-        let avail = (window.viewport_size().width - super::sidebar::sidebar_width()).as_f32()
-            / super::widgets::scale()
-            - 64.;
-        let cols = ((avail + GAP) / (CARD_MIN + GAP)).floor().clamp(2., 8.) as usize;
-        let card = ((avail - GAP * (cols as f32 - 1.)) / cols as f32).floor();
+        let (cols, card) = grid_metrics(window);
 
         let body: AnyElement =
             match home {
@@ -174,7 +179,7 @@ fn chrono_day() -> String {
     d.to_string()
 }
 
-fn playlist_card(
+pub(super) fn playlist_card(
     state: &Entity<AppState>,
     p: PlaylistSummary,
     size: f32,

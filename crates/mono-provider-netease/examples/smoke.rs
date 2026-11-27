@@ -1,7 +1,7 @@
 //! Live smoke test against NetEase (anonymous endpoints only).
 //! `cargo run -p mono-provider-netease --example smoke -- [keyword]`
 
-use mono_core::{HomeSection, MusicProvider, Quality};
+use mono_core::{HomeSection, MusicProvider, Quality, SearchKind, SearchResults};
 use mono_provider_netease::NetEaseProvider;
 
 #[tokio::main]
@@ -20,7 +20,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let tracks = p.search_tracks(&keyword, 0, 5).await?;
+    let tracks = match p.search(&keyword, SearchKind::Tracks, 0, 5).await?.results {
+        SearchResults::Tracks(t) => t,
+        _ => vec![],
+    };
     for t in &tracks {
         println!(
             "[search] {} - {} ({}ms, vip={})",
