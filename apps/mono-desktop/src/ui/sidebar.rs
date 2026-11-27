@@ -95,6 +95,24 @@ impl MonoApp {
                     Route::Playlist(pid, liked.id.clone()),
                 ));
             }
+            if !account.saved_albums.is_empty() {
+                mine = mine.child(nav(
+                    state,
+                    &route,
+                    "收藏的专辑",
+                    lucide("disc-3"),
+                    Route::SavedAlbums(pid),
+                ));
+            }
+            if !account.followed_artists.is_empty() {
+                mine = mine.child(nav(
+                    state,
+                    &route,
+                    "关注的歌手",
+                    lucide("mic-vocal"),
+                    Route::FollowedArtists(pid),
+                ));
+            }
             let title = if multi {
                 format!("我的音乐 · {}", pid.name())
             } else {

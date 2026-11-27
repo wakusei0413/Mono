@@ -34,6 +34,26 @@ gpui_kit::assets::icon_assets!(
 
 const OWN: &[(&str, &[u8])] = &[
     (
+        "brands/neteasecloudmusic.svg",
+        include_bytes!("../assets/brands/neteasecloudmusic.svg"),
+    ),
+    (
+        "brands/qqmusic.svg",
+        include_bytes!("../assets/brands/qqmusic.svg"),
+    ),
+    (
+        "brands/spotify.svg",
+        include_bytes!("../assets/brands/spotify.svg"),
+    ),
+    (
+        "brands/applemusic.svg",
+        include_bytes!("../assets/brands/applemusic.svg"),
+    ),
+    (
+        "brands/bilibili.svg",
+        include_bytes!("../assets/brands/bilibili.svg"),
+    ),
+    (
         "icons/heart-fill.svg",
         include_bytes!("../assets/icons/heart-fill.svg"),
     ),

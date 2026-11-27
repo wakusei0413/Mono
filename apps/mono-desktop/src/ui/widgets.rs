@@ -66,6 +66,8 @@ pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
             .child(
                 img(thumb(url, size * scale()))
                     .size_full()
+                    // Content masks are rectangular; round the image itself.
+                    .rounded(radius)
                     .object_fit(ObjectFit::Cover)
                     .with_fallback(placeholder),
             )
@@ -93,6 +95,7 @@ pub fn cover_round(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
             d.child(
                 img(thumb(&url, size * scale()))
                     .size_full()
+                    .rounded_full()
                     .object_fit(ObjectFit::Cover),
             )
         })

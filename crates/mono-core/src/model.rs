@@ -260,6 +260,15 @@ impl Quality {
         Quality::Lossless,
         Quality::HiRes,
     ];
+
+    /// Every quality up to and including `max`.
+    pub fn up_to(max: Quality) -> Vec<Quality> {
+        let n = Self::ALL
+            .iter()
+            .position(|q| *q == max)
+            .map_or(0, |i| i + 1);
+        Self::ALL[..n].to_vec()
+    }
 }
 
 /// A resolved, directly fetchable audio stream.

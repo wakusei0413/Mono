@@ -11,8 +11,9 @@ use anyhow::{Result, anyhow};
 use gpui_kit::*;
 use mono_audio::{LoadRequest, PlaybackState, Player, Status};
 use mono_core::{
-    HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue, PlaylistSummary, ProviderId, Quality,
-    SearchKind, SearchPage, SearchResults, Track, UserProfile, storage,
+    AlbumSummary, ArtistSummary, HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue,
+    PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, SearchResults, Track,
+    UserProfile, storage,
 };
 use mono_provider_netease::NetEaseProvider;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,9 @@ pub enum Route {
     Search(String),
     Album(ProviderId, String),
     Artist(ProviderId, String),
+    /// The user's saved albums / followed artists on a platform.
+    SavedAlbums(ProviderId),
+    FollowedArtists(ProviderId),
     /// Settings and music source (account) management.
     Settings,
 }
@@ -105,6 +109,8 @@ pub struct Account {
     pub user: Option<UserProfile>,
     pub playlists: Vec<PlaylistSummary>,
     pub liked: HashSet<String>,
+    pub saved_albums: Vec<AlbumSummary>,
+    pub followed_artists: Vec<ArtistSummary>,
     /// A saved session is being verified on startup.
     pub restoring: bool,
 }
@@ -116,12 +122,34 @@ impl Account {
             user: None,
             playlists: Vec::new(),
             liked: HashSet::new(),
+            saved_albums: Vec::new(),
+            followed_artists: Vec::new(),
             restoring: false,
         }
     }
 
     pub fn liked_playlist(&self) -> Option<&PlaylistSummary> {
         self.playlists.iter().find(|p| p.is_liked)
+    }
+
+    /// Playlist created by this user (cannot be subscribed to).
+    pub fn owns_playlist(&self, id: &str) -> bool {
+        let uid = self.user.as_ref().map(|u| u.id.as_str());
+        self.playlists
+            .iter()
+            .any(|p| p.id == id && (p.is_liked || p.creator.as_ref().map(|c| c.id.as_str()) == uid))
+    }
+
+    pub fn has_playlist(&self, id: &str) -> bool {
+        self.playlists.iter().any(|p| p.id == id)
+    }
+
+    pub fn has_album(&self, id: &str) -> bool {
+        self.saved_albums.iter().any(|a| a.id == id)
+    }
+
+    pub fn follows(&self, id: &str) -> bool {
+        self.followed_artists.iter().any(|a| a.id == id)
     }
 
     /// Playlists created by the user (excluding "liked") and ones they subscribed to.
@@ -155,6 +183,8 @@ pub struct AppState {
     pub settings: Settings,
     /// Quality actually delivered for the current track.
     pub stream_quality: Option<Quality>,
+    /// Qualities the account can play for the current track (`None` = unknown).
+    pub track_qualities: Option<Vec<Quality>>,
     pub show_lyrics: bool,
     pub show_queue: bool,
 
@@ -218,6 +248,7 @@ impl AppState {
             lyrics: Load::Idle,
             settings,
             stream_quality: None,
+            track_qualities: None,
             show_lyrics: false,
             show_queue: false,
             play_token: 0,
@@ -412,16 +443,185 @@ impl AppState {
                 Err(e) => cx.emit(AppEvent::Error(format!("歌单加载失败: {e}"))),
             },
         );
+        let p2 = p.clone();
         self.io(
             cx,
-            async move { p.liked_track_ids(&uid).await },
+            async move { p2.liked_track_ids(&uid).await },
             move |this, res, _| {
                 if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&id)) {
                     a.liked = ids.into_iter().collect();
                 }
             },
         );
+        self.reload_collections(id, p, cx);
         cx.notify();
+    }
+
+    fn reload_collections(
+        &mut self,
+        id: ProviderId,
+        p: Arc<dyn MusicProvider>,
+        cx: &mut Context<Self>,
+    ) {
+        let p2 = p.clone();
+        self.io(
+            cx,
+            async move { p2.saved_albums().await },
+            move |this, res, _| {
+                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    a.saved_albums = list;
+                }
+            },
+        );
+        self.io(
+            cx,
+            async move { p.followed_artists().await },
+            move |this, res, _| {
+                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    a.followed_artists = list;
+                }
+            },
+        );
+    }
+
+    fn reload_playlists(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        let Some(account) = self.accounts.get(&id) else {
+            return;
+        };
+        let (Some(p), Some(uid)) = (
+            Some(account.provider.clone()),
+            account.user.as_ref().map(|u| u.id.clone()),
+        ) else {
+            return;
+        };
+        self.io(
+            cx,
+            async move { p.user_playlists(&uid).await },
+            move |this, res, _| {
+                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    a.playlists = list;
+                }
+            },
+        );
+    }
+
+    // ------------------------------------------------------------ collecting
+
+    /// Collect / un-collect the playlist, album or artist a page shows.
+    /// Optimistic: the button flips immediately and rolls back on failure.
+    pub fn toggle_collect(&mut self, route: &Route, page: &TrackPage, cx: &mut Context<Self>) {
+        let (pid, id) = match route {
+            Route::Playlist(p, id) | Route::Album(p, id) | Route::Artist(p, id) => (*p, id.clone()),
+            _ => return,
+        };
+        let Some(account) = self.accounts.get_mut(&pid).filter(|a| a.user.is_some()) else {
+            cx.emit(AppEvent::Error(format!("请先登录{}", pid.name())));
+            return;
+        };
+        let p = account.provider.clone();
+        let route_kind = route.clone();
+        let (on, verb_on, verb_off) = match route {
+            Route::Playlist(..) => {
+                let on = !account.has_playlist(&id);
+                if on {
+                    account.playlists.push(PlaylistSummary {
+                        id: id.clone(),
+                        name: page.title.clone(),
+                        cover_url: page.cover_url.clone(),
+                        play_count: 0,
+                        track_count: page.tracks.len() as u64,
+                        creator: None,
+                        is_liked: false,
+                    });
+                } else {
+                    account.playlists.retain(|x| x.id != id);
+                }
+                (on, "已收藏歌单", "已取消收藏")
+            }
+            Route::Album(..) => {
+                let on = !account.has_album(&id);
+                if on {
+                    account.saved_albums.insert(
+                        0,
+                        AlbumSummary {
+                            id: id.clone(),
+                            name: page.title.clone(),
+                            cover_url: page.cover_url.clone(),
+                            artist_name: page
+                                .tracks
+                                .first()
+                                .map(|t| t.artist_names())
+                                .unwrap_or_default(),
+                            track_count: page.tracks.len() as u64,
+                        },
+                    );
+                } else {
+                    account.saved_albums.retain(|x| x.id != id);
+                }
+                (on, "已收藏专辑", "已取消收藏")
+            }
+            _ => {
+                let on = !account.follows(&id);
+                if on {
+                    account.followed_artists.insert(
+                        0,
+                        ArtistSummary {
+                            id: id.clone(),
+                            name: page.title.clone(),
+                            avatar_url: page.cover_url.clone(),
+                            album_count: 0,
+                            description: None,
+                        },
+                    );
+                } else {
+                    account.followed_artists.retain(|x| x.id != id);
+                }
+                (on, "已关注", "已取消关注")
+            }
+        };
+        cx.notify();
+
+        let call_id = id.clone();
+        self.io(
+            cx,
+            async move {
+                match route_kind {
+                    Route::Playlist(..) => p.set_playlist_subscribed(&call_id, on).await,
+                    Route::Album(..) => p.set_album_saved(&call_id, on).await,
+                    _ => p.set_artist_followed(&call_id, on).await,
+                }
+            },
+            {
+                let route = route.clone();
+                move |this, res, cx| match res {
+                    Ok(()) => {
+                        cx.emit(AppEvent::Notify(
+                            (if on { verb_on } else { verb_off }).into(),
+                        ));
+                        // Refresh from the server so counts / covers are exact.
+                        match route {
+                            Route::Playlist(..) => this.reload_playlists(pid, cx),
+                            _ => {
+                                if let Some(p) = this.provider(pid) {
+                                    this.reload_collections(pid, p, cx);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        cx.emit(AppEvent::Error(format!("操作失败: {e}")));
+                        match route {
+                            Route::Playlist(..) => this.reload_playlists(pid, cx),
+                            _ => {
+                                if let Some(p) = this.provider(pid) {
+                                    this.reload_collections(pid, p, cx);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
     }
 
     pub fn logout(&mut self, id: ProviderId, cx: &mut Context<Self>) {
@@ -432,10 +632,12 @@ impl AppState {
         account.user = None;
         account.playlists.clear();
         account.liked.clear();
+        account.saved_albums.clear();
+        account.followed_artists.clear();
         storage::remove(&session_file(id));
         self.pages.clear();
         // Leave pages that belong to the signed-out account.
-        let stale = |r: &Route| matches!(r, Route::Daily(p) | Route::Playlist(p, _) if *p == id);
+        let stale = |r: &Route| matches!(r, Route::Daily(p) | Route::Playlist(p, _) | Route::SavedAlbums(p) | Route::FollowedArtists(p) if *p == id);
         self.searches.clear();
         self.back_stack.retain(|r| !stale(r));
         if stale(&self.route) {
@@ -533,7 +735,7 @@ impl AppState {
                 }
                 return;
             }
-            Route::Settings => return,
+            Route::Settings | Route::SavedAlbums(_) | Route::FollowedArtists(_) => return,
             _ => {}
         }
         if !force && matches!(self.pages.get(route), Some(Load::Ready(_) | Load::Loading)) {
@@ -573,7 +775,7 @@ impl AppState {
             }
         };
         match route.clone() {
-            Route::Home | Route::Settings => {}
+            Route::Home | Route::Settings | Route::SavedAlbums(_) | Route::FollowedArtists(_) => {}
             Route::Daily(_) => self.io(
                 cx,
                 async move {
@@ -979,6 +1181,7 @@ impl AppState {
         if !quality_switch {
             self.lyrics = Load::Loading;
             self.stream_quality = None;
+            self.track_qualities = None;
         }
         cx.notify();
 
@@ -1048,6 +1251,17 @@ impl AppState {
         if quality_switch {
             return;
         }
+        let id = track.id().to_string();
+        let p_q = p.clone();
+        self.io(
+            cx,
+            async move { p_q.track_qualities(&id).await },
+            move |this, res, _| {
+                if this.play_token == token {
+                    this.track_qualities = res.ok();
+                }
+            },
+        );
         let id = track.id().to_string();
         self.io(
             cx,

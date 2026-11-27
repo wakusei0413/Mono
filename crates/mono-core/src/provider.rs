@@ -54,8 +54,18 @@ pub trait MusicProvider: Send + Sync {
     async fn artist(&self, id: &str) -> Result<(ArtistSummary, Vec<Track>)>;
 
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo>;
+    /// Qualities this account can actually play for the track (empty when the
+    /// track is unavailable, e.g. no copyright).
+    async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>>;
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics>;
 
     async fn liked_track_ids(&self, user_id: &str) -> Result<Vec<String>>;
     async fn set_liked(&self, track_id: &str, liked: bool) -> Result<()>;
+
+    /// Subscribe to (collect) someone else's playlist.
+    async fn set_playlist_subscribed(&self, playlist_id: &str, subscribed: bool) -> Result<()>;
+    async fn saved_albums(&self) -> Result<Vec<AlbumSummary>>;
+    async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()>;
+    async fn followed_artists(&self) -> Result<Vec<ArtistSummary>>;
+    async fn set_artist_followed(&self, artist_id: &str, followed: bool) -> Result<()>;
 }

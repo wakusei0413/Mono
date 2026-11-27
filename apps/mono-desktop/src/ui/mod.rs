@@ -1,3 +1,4 @@
+mod collection;
 mod home;
 mod login;
 mod lyrics;
@@ -244,6 +245,10 @@ impl MonoApp {
             Route::Home => self.render_home(window, cx),
             Route::Settings => self.render_settings(window, cx),
             Route::Search(keyword) => self.render_search(keyword, window, cx),
+            Route::SavedAlbums(p) | Route::FollowedArtists(p) => {
+                let albums = matches!(route_for_collection(&self.state, cx), Some(true));
+                self.render_collection(p, albums, window, cx)
+            }
             route => self.render_track_page(route, window, cx),
         }
     }
@@ -343,6 +348,15 @@ impl Render for MonoApp {
             .child(self.render_player_bar(window, cx))
             .when(show_queue, |this| this.child(self.render_queue(window, cx)))
             .children(flight)
+    }
+}
+
+/// `Some(true)` on the saved-albums page, `Some(false)` on followed artists.
+fn route_for_collection(state: &Entity<AppState>, cx: &App) -> Option<bool> {
+    match state.read(cx).route {
+        Route::SavedAlbums(_) => Some(true),
+        Route::FollowedArtists(_) => Some(false),
+        _ => None,
     }
 }
 

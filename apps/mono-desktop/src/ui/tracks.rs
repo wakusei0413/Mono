@@ -65,9 +65,10 @@ impl MonoApp {
             Load::Ready(page) => {
                 self.track_list.sync(&route, page.tracks.len());
                 let page = Arc::new(page);
+                let page_route = route.clone();
                 list(self.track_list.list.clone(), move |ix, _, cx| {
                     if ix == 0 {
-                        header(&state, &page, cx).into_any_element()
+                        header(&state, &page_route, &page, cx).into_any_element()
                     } else {
                         track_row(&state, &page.tracks, ix - 1, cx).into_any_element()
                     }
@@ -87,8 +88,14 @@ impl MonoApp {
     }
 }
 
-fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl IntoElement {
+fn header(
+    state: &Entity<AppState>,
+    route: &Route,
+    page: &Arc<TrackPage>,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
+    let collect = collect_button(state, route, page, cx);
     let tracks = page.tracks.clone();
     let tracks2 = page.tracks.clone();
     let state_play = state.clone();
@@ -176,7 +183,8 @@ fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl Int
                                             state_shuffle
                                                 .update(cx, |s, cx| s.play_shuffled(&tracks2, cx))
                                         }),
-                                ),
+                                )
+                                .children(collect),
                         ),
                 ),
         )
@@ -191,6 +199,47 @@ fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl Int
                     .child("这里还没有歌曲"),
             )
         })
+}
+
+/// 收藏 / 关注 for a playlist, album or artist page (`None` where it makes
+/// no sense: daily, search, own playlists, liked songs, signed out).
+fn collect_button(
+    state: &Entity<AppState>,
+    route: &Route,
+    page: &Arc<TrackPage>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let s = state.read(cx);
+    let (pid, id) = match route {
+        Route::Playlist(p, id) | Route::Album(p, id) | Route::Artist(p, id) => (*p, id.as_str()),
+        _ => return None,
+    };
+    let account = s.account(pid).filter(|a| a.user.is_some())?;
+    let (on, label_on, label_off) = match route {
+        Route::Playlist(..) => {
+            if page.is_liked_list || account.owns_playlist(id) {
+                return None;
+            }
+            (account.has_playlist(id), "已收藏", "收藏")
+        }
+        Route::Album(..) => (account.has_album(id), "已收藏", "收藏"),
+        _ => (account.follows(id), "已关注", "关注"),
+    };
+    let state = state.clone();
+    let route = route.clone();
+    let page = page.clone();
+    Some(
+        Button::new("collect")
+            .map(|b| {
+                if on {
+                    b.icon(IconName::Check).label(label_on)
+                } else {
+                    b.icon(IconName::Plus).label(label_off)
+                }
+            })
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.toggle_collect(&route, &page, cx)))
+            .into_any_element(),
+    )
 }
 
 /// `# 标题 专辑 喜欢 时长` header shared by every track list.

@@ -14,8 +14,8 @@ fn quality_menu_label(q: Quality) -> &'static str {
     match q {
         Quality::Standard => "标准 · 128k",
         Quality::Higher => "极高 · 320k",
-        Quality::Lossless => "无损 · FLAC（会员）",
-        Quality::HiRes => "Hi-Res · 24bit（会员）",
+        Quality::Lossless => "无损 · FLAC",
+        Quality::HiRes => "Hi-Res · 24bit",
     }
 }
 
@@ -53,6 +53,8 @@ impl MonoApp {
         let quality = s.settings.quality;
         // Show what is actually playing; fall back to the chosen quality.
         let shown_quality = s.stream_quality.unwrap_or(quality);
+        // Qualities this song can't be played at are greyed out up front.
+        let playable = s.track_qualities.clone();
         let volume = s.settings.volume;
         let liked = track.as_ref().is_some_and(|t| s.is_liked(t));
         let show_lyrics = s.show_lyrics;
@@ -319,16 +321,27 @@ impl MonoApp {
                                     .outline()
                                     .xsmall()
                                     .text_color(muted)
+                                    // In the lyrics page the bar is transparent; keep the
+                                    // badge transparent too instead of a white chip.
+                                    .when(p > 0.0, |b| {
+                                        b.bg(transparent_black()).border_color(muted.opacity(0.6))
+                                    })
                                     .label(shown_quality.label())
                                     .tooltip("音质")
                                     .dropdown_menu_with_anchor(
                                         Anchor::BottomRight,
                                         move |menu, _, _| {
+                                            let playable = playable.clone();
                                             Quality::ALL.iter().rev().fold(menu, |menu, &q| {
                                                 let state = state.clone();
                                                 menu.item(
                                                     PopupMenuItem::new(quality_menu_label(q))
                                                         .checked(q == quality)
+                                                        .disabled(
+                                                            playable
+                                                                .as_ref()
+                                                                .is_some_and(|a| !a.contains(&q)),
+                                                        )
                                                         .on_click(move |_, _, cx| {
                                                             state.update(cx, |s, cx| {
                                                                 s.set_quality(q, cx)

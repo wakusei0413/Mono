@@ -203,6 +203,18 @@ impl NetEaseProvider {
         self.eapi(path, data).await
     }
 
+    /// Account-changing call: weapi first, falling back to the desktop eapi
+    /// when weapi is rejected by risk control (-460 / -462).
+    async fn write(&self, path: &str, data: Value) -> Result<Value> {
+        match self.weapi(path, data.clone()).await {
+            Err(e) if e.to_string().contains("-46") => {
+                log::info!("{path}: weapi blocked, retrying via eapi");
+                self.eapi(path, data).await
+            }
+            other => other,
+        }
+    }
+
     async fn song_details(&self, ids: &[String]) -> Result<Vec<Track>> {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(500) {
@@ -485,6 +497,20 @@ impl MusicProvider for NetEaseProvider {
         })
     }
 
+    async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>> {
+        let c = Value::Array(vec![json!({ "id": track_id })]).to_string();
+        let v = self.weapi("/v3/song/detail", json!({ "c": c })).await?;
+        // `plLevel`: the best level this account may play for this song.
+        let max = match v["privileges"][0]["plLevel"].as_str().unwrap_or("none") {
+            "standard" => Some(Quality::Standard),
+            "higher" | "exhigh" => Some(Quality::Higher),
+            "lossless" => Some(Quality::Lossless),
+            "hires" | "jyeffect" | "sky" | "jymaster" => Some(Quality::HiRes),
+            _ => None,
+        };
+        Ok(max.map(Quality::up_to).unwrap_or_default())
+    }
+
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
         let resp = self
             .http
@@ -529,6 +555,54 @@ impl MusicProvider for NetEaseProvider {
         self.eapi(
             "/song/like",
             json!({ "trackId": track_id, "userid": uid, "like": liked }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn set_playlist_subscribed(&self, playlist_id: &str, subscribed: bool) -> Result<()> {
+        let action = if subscribed {
+            "subscribe"
+        } else {
+            "unsubscribe"
+        };
+        self.write(&format!("/playlist/{action}"), json!({ "id": playlist_id }))
+            .await?;
+        Ok(())
+    }
+
+    async fn saved_albums(&self) -> Result<Vec<AlbumSummary>> {
+        let v = self
+            .weapi(
+                "/album/sublist",
+                json!({ "limit": 1000, "offset": 0, "total": true }),
+            )
+            .await?;
+        Ok(parse::albums(&v["data"]))
+    }
+
+    async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()> {
+        let action = if saved { "sub" } else { "unsub" };
+        self.write(&format!("/album/{action}"), json!({ "id": album_id }))
+            .await?;
+        Ok(())
+    }
+
+    async fn followed_artists(&self) -> Result<Vec<ArtistSummary>> {
+        let v = self
+            .weapi(
+                "/artist/sublist",
+                json!({ "limit": 1000, "offset": 0, "total": true }),
+            )
+            .await?;
+        Ok(parse::artists(&v["data"]))
+    }
+
+    async fn set_artist_followed(&self, artist_id: &str, followed: bool) -> Result<()> {
+        let action = if followed { "sub" } else { "unsub" };
+        self.write(
+            &format!("/artist/{action}"),
+            json!({ "artistId": artist_id, "artistIds": format!("[{artist_id}]") }),
         )
         .await?;
         Ok(())

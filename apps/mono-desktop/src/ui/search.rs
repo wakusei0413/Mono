@@ -228,7 +228,7 @@ fn header(
         })
 }
 
-fn album_card(
+pub(super) fn album_card(
     state: &Entity<AppState>,
     provider: ProviderId,
     a: &AlbumSummary,
@@ -265,7 +265,7 @@ fn album_card(
         )
 }
 
-fn artist_card(
+pub(super) fn artist_card(
     state: &Entity<AppState>,
     provider: ProviderId,
     a: &ArtistSummary,

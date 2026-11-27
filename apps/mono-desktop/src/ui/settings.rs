@@ -4,7 +4,8 @@ use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme, Icon, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -51,8 +52,14 @@ fn card(cx: &App) -> Div {
 }
 
 fn badge(id: ProviderId) -> impl IntoElement {
-    let name = id.name();
-    let initial: String = name.chars().next().map(String::from).unwrap_or_default();
+    let icon = match id {
+        ProviderId::NetEase => Icon::empty().path("brands/neteasecloudmusic.svg"),
+        ProviderId::QqMusic => Icon::empty().path("brands/qqmusic.svg"),
+        ProviderId::Spotify => Icon::empty().path("brands/spotify.svg"),
+        ProviderId::AppleMusic => Icon::empty().path("brands/applemusic.svg"),
+        ProviderId::Bilibili => Icon::empty().path("brands/bilibili.svg"),
+        ProviderId::Local => super::widgets::lucide("hard-drive"),
+    };
     div()
         .size(sz(44.))
         .flex_none()
@@ -62,9 +69,7 @@ fn badge(id: ProviderId) -> impl IntoElement {
         .items_center()
         .justify_center()
         .text_color(white())
-        .text_lg()
-        .font_bold()
-        .child(initial)
+        .child(icon.size(sz(24.)))
 }
 
 impl MonoApp {
