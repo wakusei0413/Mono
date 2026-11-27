@@ -1,4 +1,6 @@
 use super::widgets::lucide;
+#[allow(unused_imports)]
+use super::widgets::sz;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt as _};
 #[allow(unused_imports)]
@@ -8,7 +10,7 @@ use gpui_kit::*;
 use mono_core::format_duration;
 
 use super::MonoApp;
-use super::player_bar::PLAYER_BAR_HEIGHT;
+use super::player_bar::player_bar_height;
 
 impl MonoApp {
     pub(super) fn render_queue(
@@ -25,10 +27,10 @@ impl MonoApp {
         div()
             .id("queue-panel")
             .absolute()
-            .top(px(56.))
+            .top(super::title_bar::title_bar_height())
             .right_0()
-            .bottom(PLAYER_BAR_HEIGHT)
-            .w(px(380.))
+            .bottom(player_bar_height())
+            .w(sz(380.))
             .occlude()
             .bg(theme.popover)
             .border_l_1()

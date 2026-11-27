@@ -25,3 +25,5 @@ toml.workspace = true
 log.workspace = true
 env_logger.workspace = true
 qrcode = { version = "0.14", default-features = false }
+souvlaki = "0.9"
+raw-window-handle = "0.6"

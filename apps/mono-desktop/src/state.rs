@@ -1,8 +1,8 @@
-//! Application controller: owns the provider, the audio player, the play
-//! queue and all loaded data. Views read it and call its methods; every
+//! Application controller: owns the music providers, the audio player, the
+//! play queue and all loaded data. Views read it and call its methods; every
 //! user-visible change is applied optimistically before any I/O finishes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,23 +11,28 @@ use anyhow::{Result, anyhow};
 use gpui_kit::*;
 use mono_audio::{LoadRequest, PlaybackState, Player, Status};
 use mono_core::{
-    HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue, PlaylistSummary, Quality, Track,
-    UserProfile, storage,
+    HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue, PlaylistSummary, ProviderId, Quality,
+    Track, UserProfile, storage,
 };
 use mono_provider_netease::NetEaseProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime;
 
-const SESSION_FILE: &str = "netease-session.json";
 const SETTINGS_FILE: &str = "settings.json";
+
+fn session_file(id: ProviderId) -> String {
+    format!("{}-session.json", id.key())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Route {
     Home,
-    Daily,
-    Playlist(String),
+    Daily(ProviderId),
+    Playlist(ProviderId, String),
     Search(String),
+    /// Settings and music source (account) management.
+    Settings,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -64,6 +69,11 @@ pub struct Settings {
     pub volume: f32,
     pub quality: Quality,
     pub mode: PlayMode,
+    /// Optional whole-UI zoom (1.0 = 100%), from Settings → 界面大小.
+    #[serde(rename = "ui_zoom")]
+    pub ui_scale: f32,
+    /// Platform used for the home page and search.
+    pub primary: ProviderId,
 }
 
 impl Default for Settings {
@@ -72,6 +82,8 @@ impl Default for Settings {
             volume: 0.8,
             quality: Quality::Higher,
             mode: PlayMode::RepeatAll,
+            ui_scale: 1.0,
+            primary: ProviderId::NetEase,
         }
     }
 }
@@ -83,14 +95,48 @@ pub enum AppEvent {
     Navigated,
 }
 
+/// One connected music platform and the user's data on it.
+pub struct Account {
+    pub provider: Arc<dyn MusicProvider>,
+    pub user: Option<UserProfile>,
+    pub playlists: Vec<PlaylistSummary>,
+    pub liked: HashSet<String>,
+    /// A saved session is being verified on startup.
+    pub restoring: bool,
+}
+
+impl Account {
+    fn new(provider: Arc<dyn MusicProvider>) -> Self {
+        Self {
+            provider,
+            user: None,
+            playlists: Vec::new(),
+            liked: HashSet::new(),
+            restoring: false,
+        }
+    }
+
+    pub fn liked_playlist(&self) -> Option<&PlaylistSummary> {
+        self.playlists.iter().find(|p| p.is_liked)
+    }
+
+    /// Playlists created by the user (excluding "liked") and ones they subscribed to.
+    pub fn split_playlists(&self) -> (Vec<&PlaylistSummary>, Vec<&PlaylistSummary>) {
+        let uid = self.user.as_ref().map(|u| u.id.as_str());
+        self.playlists
+            .iter()
+            .filter(|p| !p.is_liked)
+            .partition(|p| p.creator.as_ref().map(|c| c.id.as_str()) == uid)
+    }
+}
+
 pub struct AppState {
-    provider: Arc<NetEaseProvider>,
+    /// Implemented providers. Platforms in `ProviderId::ALL` that are
+    /// missing here are shown as "coming soon" in settings.
+    accounts: BTreeMap<ProviderId, Account>,
     player: Player,
 
-    pub user: Option<UserProfile>,
     pub home: Load<Vec<HomeSection>>,
-    pub my_playlists: Vec<PlaylistSummary>,
-    pub liked: HashSet<String>,
     pages: HashMap<Route, Load<TrackPage>>,
 
     pub route: Route,
@@ -118,11 +164,21 @@ impl EventEmitter<AppEvent> for AppState {}
 
 impl AppState {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let provider = Arc::new(NetEaseProvider::new());
-        if let Some(session) = storage::load::<String>(SESSION_FILE) {
-            provider.import_session(&session);
+        let mut accounts = BTreeMap::new();
+        let netease: Arc<dyn MusicProvider> = Arc::new(NetEaseProvider::new());
+        accounts.insert(ProviderId::NetEase, Account::new(netease));
+        for (id, account) in &accounts {
+            if let Some(session) = storage::load::<String>(&session_file(*id)) {
+                account.provider.import_session(&session);
+            }
         }
-        let settings: Settings = storage::load(SETTINGS_FILE).unwrap_or_default();
+
+        let mut settings: Settings = storage::load(SETTINGS_FILE).unwrap_or_default();
+        if !accounts.contains_key(&settings.primary) {
+            settings.primary = ProviderId::NetEase;
+        }
+        crate::ui::widgets::set_scale(settings.ui_scale);
+        crate::theme::reapply(cx);
         let player = Player::new();
         player.set_volume(settings.volume);
         let mut queue = PlayQueue::default();
@@ -140,12 +196,9 @@ impl AppState {
         });
 
         let mut this = Self {
-            provider,
+            accounts,
             player,
-            user: None,
             home: Load::Idle,
-            my_playlists: Vec::new(),
-            liked: HashSet::new(),
             pages: HashMap::new(),
             route: Route::Home,
             back_stack: Vec::new(),
@@ -167,16 +220,18 @@ impl AppState {
     }
 
     /// Developer shortcut to land directly on a page after a rebuild:
-    /// `MONO_DEV_ROUTE=playlist:<id> | daily | search:<keyword>`,
+    /// `MONO_DEV_ROUTE=playlist:<id> | daily | search:<keyword> | settings`,
     /// `MONO_DEV_PLAY=1` starts playing it, `MONO_DEV_LYRICS=1` opens lyrics.
     fn apply_dev_start(&mut self, cx: &mut Context<Self>) {
         let Ok(spec) = std::env::var("MONO_DEV_ROUTE") else {
             return;
         };
+        let primary = self.settings.primary;
         let route = match spec.split_once(':') {
-            Some(("playlist", id)) => Route::Playlist(id.to_string()),
+            Some(("playlist", id)) => Route::Playlist(primary, id.to_string()),
             Some(("search", kw)) => Route::Search(kw.to_string()),
-            _ if spec == "daily" => Route::Daily,
+            _ if spec == "daily" => Route::Daily(primary),
+            _ if spec == "settings" => Route::Settings,
             _ => return,
         };
         self.navigate(route.clone(), cx);
@@ -184,10 +239,6 @@ impl AppState {
             self.play_route_when_ready(route, cx);
         }
         self.show_lyrics = std::env::var("MONO_DEV_LYRICS").is_ok_and(|v| v == "1");
-    }
-
-    pub fn provider(&self) -> Arc<NetEaseProvider> {
-        self.provider.clone()
     }
 
     /// Run `fut` on the I/O runtime and apply its result on the UI thread.
@@ -215,42 +266,90 @@ impl AppState {
     }
 
     fn bootstrap(&mut self, cx: &mut Context<Self>) {
-        if self.provider.is_logged_in() {
-            let p = self.provider.clone();
-            self.io(
-                cx,
-                async move { p.current_user().await },
-                |this, res, cx| match res {
-                    Ok(Some(user)) => this.on_user(user, cx),
-                    Ok(None) => this.load_home(cx),
-                    Err(e) => {
-                        cx.emit(AppEvent::Error(format!("登录状态校验失败: {e}")));
-                        this.load_home(cx);
-                    }
-                },
-            );
-        } else {
-            self.load_home(cx);
+        let restoring: Vec<ProviderId> = self
+            .accounts
+            .iter()
+            .filter(|(_, a)| a.provider.is_logged_in())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in restoring {
+            self.restore_account(id, cx);
         }
+        self.load_home(cx);
     }
 
-    // ---------------------------------------------------------------- account
+    // --------------------------------------------------------------- accounts
 
-    pub fn is_logged_in(&self) -> bool {
-        self.user.is_some()
+    /// Providers that have an implementation, in display order.
+    pub fn available_providers(&self) -> Vec<ProviderId> {
+        self.accounts.keys().copied().collect()
     }
 
-    /// Called by the login dialog once the QR code was confirmed.
-    pub fn on_login_confirmed(&mut self, cx: &mut Context<Self>) {
-        self.persist_session();
-        let p = self.provider.clone();
+    pub fn account(&self, id: ProviderId) -> Option<&Account> {
+        self.accounts.get(&id)
+    }
+
+    pub fn provider(&self, id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
+        self.accounts.get(&id).map(|a| a.provider.clone())
+    }
+
+    /// Logged-in accounts, in display order.
+    pub fn signed_in(&self) -> Vec<(ProviderId, &Account)> {
+        self.accounts
+            .iter()
+            .filter(|(_, a)| a.user.is_some())
+            .map(|(id, a)| (*id, a))
+            .collect()
+    }
+
+    pub fn primary(&self) -> ProviderId {
+        self.settings.primary
+    }
+
+    pub fn primary_user(&self) -> Option<&UserProfile> {
+        self.account(self.primary()).and_then(|a| a.user.as_ref())
+    }
+
+    fn restore_account(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        let Some(account) = self.accounts.get_mut(&id) else {
+            return;
+        };
+        account.restoring = true;
+        let p = account.provider.clone();
         self.io(
             cx,
             async move { p.current_user().await },
-            |this, res, cx| match res {
+            move |this, res, cx| {
+                if let Some(a) = this.accounts.get_mut(&id) {
+                    a.restoring = false;
+                }
+                match res {
+                    Ok(Some(user)) => this.on_user(id, user, cx),
+                    Ok(None) => {}
+                    Err(e) => cx.emit(AppEvent::Error(format!(
+                        "{} 登录状态校验失败: {e}",
+                        id.name()
+                    ))),
+                }
+            },
+        );
+    }
+
+    /// Called by the login dialog once the QR code was confirmed.
+    pub fn on_login_confirmed(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        self.persist_session(id);
+        let Some(p) = self.provider(id) else { return };
+        self.io(
+            cx,
+            async move { p.current_user().await },
+            move |this, res, cx| match res {
                 Ok(Some(user)) => {
-                    cx.emit(AppEvent::Notify(format!("欢迎回来，{}", user.nickname)));
-                    this.on_user(user, cx);
+                    cx.emit(AppEvent::Notify(format!(
+                        "{} 已登录：{}",
+                        id.name(),
+                        user.nickname
+                    )));
+                    this.on_user(id, user, cx);
                 }
                 Ok(None) => cx.emit(AppEvent::Error("登录失败：未获取到账号信息".into())),
                 Err(e) => cx.emit(AppEvent::Error(format!("登录失败: {e}"))),
@@ -258,53 +357,76 @@ impl AppState {
         );
     }
 
-    fn on_user(&mut self, user: UserProfile, cx: &mut Context<Self>) {
+    fn on_user(&mut self, id: ProviderId, user: UserProfile, cx: &mut Context<Self>) {
+        let Some(account) = self.accounts.get_mut(&id) else {
+            return;
+        };
         let uid = user.id.clone();
-        self.user = Some(user);
-        self.persist_session();
+        account.user = Some(user);
+        let p = account.provider.clone();
+        self.persist_session(id);
         self.pages.clear();
-        self.load_home(cx);
+        if id == self.primary() {
+            self.load_home(cx);
+        }
 
-        let p = self.provider.clone();
-        let id = uid.clone();
+        let p2 = p.clone();
+        let user_id = uid.clone();
         self.io(
             cx,
-            async move { p.user_playlists(&id).await },
-            |this, res, cx| match res {
-                Ok(list) => this.my_playlists = list,
+            async move { p2.user_playlists(&user_id).await },
+            move |this, res, cx| match res {
+                Ok(list) => {
+                    if let Some(a) = this.accounts.get_mut(&id) {
+                        a.playlists = list;
+                    }
+                }
                 Err(e) => cx.emit(AppEvent::Error(format!("歌单加载失败: {e}"))),
             },
         );
-        let p = self.provider.clone();
         self.io(
             cx,
             async move { p.liked_track_ids(&uid).await },
-            |this, res, _| {
-                if let Ok(ids) = res {
-                    this.liked = ids.into_iter().collect();
+            move |this, res, _| {
+                if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    a.liked = ids.into_iter().collect();
                 }
             },
         );
         cx.notify();
     }
 
-    pub fn logout(&mut self, cx: &mut Context<Self>) {
-        self.provider.logout();
-        storage::remove(SESSION_FILE);
-        self.user = None;
-        self.my_playlists.clear();
-        self.liked.clear();
+    pub fn logout(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        let Some(account) = self.accounts.get_mut(&id) else {
+            return;
+        };
+        account.provider.logout();
+        account.user = None;
+        account.playlists.clear();
+        account.liked.clear();
+        storage::remove(&session_file(id));
         self.pages.clear();
-        self.route = Route::Home;
-        self.back_stack.clear();
-        self.load_home(cx);
-        cx.emit(AppEvent::Navigated);
+        // Leave pages that belong to the signed-out account.
+        let stale = |r: &Route| matches!(r, Route::Daily(p) | Route::Playlist(p, _) if *p == id);
+        self.back_stack.retain(|r| !stale(r));
+        if stale(&self.route) {
+            self.route = Route::Home;
+            cx.emit(AppEvent::Navigated);
+        }
+        if id == self.primary() {
+            self.load_home(cx);
+        }
+        cx.emit(AppEvent::Notify(format!("已退出 {}", id.name())));
         cx.notify();
     }
 
-    fn persist_session(&self) {
-        if let Some(s) = self.provider.export_session() {
-            let _ = storage::save(SESSION_FILE, &s);
+    fn persist_session(&self, id: ProviderId) {
+        if let Some(s) = self
+            .accounts
+            .get(&id)
+            .and_then(|a| a.provider.export_session())
+        {
+            let _ = storage::save(&session_file(id), &s);
         }
     }
 
@@ -312,23 +434,12 @@ impl AppState {
         let _ = storage::save(SETTINGS_FILE, &self.settings);
     }
 
-    pub fn liked_playlist(&self) -> Option<&PlaylistSummary> {
-        self.my_playlists.iter().find(|p| p.is_liked)
-    }
-
-    /// Playlists created by the user (excluding "liked") and ones they subscribed to.
-    pub fn split_playlists(&self) -> (Vec<&PlaylistSummary>, Vec<&PlaylistSummary>) {
-        let uid = self.user.as_ref().map(|u| u.id.as_str());
-        self.my_playlists
-            .iter()
-            .filter(|p| !p.is_liked)
-            .partition(|p| p.creator.as_ref().map(|c| c.id.as_str()) == uid)
-    }
-
     // ------------------------------------------------------------- navigation
 
     pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.show_lyrics = false;
         if route == self.route {
+            cx.notify();
             return;
         }
         let prev = std::mem::replace(&mut self.route, route.clone());
@@ -336,7 +447,6 @@ impl AppState {
         if self.back_stack.len() > 50 {
             self.back_stack.remove(0);
         }
-        self.show_lyrics = false;
         self.ensure_loaded(&route, false, cx);
         cx.emit(AppEvent::Navigated);
         cx.notify();
@@ -349,6 +459,7 @@ impl AppState {
     pub fn go_back(&mut self, cx: &mut Context<Self>) {
         if let Some(r) = self.back_stack.pop() {
             self.route = r.clone();
+            self.show_lyrics = false;
             self.ensure_loaded(&r, false, cx);
             cx.emit(AppEvent::Navigated);
             cx.notify();
@@ -368,10 +479,12 @@ impl AppState {
     }
 
     fn load_home(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.provider(self.primary()) else {
+            return;
+        };
         if !matches!(self.home, Load::Ready(_)) {
             self.home = Load::Loading;
         }
-        let p = self.provider.clone();
         self.io(cx, async move { p.home().await }, |this, res, _| {
             this.home = match res {
                 Ok(s) => Load::Ready(s),
@@ -381,17 +494,31 @@ impl AppState {
     }
 
     fn ensure_loaded(&mut self, route: &Route, force: bool, cx: &mut Context<Self>) {
-        if route == &Route::Home {
-            if matches!(self.home, Load::Idle | Load::Failed(_)) {
-                self.load_home(cx);
+        match route {
+            Route::Home => {
+                if force || matches!(self.home, Load::Idle | Load::Failed(_)) {
+                    self.load_home(cx);
+                }
+                return;
             }
-            return;
+            Route::Settings => return,
+            _ => {}
         }
         if !force && matches!(self.pages.get(route), Some(Load::Ready(_) | Load::Loading)) {
             return;
         }
+        let provider_id = match route {
+            Route::Daily(p) | Route::Playlist(p, _) => *p,
+            _ => self.primary(),
+        };
+        let Some(p) = self.provider(provider_id) else {
+            self.pages.insert(
+                route.clone(),
+                Load::Failed(format!("{} 暂未支持", provider_id.name())),
+            );
+            return;
+        };
         self.pages.insert(route.clone(), Load::Loading);
-        let p = self.provider.clone();
         let key = route.clone();
         let done = move |this: &mut Self, res: Result<TrackPage>, cx: &mut Context<Self>| {
             let autoplay = res.is_ok() && this.autoplay_route.as_ref() == Some(&key);
@@ -412,8 +539,8 @@ impl AppState {
             }
         };
         match route.clone() {
-            Route::Home => {}
-            Route::Daily => self.io(
+            Route::Home | Route::Settings => {}
+            Route::Daily(_) => self.io(
                 cx,
                 async move {
                     let tracks = p.daily_tracks().await?;
@@ -427,7 +554,7 @@ impl AppState {
                 },
                 done,
             ),
-            Route::Playlist(id) => self.io(
+            Route::Playlist(_, id) => self.io(
                 cx,
                 async move {
                     let pl = p.playlist(&id).await?;
@@ -467,6 +594,40 @@ impl AppState {
                 done,
             ),
         }
+    }
+
+    // --------------------------------------------------------------- settings
+
+    /// Choose which platform drives the home page and search.
+    pub fn set_primary(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        if !self.accounts.contains_key(&id) || self.settings.primary == id {
+            return;
+        }
+        self.settings.primary = id;
+        self.save_settings();
+        self.home = Load::Idle;
+        self.pages.retain(|r, _| !matches!(r, Route::Search(_)));
+        self.load_home(cx);
+        cx.emit(AppEvent::Notify(format!("首页与搜索改用 {}", id.name())));
+        cx.notify();
+    }
+
+    pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.settings.ui_scale = scale.clamp(0.8, 1.6);
+        crate::ui::widgets::set_scale(self.settings.ui_scale);
+        crate::theme::reapply(cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_quality(&mut self, q: Quality, cx: &mut Context<Self>) {
+        self.settings.quality = q;
+        self.save_settings();
+        cx.emit(AppEvent::Notify(format!(
+            "音质：{}（下一首生效）",
+            q.label()
+        )));
+        cx.notify();
     }
 
     // --------------------------------------------------------------- playback
@@ -541,9 +702,7 @@ impl AppState {
             if self.queue.current().is_some() {
                 self.start_current(cx);
             } else {
-                self.player.stop();
-                self.status = Status::default();
-                self.lyrics = Load::Idle;
+                self.stop_playback();
             }
         }
         cx.notify();
@@ -551,11 +710,16 @@ impl AppState {
 
     pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
+        self.stop_playback();
+        cx.notify();
+    }
+
+    fn stop_playback(&mut self) {
         self.player.stop();
         self.play_token += 1;
+        self.loaded_generation = None;
         self.status = Status::default();
         self.lyrics = Load::Idle;
-        cx.notify();
     }
 
     pub fn next(&mut self, cx: &mut Context<Self>) {
@@ -572,6 +736,18 @@ impl AppState {
         }
         if self.queue.back().is_some() {
             self.start_current(cx);
+        }
+    }
+
+    pub fn play(&mut self, cx: &mut Context<Self>) {
+        if !self.is_playing() {
+            self.toggle_play(cx);
+        }
+    }
+
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        if self.is_playing() {
+            self.toggle_play(cx);
         }
     }
 
@@ -622,16 +798,6 @@ impl AppState {
         cx.emit(AppEvent::Notify(next.label().into()));
     }
 
-    pub fn set_quality(&mut self, q: Quality, cx: &mut Context<Self>) {
-        self.settings.quality = q;
-        self.save_settings();
-        cx.emit(AppEvent::Notify(format!(
-            "音质：{}（下一首生效）",
-            q.label()
-        )));
-        cx.notify();
-    }
-
     fn start_current(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.queue.current().cloned() else {
             return;
@@ -648,13 +814,21 @@ impl AppState {
         self.lyrics = Load::Loading;
         cx.notify();
 
-        let p = self.provider.clone();
+        let Some(p) = self.provider(track.key.provider) else {
+            self.status.state = PlaybackState::Error("音源不可用".into());
+            cx.emit(AppEvent::Error(format!(
+                "{} 暂未支持播放",
+                track.key.provider.name()
+            )));
+            return;
+        };
         let id = track.id().to_string();
         let quality = self.settings.quality;
         let track_meta = track.clone();
+        let p2 = p.clone();
         self.io(
             cx,
-            async move { p.stream(&id, quality).await },
+            async move { p2.stream(&id, quality).await },
             move |this, res, cx| {
                 let track = track_meta;
                 if this.play_token != token {
@@ -687,7 +861,6 @@ impl AppState {
             },
         );
 
-        let p = self.provider.clone();
         let id = track.id().to_string();
         self.io(
             cx,
@@ -738,24 +911,30 @@ impl AppState {
     // ------------------------------------------------------------------ likes
 
     pub fn is_liked(&self, track: &Track) -> bool {
-        self.liked.contains(track.id())
+        self.accounts
+            .get(&track.key.provider)
+            .is_some_and(|a| a.liked.contains(track.id()))
     }
 
     pub fn toggle_like(&mut self, track: &Track, cx: &mut Context<Self>) {
-        if !self.is_logged_in() {
-            cx.emit(AppEvent::Error("请先登录".into()));
+        let pid = track.key.provider;
+        let Some(account) = self.accounts.get_mut(&pid).filter(|a| a.user.is_some()) else {
+            cx.emit(AppEvent::Error(format!("请先登录{}", pid.name())));
             return;
-        }
+        };
         let id = track.id().to_string();
-        let like = !self.liked.contains(&id);
+        let like = !account.liked.contains(&id);
         // Optimistic update.
         if like {
-            self.liked.insert(id.clone());
+            account.liked.insert(id.clone());
         } else {
-            self.liked.remove(&id);
+            account.liked.remove(&id);
         }
+        let p = account.provider.clone();
         // Keep the "liked songs" page in sync without a refetch.
-        if let Some(liked) = self.liked_playlist().map(|p| Route::Playlist(p.id.clone()))
+        if let Some(liked) = account
+            .liked_playlist()
+            .map(|p| Route::Playlist(pid, p.id.clone()))
             && let Some(Load::Ready(page)) = self.pages.get_mut(&liked)
         {
             let mut tracks = (*page.tracks).clone();
@@ -768,17 +947,18 @@ impl AppState {
         }
         cx.notify();
 
-        let p = self.provider.clone();
-        let track = track.clone();
+        let rollback_id = id.clone();
         self.io(
             cx,
             async move { p.set_liked(&id, like).await },
             move |this, res, cx| {
                 if let Err(e) = res {
-                    if like {
-                        this.liked.remove(track.id());
-                    } else {
-                        this.liked.insert(track.id().to_string());
+                    if let Some(a) = this.accounts.get_mut(&pid) {
+                        if like {
+                            a.liked.remove(&rollback_id);
+                        } else {
+                            a.liked.insert(rollback_id);
+                        }
                     }
                     cx.emit(AppEvent::Error(format!("操作失败: {e}")));
                 }

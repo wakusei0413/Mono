@@ -12,8 +12,8 @@ accent = "#fa2d48"
 radius = 8
 cover_radius = 10
 
-# Base font size (px)
-font_size = 14
+# Base font size (px, multiplied by the UI scale set in 设置)
+font_size = 15
 
 # Lyrics page
 lyric_font_size = 26

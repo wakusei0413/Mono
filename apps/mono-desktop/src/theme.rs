@@ -36,7 +36,7 @@ impl Default for MonoTheme {
             accent: "#fa2d48".into(),
             radius: 8.0,
             cover_radius: 10.0,
-            font_size: 14.0,
+            font_size: 15.0,
             lyric_font_size: 26.0,
             lyric_scroll_stiffness: 0.14,
         }
@@ -55,7 +55,7 @@ impl MonoTheme {
     }
 }
 
-fn theme_path() -> PathBuf {
+pub fn theme_path() -> PathBuf {
     // During development, edit the file in the source tree directly.
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("theme.toml");
     if cfg!(debug_assertions) && dev.exists() {
@@ -93,8 +93,10 @@ fn apply(t: MonoTheme, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(mode, window, cx);
     let accent = t.accent();
     let theme = Theme::global_mut(cx);
-    theme.radius = px(t.radius);
-    theme.font_size = px(t.font_size);
+    let scale = crate::ui::widgets::scale();
+    theme.radius = px(t.radius * scale);
+    theme.radius_lg = px(t.radius * 1.5 * scale);
+    theme.font_size = px(t.font_size * scale);
     theme.primary = accent;
     theme.primary_hover = accent.lighten(0.08);
     theme.primary_active = accent.darken(0.08);
@@ -113,6 +115,15 @@ fn apply(t: MonoTheme, window: Option<&mut Window>, cx: &mut App) {
     theme.tokens = ThemeTokens::from(&theme.colors);
     cx.set_global(t);
     cx.refresh_windows();
+}
+
+/// Re-apply the current theme (e.g. after the UI scale changed).
+pub fn reapply(cx: &mut App) {
+    let t = cx
+        .try_global::<MonoTheme>()
+        .cloned()
+        .unwrap_or_else(|| read(&theme_path()));
+    apply(t, None, cx);
 }
 
 pub fn init(cx: &mut App) {

@@ -7,7 +7,7 @@ use gpui_kit::*;
 use mono_core::{HomeSection, PlaylistSummary, format_count};
 
 use super::MonoApp;
-use super::widgets::{cover, own_icon};
+use super::widgets::{cover, own_icon, sz};
 use crate::assets::own;
 use crate::state::{AppState, Load, Route};
 use crate::theme::MonoTheme;
@@ -25,7 +25,10 @@ impl MonoApp {
         let home = self.state.read(cx).home.clone();
 
         // Responsive grid: as many columns as fit, cards stretch to fill.
-        let avail = (window.viewport_size().width - super::sidebar::SIDEBAR_WIDTH).as_f32() - 64.;
+        // Work in design units (before UI scale); `sz()` scales at draw time.
+        let avail = (window.viewport_size().width - super::sidebar::sidebar_width()).as_f32()
+            / super::widgets::scale()
+            - 64.;
         let cols = ((avail + GAP) / (CARD_MIN + GAP)).floor().clamp(2., 8.) as usize;
         let card = ((avail - GAP * (cols as f32 - 1.)) / cols as f32).floor();
 
@@ -42,7 +45,7 @@ impl MonoApp {
                                 .gap_4()
                                 .child(div().text_xl().font_bold().child(title))
                                 .child(
-                                    div().flex().flex_wrap().gap(px(GAP)).children(
+                                    div().flex().flex_wrap().gap(sz(GAP)).children(
                                         items
                                             .into_iter()
                                             .map(|p| playlist_card(&state, p, card, cx)),
@@ -55,10 +58,10 @@ impl MonoApp {
                 Load::Failed(err) => page_error(&state, err, cx).into_any_element(),
                 Load::Idle | Load::Loading => v_flex()
                     .gap_4()
-                    .child(Skeleton::new().h(px(150.)).w_full().rounded_lg())
-                    .child(Skeleton::new().h(px(24.)).w(px(120.)))
-                    .child(div().flex().flex_wrap().gap(px(GAP)).children(
-                        (0..cols * 2).map(|_| Skeleton::new().size(px(card)).rounded_lg()),
+                    .child(Skeleton::new().h(sz(150.)).w_full().rounded_lg())
+                    .child(Skeleton::new().h(sz(24.)).w(sz(120.)))
+                    .child(div().flex().flex_wrap().gap(sz(GAP)).children(
+                        (0..cols * 2).map(|_| Skeleton::new().size(sz(card)).rounded_lg()),
                     ))
                     .into_any_element(),
             };
@@ -85,12 +88,12 @@ fn daily_hero(
     let state_play = state.clone();
     h_flex()
         .id("daily-hero")
-        .h(px(150.))
+        .h(sz(150.))
         .w_full()
         .px_10()
         .gap_6()
         .items_center()
-        .rounded(px(16.))
+        .rounded(sz(16.))
         .cursor_pointer()
         .bg(linear_gradient(
             90.,
@@ -104,11 +107,16 @@ fn daily_hero(
             ),
         ))
         .text_color(white())
-        .on_click(move |_, _, cx| state_open.update(cx, |s, cx| s.navigate(Route::Daily, cx)))
+        .on_click(move |_, _, cx| {
+            state_open.update(cx, |s, cx| {
+                let p = s.primary();
+                s.navigate(Route::Daily(p), cx)
+            })
+        })
         .child(
             div()
-                .size(px(84.))
-                .rounded(px(14.))
+                .size(sz(84.))
+                .rounded(sz(14.))
                 .bg(white().opacity(0.18))
                 .flex()
                 .items_center()
@@ -127,7 +135,7 @@ fn daily_hero(
         .child(
             div()
                 .id("daily-play")
-                .size(px(52.))
+                .size(sz(52.))
                 .rounded_full()
                 .bg(white())
                 .text_color(accent)
@@ -139,8 +147,9 @@ fn daily_hero(
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     state_play.update(cx, |s, cx| {
-                        s.navigate(Route::Daily, cx);
-                        s.play_route_when_ready(Route::Daily, cx);
+                        let p = s.primary();
+                        s.navigate(Route::Daily(p), cx);
+                        s.play_route_when_ready(Route::Daily(p), cx);
                     })
                 }),
         )
@@ -175,13 +184,16 @@ fn playlist_card(
     let id = p.id.clone();
     v_flex()
         .id(SharedString::from(format!("card-{}", p.id)))
-        .w(px(size))
+        .w(sz(size))
         .gap_2()
         .cursor_pointer()
         .group("card")
         .on_click(move |_, _, cx| {
             let id = id.clone();
-            state.update(cx, |s, cx| s.navigate(Route::Playlist(id), cx))
+            state.update(cx, |s, cx| {
+                let p = s.primary();
+                s.navigate(Route::Playlist(p, id), cx)
+            })
         })
         .child(
             div()
@@ -193,7 +205,7 @@ fn playlist_card(
                         .top_2()
                         .right_2()
                         .px_2()
-                        .py(px(2.))
+                        .py(sz(2.))
                         .gap_1()
                         .rounded_full()
                         .bg(black().opacity(0.35))

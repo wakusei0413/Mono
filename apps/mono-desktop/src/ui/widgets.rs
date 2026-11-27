@@ -3,7 +3,26 @@
 use gpui_kit::component::{ActiveTheme, Icon};
 use gpui_kit::*;
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use crate::theme::MonoTheme;
+
+/// Global UI zoom factor (`Settings::ui_scale`). Rendering is single
+/// threaded; the atomic just makes the global safe to share.
+static SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+
+pub fn set_scale(scale: f32) {
+    SCALE.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+pub fn scale() -> f32 {
+    f32::from_bits(SCALE.load(Ordering::Relaxed))
+}
+
+/// A design-size length in px, multiplied by the UI scale.
+pub fn sz(v: f32) -> Pixels {
+    px(v * scale())
+}
 
 /// NetEase image CDN supports server-side resizing; always ask for
 /// exactly what we draw (x2 for HiDPI) so no large bitmaps are decoded.
@@ -14,7 +33,7 @@ pub fn thumb(url: &str, display_px: f32) -> SharedString {
 }
 
 pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
-    let radius = px(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0));
+    let radius = sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0));
     let muted = cx.theme().muted;
     let fg = cx.theme().muted_foreground;
     let placeholder = move || {
@@ -30,20 +49,20 @@ pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
     };
     match url {
         Some(url) => div()
-            .size(px(size))
+            .size(sz(size))
             .flex_none()
             .rounded(radius)
             .overflow_hidden()
             .bg(muted)
             .child(
-                img(thumb(url, size))
+                img(thumb(url, size * scale()))
                     .size_full()
                     .object_fit(ObjectFit::Cover)
                     .with_fallback(placeholder),
             )
             .into_any_element(),
         None => div()
-            .size(px(size))
+            .size(sz(size))
             .flex_none()
             .rounded(radius)
             .overflow_hidden()

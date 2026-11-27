@@ -1,9 +1,76 @@
 use serde::{Deserialize, Serialize};
 
 /// Identifies which music platform an item came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ProviderId {
     NetEase,
+    QqMusic,
+    Spotify,
+    AppleMusic,
+    Bilibili,
+    Local,
+}
+
+impl ProviderId {
+    /// Every platform Mono plans to support, in display order.
+    pub const ALL: [ProviderId; 6] = [
+        ProviderId::NetEase,
+        ProviderId::QqMusic,
+        ProviderId::Spotify,
+        ProviderId::AppleMusic,
+        ProviderId::Bilibili,
+        ProviderId::Local,
+    ];
+
+    /// Stable machine key, used for file names and dev routes.
+    pub fn key(self) -> &'static str {
+        match self {
+            ProviderId::NetEase => "netease",
+            ProviderId::QqMusic => "qqmusic",
+            ProviderId::Spotify => "spotify",
+            ProviderId::AppleMusic => "applemusic",
+            ProviderId::Bilibili => "bilibili",
+            ProviderId::Local => "local",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ProviderId::NetEase => "网易云音乐",
+            ProviderId::QqMusic => "QQ 音乐",
+            ProviderId::Spotify => "Spotify",
+            ProviderId::AppleMusic => "Apple Music",
+            ProviderId::Bilibili => "哔哩哔哩",
+            ProviderId::Local => "本地音乐",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ProviderId::NetEase => "扫码登录，同步歌单、每日推荐与红心",
+            ProviderId::QqMusic => "QQ 音乐账号与歌单",
+            ProviderId::Spotify => "通过官方 SDK 播放（需 Premium）",
+            ProviderId::AppleMusic => "通过 MusicKit 播放（需订阅）",
+            ProviderId::Bilibili => "收听视频中的音乐与二创作品",
+            ProviderId::Local => "本机文件夹中的音乐，支持无损格式",
+        }
+    }
+
+    /// Brand-ish accent used for badges, as `0xRRGGBB`.
+    pub fn color(self) -> u32 {
+        match self {
+            ProviderId::NetEase => 0xe60026,
+            ProviderId::QqMusic => 0x31c27c,
+            ProviderId::Spotify => 0x1db954,
+            ProviderId::AppleMusic => 0xfa2d48,
+            ProviderId::Bilibili => 0x00a1d6,
+            ProviderId::Local => 0x6b7280,
+        }
+    }
 }
 
 /// Globally unique track identity across providers.

@@ -3,11 +3,14 @@ mod login;
 mod lyrics;
 mod player_bar;
 mod queue;
+mod settings;
 mod sidebar;
 mod title_bar;
 mod tracks;
 pub mod widgets;
 
+#[allow(unused_imports)]
+use self::widgets::sz;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
@@ -53,6 +56,9 @@ pub struct MonoApp {
     track_list: tracks::TrackListState,
     lyrics: lyrics::LyricsScroll,
     queue_scroll: ScrollHandle,
+    /// System media controls (SMTC on Windows); `None` if unavailable.
+    media: Option<crate::media::MediaKeys>,
+    _media_poll: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -86,7 +92,7 @@ impl MonoApp {
                         window.push_notification(Notification::error(msg.clone()), cx);
                     }
                     AppEvent::Navigated => {
-                        this.home_scroll.set_offset(point(px(0.), px(0.)));
+                        this.home_scroll.set_offset(point(sz(0.), sz(0.)));
                         this.track_list.invalidate();
                     }
                 },
@@ -118,6 +124,21 @@ impl MonoApp {
             }),
         ];
 
+        // Media keys / SMTC: poll button events and publish now-playing info.
+        let media_poll = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                if this
+                    .update_in(cx, |this, window, cx| this.pump_media(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let this = Self {
             state,
             focus: cx.focus_handle(),
@@ -129,11 +150,16 @@ impl MonoApp {
             track_list: tracks::TrackListState::default(),
             lyrics: lyrics::LyricsScroll::default(),
             queue_scroll: ScrollHandle::new(),
+            media: crate::media::MediaKeys::new(window),
+            _media_poll: media_poll,
             _subscriptions: subscriptions,
         };
         // Dev shortcut: `MONO_DEV_LOGIN=1` opens the QR login dialog on start.
         if std::env::var("MONO_DEV_LOGIN").is_ok_and(|v| v == "1") {
-            cx.defer_in(window, |this, window, cx| this.open_login(window, cx));
+            cx.defer_in(window, |this, window, cx| {
+                let primary = this.state.read(cx).primary();
+                this.open_login(primary, window, cx)
+            });
         }
         this
     }
@@ -152,10 +178,49 @@ impl MonoApp {
             .update(cx, |p, cx| p.set_value(ratio, window, cx));
     }
 
+    fn pump_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::media::SeekDirection;
+        use souvlaki::MediaControlEvent as E;
+        let Some(media) = self.media.as_mut() else {
+            return;
+        };
+        for event in media.drain() {
+            self.state.update(cx, |s, cx| match event {
+                E::Play => s.play(cx),
+                E::Pause | E::Stop => s.pause(cx),
+                E::Toggle => s.toggle_play(cx),
+                E::Next => s.next(cx),
+                E::Previous => s.previous(cx),
+                E::SetPosition(p) => s.seek(p.0, cx),
+                E::Seek(dir) | E::SeekBy(dir, _) => {
+                    let step = match event {
+                        E::SeekBy(_, d) => d,
+                        _ => std::time::Duration::from_secs(10),
+                    };
+                    let pos = s.status.position;
+                    let to = match dir {
+                        SeekDirection::Forward => pos + step,
+                        SeekDirection::Backward => pos.saturating_sub(step),
+                    };
+                    s.seek(to.min(s.status.duration), cx);
+                }
+                E::Raise => window.activate_window(),
+                _ => {}
+            });
+        }
+        let s = self.state.read(cx);
+        let track = s.current_track().cloned();
+        let status = s.status.clone();
+        if let Some(media) = self.media.as_mut() {
+            media.sync(track.as_ref(), &status);
+        }
+    }
+
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let route = self.state.read(cx).route.clone();
         match route {
             Route::Home => self.render_home(window, cx),
+            Route::Settings => self.render_settings(window, cx),
             route => self.render_track_page(route, window, cx),
         }
     }
@@ -173,6 +238,9 @@ impl Render for MonoApp {
             let s = self.state.read(cx);
             (s.show_lyrics && s.current_track().is_some(), s.show_queue)
         };
+
+        // UI scale: rem-based sizes (text, components) follow the rem size.
+        window.set_rem_size(sz(16.));
 
         v_flex_full()
             .id("mono-app")

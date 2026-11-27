@@ -39,7 +39,7 @@ first launch.
 Set these environment variables to land on a page right after a rebuild:
 
 ```sh
-MONO_DEV_ROUTE=playlist:3778678     # or: daily | search:<keyword>
+MONO_DEV_ROUTE=playlist:3778678     # or: daily | search:<keyword> | settings
 MONO_DEV_PLAY=1                     # start playing that page
 MONO_DEV_LYRICS=1                   # open the lyrics page
 MONO_DEV_LOGIN=1                    # open the QR login dialog

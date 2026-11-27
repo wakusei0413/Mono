@@ -25,6 +25,8 @@ const PC_APPVER: &str = "3.0.18.203152";
 pub struct NetEaseProvider {
     http: reqwest::Client,
     cookies: Mutex<BTreeMap<String, String>>,
+    /// Logged-in user id, cached by `current_user` (needed by some endpoints).
+    user_id: Mutex<Option<String>>,
 }
 
 impl Default for NetEaseProvider {
@@ -46,6 +48,7 @@ impl NetEaseProvider {
         Self {
             http,
             cookies: Mutex::new(cookies),
+            user_id: Mutex::new(None),
         }
     }
 
@@ -248,6 +251,7 @@ impl MusicProvider for NetEaseProvider {
         for k in ["MUSIC_U", "__csrf", "MUSIC_R_T", "MUSIC_A_T"] {
             c.remove(k);
         }
+        *self.user_id.lock() = None;
     }
 
     async fn qr_login_create(&self) -> Result<QrLogin> {
@@ -306,7 +310,9 @@ impl MusicProvider for NetEaseProvider {
             return Ok(None);
         }
         let v = self.weapi("/w/nuser/account/get", json!({})).await?;
-        Ok(parse::user(&v["profile"]))
+        let user = parse::user(&v["profile"]);
+        *self.user_id.lock() = user.as_ref().map(|u| u.id.clone());
+        Ok(user)
     }
 
     async fn home(&self) -> Result<Vec<HomeSection>> {
@@ -444,9 +450,20 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn set_liked(&self, track_id: &str, liked: bool) -> Result<()> {
-        self.weapi(
-            &format!("/radio/like?alg=itembased&trackId={track_id}&like={liked}&time=3"),
-            json!({ "alg": "itembased", "trackId": track_id, "like": liked, "time": "3" }),
+        // weapi `/radio/like` is rejected by risk control (-460); the desktop
+        // client's eapi `/song/like` works and needs the user id.
+        let cached = self.user_id.lock().clone();
+        let uid = match cached {
+            Some(uid) => uid,
+            None => self
+                .current_user()
+                .await?
+                .map(|u| u.id)
+                .ok_or_else(|| anyhow!("需要登录"))?,
+        };
+        self.eapi(
+            "/song/like",
+            json!({ "trackId": track_id, "userid": uid, "like": liked }),
         )
         .await?;
         Ok(())

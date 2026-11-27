@@ -14,7 +14,7 @@ use gpui_kit::*;
 use mono_core::{Track, format_duration};
 
 use super::MonoApp;
-use super::widgets::{cover, own_icon};
+use super::widgets::{cover, own_icon, sz};
 use crate::assets::own;
 use crate::state::{AppState, Load, Route, TrackPage};
 
@@ -28,7 +28,7 @@ pub struct TrackListState {
 impl Default for TrackListState {
     fn default() -> Self {
         Self {
-            list: ListState::new(0, ListAlignment::Top, px(600.)),
+            list: ListState::new(0, ListAlignment::Top, sz(600.)),
             key: None,
         }
     }
@@ -106,9 +106,9 @@ fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl Int
                 .items_end()
                 .child(match (&page.cover_url, page.is_liked_list) {
                     (_, true) => div()
-                        .size(px(200.))
+                        .size(sz(200.))
                         .flex_none()
-                        .rounded(px(16.))
+                        .rounded(sz(16.))
                         .bg(linear_gradient(
                             135.,
                             linear_color_stop(theme.primary.opacity(0.75), 0.),
@@ -118,19 +118,19 @@ fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl Int
                         .items_center()
                         .justify_center()
                         .text_color(white())
-                        .child(own_icon(own::HEART_FILL).size(px(72.)))
+                        .child(own_icon(own::HEART_FILL).size(sz(72.)))
                         .into_any_element(),
                     (Some(url), _) => cover(Some(url), 200., cx),
                     (None, _) => div()
-                        .size(px(200.))
+                        .size(sz(200.))
                         .flex_none()
-                        .rounded(px(16.))
+                        .rounded(sz(16.))
                         .bg(theme.secondary)
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_color(theme.muted_foreground)
-                        .child(Icon::new(IconName::Search).size(px(64.)))
+                        .child(Icon::new(IconName::Search).size(sz(64.)))
                         .into_any_element(),
                 })
                 .child(
@@ -189,11 +189,11 @@ fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl Int
                 .text_color(theme.muted_foreground)
                 .border_b_1()
                 .border_color(theme.border)
-                .child(div().w(px(36.)).text_center().child("#"))
+                .child(div().w(sz(36.)).text_center().child("#"))
                 .child(div().flex_1().child("标题"))
-                .child(div().w(px(240.)).child("专辑"))
-                .child(div().w(px(40.)).text_center().child("喜欢"))
-                .child(div().w(px(56.)).child("时长")),
+                .child(div().w(sz(240.)).child("专辑"))
+                .child(div().w(sz(40.)).text_center().child("喜欢"))
+                .child(div().w(sz(56.)).child("时长")),
         )
         .when(empty, |this| {
             this.child(
@@ -242,7 +242,7 @@ fn track_row(
             h_flex()
                 .id(row_id)
                 .group("row")
-                .h(px(ROW_HEIGHT))
+                .h(sz(ROW_HEIGHT))
                 .px_2()
                 .gap_4()
                 .items_center()
@@ -260,7 +260,7 @@ fn track_row(
                 .child(
                     div()
                         .id("ix")
-                        .w(px(36.))
+                        .w(sz(36.))
                         .flex()
                         .justify_center()
                         .text_sm()
@@ -333,7 +333,7 @@ fn track_row(
                 )
                 .child(
                     div()
-                        .w(px(240.))
+                        .w(sz(240.))
                         .text_sm()
                         .truncate()
                         .text_color(theme.muted_foreground)
@@ -342,7 +342,7 @@ fn track_row(
                 .child(
                     div()
                         .id("like")
-                        .w(px(40.))
+                        .w(sz(40.))
                         .flex()
                         .justify_center()
                         .cursor_pointer()
@@ -358,7 +358,7 @@ fn track_row(
                 )
                 .child(
                     div()
-                        .w(px(56.))
+                        .w(sz(56.))
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(format_duration(track.duration_ms)),

@@ -10,10 +10,12 @@ use mono_audio::PlaybackState;
 use mono_core::{PlayMode, format_duration};
 
 use super::MonoApp;
-use super::widgets::{cover, own_icon};
+use super::widgets::{cover, own_icon, sz};
 use crate::assets::own;
 
-pub const PLAYER_BAR_HEIGHT: Pixels = px(76.);
+pub fn player_bar_height() -> Pixels {
+    sz(80.)
+}
 
 impl MonoApp {
     pub(super) fn render_player_bar(
@@ -60,21 +62,21 @@ impl MonoApp {
             .child(
                 div()
                     .w_full()
-                    .h(px(10.))
-                    .mt(px(-6.))
+                    .h(sz(10.))
+                    .mt(sz(-6.))
                     .px_0()
                     .child(Slider::new(&self.progress).disabled(!has_track)),
             )
             .child(
                 h_flex()
-                    .h(PLAYER_BAR_HEIGHT - px(6.))
+                    .h(player_bar_height() - sz(6.))
                     .px_5()
                     .gap_4()
                     .items_center()
                     // Left: now playing
                     .child(
                         h_flex()
-                            .w(px(320.))
+                            .w(sz(320.))
                             .flex_none()
                             .gap_3()
                             .items_center()
@@ -170,7 +172,7 @@ impl MonoApp {
                             .child(
                                 div()
                                     .id("play")
-                                    .size(px(44.))
+                                    .size(sz(48.))
                                     .rounded_full()
                                     .flex()
                                     .items_center()
@@ -223,7 +225,7 @@ impl MonoApp {
                     // Right: time, quality, lyrics, volume
                     .child(
                         h_flex()
-                            .w(px(320.))
+                            .w(sz(320.))
                             .flex_none()
                             .justify_end()
                             .gap_2()
@@ -238,7 +240,7 @@ impl MonoApp {
                             .child(
                                 div()
                                     .px_1p5()
-                                    .py(px(1.))
+                                    .py(sz(1.))
                                     .rounded_sm()
                                     .border_1()
                                     .border_color(theme.muted_foreground.opacity(0.6))
@@ -272,7 +274,7 @@ impl MonoApp {
                                     })
                                 }
                             }))
-                            .child(div().w(px(90.)).child(Slider::new(&self.volume))),
+                            .child(div().w(sz(90.)).child(Slider::new(&self.volume))),
                     ),
             )
     }

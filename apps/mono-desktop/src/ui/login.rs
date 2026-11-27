@@ -2,13 +2,15 @@
 
 use std::time::Duration;
 
+#[allow(unused_imports)]
+use super::widgets::sz;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Sizable as _, WindowExt as _};
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::*;
-use mono_core::{MusicProvider, QrStatus};
+use mono_core::{ProviderId, QrStatus};
 use qrcode::{Color, QrCode};
 
 use super::MonoApp;
@@ -28,14 +30,21 @@ enum Phase {
 
 pub struct LoginView {
     state: Entity<AppState>,
+    provider_id: ProviderId,
     phase: Phase,
     _poll: Option<Task<()>>,
 }
 
 impl LoginView {
-    fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        state: Entity<AppState>,
+        provider_id: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = Self {
             state,
+            provider_id,
             phase: Phase::Loading,
             _poll: None,
         };
@@ -45,7 +54,11 @@ impl LoginView {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.phase = Phase::Loading;
-        let provider = self.state.read(cx).provider();
+        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
+            self.phase = Phase::Failed(format!("{} 暂未支持登录", self.provider_id.name()));
+            return;
+        };
+        let provider_id = self.provider_id;
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
             let p = provider.clone();
             let created = runtime::handle()
@@ -108,7 +121,8 @@ impl LoginView {
                             }
                         }
                         QrStatus::Confirmed => {
-                            v.state.update(cx, |s, cx| s.on_login_confirmed(cx));
+                            v.state
+                                .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
                             window.close_dialog(cx);
                             return true;
                         }
@@ -140,7 +154,7 @@ impl Render for LoginView {
         let body: AnyElement =
             match &self.phase {
                 Phase::Loading => div()
-                    .size(px(220.))
+                    .size(sz(220.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -156,7 +170,7 @@ impl Render for LoginView {
                         v_flex().p_3().bg(white()).rounded_lg().children(
                             modules.chunks(*width).map(|row| {
                                 h_flex().children(row.iter().map(|&dark| {
-                                    div().size(px(cell)).when(dark, |d| d.bg(black()))
+                                    div().size(sz(cell)).when(dark, |d| d.bg(black()))
                                 }))
                             }),
                         );
@@ -167,7 +181,7 @@ impl Render for LoginView {
                         .child(div().text_sm().text_color(theme.muted_foreground).child(
                             match scanned {
                                 Some(name) => format!("{name}，请在手机上确认登录"),
-                                None => "打开网易云音乐 App，扫码登录".to_string(),
+                                None => format!("打开{} App，扫码登录", self.provider_id.name()),
                             },
                         ))
                         .into_any_element()
@@ -205,13 +219,18 @@ impl LoginView {
 use gpui_kit::prelude::FluentBuilder as _;
 
 impl MonoApp {
-    pub(super) fn open_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_login(
+        &mut self,
+        provider_id: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let state = self.state.clone();
-        let view = cx.new(|cx| LoginView::new(state, window, cx));
+        let view = cx.new(|cx| LoginView::new(state, provider_id, window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
-                .title("扫码登录网易云音乐")
-                .w(px(360.))
+                .title(format!("扫码登录{}", provider_id.name()))
+                .w(sz(360.))
                 .child(view.clone())
         });
     }
