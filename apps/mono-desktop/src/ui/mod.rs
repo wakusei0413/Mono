@@ -70,6 +70,9 @@ pub struct MonoApp {
     /// System media controls (SMTC on Windows); `None` if unavailable.
     media: Option<crate::media::MediaKeys>,
     _media_poll: Task<()>,
+    /// Bounded cover-art cache shared by every `img()` in the window.
+    image_cache: Entity<crate::image_cache::LruImageCache>,
+    smooth_scroll: crate::smooth_scroll::SmoothScroll,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -169,6 +172,8 @@ impl MonoApp {
             queue_scroll: ScrollHandle::new(),
             media: crate::media::MediaKeys::new(window),
             _media_poll: media_poll,
+            image_cache: crate::image_cache::LruImageCache::new(cx),
+            smooth_scroll: Default::default(),
             _subscriptions: subscriptions,
         };
         // Dev shortcut: `MONO_DEV_LOGIN=1` opens the QR login dialog on start.
@@ -259,6 +264,7 @@ impl Render for MonoApp {
 
         // UI scale: rem-based sizes (text, components) follow the rem size.
         window.set_rem_size(sz(16.));
+        widgets::set_device_scale(window.scale_factor());
 
         // Lyrics page transition: start one whenever visibility flips.
         if show_lyrics != self.lyrics_shown {
@@ -285,6 +291,7 @@ impl Render for MonoApp {
         self.lyrics_progress = lyrics_progress;
 
         v_flex_full()
+            .image_cache(self.image_cache.clone())
             .id("mono-app")
             .key_context("MonoApp")
             .track_focus(&self.focus)
@@ -312,6 +319,7 @@ impl Render for MonoApp {
             .relative()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .child(self.smooth_scroll.interceptor())
             .child(self.render_title_bar(window, cx))
             .child(
                 h_flex()

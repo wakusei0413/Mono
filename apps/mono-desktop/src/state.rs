@@ -153,6 +153,8 @@ pub struct AppState {
     pub status: Status,
     pub lyrics: Load<Lyrics>,
     pub settings: Settings,
+    /// Quality actually delivered for the current track.
+    pub stream_quality: Option<Quality>,
     pub show_lyrics: bool,
     pub show_queue: bool,
 
@@ -215,6 +217,7 @@ impl AppState {
             status: Status::default(),
             lyrics: Load::Idle,
             settings,
+            stream_quality: None,
             show_lyrics: false,
             show_queue: false,
             play_token: 0,
@@ -238,7 +241,23 @@ impl AppState {
         let primary = self.settings.primary;
         let route = match spec.split_once(':') {
             Some(("playlist", id)) => Route::Playlist(primary, id.to_string()),
-            Some(("search", kw)) => Route::Search(kw.to_string()),
+            Some(("search", rest)) => {
+                // `search:<keyword>[:tracks|playlists|albums|artists]`
+                let (kw, kind) = match rest.rsplit_once(':') {
+                    Some((kw, "playlists")) => (kw, SearchKind::Playlists),
+                    Some((kw, "albums")) => (kw, SearchKind::Albums),
+                    Some((kw, "artists")) => (kw, SearchKind::Artists),
+                    Some((kw, "tracks")) => (kw, SearchKind::Tracks),
+                    _ => (rest, SearchKind::Tracks),
+                };
+                let route = Route::Search(kw.to_string());
+                self.navigate(route.clone(), cx);
+                self.set_search_kind(kind, cx);
+                if std::env::var("MONO_DEV_PLAY").is_ok_and(|v| v == "1") {
+                    self.play_route_when_ready(route, cx);
+                }
+                return;
+            }
             _ if spec == "daily" => Route::Daily(primary),
             _ if spec == "settings" => Route::Settings,
             _ => return,
@@ -730,13 +749,24 @@ impl AppState {
         cx.notify();
     }
 
+    /// Change quality and re-load the current song at the same position.
     pub fn set_quality(&mut self, q: Quality, cx: &mut Context<Self>) {
+        if self.settings.quality == q {
+            return;
+        }
         self.settings.quality = q;
         self.save_settings();
-        cx.emit(AppEvent::Notify(format!(
-            "音质：{}（下一首生效）",
-            q.label()
-        )));
+        let resume = !matches!(
+            self.status.state,
+            PlaybackState::Idle | PlaybackState::Error(_)
+        );
+        if resume && self.queue.current().is_some() {
+            let at = self.status.position;
+            let autoplay = self.is_playing();
+            self.load_current(at, autoplay, true, cx);
+        } else {
+            cx.emit(AppEvent::Notify(format!("音质：{}", q.label())));
+        }
         cx.notify();
     }
 
@@ -921,6 +951,18 @@ impl AppState {
     }
 
     fn start_current(&mut self, cx: &mut Context<Self>) {
+        self.load_current(Duration::ZERO, true, false, cx);
+    }
+
+    /// Resolve and load the current track. `quality_switch` keeps lyrics and
+    /// reports what quality was actually obtained.
+    fn load_current(
+        &mut self,
+        start_at: Duration,
+        autoplay: bool,
+        quality_switch: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
@@ -930,10 +972,14 @@ impl AppState {
         // Optimistic: show the new track immediately.
         self.status = Status {
             state: PlaybackState::Loading,
+            position: start_at,
             duration: Duration::from_millis(track.duration_ms),
             ..Default::default()
         };
-        self.lyrics = Load::Loading;
+        if !quality_switch {
+            self.lyrics = Load::Loading;
+            self.stream_quality = None;
+        }
         cx.notify();
 
         let Some(p) = self.provider(track.key.provider) else {
@@ -961,12 +1007,28 @@ impl AppState {
                         if info.trial {
                             cx.emit(AppEvent::Notify("该歌曲仅可试听片段".into()));
                         }
+                        let wanted = this.settings.quality;
+                        this.stream_quality = info.quality;
+                        if quality_switch {
+                            match info.quality {
+                                Some(got) if got != wanted => cx.emit(AppEvent::Notify(format!(
+                                    "这首歌暂无{}音质，已使用{}",
+                                    wanted.label(),
+                                    got.label()
+                                ))),
+                                _ => cx.emit(AppEvent::Notify(format!(
+                                    "已切换到{}音质",
+                                    wanted.label()
+                                ))),
+                            }
+                        }
                         let generation = this.player.load(LoadRequest {
                             url: info.url,
                             size: (info.size > 0).then_some(info.size),
                             format: Some(info.format),
                             duration: Duration::from_millis(track.duration_ms),
-                            autoplay: true,
+                            autoplay,
+                            start_at,
                         });
                         this.loaded_generation = Some(generation);
                         this.failures = 0;
@@ -983,6 +1045,9 @@ impl AppState {
             },
         );
 
+        if quality_switch {
+            return;
+        }
         let id = track.id().to_string();
         self.io(
             cx,

@@ -47,6 +47,8 @@ pub struct LoadRequest {
     /// Duration from metadata; used for the progress bar.
     pub duration: Duration,
     pub autoplay: bool,
+    /// Resume from here (e.g. after switching quality mid-song).
+    pub start_at: Duration,
 }
 
 enum Command {
@@ -98,7 +100,7 @@ impl Player {
         {
             let mut s = self.status.lock();
             s.state = PlaybackState::Loading;
-            s.position = Duration::ZERO;
+            s.position = req.start_at;
             s.duration = req.duration;
             s.buffered = 0.0;
             s.generation = generation;

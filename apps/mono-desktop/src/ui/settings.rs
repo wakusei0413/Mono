@@ -239,7 +239,7 @@ impl MonoApp {
             .child(section("播放", None, cx))
             .child(row(
                 "音质",
-                "无损 / Hi-Res 需要对应平台的会员，下一首生效",
+                "切换后立即生效；无损 / Hi-Res 需要对应平台的会员",
                 quality_row.into_any_element(),
             ))
             .child(section("界面", None, cx))

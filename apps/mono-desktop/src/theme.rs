@@ -27,6 +27,10 @@ pub struct MonoTheme {
     pub lyric_font_size: f32,
     /// Lyrics page: scroll spring factor per frame (0..1, higher is snappier).
     pub lyric_scroll_stiffness: f32,
+    /// Mouse-wheel glide time constant in seconds (0 disables smoothing).
+    pub scroll_smoothness: f32,
+    /// Mouse-wheel distance per notch, relative to the system setting.
+    pub scroll_wheel_distance: f32,
 }
 
 impl Default for MonoTheme {
@@ -39,6 +43,8 @@ impl Default for MonoTheme {
             font_size: 15.0,
             lyric_font_size: 26.0,
             lyric_scroll_stiffness: 0.14,
+            scroll_smoothness: 0.045,
+            scroll_wheel_distance: 2.0,
         }
     }
 }

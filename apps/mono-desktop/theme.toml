@@ -19,3 +19,9 @@ font_size = 15
 lyric_font_size = 26
 # Spring factor per frame for lyric auto-scroll (0..1, higher = snappier)
 lyric_scroll_stiffness = 0.14
+
+# Mouse-wheel smooth scrolling: glide time constant in seconds.
+# Larger = longer, softer glide; 0 = off (raw wheel steps). Touchpads are unaffected.
+scroll_smoothness = 0.045
+# Distance per wheel notch, relative to the Windows setting (1.0 = system default).
+scroll_wheel_distance = 2.0

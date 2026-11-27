@@ -11,6 +11,12 @@ use crate::theme::MonoTheme;
 /// Global UI zoom factor (`Settings::ui_scale`). Rendering is single
 /// threaded; the atomic just makes the global safe to share.
 static SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+/// Display scale factor (physical px per logical px), updated every frame.
+static DEVICE_SCALE: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0f32
+
+pub fn set_device_scale(scale: f32) {
+    DEVICE_SCALE.store(scale.clamp(1.0, 4.0).to_bits(), Ordering::Relaxed);
+}
 
 pub fn set_scale(scale: f32) {
     SCALE.store(scale.to_bits(), Ordering::Relaxed);
@@ -25,10 +31,12 @@ pub fn sz(v: f32) -> Pixels {
     px(v * scale())
 }
 
-/// NetEase image CDN supports server-side resizing; always ask for
-/// exactly what we draw (x2 for HiDPI) so no large bitmaps are decoded.
+/// NetEase image CDN supports server-side resizing; always ask for exactly
+/// the physical pixels we draw, so no larger bitmaps are decoded or kept.
 pub fn thumb(url: &str, display_px: f32) -> SharedString {
-    let n = (display_px * 2.0).round() as u32;
+    let device = f32::from_bits(DEVICE_SCALE.load(Ordering::Relaxed));
+    // Round up to a multiple of 8 so tiny layout changes reuse the cache.
+    let n = (((display_px * device) / 8.0).ceil() * 8.0) as u32;
     let sep = if url.contains('?') { '&' } else { '?' };
     format!("{url}{sep}param={n}y{n}").into()
 }

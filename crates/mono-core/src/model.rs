@@ -271,6 +271,8 @@ pub struct StreamInfo {
     pub format: String,
     /// Only a preview clip is available (e.g. VIP track without membership).
     pub trial: bool,
+    /// Quality actually delivered (may be lower than requested).
+    pub quality: Option<Quality>,
 }
 
 /// Human-friendly play count, e.g. `3280万`, `27.4亿`.

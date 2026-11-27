@@ -475,6 +475,13 @@ impl MusicProvider for NetEaseProvider {
             size: d["size"].as_u64().unwrap_or(0),
             format: d["type"].as_str().unwrap_or("mp3").to_lowercase(),
             trial: !d["freeTrialInfo"].is_null(),
+            quality: match d["level"].as_str() {
+                Some("standard") => Some(Quality::Standard),
+                Some("higher" | "exhigh") => Some(Quality::Higher),
+                Some("lossless") => Some(Quality::Lossless),
+                Some("hires" | "jyeffect" | "sky" | "jymaster") => Some(Quality::HiRes),
+                _ => None,
+            },
         })
     }
 

@@ -1,5 +1,6 @@
 use super::widgets::lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable as _, Sizable as _};
 #[allow(unused_imports)]
@@ -7,7 +8,16 @@ use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_audio::PlaybackState;
-use mono_core::{PlayMode, format_duration};
+use mono_core::{PlayMode, Quality, format_duration};
+
+fn quality_menu_label(q: Quality) -> &'static str {
+    match q {
+        Quality::Standard => "标准 · 128k",
+        Quality::Higher => "极高 · 320k",
+        Quality::Lossless => "无损 · FLAC（会员）",
+        Quality::HiRes => "Hi-Res · 24bit（会员）",
+    }
+}
 
 use super::MonoApp;
 use super::widgets::{cover, own_icon, sz};
@@ -41,6 +51,8 @@ impl MonoApp {
         let status = s.status.clone();
         let mode = s.settings.mode;
         let quality = s.settings.quality;
+        // Show what is actually playing; fall back to the chosen quality.
+        let shown_quality = s.stream_quality.unwrap_or(quality);
         let volume = s.settings.volume;
         let liked = track.as_ref().is_some_and(|t| s.is_liked(t));
         let show_lyrics = s.show_lyrics;
@@ -301,17 +313,32 @@ impl MonoApp {
                                 format_duration(status.position.as_millis() as u64),
                                 format_duration(status.duration.as_millis() as u64)
                             )))
-                            .child(
-                                div()
-                                    .px_1p5()
-                                    .py(sz(1.))
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(muted.opacity(0.6))
+                            .child({
+                                let state = state.clone();
+                                Button::new("quality")
+                                    .outline()
+                                    .xsmall()
                                     .text_color(muted)
-                                    .text_xs()
-                                    .child(quality.label()),
-                            )
+                                    .label(shown_quality.label())
+                                    .tooltip("音质")
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomRight,
+                                        move |menu, _, _| {
+                                            Quality::ALL.iter().rev().fold(menu, |menu, &q| {
+                                                let state = state.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(quality_menu_label(q))
+                                                        .checked(q == quality)
+                                                        .on_click(move |_, _, cx| {
+                                                            state.update(cx, |s, cx| {
+                                                                s.set_quality(q, cx)
+                                                            })
+                                                        }),
+                                                )
+                                            })
+                                        },
+                                    )
+                            })
                             .child(
                                 Button::new("mute")
                                     .ghost()

@@ -4,8 +4,10 @@
 
 mod app_identity;
 mod assets;
+mod image_cache;
 mod media;
 mod runtime;
+mod smooth_scroll;
 mod state;
 mod theme;
 mod ui;

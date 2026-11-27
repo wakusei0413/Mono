@@ -20,7 +20,7 @@ use crate::state::{AppState, Load, Route};
 
 pub struct SearchListState {
     list: ListState,
-    key: Option<(String, SearchKind, usize)>,
+    key: Option<(String, SearchKind, usize, usize)>,
 }
 
 impl Default for SearchListState {
@@ -33,8 +33,8 @@ impl Default for SearchListState {
 }
 
 impl SearchListState {
-    fn sync(&mut self, keyword: &str, kind: SearchKind, items: usize) {
-        let key = (keyword.to_string(), kind, items);
+    fn sync(&mut self, keyword: &str, kind: SearchKind, items: usize, cols: usize) {
+        let key = (keyword.to_string(), kind, items, cols);
         if self.key.as_ref() != Some(&key) {
             self.list.reset(items);
             self.key = Some(key);
@@ -54,17 +54,17 @@ impl MonoApp {
         let kind = s.search_kind;
         let provider = s.primary();
         let result = s.search_result(&keyword, kind);
-        let (_, card) = grid_metrics(window);
+        let (cols, card) = grid_metrics(window);
 
-        // Item 0 is the header; then one row per track, or one grid item.
+        // Item 0 is the header; then one item per track, or per grid row.
         let body_items = match &result {
             Load::Ready(page) => match &page.results {
                 SearchResults::Tracks(t) => t.len(),
-                _ => usize::from(!page.is_empty()),
+                _ => page.len().div_ceil(cols),
             },
             _ => 1,
         };
-        self.search_list.sync(&keyword, kind, 1 + body_items);
+        self.search_list.sync(&keyword, kind, 1 + body_items, cols);
 
         let result = Arc::new(result);
         // Shared once so a row click can queue the whole result list.
@@ -80,27 +80,24 @@ impl MonoApp {
                 return header(&state, &keyword, kind, &result, cx).into_any_element();
             }
             match &*result {
-                Load::Ready(page) => {
-                    match &page.results {
-                        SearchResults::Tracks(_) => match &tracks {
-                            Some(tracks) => {
-                                track_row(&state, tracks, ix - 1, cx).into_any_element()
-                            }
-                            None => div().into_any_element(),
-                        },
-                        SearchResults::Playlists(items) => grid(items.iter().map(|p| {
-                            playlist_card(&state, p.clone(), card, cx).into_any_element()
-                        })),
-                        SearchResults::Albums(items) => {
-                            grid(items.iter().map(|a| {
-                                album_card(&state, provider, a, card, cx).into_any_element()
-                            }))
-                        }
-                        SearchResults::Artists(items) => grid(items.iter().map(|a| {
-                            artist_card(&state, provider, a, card, cx).into_any_element()
-                        })),
-                    }
-                }
+                Load::Ready(page) => match &page.results {
+                    SearchResults::Tracks(_) => match &tracks {
+                        Some(tracks) => track_row(&state, tracks, ix - 1, cx).into_any_element(),
+                        None => div().into_any_element(),
+                    },
+                    SearchResults::Playlists(items) => grid_row(
+                        row(items, ix, cols)
+                            .map(|p| playlist_card(&state, p.clone(), card, cx).into_any_element()),
+                    ),
+                    SearchResults::Albums(items) => grid_row(
+                        row(items, ix, cols)
+                            .map(|a| album_card(&state, provider, a, card, cx).into_any_element()),
+                    ),
+                    SearchResults::Artists(items) => grid_row(
+                        row(items, ix, cols)
+                            .map(|a| artist_card(&state, provider, a, card, cx).into_any_element()),
+                    ),
+                },
                 Load::Failed(err) => page_error(&state, err.clone(), cx).into_any_element(),
                 Load::Idle | Load::Loading => div()
                     .py_20()
@@ -115,12 +112,17 @@ impl MonoApp {
     }
 }
 
-fn grid(cards: impl Iterator<Item = AnyElement>) -> AnyElement {
+/// Items of grid row `ix` (list index; row 0 is the header).
+fn row<T>(items: &[T], ix: usize, cols: usize) -> impl Iterator<Item = &T> {
+    items.iter().skip((ix - 1) * cols).take(cols)
+}
+
+fn grid_row(cards: impl Iterator<Item = AnyElement>) -> AnyElement {
     div()
         .px_8()
         .pt_4()
-        .pb_10()
-        .child(div().flex().flex_wrap().gap(sz(GAP)).children(cards))
+        .pb(sz(GAP - 16.))
+        .child(div().flex().gap(sz(GAP)).children(cards))
         .into_any_element()
 }
 
