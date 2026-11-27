@@ -11,9 +11,9 @@ use std::collections::BTreeMap;
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, HomeSection, Lyrics, MusicProvider, Playlist, PlaylistSummary,
-    ProviderId, QrLogin, QrStatus, Quality, SearchKind, SearchPage, SearchResults, StreamInfo,
-    Track, UserProfile,
+    AlbumSummary, ArtistSummary, Comment, CommentPage, HomeSection, Lyrics, MusicProvider,
+    Playlist, PlaylistSummary, ProviderId, QrLogin, QrStatus, Quality, SearchKind, SearchPage,
+    SearchResults, StreamInfo, Track, UserProfile,
 };
 use parking_lot::Mutex;
 use reqwest::header::{self, HeaderMap, HeaderValue};
@@ -463,6 +463,16 @@ impl MusicProvider for NetEaseProvider {
         Ok((artist, parse::tracks(&v["hotSongs"])))
     }
 
+    async fn artist_albums(&self, id: &str) -> Result<Vec<AlbumSummary>> {
+        let v = self
+            .weapi(
+                &format!("/artist/albums/{id}"),
+                json!({ "limit": 500, "offset": 0, "total": true }),
+            )
+            .await?;
+        Ok(parse::albums(&v["hotAlbums"]))
+    }
+
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo> {
         let level = match quality {
             Quality::Standard => "standard",
@@ -606,5 +616,57 @@ impl MusicProvider for NetEaseProvider {
         )
         .await?;
         Ok(())
+    }
+
+    async fn track_like_count(&self, track_id: &str) -> Result<(u64, String)> {
+        let v = self
+            .weapi("/song/red/count", json!({ "songId": track_id }))
+            .await?;
+        let count = v["data"]["count"].as_u64().unwrap_or(0);
+        let desc = v["data"]["countDesc"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| mono_core::format_compact(count));
+        Ok((count, desc))
+    }
+
+    async fn comments(&self, track_id: &str, offset: u32, limit: u32) -> Result<CommentPage> {
+        let v = self
+            .weapi(
+                &format!("/v1/resource/comments/R_SO_4_{track_id}"),
+                json!({ "rid": track_id, "limit": limit, "offset": offset, "beforeTime": 0 }),
+            )
+            .await?;
+        Ok(CommentPage {
+            total: v["total"].as_u64().unwrap_or(0),
+            hot: if offset == 0 {
+                parse::comments(&v["hotComments"])
+            } else {
+                Vec::new()
+            },
+            comments: parse::comments(&v["comments"]),
+            has_more: v["more"].as_bool().unwrap_or(false),
+        })
+    }
+
+    async fn set_comment_liked(&self, track_id: &str, comment_id: &str, liked: bool) -> Result<()> {
+        let action = if liked { "like" } else { "unlike" };
+        self.write(
+            &format!("/v1/comment/{action}"),
+            json!({ "threadId": format!("R_SO_4_{track_id}"), "commentId": comment_id }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn post_comment(&self, track_id: &str, content: &str) -> Result<Comment> {
+        let v = self
+            .write(
+                "/resource/comments/add",
+                json!({ "threadId": format!("R_SO_4_{track_id}"), "content": content }),
+            )
+            .await?;
+        parse::comment(&v["comment"]).ok_or_else(|| anyhow!("评论发布失败"))
     }
 }

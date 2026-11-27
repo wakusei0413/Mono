@@ -1,4 +1,5 @@
 mod collection;
+mod comments;
 mod home;
 mod login;
 mod lyrics;
@@ -50,6 +51,7 @@ pub struct MonoApp {
     pub(crate) state: Entity<AppState>,
     focus: FocusHandle,
     search: Entity<InputState>,
+    comment_input: Entity<InputState>,
     progress: Entity<SliderState>,
     volume: Entity<SliderState>,
     /// User is dragging the progress slider; don't overwrite it from playback.
@@ -81,6 +83,8 @@ impl MonoApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(AppState::new);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索音乐、歌手、歌单"));
+        let comment_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("说点什么…（回车发布）"));
         let progress = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
         let volume_value = state.read(cx).settings.volume;
         let volume = cx.new(|_| {
@@ -121,6 +125,15 @@ impl MonoApp {
                     }
                 }
             }),
+            cx.subscribe_in(
+                &comment_input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = event {
+                        this.submit_comment(input.clone(), window, cx);
+                    }
+                },
+            ),
             cx.subscribe(&progress, |this, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(_) => this.seeking = true,
                 SliderEvent::Release(v) => {
@@ -158,6 +171,7 @@ impl MonoApp {
             state,
             focus: cx.focus_handle(),
             search,
+            comment_input,
             progress,
             volume,
             seeking: false,
@@ -262,9 +276,13 @@ impl Focusable for MonoApp {
 
 impl Render for MonoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (show_lyrics, show_queue) = {
+        let (show_lyrics, show_queue, show_comments) = {
             let s = self.state.read(cx);
-            (s.show_lyrics && s.current_track().is_some(), s.show_queue)
+            (
+                s.show_lyrics && s.current_track().is_some(),
+                s.show_queue,
+                s.show_comments && s.current_track().is_some(),
+            )
         };
 
         // UI scale: rem-based sizes (text, components) follow the rem size.
@@ -347,6 +365,9 @@ impl Render for MonoApp {
             })
             .child(self.render_player_bar(window, cx))
             .when(show_queue, |this| this.child(self.render_queue(window, cx)))
+            .when(show_comments, |this| {
+                this.child(self.render_comments(window, cx))
+            })
             .children(flight)
     }
 }

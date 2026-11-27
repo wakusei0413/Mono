@@ -16,7 +16,7 @@ use mono_core::{Track, format_duration};
 use super::MonoApp;
 use super::widgets::{cover, cover_round, own_icon, sz};
 use crate::assets::own;
-use crate::state::{AppState, Load, Route, TrackPage};
+use crate::state::{AppState, ArtistTab, Load, Route, TrackPage};
 
 const ROW_HEIGHT: f32 = 64.;
 
@@ -57,20 +57,51 @@ impl MonoApp {
     pub(super) fn render_track_page(
         &mut self,
         route: Route,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.state.clone();
-        match self.state.read(cx).page(&route) {
+        let s = self.state.read(cx);
+        // Artist pages can show the album grid instead of the hot songs.
+        let albums = match (&route, s.artist_tab) {
+            (Route::Artist(pid, id), ArtistTab::Albums) => Some(s.artist_albums(*pid, id)),
+            _ => None,
+        };
+        let (cols, card) = super::home::grid_metrics(window);
+        match s.page(&route) {
             Load::Ready(page) => {
-                self.track_list.sync(&route, page.tracks.len());
+                let body_items = match &albums {
+                    Some(Load::Ready(list)) => list.len().div_ceil(cols),
+                    Some(_) => 1,
+                    None => page.tracks.len(),
+                };
+                self.track_list.sync(&route, body_items);
                 let page = Arc::new(page);
                 let page_route = route.clone();
+                let albums = albums.map(Arc::new);
                 list(self.track_list.list.clone(), move |ix, _, cx| {
                     if ix == 0 {
-                        header(&state, &page_route, &page, cx).into_any_element()
-                    } else {
-                        track_row(&state, &page.tracks, ix - 1, cx).into_any_element()
+                        return header(&state, &page_route, &page, cx).into_any_element();
+                    }
+                    match (&albums, &page_route) {
+                        (Some(load), Route::Artist(pid, _)) => match &**load {
+                            Load::Ready(list) => super::search::grid_row(
+                                super::search::row(list, ix, cols).map(|a| {
+                                    super::search::album_card(&state, *pid, a, card, cx)
+                                        .into_any_element()
+                                }),
+                            ),
+                            Load::Failed(e) => {
+                                super::home::page_error(&state, e.clone(), cx).into_any_element()
+                            }
+                            _ => div()
+                                .py_16()
+                                .flex()
+                                .justify_center()
+                                .child(Spinner::new())
+                                .into_any_element(),
+                        },
+                        _ => track_row(&state, &page.tracks, ix - 1, cx).into_any_element(),
                     }
                 })
                 .size_full()
@@ -96,6 +127,22 @@ fn header(
 ) -> impl IntoElement {
     let theme = cx.theme();
     let collect = collect_button(state, route, page, cx);
+    let artist_tab = matches!(route, Route::Artist(..)).then(|| state.read(cx).artist_tab);
+    let album_count = match route {
+        Route::Artist(pid, id) => state
+            .read(cx)
+            .artist_albums(*pid, id)
+            .ready()
+            .map(|l| l.len()),
+        _ => None,
+    };
+    let clear_recent = (route == &Route::Recent && !page.tracks.is_empty()).then(|| {
+        let state = state.clone();
+        Button::new("clear-recent")
+            .icon(lucide("trash"))
+            .label("清空记录")
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_recent(cx)))
+    });
     let tracks = page.tracks.clone();
     let tracks2 = page.tracks.clone();
     let state_play = state.clone();
@@ -184,11 +231,17 @@ fn header(
                                                 .update(cx, |s, cx| s.play_shuffled(&tracks2, cx))
                                         }),
                                 )
-                                .children(collect),
+                                .children(collect)
+                                .children(clear_recent),
                         ),
                 ),
         )
-        .child(column_header(cx))
+        .when_some(artist_tab, |d, tab| {
+            d.child(artist_tabs(state, tab, page.tracks.len(), album_count, cx))
+        })
+        .when(artist_tab != Some(ArtistTab::Albums), |d| {
+            d.child(column_header(cx))
+        })
         .when(empty, |this| {
             this.child(
                 div()
@@ -240,6 +293,51 @@ fn collect_button(
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.toggle_collect(&route, &page, cx)))
             .into_any_element(),
     )
+}
+
+/// 热门歌曲 / 专辑 tabs on an artist page (same style as the search tabs).
+fn artist_tabs(
+    state: &Entity<AppState>,
+    current: ArtistTab,
+    songs: usize,
+    albums: Option<usize>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let tab = |tab: ArtistTab, label: String| {
+        let active = tab == current;
+        let state = state.clone();
+        v_flex()
+            .id(SharedString::from(format!("artist-tab-{label}")))
+            .items_center()
+            .gap(sz(6.))
+            .cursor_pointer()
+            .text_lg()
+            .when(active, |d| d.font_bold().text_color(theme.foreground))
+            .when(!active, |d| {
+                d.text_color(theme.muted_foreground)
+                    .hover(|d| d.text_color(theme.foreground))
+            })
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_artist_tab(tab, cx)))
+            .child(label)
+            .child(
+                div()
+                    .h(sz(3.))
+                    .w(sz(20.))
+                    .rounded_full()
+                    .when(active, |d| d.bg(theme.primary)),
+            )
+    };
+    h_flex()
+        .gap(sz(36.))
+        .child(tab(ArtistTab::Songs, format!("热门歌曲 {songs}")))
+        .child(tab(
+            ArtistTab::Albums,
+            match albums {
+                Some(n) => format!("专辑 {n}"),
+                None => "专辑".to_string(),
+            },
+        ))
 }
 
 /// `# 标题 专辑 喜欢 时长` header shared by every track list.

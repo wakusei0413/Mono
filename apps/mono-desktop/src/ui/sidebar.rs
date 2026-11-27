@@ -78,7 +78,12 @@ impl MonoApp {
         // One group per signed-in platform, so more sources slot in naturally.
         let accounts = s.signed_in();
         let multi = accounts.len() > 1;
-        for (pid, account) in accounts {
+        let recent = || nav(state, &route, "最近播放", lucide("clock"), Route::Recent);
+        if accounts.is_empty() {
+            sidebar = sidebar
+                .child(SidebarGroup::new("我的音乐").child(SidebarMenu::new().child(recent())));
+        }
+        for (i, (pid, account)) in accounts.into_iter().enumerate() {
             let mut mine = SidebarMenu::new().child(nav(
                 state,
                 &route,
@@ -94,6 +99,9 @@ impl MonoApp {
                     own_icon(own::HEART_FILL),
                     Route::Playlist(pid, liked.id.clone()),
                 ));
+            }
+            if i == 0 {
+                mine = mine.child(recent());
             }
             if !account.saved_albums.is_empty() {
                 mine = mine.child(nav(

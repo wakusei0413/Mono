@@ -1,8 +1,8 @@
 //! JSON -> domain model mapping.
 
 use mono_core::{
-    Album, AlbumSummary, Artist, ArtistSummary, PlaylistSummary, ProviderId, Track, TrackKey,
-    UserProfile,
+    Album, AlbumSummary, Artist, ArtistSummary, Comment, PlaylistSummary, ProviderId, Track,
+    TrackKey, UserProfile,
 };
 use serde_json::Value;
 
@@ -139,5 +139,37 @@ pub fn artist(v: &Value) -> Option<ArtistSummary> {
 pub fn artists(v: &Value) -> Vec<ArtistSummary> {
     v.as_array()
         .map(|a| a.iter().filter_map(artist).collect())
+        .unwrap_or_default()
+}
+
+pub fn comment(v: &Value) -> Option<Comment> {
+    let reply_to = v["beReplied"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|r| {
+            Some((
+                s(&r["user"]["nickname"])?,
+                s(&r["content"]).unwrap_or_default(),
+            ))
+        });
+    Some(Comment {
+        id: id(&v["commentId"])?,
+        user: user(&v["user"]).unwrap_or(UserProfile {
+            id: String::new(),
+            nickname: "网易云用户".into(),
+            avatar_url: None,
+        }),
+        content: s(&v["content"]).unwrap_or_default(),
+        time_ms: num(&v["time"]).unwrap_or(0),
+        liked_count: num(&v["likedCount"]).unwrap_or(0),
+        liked: v["liked"].as_bool().unwrap_or(false),
+        location: s(&v["ipLocation"]["location"]),
+        reply_to,
+    })
+}
+
+pub fn comments(v: &Value) -> Vec<Comment> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(comment).collect())
         .unwrap_or_default()
 }

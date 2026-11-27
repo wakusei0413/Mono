@@ -2,8 +2,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::{
-    AlbumSummary, ArtistSummary, HomeSection, Lyrics, Playlist, PlaylistSummary, ProviderId,
-    Quality, SearchKind, SearchPage, StreamInfo, Track, UserProfile,
+    AlbumSummary, ArtistSummary, Comment, CommentPage, HomeSection, Lyrics, Playlist,
+    PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, StreamInfo, Track, UserProfile,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +52,8 @@ pub trait MusicProvider: Send + Sync {
     async fn album(&self, id: &str) -> Result<(AlbumSummary, Vec<Track>)>;
     /// An artist and their popular tracks.
     async fn artist(&self, id: &str) -> Result<(ArtistSummary, Vec<Track>)>;
+    /// An artist's albums, newest first.
+    async fn artist_albums(&self, id: &str) -> Result<Vec<AlbumSummary>>;
 
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo>;
     /// Qualities this account can actually play for the track (empty when the
@@ -68,4 +70,11 @@ pub trait MusicProvider: Send + Sync {
     async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()>;
     async fn followed_artists(&self) -> Result<Vec<ArtistSummary>>;
     async fn set_artist_followed(&self, artist_id: &str, followed: bool) -> Result<()>;
+
+    /// How many people liked ("red-hearted") the track: (count, display text).
+    async fn track_like_count(&self, track_id: &str) -> Result<(u64, String)>;
+    /// Track comments; `offset == 0` also returns the highlighted ones.
+    async fn comments(&self, track_id: &str, offset: u32, limit: u32) -> Result<CommentPage>;
+    async fn set_comment_liked(&self, track_id: &str, comment_id: &str, liked: bool) -> Result<()>;
+    async fn post_comment(&self, track_id: &str, content: &str) -> Result<Comment>;
 }

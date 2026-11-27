@@ -222,6 +222,41 @@ impl SearchPage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub user: UserProfile,
+    pub content: String,
+    /// Unix time in milliseconds.
+    pub time_ms: u64,
+    pub liked_count: u64,
+    pub liked: bool,
+    /// IP location shown by the platform, e.g. "上海".
+    pub location: Option<String>,
+    /// The comment this one replies to: (nickname, content).
+    pub reply_to: Option<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommentPage {
+    pub total: u64,
+    /// Highlighted ("精彩") comments; only on the first page.
+    pub hot: Vec<Comment>,
+    pub comments: Vec<Comment>,
+    pub has_more: bool,
+}
+
+/// Compact count as NetEase shows it: `999+`, `1w+`, `10w+`, `100w+`.
+pub fn format_compact(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => "999+".into(),
+        10_000..=99_999 => format!("{}w+", n / 10_000),
+        100_000..=999_999 => "10w+".into(),
+        _ => "100w+".into(),
+    }
+}
+
 /// Server-driven home page building blocks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HomeSection {
@@ -310,6 +345,14 @@ mod tests {
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(32_800_000), "3280万");
         assert_eq!(format_count(2_740_000_000), "27.4亿");
+    }
+
+    #[test]
+    fn compact() {
+        assert_eq!(format_compact(12), "12");
+        assert_eq!(format_compact(5_000), "999+");
+        assert_eq!(format_compact(19_430), "1w+");
+        assert_eq!(format_compact(1_506_489), "100w+");
     }
 
     #[test]

@@ -10,6 +10,26 @@ use gpui_kit::*;
 use mono_audio::PlaybackState;
 use mono_core::{PlayMode, Quality, format_duration};
 
+/// An icon button with a small counter at its top-right, like "100w+".
+fn with_count(count: Option<String>, color: Hsla, button: Button) -> impl IntoElement {
+    // In the layout flow (not absolute), so it reserves its own width.
+    h_flex()
+        .items_start()
+        .child(button)
+        .when_some(count, |d, n| {
+            d.child(
+                div()
+                    .mt(sz(-2.))
+                    .ml(sz(-6.))
+                    .mr(sz(4.))
+                    .text_size(sz(10.))
+                    .text_color(color)
+                    .whitespace_nowrap()
+                    .child(n),
+            )
+        })
+}
+
 fn quality_menu_label(q: Quality) -> &'static str {
     match q {
         Quality::Standard => "标准 · 128k",
@@ -59,6 +79,13 @@ impl MonoApp {
         let liked = track.as_ref().is_some_and(|t| s.is_liked(t));
         let show_lyrics = s.show_lyrics;
         let show_queue = s.show_queue;
+        let show_comments = s.show_comments;
+        // Superscript counters, as in NetEase: "100w+" red hearts, "1w+" comments.
+        let like_count = s.like_count.clone();
+        let comment_count = s
+            .comments
+            .ready()
+            .map(|c| mono_core::format_compact(c.total));
         let has_track = track.is_some();
         let loading = status.state == PlaybackState::Loading;
         let playing = matches!(
@@ -120,6 +147,7 @@ impl MonoApp {
                                 let cover_w = 52. * (1.0 - p);
                                 let state = state.clone();
                                 let state_like = state.clone();
+                                let state_comments = state.clone();
                                 let t_like = t.clone();
                                 this.child(
                                     div()
@@ -187,7 +215,9 @@ impl MonoApp {
                                                 .child(t.artist_names()),
                                         ),
                                 )
-                                .child(
+                                .child(with_count(
+                                    like_count.clone(),
+                                    muted,
                                     Button::new("like-now")
                                         .ghost()
                                         .small()
@@ -206,7 +236,21 @@ impl MonoApp {
                                             state_like
                                                 .update(cx, |s, cx| s.toggle_like(&t_like, cx))
                                         }),
-                                )
+                                ))
+                                .child(with_count(
+                                    comment_count.clone(),
+                                    muted,
+                                    Button::new("comments")
+                                        .ghost()
+                                        .small()
+                                        .text_color(fg)
+                                        .icon(lucide("message-square"))
+                                        .selected(show_comments)
+                                        .tooltip("评论")
+                                        .on_click(move |_, _, cx| {
+                                            state_comments.update(cx, |s, cx| s.toggle_comments(cx))
+                                        }),
+                                ))
                             })
                             .when(!has_track, |this| {
                                 this.child(
@@ -293,12 +337,7 @@ impl MonoApp {
                                     .tooltip("播放队列")
                                     .on_click({
                                         let state = state.clone();
-                                        move |_, _, cx| {
-                                            state.update(cx, |s, cx| {
-                                                s.show_queue = !s.show_queue;
-                                                cx.notify();
-                                            })
-                                        }
+                                        move |_, _, cx| state.update(cx, |s, cx| s.toggle_queue(cx))
                                     }),
                             ),
                     )

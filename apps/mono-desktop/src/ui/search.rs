@@ -113,11 +113,11 @@ impl MonoApp {
 }
 
 /// Items of grid row `ix` (list index; row 0 is the header).
-fn row<T>(items: &[T], ix: usize, cols: usize) -> impl Iterator<Item = &T> {
+pub(super) fn row<T>(items: &[T], ix: usize, cols: usize) -> impl Iterator<Item = &T> {
     items.iter().skip((ix - 1) * cols).take(cols)
 }
 
-fn grid_row(cards: impl Iterator<Item = AnyElement>) -> AnyElement {
+pub(super) fn grid_row(cards: impl Iterator<Item = AnyElement>) -> AnyElement {
     div()
         .px_8()
         .pt_4()

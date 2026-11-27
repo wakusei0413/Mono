@@ -25,6 +25,7 @@ gpui_kit::assets::icon_assets!(
         Sparkles,
         LogOut,
         MicVocal,
+        MessageSquare,
         Music,
         CirclePlay,
         QrCode,

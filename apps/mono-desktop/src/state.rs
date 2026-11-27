@@ -11,8 +11,8 @@ use anyhow::{Result, anyhow};
 use gpui_kit::*;
 use mono_audio::{LoadRequest, PlaybackState, Player, Status};
 use mono_core::{
-    AlbumSummary, ArtistSummary, HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue,
-    PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, SearchResults, Track,
+    AlbumSummary, ArtistSummary, CommentPage, HomeSection, Lyrics, MusicProvider, PlayMode,
+    PlayQueue, PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, SearchResults, Track,
     UserProfile, storage,
 };
 use mono_provider_netease::NetEaseProvider;
@@ -21,6 +21,11 @@ use serde::{Deserialize, Serialize};
 use crate::runtime;
 
 const SETTINGS_FILE: &str = "settings.json";
+const RECENT_FILE: &str = "recent.json";
+const RECENT_MAX: usize = 300;
+/// What the UI calls "100%": the user found 90% of the raw layout the right
+/// size, so all zoom steps are relative to that.
+pub const UI_BASE: f32 = 0.9;
 
 fn session_file(id: ProviderId) -> String {
     format!("{}-session.json", id.key())
@@ -37,6 +42,8 @@ pub enum Route {
     /// The user's saved albums / followed artists on a platform.
     SavedAlbums(ProviderId),
     FollowedArtists(ProviderId),
+    /// Locally recorded play history.
+    Recent,
     /// Settings and music source (account) management.
     Settings,
 }
@@ -78,7 +85,7 @@ pub struct Settings {
     pub quality: Quality,
     pub mode: PlayMode,
     /// Optional whole-UI zoom (1.0 = 100%), from Settings → 界面大小.
-    #[serde(rename = "ui_zoom")]
+    #[serde(rename = "zoom")]
     pub ui_scale: f32,
     /// Platform used for the home page and search.
     pub primary: ProviderId,
@@ -94,6 +101,13 @@ impl Default for Settings {
             primary: ProviderId::NetEase,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtistTab {
+    #[default]
+    Songs,
+    Albums,
 }
 
 pub enum AppEvent {
@@ -185,6 +199,15 @@ pub struct AppState {
     pub stream_quality: Option<Quality>,
     /// Qualities the account can play for the current track (`None` = unknown).
     pub track_qualities: Option<Vec<Quality>>,
+    /// "100w+": how many people red-hearted the current track.
+    pub like_count: Option<String>,
+    pub comments: Load<CommentPage>,
+    pub comments_loading_more: bool,
+    pub show_comments: bool,
+    /// Play history, most recent first.
+    pub recent: Vec<Track>,
+    pub artist_tab: ArtistTab,
+    artist_albums: HashMap<(ProviderId, String), Load<Vec<AlbumSummary>>>,
     pub show_lyrics: bool,
     pub show_queue: bool,
 
@@ -216,7 +239,7 @@ impl AppState {
         if !accounts.contains_key(&settings.primary) {
             settings.primary = ProviderId::NetEase;
         }
-        crate::ui::widgets::set_scale(settings.ui_scale);
+        crate::ui::widgets::set_scale(settings.ui_scale * UI_BASE);
         crate::theme::reapply(cx);
         let player = Player::new();
         player.set_volume(settings.volume);
@@ -249,6 +272,13 @@ impl AppState {
             settings,
             stream_quality: None,
             track_qualities: None,
+            like_count: None,
+            comments: Load::Idle,
+            comments_loading_more: false,
+            show_comments: false,
+            recent: storage::load(RECENT_FILE).unwrap_or_default(),
+            artist_tab: ArtistTab::Songs,
+            artist_albums: HashMap::new(),
             show_lyrics: false,
             show_queue: false,
             play_token: 0,
@@ -676,12 +706,16 @@ impl AppState {
         if matches!(route, Route::Search(_)) {
             self.search_kind = SearchKind::Tracks;
         }
+        if matches!(route, Route::Artist(..)) {
+            self.artist_tab = ArtistTab::Songs;
+        }
         let prev = std::mem::replace(&mut self.route, route.clone());
         self.back_stack.push(prev);
         if self.back_stack.len() > 50 {
             self.back_stack.remove(0);
         }
         self.ensure_loaded(&route, false, cx);
+        self.prefetch_artist_albums(cx);
         cx.emit(AppEvent::Navigated);
         cx.notify();
     }
@@ -709,7 +743,253 @@ impl AppState {
     }
 
     pub fn page(&self, route: &Route) -> Load<TrackPage> {
+        if route == &Route::Recent {
+            return Load::Ready(TrackPage {
+                title: "最近播放".into(),
+                subtitle: format!("本机记录 · {} 首", self.recent.len()),
+                cover_url: self.recent.first().and_then(|t| t.album.cover_url.clone()),
+                is_liked_list: false,
+                round_cover: false,
+                tracks: Arc::new(self.recent.clone()),
+            });
+        }
         self.pages.get(route).cloned().unwrap_or(Load::Idle)
+    }
+
+    pub fn clear_recent(&mut self, cx: &mut Context<Self>) {
+        self.recent.clear();
+        storage::remove(RECENT_FILE);
+        cx.notify();
+    }
+
+    fn record_recent(&mut self, track: &Track) {
+        self.recent.retain(|t| t.key != track.key);
+        self.recent.insert(0, track.clone());
+        self.recent.truncate(RECENT_MAX);
+        let _ = storage::save(RECENT_FILE, &self.recent);
+    }
+
+    // ----------------------------------------------------------- artist tabs
+
+    pub fn artist_albums(&self, pid: ProviderId, id: &str) -> Load<Vec<AlbumSummary>> {
+        self.artist_albums
+            .get(&(pid, id.to_string()))
+            .cloned()
+            .unwrap_or(Load::Idle)
+    }
+
+    pub fn set_artist_tab(&mut self, tab: ArtistTab, cx: &mut Context<Self>) {
+        self.artist_tab = tab;
+        self.prefetch_artist_albums(cx);
+        cx.notify();
+    }
+
+    /// Load the current artist's albums (also used to show the tab count).
+    fn prefetch_artist_albums(&mut self, cx: &mut Context<Self>) {
+        if let Route::Artist(pid, id) = self.route.clone() {
+            let key = (pid, id.clone());
+            if !matches!(
+                self.artist_albums.get(&key),
+                Some(Load::Ready(_) | Load::Loading)
+            ) && let Some(p) = self.provider(pid)
+            {
+                self.artist_albums.insert(key.clone(), Load::Loading);
+                self.io(
+                    cx,
+                    async move { p.artist_albums(&id).await },
+                    move |this, res, _| {
+                        this.artist_albums.insert(
+                            key,
+                            match res {
+                                Ok(list) => Load::Ready(list),
+                                Err(e) => Load::Failed(e.to_string()),
+                            },
+                        );
+                    },
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- comments
+
+    pub fn toggle_comments(&mut self, cx: &mut Context<Self>) {
+        self.show_comments = !self.show_comments;
+        if self.show_comments {
+            self.show_queue = false;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_queue(&mut self, cx: &mut Context<Self>) {
+        self.show_queue = !self.show_queue;
+        if self.show_queue {
+            self.show_comments = false;
+        }
+        cx.notify();
+    }
+
+    fn load_track_social(&mut self, token: u64, track: &Track, cx: &mut Context<Self>) {
+        let Some(p) = self.provider(track.key.provider) else {
+            return;
+        };
+        self.like_count = None;
+        self.comments = Load::Loading;
+        let id = track.id().to_string();
+        let p2 = p.clone();
+        self.io(
+            cx,
+            async move { p2.track_like_count(&id).await },
+            move |this, res, _| {
+                if this.play_token == token {
+                    this.like_count = res.ok().map(|(_, desc)| desc);
+                }
+            },
+        );
+        let id = track.id().to_string();
+        self.io(
+            cx,
+            async move { p.comments(&id, 0, 30).await },
+            move |this, res, _| {
+                if this.play_token == token {
+                    this.comments = match res {
+                        Ok(page) => Load::Ready(page),
+                        Err(e) => Load::Failed(e.to_string()),
+                    };
+                }
+            },
+        );
+    }
+
+    pub fn load_more_comments(&mut self, cx: &mut Context<Self>) {
+        let (Some(track), Load::Ready(page)) = (self.current_track().cloned(), &self.comments)
+        else {
+            return;
+        };
+        if self.comments_loading_more || !page.has_more {
+            return;
+        }
+        let Some(p) = self.provider(track.key.provider) else {
+            return;
+        };
+        self.comments_loading_more = true;
+        let offset = page.comments.len() as u32;
+        let token = self.play_token;
+        let id = track.id().to_string();
+        self.io(
+            cx,
+            async move { p.comments(&id, offset, 30).await },
+            move |this, res, cx| {
+                this.comments_loading_more = false;
+                if this.play_token != token {
+                    return;
+                }
+                match (res, &mut this.comments) {
+                    (Ok(more), Load::Ready(page)) => {
+                        page.comments.extend(more.comments);
+                        page.has_more = more.has_more;
+                    }
+                    (Err(e), _) => cx.emit(AppEvent::Error(format!("评论加载失败: {e}"))),
+                    _ => {}
+                }
+            },
+        );
+    }
+
+    pub fn toggle_comment_like(&mut self, comment_id: &str, cx: &mut Context<Self>) {
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        if self
+            .account(track.key.provider)
+            .is_none_or(|a| a.user.is_none())
+        {
+            cx.emit(AppEvent::Error("请先登录".into()));
+            return;
+        }
+        let Load::Ready(page) = &mut self.comments else {
+            return;
+        };
+        let mut liked = None;
+        for c in page.hot.iter_mut().chain(page.comments.iter_mut()) {
+            if c.id == comment_id {
+                c.liked = !c.liked;
+                c.liked_count = if c.liked {
+                    c.liked_count + 1
+                } else {
+                    c.liked_count.saturating_sub(1)
+                };
+                liked = Some(c.liked);
+            }
+        }
+        let Some(liked) = liked else { return };
+        cx.notify();
+        let Some(p) = self.provider(track.key.provider) else {
+            return;
+        };
+        let (tid, cid) = (track.id().to_string(), comment_id.to_string());
+        let rollback = cid.clone();
+        self.io(
+            cx,
+            async move { p.set_comment_liked(&tid, &cid, liked).await },
+            move |this, res, cx| {
+                if let Err(e) = res {
+                    if let Load::Ready(page) = &mut this.comments {
+                        for c in page.hot.iter_mut().chain(page.comments.iter_mut()) {
+                            if c.id == rollback {
+                                c.liked = !liked;
+                                c.liked_count = if liked {
+                                    c.liked_count.saturating_sub(1)
+                                } else {
+                                    c.liked_count + 1
+                                };
+                            }
+                        }
+                    }
+                    cx.emit(AppEvent::Error(format!("点赞失败: {e}")));
+                }
+            },
+        );
+    }
+
+    /// Returns false when nothing was sent (empty text / signed out).
+    pub fn post_comment(&mut self, content: String, cx: &mut Context<Self>) -> bool {
+        let content = content.trim().to_string();
+        let Some(track) = self.current_track().cloned() else {
+            return false;
+        };
+        if content.is_empty() {
+            return false;
+        }
+        if self
+            .account(track.key.provider)
+            .is_none_or(|a| a.user.is_none())
+        {
+            cx.emit(AppEvent::Error("请先登录".into()));
+            return false;
+        }
+        let Some(p) = self.provider(track.key.provider) else {
+            return false;
+        };
+        let token = self.play_token;
+        let id = track.id().to_string();
+        self.io(
+            cx,
+            async move { p.post_comment(&id, &content).await },
+            move |this, res, cx| match res {
+                Ok(comment) => {
+                    if this.play_token == token
+                        && let Load::Ready(page) = &mut this.comments
+                    {
+                        page.comments.insert(0, comment);
+                        page.total += 1;
+                    }
+                    cx.emit(AppEvent::Notify("评论已发布".into()));
+                }
+                Err(e) => cx.emit(AppEvent::Error(format!("评论发布失败: {e}"))),
+            },
+        );
+        true
     }
 
     fn load_home(&mut self, cx: &mut Context<Self>) {
@@ -735,7 +1015,9 @@ impl AppState {
                 }
                 return;
             }
-            Route::Settings | Route::SavedAlbums(_) | Route::FollowedArtists(_) => return,
+            Route::Settings | Route::SavedAlbums(_) | Route::FollowedArtists(_) | Route::Recent => {
+                return;
+            }
             _ => {}
         }
         if !force && matches!(self.pages.get(route), Some(Load::Ready(_) | Load::Loading)) {
@@ -775,7 +1057,11 @@ impl AppState {
             }
         };
         match route.clone() {
-            Route::Home | Route::Settings | Route::SavedAlbums(_) | Route::FollowedArtists(_) => {}
+            Route::Home
+            | Route::Settings
+            | Route::SavedAlbums(_)
+            | Route::FollowedArtists(_)
+            | Route::Recent => {}
             Route::Daily(_) => self.io(
                 cx,
                 async move {
@@ -945,7 +1231,7 @@ impl AppState {
 
     pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
         self.settings.ui_scale = scale.clamp(0.8, 1.6);
-        crate::ui::widgets::set_scale(self.settings.ui_scale);
+        crate::ui::widgets::set_scale(self.settings.ui_scale * UI_BASE);
         crate::theme::reapply(cx);
         self.save_settings();
         cx.notify();
@@ -1182,6 +1468,8 @@ impl AppState {
             self.lyrics = Load::Loading;
             self.stream_quality = None;
             self.track_qualities = None;
+            self.record_recent(&track);
+            self.load_track_social(token, &track, cx);
         }
         cx.notify();
 
