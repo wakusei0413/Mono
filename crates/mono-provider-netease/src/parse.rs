@@ -1,0 +1,97 @@
+//! JSON -> domain model mapping.
+
+use mono_core::{Album, Artist, PlaylistSummary, ProviderId, Track, TrackKey, UserProfile};
+use serde_json::Value;
+
+pub fn id(v: &Value) -> Option<String> {
+    match v {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// NetEase sometimes sends counts as floats (e.g. `1.2E7`).
+fn num(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+}
+
+fn s(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+pub fn track(v: &Value) -> Option<Track> {
+    let id = id(&v["id"])?;
+    let artists = v["ar"]
+        .as_array()
+        .or_else(|| v["artists"].as_array())
+        .map(|a| {
+            a.iter()
+                .map(|ar| Artist {
+                    id: self::id(&ar["id"]).unwrap_or_default(),
+                    name: s(&ar["name"]).unwrap_or_else(|| "未知歌手".into()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let al = if v["al"].is_object() {
+        &v["al"]
+    } else {
+        &v["album"]
+    };
+    let alias = v["alia"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(s)
+        .or_else(|| v["tns"].as_array().and_then(|a| a.first()).and_then(s));
+    Some(Track {
+        key: TrackKey {
+            provider: ProviderId::NetEase,
+            id,
+        },
+        name: s(&v["name"]).unwrap_or_default(),
+        alias,
+        artists,
+        album: Album {
+            id: self::id(&al["id"]).unwrap_or_default(),
+            name: s(&al["name"]).unwrap_or_default(),
+            cover_url: s(&al["picUrl"]),
+        },
+        duration_ms: num(&v["dt"]).or_else(|| num(&v["duration"])).unwrap_or(0),
+        vip: v["fee"].as_i64() == Some(1),
+    })
+}
+
+pub fn tracks(v: &Value) -> Vec<Track> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(track).collect())
+        .unwrap_or_default()
+}
+
+pub fn user(v: &Value) -> Option<UserProfile> {
+    Some(UserProfile {
+        id: id(&v["userId"])?,
+        nickname: s(&v["nickname"]).unwrap_or_default(),
+        avatar_url: s(&v["avatarUrl"]),
+    })
+}
+
+pub fn playlist(v: &Value) -> Option<PlaylistSummary> {
+    Some(PlaylistSummary {
+        id: id(&v["id"])?,
+        name: s(&v["name"]).unwrap_or_default(),
+        cover_url: s(&v["coverImgUrl"]).or_else(|| s(&v["picUrl"])),
+        play_count: num(&v["playCount"])
+            .or_else(|| num(&v["playcount"]))
+            .unwrap_or(0),
+        track_count: num(&v["trackCount"]).unwrap_or(0),
+        creator: user(&v["creator"]),
+        is_liked: v["specialType"].as_i64() == Some(5),
+    })
+}
+
+pub fn playlists(v: &Value) -> Vec<PlaylistSummary> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(playlist).collect())
+        .unwrap_or_default()
+}

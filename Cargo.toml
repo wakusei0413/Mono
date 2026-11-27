@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mono-core",
+    "crates/mono-audio",
+    "crates/mono-provider-netease",
+    "apps/mono-desktop",
+]
+default-members = ["apps/mono-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+mono-core = { path = "crates/mono-core" }
+mono-audio = { path = "crates/mono-audio" }
+mono-provider-netease = { path = "crates/mono-provider-netease" }
+
+gpui-kit = "=0.11.0"
+reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.14" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies", "gzip", "stream"] }
+log = "0.4"
+env_logger = "0.11"
+parking_lot = "0.12"
+toml = "0.8"
+dirs = "6"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+# Heavy deps (text shaping, rendering, decoding) stay optimized so dev builds feel smooth.
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,21 @@
+# Mono theme — saved changes are applied instantly while the app is running.
+# (Debug builds read this file from the source tree; release builds read
+#  %APPDATA%\Mono\theme.toml, created from this template on first launch.)
+
+# "light", "dark" or "system"
+mode = "light"
+
+# Brand accent color
+accent = "#fa2d48"
+
+# Corner radius for controls / for covers and cards (px)
+radius = 8
+cover_radius = 10
+
+# Base font size (px)
+font_size = 14
+
+# Lyrics page
+lyric_font_size = 26
+# Spring factor per frame for lyric auto-scroll (0..1, higher = snappier)
+lyric_scroll_stiffness = 0.14

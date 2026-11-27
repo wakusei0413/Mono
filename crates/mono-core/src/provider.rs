@@ -1,0 +1,52 @@
+use anyhow::Result;
+use async_trait::async_trait;
+
+use crate::{
+    HomeSection, Lyrics, Playlist, PlaylistSummary, ProviderId, Quality, StreamInfo, Track,
+    UserProfile,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QrLogin {
+    pub key: String,
+    /// Content to encode into the QR code.
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QrStatus {
+    Waiting,
+    Scanned { nickname: Option<String> },
+    Confirmed,
+    Expired,
+    Failed(String),
+}
+
+/// Metadata side of a music platform: login, browsing, search, lyrics and
+/// stream URL resolution. Actual audio decoding lives in `mono-audio`.
+#[async_trait]
+pub trait MusicProvider: Send + Sync {
+    fn id(&self) -> ProviderId;
+
+    /// Opaque session blob (cookies / tokens) for persistence.
+    fn export_session(&self) -> Option<String>;
+    fn import_session(&self, session: &str);
+    fn is_logged_in(&self) -> bool;
+    fn logout(&self);
+
+    async fn qr_login_create(&self) -> Result<QrLogin>;
+    async fn qr_login_check(&self, key: &str) -> Result<QrStatus>;
+    async fn current_user(&self) -> Result<Option<UserProfile>>;
+
+    async fn home(&self) -> Result<Vec<HomeSection>>;
+    async fn daily_tracks(&self) -> Result<Vec<Track>>;
+    async fn user_playlists(&self, user_id: &str) -> Result<Vec<PlaylistSummary>>;
+    async fn playlist(&self, id: &str) -> Result<Playlist>;
+    async fn search_tracks(&self, keyword: &str, offset: u32, limit: u32) -> Result<Vec<Track>>;
+
+    async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo>;
+    async fn lyrics(&self, track_id: &str) -> Result<Lyrics>;
+
+    async fn liked_track_ids(&self, user_id: &str) -> Result<Vec<String>>;
+    async fn set_liked(&self, track_id: &str, liked: bool) -> Result<()>;
+}

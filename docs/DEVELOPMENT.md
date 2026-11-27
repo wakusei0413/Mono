@@ -1,0 +1,63 @@
+# Development notes
+
+## Fast iteration
+
+- **Dev profile** (root `Cargo.toml`): workspace crates build at `opt-level=0`
+  for fast incremental builds. All dependencies build at `opt-level=2`, so text
+  shaping, rendering and audio decoding stay smooth in debug builds.
+- **Linker**: on Windows, `lld-link` cuts incremental link times a lot.
+  1. Install LLVM (`winget install LLVM.LLVM`) or the Visual Studio component
+     *C++ Clang tools for Windows*, so that `lld-link.exe` is on `PATH`.
+  2. Uncomment the `linker = "lld-link.exe"` line in `.cargo/config.toml`.
+
+  `rust-lld.exe` (bundled with rustup) also works, but only when the MSVC `LIB`
+  environment is set, for example inside a *x64 Native Tools* prompt.
+- **Memory**: `[build] jobs = 8` in `.cargo/config.toml` limits peak memory on
+  16 GB machines.
+
+### Windows: `LNK1104: cannot open file 'msvcrt.lib'`
+
+rustc picks the newest Visual Studio installation it finds. If that
+installation has no *x64* MSVC libraries (for example a VS Community install
+without the "Desktop development with C++" workload), linking fails. Fix it in
+one of these ways:
+
+- Install the x64 MSVC toolset into that Visual Studio installation, or
+- Build from a *x64 Native Tools Command Prompt* of a complete installation
+  (`vcvars64.bat`). This sets `VCINSTALLDIR` / `LIB`, and rustc then uses that
+  environment.
+
+## Theme hot reload
+
+`apps/mono-desktop/theme.toml` is polled while the app runs, and saved changes
+apply immediately. Debug builds read the file from the source tree. Release
+builds read `%APPDATA%\Mono\theme.toml` and create it from the template on the
+first launch.
+
+## Jump straight to a page
+
+Set these environment variables to land on a page right after a rebuild:
+
+```sh
+MONO_DEV_ROUTE=playlist:3778678     # or: daily | search:<keyword>
+MONO_DEV_PLAY=1                     # start playing that page
+MONO_DEV_LYRICS=1                   # open the lyrics page
+```
+
+## Provider smoke test
+
+```sh
+cargo run -p mono-provider-netease --example smoke -- 晴天
+```
+
+This hits the anonymous NetEase endpoints (home, search, stream URL, lyrics,
+playlist, QR key) and prints the results.
+
+## Local data
+
+The app stores these files under the platform config directory
+(`%APPDATA%\Mono` on Windows):
+
+- `netease-session.json`: NetEase cookies. **Do not share this file.**
+- `settings.json`: volume, quality and play mode.
+- `theme.toml`: release builds only.

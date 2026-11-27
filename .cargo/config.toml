@@ -1,0 +1,10 @@
+# Faster linking on Windows (recommended, see docs/DEVELOPMENT.md):
+# install LLVM (e.g. `winget install LLVM.LLVM`) or the VS "C++ Clang tools"
+# component so `lld-link.exe` is on PATH, then uncomment:
+#
+# [target.x86_64-pc-windows-msvc]
+# linker = "lld-link.exe"
+
+[build]
+# Keep peak memory sane on 16GB machines. Raise if you have more RAM.
+jobs = 8

@@ -1,0 +1,13 @@
+[package]
+name = "mono-audio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Mono audio engine: progressive HTTP streaming + rodio/symphonia playback."
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+rodio = { version = "0.21", default-features = false, features = ["playback", "symphonia-all"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }

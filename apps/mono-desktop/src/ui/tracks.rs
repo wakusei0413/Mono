@@ -1,0 +1,366 @@
+//! Track list page (playlist / daily / search), virtualized with `gpui::list`.
+
+use std::sync::Arc;
+
+use super::widgets::lucide;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt as _};
+#[allow(unused_imports)]
+use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use mono_core::{Track, format_duration};
+
+use super::MonoApp;
+use super::widgets::{cover, own_icon};
+use crate::assets::own;
+use crate::state::{AppState, Load, Route, TrackPage};
+
+const ROW_HEIGHT: f32 = 64.;
+
+pub struct TrackListState {
+    list: ListState,
+    key: Option<(Route, usize)>,
+}
+
+impl Default for TrackListState {
+    fn default() -> Self {
+        Self {
+            list: ListState::new(0, ListAlignment::Top, px(600.)),
+            key: None,
+        }
+    }
+}
+
+impl TrackListState {
+    pub fn invalidate(&mut self) {
+        self.key = None;
+    }
+
+    fn sync(&mut self, route: &Route, len: usize) {
+        let items = len + 1; // + header
+        match &self.key {
+            Some((r, old)) if r == route => {
+                if *old != len {
+                    self.list.splice(1..old + 1, len);
+                }
+            }
+            _ => self.list.reset(items),
+        }
+        self.key = Some((route.clone(), len));
+    }
+}
+
+impl MonoApp {
+    pub(super) fn render_track_page(
+        &mut self,
+        route: Route,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = self.state.clone();
+        match self.state.read(cx).page(&route) {
+            Load::Ready(page) => {
+                self.track_list.sync(&route, page.tracks.len());
+                let page = Arc::new(page);
+                list(self.track_list.list.clone(), move |ix, _, cx| {
+                    if ix == 0 {
+                        header(&state, &page, cx).into_any_element()
+                    } else {
+                        track_row(&state, &page.tracks, ix - 1, cx).into_any_element()
+                    }
+                })
+                .size_full()
+                .into_any_element()
+            }
+            Load::Failed(err) => super::home::page_error(&state, err, cx).into_any_element(),
+            Load::Idle | Load::Loading => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new().large())
+                .into_any_element(),
+        }
+    }
+}
+
+fn header(state: &Entity<AppState>, page: &Arc<TrackPage>, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let tracks = page.tracks.clone();
+    let tracks2 = page.tracks.clone();
+    let state_play = state.clone();
+    let state_shuffle = state.clone();
+    let empty = tracks.is_empty();
+
+    v_flex()
+        .w_full()
+        .px_8()
+        .pt_4()
+        .gap_6()
+        .child(
+            h_flex()
+                .gap_8()
+                .items_end()
+                .child(match (&page.cover_url, page.is_liked_list) {
+                    (_, true) => div()
+                        .size(px(200.))
+                        .flex_none()
+                        .rounded(px(16.))
+                        .bg(linear_gradient(
+                            135.,
+                            linear_color_stop(theme.primary.opacity(0.75), 0.),
+                            linear_color_stop(theme.primary, 1.),
+                        ))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(white())
+                        .child(own_icon(own::HEART_FILL).size(px(72.)))
+                        .into_any_element(),
+                    (Some(url), _) => cover(Some(url), 200., cx),
+                    (None, _) => div()
+                        .size(px(200.))
+                        .flex_none()
+                        .rounded(px(16.))
+                        .bg(theme.secondary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(theme.muted_foreground)
+                        .child(Icon::new(IconName::Search).size(px(64.)))
+                        .into_any_element(),
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_3xl()
+                                .font_bold()
+                                .line_clamp(2)
+                                .child(page.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(page.subtitle.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .mt_6()
+                                .gap_3()
+                                .child(
+                                    Button::new("play-all")
+                                        .primary()
+                                        .icon(own_icon(own::PLAY))
+                                        .label("播放全部")
+                                        .disabled(empty)
+                                        .on_click(move |_, _, cx| {
+                                            state_play
+                                                .update(cx, |s, cx| s.play_list(&tracks, 0, cx))
+                                        }),
+                                )
+                                .child(
+                                    Button::new("shuffle")
+                                        .icon(lucide("shuffle"))
+                                        .label("随机播放")
+                                        .disabled(empty)
+                                        .on_click(move |_, _, cx| {
+                                            state_shuffle
+                                                .update(cx, |s, cx| s.play_shuffled(&tracks2, cx))
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .h_9()
+                .px_2()
+                .gap_4()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(div().w(px(36.)).text_center().child("#"))
+                .child(div().flex_1().child("标题"))
+                .child(div().w(px(240.)).child("专辑"))
+                .child(div().w(px(40.)).text_center().child("喜欢"))
+                .child(div().w(px(56.)).child("时长")),
+        )
+        .when(empty, |this| {
+            this.child(
+                div()
+                    .py_16()
+                    .text_center()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("这里还没有歌曲"),
+            )
+        })
+}
+
+fn track_row(
+    state: &Entity<AppState>,
+    tracks: &Arc<Vec<Track>>,
+    ix: usize,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let Some(track) = tracks.get(ix) else {
+        return div().into_any_element();
+    };
+    let s = state.read(cx);
+    let is_current = s.current_track().is_some_and(|t| t.key == track.key);
+    let playing = is_current && s.is_playing();
+    let liked = s.is_liked(track);
+    let accent = theme.primary;
+    let row_id = SharedString::from(format!("row-{}-{}", ix, track.id()));
+
+    let play = {
+        let state = state.clone();
+        let tracks = tracks.clone();
+        move |cx: &mut App| state.update(cx, |s, cx| s.play_list(&tracks, ix, cx))
+    };
+    let play_dbl = play.clone();
+    let like = {
+        let state = state.clone();
+        let track = track.clone();
+        move |cx: &mut App| state.update(cx, |s, cx| s.toggle_like(&track, cx))
+    };
+
+    div()
+        .px_8()
+        .child(
+            h_flex()
+                .id(row_id)
+                .group("row")
+                .h(px(ROW_HEIGHT))
+                .px_2()
+                .gap_4()
+                .items_center()
+                .rounded(theme.radius)
+                .when(is_current, |r| r.bg(theme.list_active))
+                .hover(|r| r.bg(theme.list_hover))
+                .on_click(move |ev, _, cx| {
+                    if ev.click_count() >= 2 {
+                        play_dbl(cx);
+                    }
+                })
+                // Index / play button
+                .child(
+                    div()
+                        .id("ix")
+                        .w(px(36.))
+                        .flex()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(if is_current {
+                            accent
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            play(cx);
+                        })
+                        .child(div().group_hover("row", |s| s.invisible()).map(|d| {
+                            if playing {
+                                d.child(lucide("volume-2").small().text_color(accent))
+                            } else {
+                                d.child(format!("{:02}", ix + 1))
+                            }
+                        }))
+                        .child(
+                            div()
+                                .absolute()
+                                .invisible()
+                                .group_hover("row", |s| s.visible())
+                                .text_color(theme.foreground)
+                                .child(own_icon(own::PLAY).small()),
+                        )
+                        .relative(),
+                )
+                .child(cover(track.album.cover_url.as_deref(), 44., cx))
+                // Title + artists
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .truncate()
+                                        .when(is_current, |d| d.text_color(accent))
+                                        .child(track.name.clone()),
+                                )
+                                .when_some(track.alias.clone(), |h, alias| {
+                                    h.child(
+                                        div()
+                                            .text_sm()
+                                            .truncate()
+                                            .text_color(theme.muted_foreground)
+                                            .child(alias),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .when(track.vip, |h| {
+                                    h.child(Tag::danger().outline().xsmall().child("VIP"))
+                                })
+                                .child(div().truncate().child(track.artist_names())),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(240.))
+                        .text_sm()
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(track.album.name.clone()),
+                )
+                .child(
+                    div()
+                        .id("like")
+                        .w(px(40.))
+                        .flex()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            like(cx);
+                        })
+                        .child(if liked {
+                            own_icon(own::HEART_FILL).text_color(accent)
+                        } else {
+                            Icon::new(IconName::Heart).text_color(theme.muted_foreground)
+                        }),
+                )
+                .child(
+                    div()
+                        .w(px(56.))
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format_duration(track.duration_ms)),
+                ),
+        )
+        .into_any_element()
+}

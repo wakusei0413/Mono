@@ -1,0 +1,431 @@
+//! NetEase Cloud Music provider.
+//!
+//! All requests go straight from the user's device to NetEase (no proxy),
+//! using the same `weapi` / `eapi` encryption the official clients use.
+
+pub mod crypto;
+mod parse;
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use async_trait::async_trait;
+use mono_core::{
+    HomeSection, Lyrics, MusicProvider, Playlist, PlaylistSummary, ProviderId, QrLogin, QrStatus,
+    Quality, StreamInfo, Track, UserProfile,
+};
+use parking_lot::Mutex;
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use serde_json::{Value, json};
+
+const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
+const PC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.0.18.203152";
+const PC_APPVER: &str = "3.0.18.203152";
+
+pub struct NetEaseProvider {
+    http: reqwest::Client,
+    cookies: Mutex<BTreeMap<String, String>>,
+}
+
+impl Default for NetEaseProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetEaseProvider {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .gzip(true)
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .expect("http client");
+        let mut cookies = BTreeMap::new();
+        cookies.insert("_ntes_nuid".into(), crypto::random_hex(32));
+        cookies.insert("NMTID".into(), crypto::random_hex(16));
+        Self {
+            http,
+            cookies: Mutex::new(cookies),
+        }
+    }
+
+    fn cookie(&self, name: &str) -> Option<String> {
+        self.cookies.lock().get(name).cloned()
+    }
+
+    fn csrf(&self) -> String {
+        self.cookie("__csrf").unwrap_or_default()
+    }
+
+    fn cookie_header(&self, extra: &[(&str, &str)]) -> String {
+        let cookies = self.cookies.lock();
+        let mut parts: Vec<String> = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        parts.push("__remember_me=true".into());
+        for (k, v) in extra {
+            parts.push(format!("{k}={v}"));
+        }
+        parts.join("; ")
+    }
+
+    fn absorb_cookies(&self, headers: &HeaderMap) {
+        let mut cookies = self.cookies.lock();
+        for value in headers.get_all(header::SET_COOKIE) {
+            let Ok(s) = value.to_str() else { continue };
+            let Some((pair, _)) = s.split_once(';').or(Some((s, ""))) else {
+                continue;
+            };
+            if let Some((k, v)) = pair.split_once('=') {
+                let (k, v) = (k.trim(), v.trim());
+                if v.is_empty() || v == "deleted" {
+                    continue;
+                }
+                if matches!(
+                    k,
+                    "MUSIC_U" | "__csrf" | "NMTID" | "MUSIC_R_T" | "MUSIC_A_T"
+                ) {
+                    cookies.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+
+    async fn read_json(&self, resp: reqwest::Response) -> Result<Value> {
+        self.absorb_cookies(resp.headers());
+        let status = resp.status();
+        let text = resp.text().await?;
+        let v: Value = serde_json::from_str(&text).with_context(|| {
+            format!("NetEase returned non-JSON ({status}): {}", truncate(&text))
+        })?;
+        Ok(v)
+    }
+
+    /// POST a weapi request. `path` is the part after `/weapi`, e.g. `/user/playlist`.
+    async fn weapi(&self, path: &str, mut data: Value) -> Result<Value> {
+        let csrf = self.csrf();
+        if let Value::Object(map) = &mut data {
+            map.insert("csrf_token".into(), Value::String(csrf.clone()));
+        }
+        let (params, enc_sec_key) = crypto::weapi(&data.to_string());
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let url = format!("https://music.163.com/weapi{path}{sep}csrf_token={csrf}");
+        let resp = self
+            .http
+            .post(url)
+            .header(header::USER_AGENT, WEB_UA)
+            .header(header::REFERER, "https://music.163.com")
+            .header(header::COOKIE, self.cookie_header(&[("os", "pc")]))
+            .form(&[("params", params), ("encSecKey", enc_sec_key)])
+            .send()
+            .await?;
+        let v = self.read_json(resp).await?;
+        check_code(&v, path)?;
+        Ok(v)
+    }
+
+    /// POST an eapi request. `path` is the API path without prefix, e.g.
+    /// `/song/enhance/player/url/v1`.
+    async fn eapi(&self, path: &str, mut data: Value) -> Result<Value> {
+        let csrf = self.csrf();
+        let device_id = self.cookie("_ntes_nuid").unwrap_or_default();
+        let request_id = format!(
+            "{}_{:04}",
+            chrono::Utc::now().timestamp_millis(),
+            rand::random::<u16>() % 1000
+        );
+        let mut head: Vec<(&str, String)> = vec![
+            (
+                "osver",
+                "Microsoft-Windows-10-Professional-build-19045-64bit".into(),
+            ),
+            ("deviceId", device_id),
+            ("os", "pc".into()),
+            ("appver", PC_APPVER.into()),
+            ("versioncode", "140".into()),
+            ("buildver", chrono::Utc::now().timestamp().to_string()),
+            ("resolution", "1920x1080".into()),
+            ("__csrf", csrf),
+            ("channel", "netease".into()),
+            ("requestId", request_id),
+        ];
+        if let Some(u) = self.cookie("MUSIC_U") {
+            head.push(("MUSIC_U", u));
+        }
+        let header_obj: serde_json::Map<String, Value> = head
+            .iter()
+            .map(|(k, v)| (k.to_string(), Value::String(v.clone())))
+            .collect();
+        if let Value::Object(map) = &mut data {
+            map.insert("header".into(), Value::Object(header_obj));
+            map.insert("e_r".into(), Value::Bool(false));
+        }
+        let api_path = format!("/api{path}");
+        let params = crypto::eapi(&api_path, &data.to_string());
+        let cookie = head
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let resp = self
+            .http
+            .post(format!("https://interface.music.163.com/eapi{path}"))
+            .header(header::USER_AGENT, PC_UA)
+            .header(header::REFERER, "https://music.163.com")
+            .header(header::COOKIE, HeaderValue::from_str(&cookie)?)
+            .form(&[("params", params)])
+            .send()
+            .await?;
+        let v = self.read_json(resp).await?;
+        check_code(&v, path)?;
+        Ok(v)
+    }
+
+    async fn song_details(&self, ids: &[String]) -> Result<Vec<Track>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let c: Vec<Value> = chunk.iter().map(|id| json!({ "id": id })).collect();
+            let v = self
+                .weapi(
+                    "/v3/song/detail",
+                    json!({ "c": Value::Array(c).to_string() }),
+                )
+                .await?;
+            out.extend(parse::tracks(&v["songs"]));
+        }
+        Ok(out)
+    }
+}
+
+fn truncate(s: &str) -> String {
+    s.chars().take(200).collect()
+}
+
+fn check_code(v: &Value, path: &str) -> Result<()> {
+    let code = v["code"].as_i64().unwrap_or(200);
+    // QR login uses 800..=803 as status codes.
+    if code == 200 || (800..=803).contains(&code) {
+        return Ok(());
+    }
+    let msg = v["message"]
+        .as_str()
+        .or_else(|| v["msg"].as_str())
+        .unwrap_or("未知错误");
+    if code == 301 {
+        bail!("需要登录 ({path})");
+    }
+    bail!("网易云接口错误 {code}: {msg} ({path})")
+}
+
+#[async_trait]
+impl MusicProvider for NetEaseProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::NetEase
+    }
+
+    fn export_session(&self) -> Option<String> {
+        serde_json::to_string(&*self.cookies.lock()).ok()
+    }
+
+    fn import_session(&self, session: &str) {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(session) {
+            self.cookies.lock().extend(map);
+        }
+    }
+
+    fn is_logged_in(&self) -> bool {
+        self.cookies.lock().contains_key("MUSIC_U")
+    }
+
+    fn logout(&self) {
+        let mut c = self.cookies.lock();
+        for k in ["MUSIC_U", "__csrf", "MUSIC_R_T", "MUSIC_A_T"] {
+            c.remove(k);
+        }
+    }
+
+    async fn qr_login_create(&self) -> Result<QrLogin> {
+        let v = self
+            .eapi("/login/qrcode/unikey", json!({ "type": 3 }))
+            .await?;
+        let key = v["unikey"]
+            .as_str()
+            .ok_or_else(|| anyhow!("missing unikey"))?
+            .to_string();
+        Ok(QrLogin {
+            url: format!("https://music.163.com/login?codekey={key}"),
+            key,
+        })
+    }
+
+    async fn qr_login_check(&self, key: &str) -> Result<QrStatus> {
+        let v = self
+            .eapi(
+                "/login/qrcode/client/login",
+                json!({ "key": key, "type": 3 }),
+            )
+            .await;
+        let v = match v {
+            Ok(v) => v,
+            Err(e) => return Ok(QrStatus::Failed(e.to_string())),
+        };
+        Ok(match v["code"].as_i64().unwrap_or(0) {
+            800 => QrStatus::Expired,
+            801 => QrStatus::Waiting,
+            802 => QrStatus::Scanned {
+                nickname: v["nickname"].as_str().map(str::to_string),
+            },
+            803 => QrStatus::Confirmed,
+            c => QrStatus::Failed(format!("{c}: {}", v["message"].as_str().unwrap_or(""))),
+        })
+    }
+
+    async fn current_user(&self) -> Result<Option<UserProfile>> {
+        if !self.is_logged_in() {
+            return Ok(None);
+        }
+        let v = self.weapi("/w/nuser/account/get", json!({})).await?;
+        Ok(parse::user(&v["profile"]))
+    }
+
+    async fn home(&self) -> Result<Vec<HomeSection>> {
+        let mut sections = Vec::new();
+        let items = if self.is_logged_in() {
+            sections.push(HomeSection::DailyHero {
+                title: "每日推荐".into(),
+                subtitle: "根据你的音乐口味生成，每天 6:00 更新".into(),
+            });
+            let v = self
+                .weapi("/v1/discovery/recommend/resource", json!({}))
+                .await?;
+            parse::playlists(&v["recommend"])
+        } else {
+            let v = self
+                .weapi(
+                    "/personalized/playlist",
+                    json!({ "limit": 30, "total": true, "n": 1000 }),
+                )
+                .await?;
+            parse::playlists(&v["result"])
+        };
+        sections.push(HomeSection::PlaylistGrid {
+            title: "推荐歌单".into(),
+            items,
+        });
+        Ok(sections)
+    }
+
+    async fn daily_tracks(&self) -> Result<Vec<Track>> {
+        let v = self
+            .weapi("/v3/discovery/recommend/songs", json!({}))
+            .await?;
+        Ok(parse::tracks(&v["data"]["dailySongs"]))
+    }
+
+    async fn user_playlists(&self, user_id: &str) -> Result<Vec<PlaylistSummary>> {
+        let v = self
+            .weapi(
+                "/user/playlist",
+                json!({ "uid": user_id, "limit": 1000, "offset": 0, "includeVideo": true }),
+            )
+            .await?;
+        Ok(parse::playlists(&v["playlist"]))
+    }
+
+    async fn playlist(&self, id: &str) -> Result<Playlist> {
+        let v = self
+            .weapi(
+                "/v6/playlist/detail",
+                json!({ "id": id, "n": 100000, "s": 8 }),
+            )
+            .await?;
+        let p = &v["playlist"];
+        let summary = parse::playlist(p).ok_or_else(|| anyhow!("歌单不存在"))?;
+        let mut tracks = parse::tracks(&p["tracks"]);
+        let ids: Vec<String> = p["trackIds"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|t| parse::id(&t["id"])).collect())
+            .unwrap_or_default();
+        if ids.len() > tracks.len() {
+            tracks = self.song_details(&ids).await?;
+        }
+        Ok(Playlist {
+            summary,
+            description: p["description"].as_str().map(str::to_string),
+            tracks,
+        })
+    }
+
+    async fn search_tracks(&self, keyword: &str, offset: u32, limit: u32) -> Result<Vec<Track>> {
+        let v = self
+            .eapi(
+                "/cloudsearch/pc",
+                json!({ "s": keyword, "type": 1, "limit": limit, "offset": offset, "total": true }),
+            )
+            .await?;
+        Ok(parse::tracks(&v["result"]["songs"]))
+    }
+
+    async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo> {
+        let level = match quality {
+            Quality::Standard => "standard",
+            Quality::Higher => "exhigh",
+            Quality::Lossless => "lossless",
+            Quality::HiRes => "hires",
+        };
+        let v = self
+            .eapi(
+                "/song/enhance/player/url/v1",
+                json!({ "ids": format!("[{track_id}]"), "level": level, "encodeType": "flac" }),
+            )
+            .await?;
+        let d = &v["data"][0];
+        let url = d["url"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| anyhow!("该歌曲暂无可用音源（可能需要会员或无版权）"))?;
+        Ok(StreamInfo {
+            url: url.to_string(),
+            bitrate: d["br"].as_u64().unwrap_or(0),
+            size: d["size"].as_u64().unwrap_or(0),
+            format: d["type"].as_str().unwrap_or("mp3").to_lowercase(),
+            trial: !d["freeTrialInfo"].is_null(),
+        })
+    }
+
+    async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
+        let resp = self
+            .http
+            .get(format!(
+                "https://music.163.com/api/song/lyric?id={track_id}&lv=-1&tv=-1&kv=-1"
+            ))
+            .header(header::USER_AGENT, WEB_UA)
+            .header(header::REFERER, "https://music.163.com")
+            .header(header::COOKIE, self.cookie_header(&[("os", "pc")]))
+            .send()
+            .await?;
+        let v = self.read_json(resp).await?;
+        let lrc = v["lrc"]["lyric"].as_str().unwrap_or_default();
+        let tr = v["tlyric"]["lyric"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
+        Ok(Lyrics::from_lrc(lrc, tr))
+    }
+
+    async fn liked_track_ids(&self, user_id: &str) -> Result<Vec<String>> {
+        let v = self
+            .weapi("/song/like/get", json!({ "uid": user_id }))
+            .await?;
+        Ok(v["ids"]
+            .as_array()
+            .map(|a| a.iter().filter_map(parse::id).collect())
+            .unwrap_or_default())
+    }
+
+    async fn set_liked(&self, track_id: &str, liked: bool) -> Result<()> {
+        self.weapi(
+            &format!("/radio/like?alg=itembased&trackId={track_id}&like={liked}&time=3"),
+            json!({ "alg": "itembased", "trackId": track_id, "like": liked, "time": "3" }),
+        )
+        .await?;
+        Ok(())
+    }
+}

@@ -1,0 +1,59 @@
+//! Mono desktop client.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod assets;
+mod runtime;
+mod state;
+mod theme;
+mod ui;
+
+use std::sync::Arc;
+
+use gpui_kit::*;
+
+fn main() {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,naga=warn,wgpu=warn"),
+    )
+    .init();
+
+    gpui_kit::application()
+        .with_assets(assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            theme::init(cx);
+            ui::bind_keys(cx);
+
+            // Used by `img()` to fetch cover art.
+            match reqwest_client::ReqwestClient::user_agent("Mono/0.1") {
+                Ok(client) => cx.set_http_client(Arc::new(client)),
+                Err(e) => log::error!("http client: {e}"),
+            }
+
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(820.)), cx)),
+                window_min_size: Some(size(px(960.), px(640.))),
+                titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
+                app_owns_titlebar_drag: true,
+                ..Default::default()
+            };
+            let opened = gpui_kit::open_window(options, cx, |window, cx| {
+                let view = cx.new(|cx| ui::MonoApp::new(window, cx));
+                view.read(cx).focus_handle(cx).focus(window, cx);
+                view
+            });
+            if let Err(e) = opened {
+                log::error!("failed to open window: {e}");
+                cx.quit();
+            }
+            cx.activate(true);
+        });
+}
