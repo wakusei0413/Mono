@@ -229,7 +229,7 @@ fn track_row(
         let tracks = tracks.clone();
         move |cx: &mut App| state.update(cx, |s, cx| s.play_list(&tracks, ix, cx))
     };
-    let play_dbl = play.clone();
+    let play_row = play.clone();
     let like = {
         let state = state.clone();
         let track = track.clone();
@@ -249,9 +249,11 @@ fn track_row(
                 .rounded(theme.radius)
                 .when(is_current, |r| r.bg(theme.list_active))
                 .hover(|r| r.bg(theme.list_hover))
+                .cursor_pointer()
                 .on_click(move |ev, _, cx| {
-                    if ev.click_count() >= 2 {
-                        play_dbl(cx);
+                    // Single click plays; ignore the 2nd click of a double click.
+                    if ev.click_count() <= 1 {
+                        play_row(cx);
                     }
                 })
                 // Index / play button

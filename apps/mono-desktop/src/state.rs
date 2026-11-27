@@ -203,6 +203,9 @@ impl AppState {
         let handle = runtime::handle().spawn(fut);
         cx.spawn(async move |this, cx| {
             let res = handle.await.unwrap_or_else(|e| Err(anyhow!(e)));
+            if let Err(e) = &res {
+                log::warn!("{e:#}");
+            }
             let _ = this.update(cx, |this, cx| {
                 done(this, res, cx);
                 cx.notify();

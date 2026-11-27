@@ -118,7 +118,7 @@ impl MonoApp {
             }),
         ];
 
-        Self {
+        let this = Self {
             state,
             focus: cx.focus_handle(),
             search,
@@ -130,7 +130,12 @@ impl MonoApp {
             lyrics: lyrics::LyricsScroll::default(),
             queue_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
+        };
+        // Dev shortcut: `MONO_DEV_LOGIN=1` opens the QR login dialog on start.
+        if std::env::var("MONO_DEV_LOGIN").is_ok_and(|v| v == "1") {
+            cx.defer_in(window, |this, window, cx| this.open_login(window, cx));
         }
+        this
     }
 
     fn sync_progress(&mut self, window: &mut Window, cx: &mut Context<Self>) {

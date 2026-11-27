@@ -68,6 +68,7 @@ impl LoginView {
                     return;
                 }
             };
+            log::info!("qr login key created");
             let Ok(code) = QrCode::new(qr.url.as_bytes()) else {
                 return;
             };
@@ -88,6 +89,7 @@ impl LoginView {
 
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
+                log::debug!("qr login poll");
                 let p = provider.clone();
                 let key = qr.key.clone();
                 let status = runtime::handle()

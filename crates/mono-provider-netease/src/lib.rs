@@ -68,23 +68,31 @@ impl NetEaseProvider {
     }
 
     fn absorb_cookies(&self, headers: &HeaderMap) {
-        let mut cookies = self.cookies.lock();
         for value in headers.get_all(header::SET_COOKIE) {
-            let Ok(s) = value.to_str() else { continue };
-            let Some((pair, _)) = s.split_once(';').or(Some((s, ""))) else {
+            if let Ok(s) = value.to_str() {
+                self.absorb_cookie_str(s);
+            }
+        }
+    }
+
+    /// Accepts both a single `Set-Cookie` value and the `cookie` string that
+    /// the QR login response carries in its body (`a=1; Path=/; b=2; ...`).
+    fn absorb_cookie_str(&self, s: &str) {
+        let mut cookies = self.cookies.lock();
+        for pair in s.split(';') {
+            let Some((k, v)) = pair.split_once('=') else {
                 continue;
             };
-            if let Some((k, v)) = pair.split_once('=') {
-                let (k, v) = (k.trim(), v.trim());
-                if v.is_empty() || v == "deleted" {
-                    continue;
-                }
-                if matches!(
-                    k,
-                    "MUSIC_U" | "__csrf" | "NMTID" | "MUSIC_R_T" | "MUSIC_A_T"
-                ) {
-                    cookies.insert(k.to_string(), v.to_string());
-                }
+            let (k, v) = (k.trim(), v.trim());
+            if v.is_empty() || v == "deleted" {
+                continue;
+            }
+            if matches!(
+                k,
+                "MUSIC_U" | "__csrf" | "NMTID" | "MUSIC_R_T" | "MUSIC_A_T"
+            ) {
+                log::debug!("cookie received: {k}");
+                cookies.insert(k.to_string(), v.to_string());
             }
         }
     }
@@ -265,9 +273,24 @@ impl MusicProvider for NetEaseProvider {
             .await;
         let v = match v {
             Ok(v) => v,
-            Err(e) => return Ok(QrStatus::Failed(e.to_string())),
+            Err(e) => {
+                log::warn!("qr login check failed: {e}");
+                return Ok(QrStatus::Failed(e.to_string()));
+            }
         };
-        Ok(match v["code"].as_i64().unwrap_or(0) {
+        let code = v["code"].as_i64().unwrap_or(0);
+        log::info!("qr login status {code}");
+        if code == 803 {
+            if let Some(c) = v["cookie"].as_str() {
+                self.absorb_cookie_str(c);
+            }
+            if !self.is_logged_in() {
+                return Ok(QrStatus::Failed(
+                    "登录已确认，但未拿到登录凭据 (MUSIC_U)".into(),
+                ));
+            }
+        }
+        Ok(match code {
             800 => QrStatus::Expired,
             801 => QrStatus::Waiting,
             802 => QrStatus::Scanned {

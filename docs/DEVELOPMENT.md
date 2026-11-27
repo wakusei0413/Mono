@@ -42,7 +42,13 @@ Set these environment variables to land on a page right after a rebuild:
 MONO_DEV_ROUTE=playlist:3778678     # or: daily | search:<keyword>
 MONO_DEV_PLAY=1                     # start playing that page
 MONO_DEV_LYRICS=1                   # open the lyrics page
+MONO_DEV_LOGIN=1                    # open the QR login dialog
 ```
+
+For login diagnostics, run with
+`RUST_LOG=info,mono_provider_netease=debug`. Each QR poll then logs its status
+code (`801` waiting, `802` scanned, `803` confirmed), plus the names (never the
+values) of any cookies received.
 
 ## Provider smoke test
 
