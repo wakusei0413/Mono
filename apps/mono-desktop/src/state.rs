@@ -103,6 +103,23 @@ impl Default for Settings {
     }
 }
 
+/// Right-hand column of the now-playing page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NowTab {
+    #[default]
+    Lyrics,
+    Comments,
+}
+
+/// Which comments the now-playing page lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentView {
+    /// Highlighted ("精彩") comments.
+    #[default]
+    Hot,
+    Latest,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArtistTab {
     #[default]
@@ -203,7 +220,8 @@ pub struct AppState {
     pub like_count: Option<String>,
     pub comments: Load<CommentPage>,
     pub comments_loading_more: bool,
-    pub show_comments: bool,
+    pub now_tab: NowTab,
+    pub comment_view: CommentView,
     /// Play history, most recent first.
     pub recent: Vec<Track>,
     pub artist_tab: ArtistTab,
@@ -275,7 +293,8 @@ impl AppState {
             like_count: None,
             comments: Load::Idle,
             comments_loading_more: false,
-            show_comments: false,
+            now_tab: NowTab::Lyrics,
+            comment_view: CommentView::Hot,
             recent: storage::load(RECENT_FILE).unwrap_or_default(),
             artist_tab: ArtistTab::Songs,
             artist_albums: HashMap::new(),
@@ -813,18 +832,43 @@ impl AppState {
 
     // -------------------------------------------------------------- comments
 
+    /// Comments live on the now-playing page: open it on the 评论 tab, or
+    /// close it when that is already what is showing.
     pub fn toggle_comments(&mut self, cx: &mut Context<Self>) {
-        self.show_comments = !self.show_comments;
-        if self.show_comments {
+        if self.current_track().is_none() {
+            return;
+        }
+        if self.show_lyrics && self.now_tab == NowTab::Comments {
+            self.show_lyrics = false;
+        } else {
+            self.show_lyrics = true;
+            self.now_tab = NowTab::Comments;
             self.show_queue = false;
         }
         cx.notify();
     }
 
+    pub fn set_now_tab(&mut self, tab: NowTab, cx: &mut Context<Self>) {
+        self.now_tab = tab;
+        cx.notify();
+    }
+
+    pub fn set_comment_view(&mut self, view: CommentView, cx: &mut Context<Self>) {
+        self.comment_view = view;
+        cx.notify();
+    }
+
     pub fn toggle_queue(&mut self, cx: &mut Context<Self>) {
         self.show_queue = !self.show_queue;
+        cx.notify();
+    }
+
+    /// Esc: close the top-most overlay (queue drawer, then now-playing page).
+    pub fn close_overlay(&mut self, cx: &mut Context<Self>) {
         if self.show_queue {
-            self.show_comments = false;
+            self.show_queue = false;
+        } else if self.show_lyrics {
+            self.show_lyrics = false;
         }
         cx.notify();
     }
@@ -1469,6 +1513,7 @@ impl AppState {
             self.stream_quality = None;
             self.track_qualities = None;
             self.record_recent(&track);
+            self.comment_view = CommentView::Hot;
             self.load_track_social(token, &track, cx);
         }
         cx.notify();

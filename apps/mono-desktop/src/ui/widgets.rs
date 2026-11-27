@@ -111,3 +111,106 @@ pub fn lucide(name: &'static str) -> Icon {
 pub fn own_icon(path: &'static str) -> Icon {
     Icon::empty().path(path)
 }
+
+/// Artist names, each linking to its artist page, separated by " / ".
+pub fn artist_links(
+    state: &Entity<crate::state::AppState>,
+    track: &mono_core::Track,
+    color: Hsla,
+    hover: Hsla,
+) -> impl IntoElement {
+    let pid = track.key.provider;
+    let mut row = h_flex_nowrap();
+    for (i, a) in track.artists.iter().enumerate() {
+        if i > 0 {
+            row = row.child(div().flex_none().child(" / "));
+        }
+        let state = state.clone();
+        let id = a.id.clone();
+        let linkable = !id.is_empty();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!("artist-link-{i}-{}", a.id)))
+                .flex_none()
+                .text_color(color)
+                .when(linkable, |d| {
+                    d.cursor_pointer().hover(|d| d.text_color(hover))
+                })
+                .on_click(move |_, _, cx| {
+                    if linkable {
+                        cx.stop_propagation();
+                        let id = id.clone();
+                        state.update(cx, |s, cx| {
+                            s.navigate(crate::state::Route::Artist(pid, id), cx)
+                        });
+                    }
+                })
+                .child(a.name.clone()),
+        );
+    }
+    row
+}
+
+/// `label` that opens the track's album page when clicked.
+pub fn album_link(
+    state: &Entity<crate::state::AppState>,
+    track: &mono_core::Track,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    hover: Hsla,
+) -> Stateful<Div> {
+    let state = state.clone();
+    let pid = track.key.provider;
+    let album = track.album.id.clone();
+    let linkable = !album.is_empty();
+    div()
+        .id(id)
+        .truncate()
+        .when(linkable, |d| {
+            d.cursor_pointer().hover(|d| d.text_color(hover))
+        })
+        .on_click(move |_, _, cx| {
+            if linkable {
+                cx.stop_propagation();
+                let id = album.clone();
+                state.update(cx, |s, cx| {
+                    s.navigate(crate::state::Route::Album(pid, id), cx)
+                });
+            }
+        })
+        .child(label.into())
+}
+
+fn h_flex_nowrap() -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+}
+
+/// Small round icon button whose hover tint follows the surrounding text
+/// colour, so it works on light pages and on the dark now-playing page.
+pub fn icon_button(
+    id: &'static str,
+    icon: impl Into<Icon>,
+    color: Hsla,
+    hover_fg: Hsla,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(sz(30.))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(color)
+        .hover(|d| d.bg(hover_fg.opacity(0.10)))
+        .active(|d| d.bg(hover_fg.opacity(0.16)))
+        .on_click(on_click)
+        .child(icon.into().size(sz(17.)))
+}

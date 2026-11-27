@@ -27,6 +27,7 @@ use crate::state::{AppEvent, AppState, Route};
 actions!(
     mono,
     [
+        CloseOverlay,
         TogglePlay,
         NextTrack,
         PrevTrack,
@@ -38,6 +39,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("escape", CloseOverlay, Some("MonoApp")),
         KeyBinding::new("ctrl-p", TogglePlay, Some("MonoApp")),
         KeyBinding::new("ctrl-right", NextTrack, Some("MonoApp")),
         KeyBinding::new("ctrl-left", PrevTrack, Some("MonoApp")),
@@ -70,6 +72,10 @@ pub struct MonoApp {
     lyrics_progress: f32,
     lyrics_cover_bounds: lyrics::BoundsCell,
     queue_scroll: ScrollHandle,
+    comments_scroll: ScrollHandle,
+    /// Queue drawer slide in progress, and whether it was open last frame.
+    queue_anim: Option<lyrics::LyricsAnim>,
+    queue_shown: bool,
     /// System media controls (SMTC on Windows); `None` if unavailable.
     media: Option<crate::media::MediaKeys>,
     _media_poll: Task<()>,
@@ -185,6 +191,9 @@ impl MonoApp {
             lyrics_progress: 0.,
             lyrics_cover_bounds: Default::default(),
             queue_scroll: ScrollHandle::new(),
+            comments_scroll: ScrollHandle::new(),
+            queue_anim: None,
+            queue_shown: false,
             media: crate::media::MediaKeys::new(window),
             _media_poll: media_poll,
             image_cache: crate::image_cache::LruImageCache::new(cx),
@@ -276,14 +285,36 @@ impl Focusable for MonoApp {
 
 impl Render for MonoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (show_lyrics, show_queue, show_comments) = {
+        let (show_lyrics, show_queue, current_ix) = {
             let s = self.state.read(cx);
             (
                 s.show_lyrics && s.current_track().is_some(),
                 s.show_queue,
-                s.show_comments && s.current_track().is_some(),
+                s.queue.current_index(),
             )
         };
+
+        // Queue drawer slide.
+        if show_queue != self.queue_shown {
+            self.queue_shown = show_queue;
+            self.queue_anim = Some(lyrics::LyricsAnim::drawer(show_queue));
+            if show_queue && let Some(ix) = current_ix {
+                self.queue_scroll.scroll_to_item(ix);
+            }
+        }
+        let queue_progress = match &self.queue_anim {
+            Some(anim) => {
+                let (p, done) = anim.progress();
+                if done {
+                    self.queue_anim = None;
+                } else {
+                    window.request_animation_frame();
+                }
+                p
+            }
+            None => f32::from(u8::from(show_queue)),
+        };
+        let queue_mounted = show_queue || self.queue_anim.is_some();
 
         // UI scale: rem-based sizes (text, components) follow the rem size.
         window.set_rem_size(sz(16.));
@@ -318,6 +349,9 @@ impl Render for MonoApp {
             .id("mono-app")
             .key_context("MonoApp")
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
+                this.state.update(cx, |s, cx| s.close_overlay(cx))
+            }))
             .on_action(cx.listener(|this, _: &TogglePlay, _, cx| {
                 this.state.update(cx, |s, cx| s.toggle_play(cx))
             }))
@@ -364,9 +398,8 @@ impl Render for MonoApp {
                 this.child(self.render_lyrics(lyrics_progress, window, cx))
             })
             .child(self.render_player_bar(window, cx))
-            .when(show_queue, |this| this.child(self.render_queue(window, cx)))
-            .when(show_comments, |this| {
-                this.child(self.render_comments(window, cx))
+            .when(queue_mounted, |this| {
+                this.child(self.render_queue(queue_progress, show_lyrics, cx))
             })
             .children(flight)
     }

@@ -2,7 +2,7 @@ use super::widgets::lucide;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::slider::Slider;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _};
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,7 +11,7 @@ use mono_audio::PlaybackState;
 use mono_core::{PlayMode, Quality, format_duration};
 
 /// An icon button with a small counter at its top-right, like "100w+".
-fn with_count(count: Option<String>, color: Hsla, button: Button) -> impl IntoElement {
+fn with_count(count: Option<String>, color: Hsla, button: impl IntoElement) -> impl IntoElement {
     // In the layout flow (not absolute), so it reserves its own width.
     h_flex()
         .items_start()
@@ -40,7 +40,7 @@ fn quality_menu_label(q: Quality) -> &'static str {
 }
 
 use super::MonoApp;
-use super::widgets::{cover, own_icon, sz};
+use super::widgets::{album_link, artist_links, cover, icon_button, own_icon, sz};
 use crate::assets::own;
 
 pub fn player_bar_height() -> Pixels {
@@ -79,7 +79,7 @@ impl MonoApp {
         let liked = track.as_ref().is_some_and(|t| s.is_liked(t));
         let show_lyrics = s.show_lyrics;
         let show_queue = s.show_queue;
-        let show_comments = s.show_comments;
+        let comments_open = s.show_lyrics && s.now_tab == crate::state::NowTab::Comments;
         // Superscript counters, as in NetEase: "100w+" red hearts, "1w+" comments.
         let like_count = s.like_count.clone();
         let comment_count = s
@@ -148,6 +148,7 @@ impl MonoApp {
                                 let state = state.clone();
                                 let state_like = state.clone();
                                 let state_comments = state.clone();
+                                let state_links = state.clone();
                                 let t_like = t.clone();
                                 this.child(
                                     div()
@@ -206,50 +207,68 @@ impl MonoApp {
                                         .min_w_0()
                                         .flex_1()
                                         .gap_0p5()
-                                        .child(div().text_sm().truncate().child(t.name.clone()))
+                                        // Title -> album page, artist -> artist page.
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .truncate()
-                                                .text_color(muted)
-                                                .child(t.artist_names()),
-                                        ),
+                                            album_link(
+                                                &state_links,
+                                                &t,
+                                                "now-title",
+                                                t.name.clone(),
+                                                theme.primary,
+                                            )
+                                            .text_sm(),
+                                        )
+                                        .child(div().text_xs().child(artist_links(
+                                            &state_links,
+                                            &t,
+                                            muted,
+                                            fg,
+                                        ))),
                                 )
                                 .child(with_count(
                                     like_count.clone(),
                                     muted,
-                                    Button::new("like-now")
-                                        .ghost()
-                                        .small()
-                                        .map(|b| {
-                                            if liked {
-                                                b.icon(
-                                                    own_icon(own::HEART_FILL)
-                                                        .text_color(theme.primary),
-                                                )
-                                            } else {
-                                                b.icon(IconName::Heart).text_color(fg)
-                                            }
-                                        })
-                                        .tooltip(if liked { "取消喜欢" } else { "喜欢" })
-                                        .on_click(move |_, _, cx| {
+                                    icon_button(
+                                        "like-now",
+                                        if liked {
+                                            own_icon(own::HEART_FILL)
+                                        } else {
+                                            Icon::new(IconName::Heart)
+                                        },
+                                        if liked { theme.primary } else { fg },
+                                        fg,
+                                        move |_, _, cx| {
                                             state_like
                                                 .update(cx, |s, cx| s.toggle_like(&t_like, cx))
-                                        }),
+                                        },
+                                    )
+                                    .tooltip(
+                                        move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(if liked {
+                                                "取消喜欢"
+                                            } else {
+                                                "喜欢"
+                                            })
+                                            .build(window, cx)
+                                        },
+                                    ),
                                 ))
                                 .child(with_count(
                                     comment_count.clone(),
                                     muted,
-                                    Button::new("comments")
-                                        .ghost()
-                                        .small()
-                                        .text_color(fg)
-                                        .icon(lucide("message-square"))
-                                        .selected(show_comments)
-                                        .tooltip("评论")
-                                        .on_click(move |_, _, cx| {
+                                    icon_button(
+                                        "comments",
+                                        lucide("message-square"),
+                                        if comments_open { theme.primary } else { fg },
+                                        fg,
+                                        move |_, _, cx| {
                                             state_comments.update(cx, |s, cx| s.toggle_comments(cx))
-                                        }),
+                                        },
+                                    )
+                                    .tooltip(|window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new("评论")
+                                            .build(window, cx)
+                                    }),
                                 ))
                             })
                             .when(!has_track, |this| {
@@ -331,9 +350,8 @@ impl MonoApp {
                             .child(
                                 Button::new("queue")
                                     .ghost()
-                                    .text_color(fg)
+                                    .text_color(if show_queue { theme.primary } else { fg })
                                     .icon(lucide("list-music"))
-                                    .selected(show_queue)
                                     .tooltip("播放队列")
                                     .on_click({
                                         let state = state.clone();

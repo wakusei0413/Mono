@@ -13,8 +13,8 @@ use gpui_kit::*;
 
 use super::MonoApp;
 use super::player_bar::player_bar_height;
-use super::widgets::{cover, sz, thumb};
-use crate::state::Load;
+use super::widgets::{album_link, artist_links, cover, sz, thumb};
+use crate::state::{AppState, Load, NowTab};
 use crate::theme::MonoTheme;
 
 const OPEN_DURATION: Duration = Duration::from_millis(420);
@@ -43,6 +43,8 @@ pub fn measure_bar(cell: BarCoverCell) -> impl IntoElement {
 pub struct LyricsAnim {
     start: Instant,
     opening: bool,
+    open: Duration,
+    close: Duration,
 }
 
 impl LyricsAnim {
@@ -50,16 +52,24 @@ impl LyricsAnim {
         Self {
             start: Instant::now(),
             opening,
+            open: OPEN_DURATION,
+            close: CLOSE_DURATION,
+        }
+    }
+
+    /// Shorter timing for side drawers.
+    pub fn drawer(opening: bool) -> Self {
+        Self {
+            start: Instant::now(),
+            opening,
+            open: Duration::from_millis(260),
+            close: Duration::from_millis(200),
         }
     }
 
     /// `(visible fraction 0..=1, finished)`.
     pub fn progress(&self) -> (f32, bool) {
-        let total = if self.opening {
-            OPEN_DURATION
-        } else {
-            CLOSE_DURATION
-        };
+        let total = if self.opening { self.open } else { self.close };
         let t = (self.start.elapsed().as_secs_f32() / total.as_secs_f32()).min(1.0);
         // Ease-out quart: fast start, soft landing (Apple-like).
         let e = 1.0 - (1.0 - t).powi(4);
@@ -199,6 +209,8 @@ impl MonoApp {
         let position_ms = s.status.position.as_millis() as u64 + 150; // feel ahead slightly
         let lyrics = s.lyrics.clone();
         let state = self.state.clone();
+        let tab = s.now_tab;
+        let comment_total = s.comments.ready().map(|c| c.total);
 
         if self.lyrics.track_id.as_deref() != Some(track.id()) {
             self.lyrics.track_id = Some(track.id().to_string());
@@ -208,7 +220,7 @@ impl MonoApp {
         }
 
         let active = lyrics.ready().and_then(|l| l.line_at(position_ms));
-        if lyrics.ready().is_some_and(|l| !l.is_empty()) {
+        if tab == NowTab::Lyrics && lyrics.ready().is_some_and(|l| !l.is_empty()) {
             self.lyrics
                 .follow(active, mono.lyric_scroll_stiffness, window);
         }
@@ -348,24 +360,44 @@ impl MonoApp {
                             .pt_16()
                             .gap_2()
                             .text_color(white())
+                            // Title -> album, each artist -> artist page, album -> album.
                             .child(
-                                div()
-                                    .text_2xl()
-                                    .font_bold()
-                                    .line_clamp(2)
-                                    .child(track.name.clone()),
+                                album_link(
+                                    &state,
+                                    &track,
+                                    "np-title",
+                                    track.name.clone(),
+                                    white().opacity(0.8),
+                                )
+                                .text_2xl()
+                                .font_bold(),
                             )
                             .child(
-                                div()
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1()
                                     .text_sm()
                                     .text_color(white().opacity(0.65))
-                                    .child(format!(
-                                        "{} · {}",
-                                        track.artist_names(),
-                                        track.album.name
+                                    .child(artist_links(
+                                        &state,
+                                        &track,
+                                        white().opacity(0.65),
+                                        white(),
+                                    ))
+                                    .child(div().flex_none().child("·"))
+                                    .child(album_link(
+                                        &state,
+                                        &track,
+                                        "np-album",
+                                        track.album.name.clone(),
+                                        white(),
                                     )),
                             )
-                            .child(div().flex_1().min_h_0().mt_4().child(lines)),
+                            .child(now_tabs(&state, tab, comment_total))
+                            .child(div().flex_1().min_h_0().mt_2().child(match tab {
+                                NowTab::Lyrics => lines,
+                                NowTab::Comments => self.render_comments_column(cx),
+                            })),
                     ),
             )
             // Own title bar so the window stays draggable / closable here.
@@ -407,4 +439,47 @@ impl MonoApp {
             .child(page)
             .into_any_element()
     }
+}
+
+/// 歌词 | 评论 segmented control on the now-playing page.
+fn now_tabs(state: &Entity<AppState>, current: NowTab, comments: Option<u64>) -> impl IntoElement {
+    let tab = |id: &'static str, t: NowTab, label: String| {
+        let state = state.clone();
+        let active = t == current;
+        div()
+            .id(id)
+            .px_4()
+            .py_1p5()
+            .rounded_full()
+            .text_sm()
+            .cursor_pointer()
+            .when(active, |d| {
+                d.bg(white().opacity(0.18))
+                    .text_color(white())
+                    .font_semibold()
+            })
+            .when(!active, |d| {
+                d.text_color(white().opacity(0.6))
+                    .hover(|d| d.text_color(white().opacity(0.9)))
+            })
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_now_tab(t, cx)))
+            .child(label)
+    };
+    h_flex()
+        .mt_4()
+        .p_1()
+        .gap_1()
+        .w_auto()
+        .self_start()
+        .rounded_full()
+        .bg(white().opacity(0.08))
+        .child(tab("tab-lyrics", NowTab::Lyrics, "歌词".into()))
+        .child(tab(
+            "tab-comments",
+            NowTab::Comments,
+            match comments {
+                Some(n) => format!("评论 {}", super::comments::group_digits(n)),
+                None => "评论".into(),
+            },
+        ))
 }

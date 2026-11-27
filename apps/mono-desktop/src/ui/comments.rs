@@ -1,21 +1,31 @@
-//! Comments panel for the current track: highlighted + latest comments,
-//! like (点赞) a comment, post a comment.
+//! Comments for the current track, shown as a tab of the (dark, immersive)
+//! now-playing page next to the lyrics.
 
 use gpui_kit::component::avatar::Avatar;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{Comment, format_compact};
 
 use super::MonoApp;
-use super::player_bar::player_bar_height;
 use super::widgets::{sz, thumb};
-use crate::state::{AppState, Load};
+use crate::state::{AppState, CommentView, Load};
+use crate::theme::MonoTheme;
+
+/// "19,430"
+pub fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// "刚刚" / "5分钟前" / "3小时前" / "11-27" / "2023-05-01" (Beijing time).
 fn relative_time(ms: u64) -> String {
@@ -55,20 +65,16 @@ fn civil(secs: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-fn comment_row(state: &Entity<AppState>, c: &Comment, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
+fn comment_row(state: &Entity<AppState>, c: &Comment, accent: Hsla) -> impl IntoElement {
     let state = state.clone();
     let id = c.id.clone();
     let liked = c.liked;
     h_flex()
         .id(SharedString::from(format!("comment-{}", c.id)))
         .w_full()
-        .px_5()
-        .py_3()
+        .py_4()
         .gap_3()
         .items_start()
-        .border_b_1()
-        .border_color(theme.border.opacity(0.6))
         .child(
             Avatar::new()
                 .small()
@@ -79,33 +85,38 @@ fn comment_row(state: &Entity<AppState>, c: &Comment, cx: &App) -> impl IntoElem
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
+                .gap_1p5()
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_sm()
+                        .text_color(white().opacity(0.55))
                         .child(c.user.nickname.clone()),
                 )
-                .child(div().text_sm().child(c.content.clone()))
+                .child(
+                    div()
+                        .text_base()
+                        .line_height(rems(1.6))
+                        .text_color(white().opacity(0.92))
+                        .child(c.content.clone()),
+                )
                 .when_some(c.reply_to.clone(), |d, (who, text)| {
                     d.child(
                         div()
-                            .mt_1()
                             .px_3()
                             .py_2()
-                            .rounded(theme.radius)
-                            .bg(theme.muted)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .rounded_lg()
+                            .bg(white().opacity(0.06))
+                            .text_sm()
+                            .text_color(white().opacity(0.6))
                             .child(format!("@{who}：{text}")),
                     )
                 })
                 .child(
                     h_flex()
-                        .mt_1()
                         .justify_between()
+                        .items_center()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
+                        .text_color(white().opacity(0.4))
                         .child(match &c.location {
                             Some(loc) => format!("{} · {loc}", relative_time(c.time_ms)),
                             None => relative_time(c.time_ms),
@@ -114,10 +125,13 @@ fn comment_row(state: &Entity<AppState>, c: &Comment, cx: &App) -> impl IntoElem
                             h_flex()
                                 .id("like")
                                 .gap_1()
+                                .px_2()
+                                .py_1()
+                                .rounded_full()
                                 .items_center()
                                 .cursor_pointer()
-                                .when(liked, |d| d.text_color(theme.primary))
-                                .hover(|d| d.text_color(theme.primary))
+                                .text_color(if liked { accent } else { white().opacity(0.5) })
+                                .hover(|d| d.bg(white().opacity(0.08)))
                                 .on_click(move |_, _, cx| {
                                     state.update(cx, |s, cx| s.toggle_comment_like(&id, cx))
                                 })
@@ -130,15 +144,27 @@ fn comment_row(state: &Entity<AppState>, c: &Comment, cx: &App) -> impl IntoElem
         )
 }
 
-fn section_title(title: &str, cx: &App) -> impl IntoElement {
+/// A pill-shaped segmented chip used for 精彩 / 最新.
+fn chip(
+    id: &'static str,
+    label: String,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     div()
-        .px_5()
-        .pt_4()
-        .pb_1()
+        .id(id)
+        .px_3()
+        .py_1()
+        .rounded_full()
         .text_sm()
-        .font_semibold()
-        .text_color(cx.theme().foreground)
-        .child(title.to_string())
+        .cursor_pointer()
+        .when(active, |d| d.bg(white().opacity(0.16)).text_color(white()))
+        .when(!active, |d| {
+            d.text_color(white().opacity(0.55))
+                .hover(|d| d.text_color(white().opacity(0.85)))
+        })
+        .on_click(on_click)
+        .child(label)
 }
 
 impl MonoApp {
@@ -152,153 +178,161 @@ impl MonoApp {
         let sent = self.state.update(cx, |s, cx| s.post_comment(text, cx));
         if sent {
             input.update(cx, |i, cx| i.set_value("", window, cx));
+            // Show the new comment, which lands at the top of 最新.
+            self.state
+                .update(cx, |s, cx| s.set_comment_view(CommentView::Latest, cx));
+            self.comments_scroll.set_offset(point(px(0.), px(0.)));
         }
     }
 
-    pub(super) fn render_comments(
-        &mut self,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
+    /// The 评论 tab of the now-playing page.
+    pub(super) fn render_comments_column(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let accent = MonoTheme::get(cx).accent();
         let state = self.state.clone();
         let s = self.state.read(cx);
+        let view = s.comment_view;
         let comments = s.comments.clone();
         let loading_more = s.comments_loading_more;
-        let title = s
-            .current_track()
-            .map(|t| t.name.clone())
-            .unwrap_or_default();
-        let total = comments.ready().map(|c| c.total).unwrap_or(0);
         let input = self.comment_input.clone();
 
-        let body: AnyElement = match &comments {
-            Load::Ready(page) => v_flex()
-                .when(!page.hot.is_empty(), |d| {
-                    d.child(section_title("精彩评论", cx))
-                        .children(page.hot.iter().map(|c| comment_row(&state, c, cx)))
-                })
-                .child(section_title(&format!("最新评论 ({total})"), cx))
-                .children(page.comments.iter().map(|c| comment_row(&state, c, cx)))
-                .when(page.comments.is_empty() && page.hot.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .py_16()
-                            .text_center()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("还没有评论，来抢沙发吧"),
-                    )
-                })
-                .when(page.has_more, |d| {
-                    let state = state.clone();
-                    d.child(
-                        div().p_4().flex().justify_center().child(
-                            Button::new("more-comments")
-                                .outline()
-                                .small()
-                                .loading(loading_more)
-                                .label("加载更多")
-                                .on_click(move |_, _, cx| {
-                                    state.update(cx, |s, cx| s.load_more_comments(cx))
-                                }),
-                        ),
-                    )
-                })
-                .into_any_element(),
+        // Infinite scroll for 最新: fetch the next page near the bottom.
+        if let (CommentView::Latest, Load::Ready(page)) = (view, &comments) {
+            let max = self.comments_scroll.max_offset().y;
+            let at = -self.comments_scroll.offset().y;
+            if page.has_more && !loading_more && max > px(0.) && max - at < px(600.) {
+                let state = state.clone();
+                cx.defer(move |cx| state.update(cx, |s, cx| s.load_more_comments(cx)));
+            }
+        }
+
+        let (hot_n, total) = comments
+            .ready()
+            .map(|p| (p.hot.len(), p.total))
+            .unwrap_or((0, 0));
+
+        let list: AnyElement = match &comments {
+            Load::Ready(page) => {
+                let rows: Vec<&Comment> = match view {
+                    CommentView::Hot if !page.hot.is_empty() => page.hot.iter().collect(),
+                    _ => page.comments.iter().collect(),
+                };
+                v_flex()
+                    .children(rows.into_iter().map(|c| comment_row(&state, c, accent)))
+                    .when(page.hot.is_empty() && page.comments.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py_16()
+                                .text_center()
+                                .text_sm()
+                                .text_color(white().opacity(0.5))
+                                .child("还没有评论，来写第一条吧"),
+                        )
+                    })
+                    .when(view == CommentView::Latest && page.has_more, |d| {
+                        d.child(
+                            div()
+                                .py_6()
+                                .flex()
+                                .justify_center()
+                                .child(Spinner::new().small().color(white().opacity(0.6))),
+                        )
+                    })
+                    .into_any_element()
+            }
             Load::Failed(e) => div()
-                .p_5()
+                .py_10()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(white().opacity(0.6))
                 .child(format!("评论加载失败：{e}"))
                 .into_any_element(),
             _ => div()
                 .py_16()
                 .flex()
                 .justify_center()
-                .child(Spinner::new())
+                .child(Spinner::new().color(white().opacity(0.6)))
                 .into_any_element(),
         };
 
-        div()
-            .id("comments-panel")
-            .absolute()
-            .top(super::title_bar::title_bar_height())
-            .right_0()
-            .bottom(player_bar_height())
-            .w(sz(420.))
-            .occlude()
-            .bg(theme.popover)
-            .border_l_1()
-            .border_color(theme.border)
-            .shadow_lg()
+        let hot_view = view == CommentView::Hot && hot_n > 0;
+        v_flex()
+            .size_full()
+            .min_h_0()
             .child(
-                v_flex()
-                    .size_full()
+                h_flex()
+                    .gap_1()
+                    .pb_2()
+                    .when(hot_n > 0, |d| {
+                        let state = state.clone();
+                        d.child(chip(
+                            "view-hot",
+                            "精彩评论".into(),
+                            hot_view,
+                            move |_, _, cx| {
+                                state.update(cx, |s, cx| s.set_comment_view(CommentView::Hot, cx))
+                            },
+                        ))
+                    })
+                    .child({
+                        let state = state.clone();
+                        chip(
+                            "view-latest",
+                            format!("最新评论 {}", group_digits(total)),
+                            !hot_view,
+                            move |_, _, cx| {
+                                state
+                                    .update(cx, |s, cx| s.set_comment_view(CommentView::Latest, cx))
+                            },
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id("comments-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.comments_scroll)
+                    .pr_2()
+                    .child(list),
+            )
+            // Composer, pinned to the bottom like a chat box.
+            .child(
+                h_flex()
+                    .mt_3()
+                    .mb_4()
+                    .h(sz(44.))
+                    .pl_4()
+                    .pr_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded_full()
+                    .bg(white().opacity(0.10))
+                    .border_1()
+                    .border_color(white().opacity(0.08))
                     .child(
-                        h_flex()
-                            .px_5()
-                            .pt_4()
-                            .pb_3()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .font_bold()
-                                            .child(format!("评论 ({})", format_compact(total))),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .truncate()
-                                            .text_color(theme.muted_foreground)
-                                            .child(title),
-                                    ),
-                            )
-                            .child(
-                                Button::new("close-comments")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click({
-                                        let state = state.clone();
-                                        move |_, _, cx| {
-                                            state.update(cx, |s, cx| s.toggle_comments(cx))
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .px_5()
-                            .pb_3()
-                            .gap_2()
-                            .child(div().flex_1().child(Input::new(&input).small()))
-                            .child(
-                                Button::new("send-comment")
-                                    .primary()
-                                    .small()
-                                    .label("发布")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.submit_comment(input.clone(), window, cx)
-                                    })),
-                            ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(white())
+                            .child(Input::new(&input).appearance(false).text_color(white())),
                     )
                     .child(
                         div()
-                            .id("comments-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .pb_4()
-                            .child(body),
+                            .id("send-comment")
+                            .px_4()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(accent)
+                            .text_color(white())
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|d| d.opacity(0.9))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.submit_comment(input.clone(), window, cx)
+                            }))
+                            .child("发布"),
                     ),
             )
+            .into_any_element()
     }
 }
