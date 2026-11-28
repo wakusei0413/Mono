@@ -12,8 +12,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
     AlbumSummary, ArtistSummary, Comment, CommentPage, HomeSection, Lyrics, MusicProvider,
-    Playlist, PlaylistSummary, ProviderId, QrLogin, QrStatus, Quality, SearchKind, SearchPage,
-    SearchResults, StreamInfo, Track, UserProfile,
+    Playlist, PlaylistSummary, ProviderId, QrImage, QrLogin, QrStatus, Quality, SearchKind,
+    SearchPage, SearchResults, StreamInfo, Track, UserProfile,
 };
 use parking_lot::Mutex;
 use reqwest::header::{self, HeaderMap, HeaderValue};
@@ -288,7 +288,7 @@ impl MusicProvider for NetEaseProvider {
             .ok_or_else(|| anyhow!("missing unikey"))?
             .to_string();
         Ok(QrLogin {
-            url: format!("https://music.163.com/login?codekey={key}"),
+            image: QrImage::Text(format!("https://music.163.com/login?codekey={key}")),
             key,
         })
     }
@@ -504,6 +504,9 @@ impl MusicProvider for NetEaseProvider {
                 Some("hires" | "jyeffect" | "sky" | "jymaster") => Some(Quality::HiRes),
                 _ => None,
             },
+            headers: Vec::new(),
+            range_start_ms: None,
+            range_end_ms: None,
         })
     }
 

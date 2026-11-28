@@ -1,17 +1,21 @@
-//! Track list page (playlist / daily / search), virtualized with `gpui::list`.
+//! Track list page (playlist / daily / search / local), virtualized with `gpui::list`.
 
 use std::sync::Arc;
 
 use super::widgets::lucide;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+};
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{Track, format_duration};
+use mono_core::{ProviderId, Track, format_duration};
+use mono_provider_local::LOCAL_ALL_ID;
 
 use super::MonoApp;
 use super::widgets::{cover, cover_round, own_icon, sz};
@@ -61,10 +65,17 @@ impl MonoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.state.clone();
+        let app = cx.entity().clone();
         let s = self.state.read(cx);
         // Artist pages can show the album grid instead of the hot songs.
         let albums = match (&route, s.artist_tab) {
             (Route::Artist(pid, id), ArtistTab::Albums) => Some(s.artist_albums(*pid, id)),
+            _ => None,
+        };
+        let custom_local_pl_id: Option<String> = match &route {
+            Route::Playlist(ProviderId::Local, id) if AppState::is_custom_local_playlist(id) => {
+                Some(id.clone())
+            }
             _ => None,
         };
         let (cols, card) = super::home::grid_metrics(window);
@@ -81,7 +92,7 @@ impl MonoApp {
                 let albums = albums.map(Arc::new);
                 list(self.track_list.list.clone(), move |ix, _, cx| {
                     if ix == 0 {
-                        return header(&state, &page_route, &page, cx).into_any_element();
+                        return header(&app, &state, &page_route, &page, cx).into_any_element();
                     }
                     match (&albums, &page_route) {
                         (Some(load), Route::Artist(pid, _)) => match &**load {
@@ -101,7 +112,14 @@ impl MonoApp {
                                 .child(Spinner::new())
                                 .into_any_element(),
                         },
-                        _ => track_row(&state, &page.tracks, ix - 1, cx).into_any_element(),
+                        _ => track_row(
+                            &state,
+                            &page.tracks,
+                            ix - 1,
+                            custom_local_pl_id.as_deref(),
+                            cx,
+                        )
+                        .into_any_element(),
                     }
                 })
                 .size_full()
@@ -120,6 +138,7 @@ impl MonoApp {
 }
 
 fn header(
+    app: &Entity<MonoApp>,
     state: &Entity<AppState>,
     route: &Route,
     page: &Arc<TrackPage>,
@@ -143,11 +162,99 @@ fn header(
             .label("清空记录")
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_recent(cx)))
     });
+
+    // Local music header actions: folder picker / rescan on "全部歌曲", rename / delete on custom local playlists.
+    let mut local_actions: Vec<AnyElement> = Vec::new();
+    let is_local_all =
+        matches!(route, Route::Playlist(ProviderId::Local, id) if id == LOCAL_ALL_ID);
+    let local_scanning = state.read(cx).local_scanning;
+    let has_local_folders = !state.read(cx).local_folders.is_empty();
+    if is_local_all {
+        let app_pick = app.clone();
+        local_actions.push(
+            Button::new("local-header-add")
+                .icon(lucide("folder-plus"))
+                .label("添加文件夹")
+                .outline()
+                .on_click(move |_, window, cx| {
+                    app_pick.update(cx, |this, cx| this.pick_local_folders(window, cx));
+                })
+                .into_any_element(),
+        );
+        if has_local_folders {
+            let state_scan = state.clone();
+            local_actions.push(
+                Button::new("local-header-scan")
+                    .icon(lucide("refresh-cw"))
+                    .label(if local_scanning {
+                        "扫描中…"
+                    } else {
+                        "重新扫描"
+                    })
+                    .outline()
+                    .disabled(local_scanning)
+                    .on_click(move |_, _, cx| state_scan.update(cx, |s, cx| s.rescan_local(cx)))
+                    .into_any_element(),
+            );
+        }
+    } else if let Route::Playlist(ProviderId::Local, id) = route
+        && AppState::is_custom_local_playlist(id)
+    {
+        let app_ren = app.clone();
+        let ren_id = id.clone();
+        let cur_title = page.title.clone();
+        local_actions.push(
+            Button::new("local-pl-rename")
+                .icon(lucide("pencil"))
+                .label("重命名")
+                .outline()
+                .on_click(move |_, window, cx| {
+                    let id = ren_id.clone();
+                    let cur = cur_title.clone();
+                    app_ren.update(cx, |this, cx| {
+                        this.open_rename_local_playlist(id, cur, window, cx)
+                    });
+                })
+                .into_any_element(),
+        );
+        let state_del = state.clone();
+        let del_id = id.clone();
+        let del_title = page.title.clone();
+        local_actions.push(
+            Button::new("local-pl-delete")
+                .icon(lucide("trash"))
+                .label("删除歌单")
+                .outline()
+                .on_click(move |_, window, cx| {
+                    let state = state_del.clone();
+                    let id = del_id.clone();
+                    let name = del_title.clone();
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        let state = state.clone();
+                        let id = id.clone();
+                        alert
+                            .title(format!("删除本地歌单「{name}」？"))
+                            .description("仅删除歌单列表，不会删除磁盘上的任何音乐文件。")
+                            .confirm()
+                            .ok_text("删除")
+                            .ok_variant(ButtonVariant::Danger)
+                            .on_ok(move |_, _, cx| {
+                                let id = id.clone();
+                                state.update(cx, |s, cx| s.delete_local_playlist(id, cx));
+                                true
+                            })
+                    });
+                })
+                .into_any_element(),
+        );
+    }
+
     let tracks = page.tracks.clone();
     let tracks2 = page.tracks.clone();
     let state_play = state.clone();
     let state_shuffle = state.clone();
     let empty = tracks.is_empty();
+    let app_empty_pick = app.clone();
 
     v_flex()
         .w_full()
@@ -185,7 +292,11 @@ fn header(
                         .items_center()
                         .justify_center()
                         .text_color(theme.muted_foreground)
-                        .child(Icon::new(IconName::Search).size(sz(64.)))
+                        .child(if is_local_all {
+                            lucide("hard-drive").size(sz(64.))
+                        } else {
+                            lucide("music").size(sz(64.))
+                        })
                         .into_any_element(),
                 })
                 .child(
@@ -232,6 +343,7 @@ fn header(
                                         }),
                                 )
                                 .children(collect)
+                                .children(local_actions)
                                 .children(clear_recent),
                         ),
                 ),
@@ -244,18 +356,37 @@ fn header(
         })
         .when(empty, |this| {
             this.child(
-                div()
+                v_flex()
                     .py_16()
-                    .text_center()
+                    .gap_3()
+                    .items_center()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("这里还没有歌曲"),
+                    .child(if is_local_all && !has_local_folders {
+                        "还没有添加本地音乐文件夹"
+                    } else if local_scanning && is_local_all {
+                        "正在扫描本地音乐…"
+                    } else {
+                        "这里还没有歌曲"
+                    })
+                    .when(is_local_all && !has_local_folders, |d| {
+                        d.child(
+                            Button::new("empty-add-folder")
+                                .primary()
+                                .icon(lucide("folder-plus"))
+                                .label("选择音乐文件夹")
+                                .on_click(move |_, window, cx| {
+                                    app_empty_pick
+                                        .update(cx, |this, cx| this.pick_local_folders(window, cx));
+                                }),
+                        )
+                    }),
             )
         })
 }
 
 /// 收藏 / 关注 for a playlist, album or artist page (`None` where it makes
-/// no sense: daily, search, own playlists, liked songs, signed out).
+/// no sense: daily, search, own playlists, liked songs, local, signed out).
 fn collect_button(
     state: &Entity<AppState>,
     route: &Route,
@@ -267,6 +398,9 @@ fn collect_button(
         Route::Playlist(p, id) | Route::Album(p, id) | Route::Artist(p, id) => (*p, id.as_str()),
         _ => return None,
     };
+    if !s.provider_caps(pid).requires_login {
+        return None;
+    }
     let account = s.account(pid).filter(|a| a.user.is_some())?;
     let (on, label_on, label_off) = match route {
         Route::Playlist(..) => {
@@ -363,6 +497,7 @@ pub(super) fn track_row(
     state: &Entity<AppState>,
     tracks: &Arc<Vec<Track>>,
     ix: usize,
+    local_playlist_id: Option<&str>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -373,6 +508,14 @@ pub(super) fn track_row(
     let is_current = s.current_track().is_some_and(|t| t.key == track.key);
     let playing = is_current && s.is_playing();
     let liked = s.is_liked(track);
+    let is_local = track.key.provider == ProviderId::Local;
+    let local_playlists = if is_local {
+        s.local_playlists.clone()
+    } else {
+        Vec::new()
+    };
+    let show_local_menu = is_local && (!local_playlists.is_empty() || local_playlist_id.is_some());
+    let local_pl_id = local_playlist_id.map(str::to_string);
     let accent = theme.primary;
     let row_id = SharedString::from(format!("row-{}-{}", ix, track.id()));
 
@@ -548,11 +691,77 @@ pub(super) fn track_row(
                         }),
                 )
                 .child(
-                    div()
+                    h_flex()
                         .w(sz(56.))
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format_duration(track.duration_ms)),
+                        .items_center()
+                        .justify_end()
+                        .gap_1()
+                        .when(show_local_menu, |h| {
+                            let state = state.clone();
+                            let tid = track.id().to_string();
+                            let pls = local_playlists.clone();
+                            let cur_pl = local_pl_id.clone();
+                            h.child(
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "row-more-{ix}-{}",
+                                            track.id()
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(lucide("list-plus"))
+                                        .tooltip("本地歌单操作")
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomRight,
+                                            move |mut menu, _, _| {
+                                                for pl in &pls {
+                                                    let state = state.clone();
+                                                    let pl_id = pl.id.clone();
+                                                    let tid = tid.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(format!(
+                                                            "添加到「{}」",
+                                                            pl.name
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            state.update(cx, |s, cx| {
+                                                                s.add_track_to_local_playlist(
+                                                                    &pl_id, &tid, cx,
+                                                                )
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                                if let Some(pl_id) = cur_pl.clone() {
+                                                    let state = state.clone();
+                                                    let tid = tid.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new("从当前歌单移除")
+                                                            .on_click(move |_, _, cx| {
+                                                                state.update(cx, |s, cx| {
+                                                                    s.remove_track_from_local_playlist(
+                                                                        &pl_id, &tid, cx,
+                                                                    )
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        ),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format_duration(track.duration_ms)),
+                        ),
                 ),
         )
         .into_any_element()

@@ -65,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let qr = p.qr_login_create().await?;
-    println!("[qr] {}", qr.url);
+    println!("[qr] {:?}", qr.image);
     println!("[qr] status = {:?}", p.qr_login_check(&qr.key).await?);
     Ok(())
 }

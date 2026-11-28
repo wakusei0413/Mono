@@ -30,6 +30,13 @@ gpui_kit::assets::icon_assets!(
         CirclePlay,
         QrCode,
         Trash,
+        HardDrive,
+        Folder,
+        FolderPlus,
+        RefreshCw,
+        Pencil,
+        Ellipsis,
+        ListPlus,
     ]
 );
 

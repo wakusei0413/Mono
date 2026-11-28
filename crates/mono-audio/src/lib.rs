@@ -6,6 +6,9 @@
 
 mod stream;
 
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -39,6 +42,7 @@ pub struct Status {
 }
 
 pub struct LoadRequest {
+    /// Either an HTTP(S) URL or a local file path (or `file://` URI).
     pub url: String,
     /// Content length if already known (enables seeking right away).
     pub size: Option<u64>,
@@ -47,13 +51,47 @@ pub struct LoadRequest {
     /// Duration from metadata; used for the progress bar.
     pub duration: Duration,
     pub autoplay: bool,
-    /// Resume from here (e.g. after switching quality mid-song).
+    /// Resume from here relative to `range_start` (e.g. after switching quality mid-song).
     pub start_at: Duration,
+    /// Optional HTTP headers (for authenticated / Referer-checked CDNs).
+    pub headers: Vec<(String, String)>,
+    /// Optional segment start offset (for CUE sheet tracks).
+    pub range_start: Duration,
+    /// Optional segment end offset (for CUE sheet tracks).
+    pub range_end: Option<Duration>,
+}
+
+enum AudioReader {
+    Http(StreamReader),
+    File(BufReader<File>),
+}
+
+impl Read for AudioReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            AudioReader::Http(r) => r.read(buf),
+            AudioReader::File(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for AudioReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            AudioReader::Http(r) => r.seek(pos),
+            AudioReader::File(r) => r.seek(pos),
+        }
+    }
 }
 
 enum Command {
     Load(LoadRequest, u64),
-    Ready(u64, Decoder<StreamReader>),
+    Ready {
+        generation: u64,
+        decoder: Decoder<AudioReader>,
+        range_start: Duration,
+        range_end: Option<Duration>,
+    },
     Failed(u64, String),
     Play,
     Pause,
@@ -97,12 +135,13 @@ impl Player {
             *g += 1;
             *g
         };
+        let is_local = local_file_path(&req.url).is_some();
         {
             let mut s = self.status.lock();
             s.state = PlaybackState::Loading;
             s.position = req.start_at;
             s.duration = req.duration;
-            s.buffered = 0.0;
+            s.buffered = if is_local { 1.0 } else { 0.0 };
             s.generation = generation;
         }
         let _ = self.tx.send(Command::Load(req, generation));
@@ -138,6 +177,22 @@ impl Default for Player {
     }
 }
 
+fn local_file_path(url: &str) -> Option<PathBuf> {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return None;
+    }
+    if let Some(rest) = url.strip_prefix("file:///") {
+        #[cfg(target_os = "windows")]
+        return Some(PathBuf::from(rest.replace('/', "\\")));
+        #[cfg(not(target_os = "windows"))]
+        return Some(PathBuf::from(format!("/{rest}")));
+    }
+    if let Some(rest) = url.strip_prefix("file://") {
+        return Some(PathBuf::from(rest));
+    }
+    Some(PathBuf::from(url))
+}
+
 fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<Status>>) {
     let mut stream = match OutputStreamBuilder::open_default_stream() {
         Ok(s) => s,
@@ -155,6 +210,8 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
     let mut active_gen = 0u64;
     let mut source_loaded = false;
     let mut want_playing = false;
+    let mut range_start = Duration::ZERO;
+    let mut range_end: Option<Duration> = None;
 
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -167,48 +224,107 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                     active_gen = generation;
                     source_loaded = false;
                     want_playing = req.autoplay;
-                    let shared = stream::spawn_download(req.url, req.size);
-                    current = Some(shared.clone());
+                    range_start = req.range_start;
+                    range_end = req.range_end;
+
                     let tx = tx.clone();
-                    std::thread::Builder::new()
-                        .name("mono-audio-probe".into())
-                        .spawn(move || {
-                            let reader = StreamReader::new(shared.clone());
-                            let mut b = Decoder::builder().with_data(reader).with_gapless(true);
-                            if let Some(len) =
-                                req.size.filter(|&l| l > 0).or_else(|| shared.total())
-                            {
-                                b = b.with_byte_len(len);
-                            } else {
-                                b = b.with_seekable(true);
-                            }
-                            if let Some(f) = &req.format {
-                                b = b.with_hint(f);
-                            }
-                            let _ = match b.build() {
-                                Ok(d) => tx.send(Command::Ready(generation, d)),
-                                Err(e) => tx.send(Command::Failed(
-                                    generation,
-                                    format!("无法解码音频: {e}"),
-                                )),
-                            };
-                        })
-                        .expect("spawn probe thread");
+                    if let Some(path) = local_file_path(&req.url) {
+                        std::thread::Builder::new()
+                            .name("mono-audio-probe".into())
+                            .spawn(move || {
+                                let file = match File::open(&path) {
+                                    Ok(f) => f,
+                                    Err(e) => {
+                                        let _ = tx.send(Command::Failed(
+                                            generation,
+                                            format!("无法打开本地文件: {e}"),
+                                        ));
+                                        return;
+                                    }
+                                };
+                                let file_len = file.metadata().ok().map(|m| m.len());
+                                let reader = AudioReader::File(BufReader::new(file));
+                                let mut b = Decoder::builder().with_data(reader).with_gapless(true);
+                                if let Some(len) = file_len.filter(|&l| l > 0) {
+                                    b = b.with_byte_len(len);
+                                } else {
+                                    b = b.with_seekable(true);
+                                }
+                                if let Some(f) = &req.format {
+                                    b = b.with_hint(f);
+                                }
+                                let _ = match b.build() {
+                                    Ok(decoder) => tx.send(Command::Ready {
+                                        generation,
+                                        decoder,
+                                        range_start: req.range_start,
+                                        range_end: req.range_end,
+                                    }),
+                                    Err(e) => tx.send(Command::Failed(
+                                        generation,
+                                        format!("无法解码音频: {e}"),
+                                    )),
+                                };
+                            })
+                            .expect("spawn probe thread");
+                    } else {
+                        let shared = stream::spawn_download(req.url, req.size, req.headers);
+                        current = Some(shared.clone());
+                        std::thread::Builder::new()
+                            .name("mono-audio-probe".into())
+                            .spawn(move || {
+                                let reader = AudioReader::Http(StreamReader::new(shared.clone()));
+                                let mut b = Decoder::builder().with_data(reader).with_gapless(true);
+                                if let Some(len) =
+                                    req.size.filter(|&l| l > 0).or_else(|| shared.total())
+                                {
+                                    b = b.with_byte_len(len);
+                                } else {
+                                    b = b.with_seekable(true);
+                                }
+                                if let Some(f) = &req.format {
+                                    b = b.with_hint(f);
+                                }
+                                let _ = match b.build() {
+                                    Ok(decoder) => tx.send(Command::Ready {
+                                        generation,
+                                        decoder,
+                                        range_start: req.range_start,
+                                        range_end: req.range_end,
+                                    }),
+                                    Err(e) => tx.send(Command::Failed(
+                                        generation,
+                                        format!("无法解码音频: {e}"),
+                                    )),
+                                };
+                            })
+                            .expect("spawn probe thread");
+                    }
                 }
-                Command::Ready(generation, decoder) => {
+                Command::Ready {
+                    generation,
+                    decoder,
+                    range_start: rs,
+                    range_end: re,
+                } => {
                     if generation != active_gen {
                         continue;
                     }
+                    range_start = rs;
+                    range_end = re;
                     sink.append(decoder);
                     source_loaded = true;
+                    let rel_pos = status.lock().position;
+                    let abs_pos = range_start + rel_pos;
+                    if abs_pos > Duration::from_millis(50)
+                        && let Err(e) = sink.try_seek(abs_pos)
+                    {
+                        log::warn!("initial seek to {abs_pos:?} failed: {e}");
+                    }
                     if want_playing {
                         sink.play();
                     } else {
                         sink.pause();
-                    }
-                    let pos = status.lock().position;
-                    if pos > Duration::from_millis(500) {
-                        let _ = sink.try_seek(pos);
                     }
                 }
                 Command::Failed(generation, err) => {
@@ -225,8 +341,11 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                     sink.pause();
                 }
                 Command::Seek(to) => {
-                    if source_loaded && let Err(e) = sink.try_seek(to) {
-                        log::warn!("seek failed: {e}");
+                    if source_loaded {
+                        let abs = range_start + to;
+                        if let Err(e) = sink.try_seek(abs) {
+                            log::warn!("seek failed: {e}");
+                        }
                     }
                 }
                 Command::Volume(v) => sink.set_volume(v * v), // perceptual curve
@@ -237,6 +356,8 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                     sink.clear();
                     source_loaded = false;
                     want_playing = false;
+                    range_start = Duration::ZERO;
+                    range_end = None;
                     status.lock().state = PlaybackState::Idle;
                 }
             },
@@ -252,12 +373,23 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
         }
         if let Some(cur) = &current {
             s.buffered = cur.progress();
+        } else if source_loaded {
+            s.buffered = 1.0;
         }
         if matches!(s.state, PlaybackState::Error(_) | PlaybackState::Idle) {
             continue;
         }
         if source_loaded {
-            s.position = sink.get_pos();
+            let abs_pos = sink.get_pos();
+            if let Some(end) = range_end
+                && abs_pos >= end
+            {
+                sink.clear();
+                s.position = end.saturating_sub(range_start);
+                s.state = PlaybackState::Ended;
+                continue;
+            }
+            s.position = abs_pos.saturating_sub(range_start);
             s.state = if sink.empty() {
                 PlaybackState::Ended
             } else if sink.is_paused() {

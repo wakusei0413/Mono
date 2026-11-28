@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,10 +13,12 @@ use gpui_kit::*;
 use mono_audio::{LoadRequest, PlaybackState, Player, Status};
 use mono_core::{
     AlbumSummary, ArtistSummary, CommentPage, HomeSection, Lyrics, MusicProvider, PlayMode,
-    PlayQueue, PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, SearchResults, Track,
-    UserProfile, storage,
+    PlayQueue, PlaylistSummary, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
+    SearchResults, Track, UserProfile, storage,
 };
+use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID, LocalPlaylist, LocalProvider};
 use mono_provider_netease::NetEaseProvider;
+use mono_provider_qqmusic::QqMusicProvider;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime;
@@ -197,13 +200,22 @@ pub struct AppState {
     /// Implemented providers. Platforms in `ProviderId::ALL` that are
     /// missing here are shown as "coming soon" in settings.
     accounts: BTreeMap<ProviderId, Account>,
+    local: Arc<LocalProvider>,
     player: Player,
 
     pub home: Load<Vec<HomeSection>>,
     pages: HashMap<Route, Load<TrackPage>>,
-    searches: HashMap<(String, SearchKind), Load<SearchPage>>,
+    searches: HashMap<(ProviderId, String, SearchKind), Load<SearchPage>>,
     /// Active tab on the search page.
     pub search_kind: SearchKind,
+    /// Active source on the search page (independent of `settings.primary`).
+    pub search_provider: ProviderId,
+
+    pub local_folders: Vec<PathBuf>,
+    pub local_track_count: usize,
+    pub local_playlists: Vec<LocalPlaylist>,
+    pub local_scanning: bool,
+    pub local_enriching: bool,
 
     pub route: Route,
     back_stack: Vec<Route>,
@@ -238,6 +250,7 @@ pub struct AppState {
     /// Start playing this route as soon as its tracks are loaded.
     autoplay_route: Option<Route>,
     _ticker: Task<()>,
+    _local_watcher: Task<()>,
 }
 
 impl EventEmitter<AppEvent> for AppState {}
@@ -246,17 +259,30 @@ impl AppState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut accounts = BTreeMap::new();
         let netease: Arc<dyn MusicProvider> = Arc::new(NetEaseProvider::new());
+        let qqmusic: Arc<dyn MusicProvider> = Arc::new(QqMusicProvider::new());
+        let local = Arc::new(LocalProvider::new());
+        let local_provider: Arc<dyn MusicProvider> = local.clone();
         accounts.insert(ProviderId::NetEase, Account::new(netease));
+        accounts.insert(ProviderId::QqMusic, Account::new(qqmusic));
+        accounts.insert(ProviderId::Local, Account::new(local_provider));
         for (id, account) in &accounts {
-            if let Some(session) = storage::load::<String>(&session_file(*id)) {
+            if account.provider.capabilities().requires_login
+                && let Some(session) = storage::load::<String>(&session_file(*id))
+            {
                 account.provider.import_session(&session);
             }
         }
 
         let mut settings: Settings = storage::load(SETTINGS_FILE).unwrap_or_default();
-        if !accounts.contains_key(&settings.primary) {
+        if !accounts
+            .get(&settings.primary)
+            .is_some_and(|a| a.provider.capabilities().supports_home)
+        {
             settings.primary = ProviderId::NetEase;
         }
+        let search_provider = settings.primary;
+        let local_folders = local.folders();
+        let local_playlists = local.custom_playlists();
         crate::ui::widgets::set_scale(settings.ui_scale * UI_BASE);
         crate::theme::reapply(cx);
         let player = Player::new();
@@ -275,13 +301,41 @@ impl AppState {
             }
         });
 
+        let local_for_watch = local.clone();
+        let local_watcher = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                if local_for_watch.take_watch_dirty()
+                    && this
+                        .update(cx, |this, cx| {
+                            if !this.local_scanning {
+                                log::info!("local folder change detected, rescanning");
+                                this.rescan_local(cx);
+                            }
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         let mut this = Self {
             accounts,
+            local,
             player,
             home: Load::Idle,
             pages: HashMap::new(),
             searches: HashMap::new(),
             search_kind: SearchKind::Tracks,
+            search_provider,
+            local_folders,
+            local_track_count: 0,
+            local_playlists,
+            local_scanning: false,
+            local_enriching: false,
             route: Route::Home,
             back_stack: Vec::new(),
             queue,
@@ -305,6 +359,7 @@ impl AppState {
             failures: 0,
             autoplay_route: None,
             _ticker: ticker,
+            _local_watcher: local_watcher,
         };
         this.bootstrap(cx);
         this.apply_dev_start(cx);
@@ -377,11 +432,23 @@ impl AppState {
         let restoring: Vec<ProviderId> = self
             .accounts
             .iter()
-            .filter(|(_, a)| a.provider.is_logged_in())
+            .filter(|(_, a)| a.provider.capabilities().requires_login && a.provider.is_logged_in())
             .map(|(id, _)| *id)
             .collect();
         for id in restoring {
             self.restore_account(id, cx);
+        }
+        // Initialize local account immediately (no login required).
+        if let Some(a) = self.accounts.get_mut(&ProviderId::Local) {
+            a.user = Some(UserProfile {
+                id: "local".into(),
+                nickname: "本地音乐".into(),
+                avatar_url: None,
+            });
+        }
+        self.sync_local_account(cx);
+        if !self.local_folders.is_empty() {
+            self.rescan_local(cx);
         }
         self.load_home(cx);
     }
@@ -393,6 +460,13 @@ impl AppState {
         self.accounts.keys().copied().collect()
     }
 
+    pub fn provider_caps(&self, id: ProviderId) -> ProviderCapabilities {
+        self.accounts
+            .get(&id)
+            .map(|a| a.provider.capabilities())
+            .unwrap_or_default()
+    }
+
     pub fn account(&self, id: ProviderId) -> Option<&Account> {
         self.accounts.get(&id)
     }
@@ -401,11 +475,11 @@ impl AppState {
         self.accounts.get(&id).map(|a| a.provider.clone())
     }
 
-    /// Logged-in accounts, in display order.
+    /// Logged-in online accounts, in display order (Local has its own sidebar group).
     pub fn signed_in(&self) -> Vec<(ProviderId, &Account)> {
         self.accounts
             .iter()
-            .filter(|(_, a)| a.user.is_some())
+            .filter(|(_, a)| a.provider.capabilities().requires_login && a.user.is_some())
             .map(|(id, a)| (*id, a))
             .collect()
     }
@@ -878,6 +952,13 @@ impl AppState {
             return;
         };
         self.like_count = None;
+        if !p.capabilities().supports_comments {
+            self.comments = Load::Idle;
+            if self.now_tab == NowTab::Comments {
+                self.now_tab = NowTab::Lyrics;
+            }
+            return;
+        }
         self.comments = Load::Loading;
         let id = track.id().to_string();
         let p2 = p.clone();
@@ -944,6 +1025,12 @@ impl AppState {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
+        if !self
+            .provider_caps(track.key.provider)
+            .supports_comment_write
+        {
+            return;
+        }
         if self
             .account(track.key.provider)
             .is_none_or(|a| a.user.is_none())
@@ -1002,6 +1089,12 @@ impl AppState {
         let Some(track) = self.current_track().cloned() else {
             return false;
         };
+        if !self
+            .provider_caps(track.key.provider)
+            .supports_comment_write
+        {
+            return false;
+        }
         if content.is_empty() {
             return false;
         }
@@ -1194,13 +1287,25 @@ impl AppState {
 
     pub fn search_result(&self, keyword: &str, kind: SearchKind) -> Load<SearchPage> {
         self.searches
-            .get(&(keyword.to_string(), kind))
+            .get(&(self.search_provider, keyword.to_string(), kind))
             .cloned()
             .unwrap_or(Load::Idle)
     }
 
     pub fn set_search_kind(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
         self.search_kind = kind;
+        if let Route::Search(keyword) = self.route.clone() {
+            self.load_search(keyword, kind, false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_search_provider(&mut self, pid: ProviderId, cx: &mut Context<Self>) {
+        if !self.accounts.contains_key(&pid) || self.search_provider == pid {
+            return;
+        }
+        self.search_provider = pid;
+        let kind = self.search_kind;
         if let Route::Search(keyword) = self.route.clone() {
             self.load_search(keyword, kind, false, cx);
         }
@@ -1214,7 +1319,8 @@ impl AppState {
         force: bool,
         cx: &mut Context<Self>,
     ) {
-        let key = (keyword.clone(), kind);
+        let pid = self.search_provider;
+        let key = (pid, keyword.clone(), kind);
         if !force
             && matches!(
                 self.searches.get(&key),
@@ -1223,7 +1329,7 @@ impl AppState {
         {
             return;
         }
-        let Some(p) = self.provider(self.primary()) else {
+        let Some(p) = self.provider(pid) else {
             return;
         };
         self.searches.insert(key.clone(), Load::Loading);
@@ -1233,7 +1339,7 @@ impl AppState {
             async move { p.search(&keyword, kind, 0, limit).await },
             move |this, res, cx| {
                 let autoplay = kind == SearchKind::Tracks
-                    && this.autoplay_route == Some(Route::Search(key.0.clone()));
+                    && this.autoplay_route == Some(Route::Search(key.1.clone()));
                 if let (
                     true,
                     Ok(SearchPage {
@@ -1259,17 +1365,20 @@ impl AppState {
 
     // --------------------------------------------------------------- settings
 
-    /// Choose which platform drives the home page and search.
+    /// Choose which platform drives the home page (and default search).
     pub fn set_primary(&mut self, id: ProviderId, cx: &mut Context<Self>) {
-        if !self.accounts.contains_key(&id) || self.settings.primary == id {
+        if !self.accounts.contains_key(&id)
+            || !self.provider_caps(id).supports_home
+            || self.settings.primary == id
+        {
             return;
         }
         self.settings.primary = id;
+        self.search_provider = id;
         self.save_settings();
         self.home = Load::Idle;
-        self.searches.clear();
         self.load_home(cx);
-        cx.emit(AppEvent::Notify(format!("首页与搜索改用 {}", id.name())));
+        cx.emit(AppEvent::Notify(format!("首页来源改用 {}", id.name())));
         cx.notify();
     }
 
@@ -1565,6 +1674,9 @@ impl AppState {
                             duration: Duration::from_millis(track.duration_ms),
                             autoplay,
                             start_at,
+                            headers: info.headers,
+                            range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
+                            range_end: info.range_end_ms.map(Duration::from_millis),
                         });
                         this.loaded_generation = Some(generation);
                         this.failures = 0;
@@ -1652,7 +1764,12 @@ impl AppState {
 
     pub fn toggle_like(&mut self, track: &Track, cx: &mut Context<Self>) {
         let pid = track.key.provider;
-        let Some(account) = self.accounts.get_mut(&pid).filter(|a| a.user.is_some()) else {
+        let requires_login = self.provider_caps(pid).requires_login;
+        let Some(account) = self
+            .accounts
+            .get_mut(&pid)
+            .filter(|a| !requires_login || a.user.is_some())
+        else {
             cx.emit(AppEvent::Error(format!("请先登录{}", pid.name())));
             return;
         };
@@ -1699,4 +1816,349 @@ impl AppState {
             },
         );
     }
+
+    // ---------------------------------------------------------- local library
+
+    pub fn add_local_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if folders.is_empty() {
+            return;
+        }
+        self.local_folders = self.local.add_folders(folders);
+        cx.emit(AppEvent::Notify("已添加本地音乐文件夹，正在扫描…".into()));
+        self.rescan_local(cx);
+        cx.notify();
+    }
+
+    pub fn remove_local_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.local_folders = self.local.remove_folder(&folder);
+        cx.emit(AppEvent::Notify("已移除文件夹，正在刷新本地曲库…".into()));
+        self.rescan_local(cx);
+        cx.notify();
+    }
+
+    pub fn rescan_local(&mut self, cx: &mut Context<Self>) {
+        if self.local_scanning {
+            return;
+        }
+        self.local_scanning = true;
+        let local = self.local.clone();
+        self.io(
+            cx,
+            async move {
+                let count = tokio::task::spawn_blocking(move || local.rescan_blocking()).await?;
+                Ok(count)
+            },
+            |this, res, cx| {
+                this.local_scanning = false;
+                match res {
+                    Ok(count) => {
+                        this.local_track_count = count;
+                        this.invalidate_local_pages(cx);
+                        this.sync_local_account(cx);
+                        this.start_local_enrichment(cx);
+                    }
+                    Err(e) => cx.emit(AppEvent::Error(format!("本地扫描失败: {e}"))),
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn invalidate_local_pages(&mut self, cx: &mut Context<Self>) {
+        self.pages.retain(|r, _| {
+            !matches!(
+                r,
+                Route::Playlist(ProviderId::Local, _)
+                    | Route::Album(ProviderId::Local, _)
+                    | Route::Artist(ProviderId::Local, _)
+            )
+        });
+        self.searches
+            .retain(|(pid, _, _), _| *pid != ProviderId::Local);
+        self.artist_albums
+            .retain(|(pid, _), _| *pid != ProviderId::Local);
+        let cur = self.route.clone();
+        if matches!(
+            cur,
+            Route::Playlist(ProviderId::Local, _)
+                | Route::Album(ProviderId::Local, _)
+                | Route::Artist(ProviderId::Local, _)
+        ) {
+            self.ensure_loaded(&cur, true, cx);
+        }
+    }
+
+    fn sync_local_account(&mut self, cx: &mut Context<Self>) {
+        self.local_playlists = self.local.custom_playlists();
+        let Some(p) = self.provider(ProviderId::Local) else {
+            return;
+        };
+        let p2 = p.clone();
+        self.io(
+            cx,
+            async move { p2.user_playlists("local").await },
+            |this, res, _| {
+                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&ProviderId::Local)) {
+                    a.playlists = list;
+                }
+            },
+        );
+        let p3 = p.clone();
+        self.io(
+            cx,
+            async move { p3.liked_track_ids("local").await },
+            |this, res, _| {
+                if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&ProviderId::Local)) {
+                    a.liked = ids.into_iter().collect();
+                }
+            },
+        );
+        self.reload_collections(ProviderId::Local, p, cx);
+    }
+
+    /// Background online enrichment for local tracks missing cover or lyrics.
+    /// Results are cached in Mono's data directory; user music files are never modified.
+    fn start_local_enrichment(&mut self, cx: &mut Context<Self>) {
+        if self.local_enriching {
+            return;
+        }
+        let missing = self.local.tracks_needing_enrichment();
+        if missing.is_empty() {
+            return;
+        }
+        // Order online providers: primary online provider first, then others.
+        let mut online: Vec<Arc<dyn MusicProvider>> = Vec::new();
+        if let Some(p) = self.provider(self.primary())
+            && p.capabilities().requires_login
+        {
+            online.push(p);
+        }
+        for (&pid, acc) in &self.accounts {
+            if pid != self.primary() && acc.provider.capabilities().requires_login {
+                online.push(acc.provider.clone());
+            }
+        }
+        if online.is_empty() {
+            return;
+        }
+
+        self.local_enriching = true;
+        let local = self.local.clone();
+        self.io(
+            cx,
+            async move {
+                let mut enriched_count = 0usize;
+                for (track, need_cover, need_lyrics) in missing {
+                    let artist = track.artist_names();
+                    let query = if artist.is_empty() || artist == "未知歌手" {
+                        track.name.clone()
+                    } else {
+                        format!("{} {}", track.name, artist)
+                    };
+                    let mut matched_cover: Option<String> = None;
+                    let mut matched_lrc: Option<String> = None;
+                    let mut matched_tr: Option<String> = None;
+
+                    for provider in &online {
+                        let Ok(page) = provider.search(&query, SearchKind::Tracks, 0, 5).await
+                        else {
+                            continue;
+                        };
+                        let SearchResults::Tracks(candidates) = page.results else {
+                            continue;
+                        };
+                        let Some(best) = pick_best_online_match(&track, &candidates) else {
+                            continue;
+                        };
+                        if need_cover && matched_cover.is_none() {
+                            matched_cover = best.album.cover_url.clone();
+                        }
+                        if need_lyrics
+                            && matched_lrc.is_none()
+                            && let Ok(lyrics) = provider.lyrics(best.id()).await
+                            && !lyrics.is_empty()
+                        {
+                            let (lrc, tr) = serialize_lyrics_lrc(&lyrics);
+                            matched_lrc = Some(lrc);
+                            matched_tr = tr;
+                        }
+                        if (!need_cover || matched_cover.is_some())
+                            && (!need_lyrics || matched_lrc.is_some())
+                        {
+                            break;
+                        }
+                    }
+
+                    if matched_cover.is_some() || matched_lrc.is_some() {
+                        enriched_count += 1;
+                    }
+                    local.save_enrichment(track.id(), matched_cover, matched_lrc, matched_tr);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(enriched_count)
+            },
+            |this, res, cx| {
+                this.local_enriching = false;
+                if let Ok(n) = res
+                    && n > 0
+                {
+                    this.invalidate_local_pages(cx);
+                    this.sync_local_account(cx);
+                    cx.emit(AppEvent::Notify(format!(
+                        "已为 {n} 首本地歌曲补全封面或歌词"
+                    )));
+                }
+            },
+        );
+    }
+
+    pub fn create_local_playlist(&mut self, name: String, cx: &mut Context<Self>) -> Result<()> {
+        let pl = self.local.create_playlist(&name)?;
+        self.sync_local_account(cx);
+        cx.emit(AppEvent::Notify(format!("已创建本地歌单「{}」", pl.name)));
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn rename_local_playlist(
+        &mut self,
+        id: String,
+        new_name: String,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.local.rename_playlist(&id, &new_name)?;
+        self.invalidate_local_pages(cx);
+        self.sync_local_account(cx);
+        cx.emit(AppEvent::Notify(format!(
+            "歌单已重命名为「{}」",
+            new_name.trim()
+        )));
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn delete_local_playlist(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Err(e) = self.local.delete_playlist(&id) {
+            cx.emit(AppEvent::Error(format!("删除失败: {e}")));
+            return;
+        }
+        if self.route == Route::Playlist(ProviderId::Local, id.clone()) {
+            self.route = Route::Playlist(ProviderId::Local, LOCAL_ALL_ID.into());
+            self.ensure_loaded(&self.route.clone(), true, cx);
+            cx.emit(AppEvent::Navigated);
+        }
+        self.invalidate_local_pages(cx);
+        self.sync_local_account(cx);
+        cx.emit(AppEvent::Notify("已删除本地歌单".into()));
+        cx.notify();
+    }
+
+    pub fn add_track_to_local_playlist(
+        &mut self,
+        playlist_id: &str,
+        track_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match self.local.add_track_to_playlist(playlist_id, track_id) {
+            Ok(true) => {
+                self.invalidate_local_pages(cx);
+                self.sync_local_account(cx);
+                cx.emit(AppEvent::Notify("已添加到本地歌单".into()));
+            }
+            Ok(false) => {
+                cx.emit(AppEvent::Notify("歌曲已在歌单中".into()));
+            }
+            Err(e) => cx.emit(AppEvent::Error(format!("添加失败: {e}"))),
+        }
+        cx.notify();
+    }
+
+    pub fn remove_track_from_local_playlist(
+        &mut self,
+        playlist_id: &str,
+        track_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match self.local.remove_track_from_playlist(playlist_id, track_id) {
+            Ok(()) => {
+                self.invalidate_local_pages(cx);
+                self.sync_local_account(cx);
+                cx.emit(AppEvent::Notify("已从本地歌单移除".into()));
+            }
+            Err(e) => cx.emit(AppEvent::Error(format!("移除失败: {e}"))),
+        }
+        cx.notify();
+    }
+
+    pub fn is_custom_local_playlist(id: &str) -> bool {
+        id != LOCAL_ALL_ID && id != LOCAL_LIKED_ID
+    }
+}
+
+fn pick_best_online_match<'a>(local: &Track, candidates: &'a [Track]) -> Option<&'a Track> {
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect::<String>()
+    };
+    let target_name = norm(&local.name);
+    candidates
+        .iter()
+        .max_by_key(|c| {
+            let mut score = 0i32;
+            let cname = norm(&c.name);
+            if cname == target_name {
+                score += 50;
+            } else if cname.contains(&target_name) || target_name.contains(&cname) {
+                score += 20;
+            }
+            let local_artist = norm(&local.artist_names());
+            let cand_artist = norm(&c.artist_names());
+            if !local_artist.is_empty()
+                && local_artist != "未知歌手"
+                && (cand_artist.contains(&local_artist) || local_artist.contains(&cand_artist))
+            {
+                score += 30;
+            }
+            if local.duration_ms > 0 && c.duration_ms > 0 {
+                let diff = local.duration_ms.abs_diff(c.duration_ms);
+                if diff <= 3_000 {
+                    score += 20;
+                } else if diff <= 12_000 {
+                    score += 8;
+                } else if diff > 45_000 {
+                    score -= 25;
+                }
+            }
+            score
+        })
+        .filter(|c| {
+            let cname = norm(&c.name);
+            cname == target_name || cname.contains(&target_name) || target_name.contains(&cname)
+        })
+}
+
+fn serialize_lyrics_lrc(lyrics: &Lyrics) -> (String, Option<String>) {
+    let fmt_stamp = |ms: u64| {
+        let mins = ms / 60_000;
+        let secs = (ms % 60_000) / 1000;
+        let centis = (ms % 1000) / 10;
+        format!("[{mins:02}:{secs:02}.{centis:02}]")
+    };
+    let mut lrc = String::new();
+    let mut tr = String::new();
+    for line in &lyrics.lines {
+        let stamp = fmt_stamp(line.time_ms);
+        lrc.push_str(&stamp);
+        lrc.push_str(&line.text);
+        lrc.push('\n');
+        if let Some(t) = &line.translation {
+            tr.push_str(&stamp);
+            tr.push_str(t);
+            tr.push('\n');
+        }
+    }
+    let tr_opt = (!tr.is_empty()).then_some(tr);
+    (lrc, tr_opt)
 }

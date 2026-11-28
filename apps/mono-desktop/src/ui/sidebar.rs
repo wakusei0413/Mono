@@ -4,6 +4,7 @@ use gpui_kit::component::sidebar::{
 use gpui_kit::component::{ActiveTheme, Icon, IconName};
 use gpui_kit::*;
 use mono_core::{PlaylistSummary, ProviderId};
+use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID};
 
 use super::MonoApp;
 use super::widgets::{lucide, own_icon, sz};
@@ -75,7 +76,7 @@ impl MonoApp {
                 ))),
             );
 
-        // One group per signed-in platform, so more sources slot in naturally.
+        // One group per signed-in online platform, so more sources slot in naturally.
         let accounts = s.signed_in();
         let multi = accounts.len() > 1;
         let recent = || nav(state, &route, "最近播放", lucide("clock"), Route::Recent);
@@ -84,13 +85,17 @@ impl MonoApp {
                 .child(SidebarGroup::new("我的音乐").child(SidebarMenu::new().child(recent())));
         }
         for (i, (pid, account)) in accounts.into_iter().enumerate() {
-            let mut mine = SidebarMenu::new().child(nav(
-                state,
-                &route,
-                "每日推荐",
-                Icon::new(IconName::Calendar),
-                Route::Daily(pid),
-            ));
+            let caps = s.provider_caps(pid);
+            let mut mine = SidebarMenu::new();
+            if caps.supports_daily {
+                mine = mine.child(nav(
+                    state,
+                    &route,
+                    "每日推荐",
+                    Icon::new(IconName::Calendar),
+                    Route::Daily(pid),
+                ));
+            }
             if let Some(liked) = account.liked_playlist() {
                 mine = mine.child(nav(
                     state,
@@ -149,6 +154,73 @@ impl MonoApp {
                 );
             }
         }
+
+        // ---- Dedicated Local Music library section
+        let local_count = s.local_track_count;
+        let local_account = s.account(ProviderId::Local);
+        let local_playlists = s.local_playlists.clone();
+        let all_label = if local_count > 0 {
+            format!("全部歌曲 ({local_count})")
+        } else {
+            "全部歌曲".to_string()
+        };
+        let mut local_menu = SidebarMenu::new()
+            .child(nav(
+                state,
+                &route,
+                all_label,
+                lucide("hard-drive"),
+                Route::Playlist(ProviderId::Local, LOCAL_ALL_ID.into()),
+            ))
+            .child(nav(
+                state,
+                &route,
+                "我喜欢的本地音乐",
+                own_icon(own::HEART_FILL),
+                Route::Playlist(ProviderId::Local, LOCAL_LIKED_ID.into()),
+            ));
+        if local_account.is_some_and(|a| !a.saved_albums.is_empty()) {
+            local_menu = local_menu.child(nav(
+                state,
+                &route,
+                "本地专辑",
+                lucide("disc-3"),
+                Route::SavedAlbums(ProviderId::Local),
+            ));
+        }
+        if local_account.is_some_and(|a| !a.followed_artists.is_empty()) {
+            local_menu = local_menu.child(nav(
+                state,
+                &route,
+                "本地歌手",
+                lucide("mic-vocal"),
+                Route::FollowedArtists(ProviderId::Local),
+            ));
+        }
+        sidebar = sidebar.child(SidebarGroup::new("本地音乐").child(local_menu));
+
+        let mut local_pl_menu = SidebarMenu::new().child(
+            SidebarMenuItem::new("新建本地歌单")
+                .icon(Icon::new(IconName::Plus))
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_create_local_playlist(window, cx)),
+                ),
+        );
+        for pl in &local_playlists {
+            local_pl_menu = local_pl_menu.child(nav(
+                state,
+                &route,
+                pl.name.clone(),
+                lucide("list-music"),
+                Route::Playlist(ProviderId::Local, pl.id.clone()),
+            ));
+        }
+        let pl_title = if local_playlists.is_empty() {
+            "本地歌单".to_string()
+        } else {
+            format!("本地歌单 {}", local_playlists.len())
+        };
+        sidebar = sidebar.child(SidebarGroup::new(pl_title).child(local_pl_menu));
 
         sidebar
     }

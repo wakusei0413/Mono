@@ -26,7 +26,11 @@ impl MonoApp {
 
         let (title, count, cards): (&str, usize, Vec<AnyElement>) = if albums {
             (
-                "收藏的专辑",
+                if provider == ProviderId::Local {
+                    "本地专辑"
+                } else {
+                    "收藏的专辑"
+                },
                 account.saved_albums.len(),
                 account
                     .saved_albums
@@ -36,7 +40,11 @@ impl MonoApp {
             )
         } else {
             (
-                "关注的歌手",
+                if provider == ProviderId::Local {
+                    "本地歌手"
+                } else {
+                    "关注的歌手"
+                },
                 account.followed_artists.len(),
                 account
                     .followed_artists

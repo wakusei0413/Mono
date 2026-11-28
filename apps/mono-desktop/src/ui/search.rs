@@ -1,4 +1,4 @@
-//! Search page: `搜索 <keyword>` with 单曲 / 歌单 / 专辑 / 歌手 tabs.
+//! Search page: `搜索 <keyword>` with provider switcher + 单曲 / 歌单 / 专辑 / 歌手 tabs.
 
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use crate::state::{AppState, Load, Route};
 
 pub struct SearchListState {
     list: ListState,
-    key: Option<(String, SearchKind, usize, usize)>,
+    key: Option<(ProviderId, String, SearchKind, usize, usize)>,
 }
 
 impl Default for SearchListState {
@@ -33,8 +33,15 @@ impl Default for SearchListState {
 }
 
 impl SearchListState {
-    fn sync(&mut self, keyword: &str, kind: SearchKind, items: usize, cols: usize) {
-        let key = (keyword.to_string(), kind, items, cols);
+    fn sync(
+        &mut self,
+        provider: ProviderId,
+        keyword: &str,
+        kind: SearchKind,
+        items: usize,
+        cols: usize,
+    ) {
+        let key = (provider, keyword.to_string(), kind, items, cols);
         if self.key.as_ref() != Some(&key) {
             self.list.reset(items);
             self.key = Some(key);
@@ -52,7 +59,8 @@ impl MonoApp {
         let state = self.state.clone();
         let s = self.state.read(cx);
         let kind = s.search_kind;
-        let provider = s.primary();
+        let provider = s.search_provider;
+        let providers = s.available_providers();
         let result = s.search_result(&keyword, kind);
         let (cols, card) = grid_metrics(window);
 
@@ -64,7 +72,8 @@ impl MonoApp {
             },
             _ => 1,
         };
-        self.search_list.sync(&keyword, kind, 1 + body_items, cols);
+        self.search_list
+            .sync(provider, &keyword, kind, 1 + body_items, cols);
 
         let result = Arc::new(result);
         // Shared once so a row click can queue the whole result list.
@@ -77,18 +86,20 @@ impl MonoApp {
         };
         list(self.search_list.list.clone(), move |ix, _, cx| {
             if ix == 0 {
-                return header(&state, &keyword, kind, &result, cx).into_any_element();
+                return header(&state, &keyword, provider, &providers, kind, &result, cx)
+                    .into_any_element();
             }
             match &*result {
                 Load::Ready(page) => match &page.results {
                     SearchResults::Tracks(_) => match &tracks {
-                        Some(tracks) => track_row(&state, tracks, ix - 1, cx).into_any_element(),
+                        Some(tracks) => {
+                            track_row(&state, tracks, ix - 1, None, cx).into_any_element()
+                        }
                         None => div().into_any_element(),
                     },
-                    SearchResults::Playlists(items) => grid_row(
-                        row(items, ix, cols)
-                            .map(|p| playlist_card(&state, p.clone(), card, cx).into_any_element()),
-                    ),
+                    SearchResults::Playlists(items) => grid_row(row(items, ix, cols).map(|p| {
+                        playlist_card(&state, provider, p.clone(), card, cx).into_any_element()
+                    })),
                     SearchResults::Albums(items) => grid_row(
                         row(items, ix, cols)
                             .map(|a| album_card(&state, provider, a, card, cx).into_any_element()),
@@ -129,6 +140,8 @@ pub(super) fn grid_row(cards: impl Iterator<Item = AnyElement>) -> AnyElement {
 fn header(
     state: &Entity<AppState>,
     keyword: &str,
+    provider: ProviderId,
+    providers: &[ProviderId],
     kind: SearchKind,
     result: &Arc<Load<SearchPage>>,
     cx: &App,
@@ -145,6 +158,35 @@ fn header(
         }) => Some(Arc::new(t.clone())),
         _ => None,
     };
+
+    // Provider switcher pills (NetEase / QQ Music / Local)
+    let source_bar = h_flex()
+        .gap_2()
+        .children(providers.iter().copied().map(|pid| {
+            let active = pid == provider;
+            let state = state.clone();
+            div()
+                .id(SharedString::from(format!("search-src-{}", pid.key())))
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .text_sm()
+                .cursor_pointer()
+                .border_1()
+                .when(active, |d| {
+                    d.bg(theme.primary)
+                        .border_color(theme.primary)
+                        .text_color(theme.primary_foreground)
+                        .font_semibold()
+                })
+                .when(!active, |d| {
+                    d.border_color(theme.border)
+                        .text_color(theme.muted_foreground)
+                        .hover(|d| d.bg(theme.secondary).text_color(theme.foreground))
+                })
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_search_provider(pid, cx)))
+                .child(pid.name())
+        }));
 
     let tabs = h_flex()
         .gap(sz(36.))
@@ -177,14 +219,20 @@ fn header(
         .w_full()
         .px_8()
         .pt_4()
-        .gap_5()
+        .gap_4()
         .child(
             h_flex()
-                .gap_2()
-                .text_2xl()
-                .font_bold()
-                .child("搜索")
-                .child(div().text_color(theme.primary).child(keyword.to_string())),
+                .items_center()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_2xl()
+                        .font_bold()
+                        .child("搜索")
+                        .child(div().text_color(theme.primary).child(keyword.to_string())),
+                )
+                .child(source_bar),
         )
         .child(tabs)
         .child(
@@ -196,8 +244,8 @@ fn header(
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(match total {
-                            Some(n) => format!("找到 {n} 个结果"),
-                            None => "搜索中…".to_string(),
+                            Some(n) => format!("在 {} 中找到 {n} 个结果", provider.name()),
+                            None => format!("正在 {} 中搜索…", provider.name()),
                         }),
                 )
                 .when_some(tracks.clone(), |h, tracks| {

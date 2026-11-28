@@ -31,14 +31,43 @@ pub fn sz(v: f32) -> Pixels {
     px(v * scale())
 }
 
-/// NetEase image CDN supports server-side resizing; always ask for exactly
-/// the physical pixels we draw, so no larger bitmaps are decoded or kept.
+/// Format a remote cover URL with provider-aware resizing.
+/// Local file paths are returned unchanged (use [`img_source`] for `img()`).
 pub fn thumb(url: &str, display_px: f32) -> SharedString {
     let device = f32::from_bits(DEVICE_SCALE.load(Ordering::Relaxed));
     // Round up to a multiple of 8 so tiny layout changes reuse the cache.
     let n = (((display_px * device) / 8.0).ceil() * 8.0) as u32;
-    let sep = if url.contains('?') { '&' } else { '?' };
-    format!("{url}{sep}param={n}y{n}").into()
+    if url.contains("music.126.net") || url.contains("music.163.com") {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        return format!("{url}{sep}param={n}y{n}").into();
+    }
+    if url.contains("y.gtimg.cn/music/photo_new/") && url.contains("R300x300") {
+        let bucket = if n <= 150 {
+            "R150x150"
+        } else if n <= 300 {
+            "R300x300"
+        } else if n <= 500 {
+            "R500x500"
+        } else {
+            "R800x800"
+        };
+        return url.replace("R300x300", bucket).into();
+    }
+    url.to_string().into()
+}
+
+/// Build a GPUI `ImageSource` for either a remote URL or a local file path.
+pub fn img_source(url: &str, display_px: f32) -> ImageSource {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return ImageSource::from(thumb(url, display_px));
+    }
+    if let Some(rest) = url.strip_prefix("file:///") {
+        #[cfg(target_os = "windows")]
+        return ImageSource::from(std::path::PathBuf::from(rest.replace('/', "\\")));
+        #[cfg(not(target_os = "windows"))]
+        return ImageSource::from(std::path::PathBuf::from(format!("/{rest}")));
+    }
+    ImageSource::from(std::path::PathBuf::from(url))
 }
 
 pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
@@ -64,7 +93,7 @@ pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
             .overflow_hidden()
             .bg(muted)
             .child(
-                img(thumb(url, size * scale()))
+                img(img_source(url, size * scale()))
                     .size_full()
                     // Content masks are rectangular; round the image itself.
                     .rounded(radius)
@@ -93,7 +122,7 @@ pub fn cover_round(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
         .bg(muted)
         .when_some(url.map(str::to_string), |d, url| {
             d.child(
-                img(thumb(&url, size * scale()))
+                img(img_source(&url, size * scale()))
                     .size_full()
                     .rounded_full()
                     .object_fit(ObjectFit::Cover),

@@ -80,6 +80,9 @@ impl MonoApp {
         let show_lyrics = s.show_lyrics;
         let show_queue = s.show_queue;
         let comments_open = s.show_lyrics && s.now_tab == crate::state::NowTab::Comments;
+        let supports_comments = track
+            .as_ref()
+            .is_some_and(|t| s.provider_caps(t.key.provider).supports_comments);
         // Superscript counters, as in NetEase: "100w+" red hearts, "1w+" comments.
         let like_count = s.like_count.clone();
         let comment_count = s
@@ -253,23 +256,28 @@ impl MonoApp {
                                         },
                                     ),
                                 ))
-                                .child(with_count(
-                                    comment_count.clone(),
-                                    muted,
-                                    icon_button(
-                                        "comments",
-                                        lucide("message-square"),
-                                        if comments_open { theme.primary } else { fg },
-                                        fg,
-                                        move |_, _, cx| {
-                                            state_comments.update(cx, |s, cx| s.toggle_comments(cx))
-                                        },
-                                    )
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new("评论")
-                                            .build(window, cx)
-                                    }),
-                                ))
+                                .when(supports_comments, |d| {
+                                    d.child(with_count(
+                                        comment_count.clone(),
+                                        muted,
+                                        icon_button(
+                                            "comments",
+                                            lucide("message-square"),
+                                            if comments_open { theme.primary } else { fg },
+                                            fg,
+                                            move |_, _, cx| {
+                                                state_comments
+                                                    .update(cx, |s, cx| s.toggle_comments(cx))
+                                            },
+                                        )
+                                        .tooltip(
+                                            |window, cx| {
+                                                gpui_kit::component::tooltip::Tooltip::new("评论")
+                                                    .build(window, cx)
+                                            },
+                                        ),
+                                    ))
+                                })
                             })
                             .when(!has_track, |this| {
                                 this.child(

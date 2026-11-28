@@ -1,0 +1,467 @@
+//! Recursive local folder scanner: audio tag parsing (`lofty`), embedded &
+//! sidecar covers, sidecar `.lrc` lyrics, and `.cue` sheet splitting.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use lofty::config::ParseOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::probe::Probe;
+use lofty::tag::ItemKey;
+use mono_core::{Album, Artist, ProviderId, Quality, Track, TrackKey, storage};
+use sha2::{Digest, Sha256};
+
+use crate::cue;
+
+const AUDIO_EXTS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "alac", "opus", "aiff", "aif",
+];
+
+const COVER_NAMES: &[&str] = &["cover", "folder", "front", "album", "artwork", "thumb"];
+const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+
+#[derive(Debug, Clone)]
+pub struct ScannedTrack {
+    pub track: Track,
+    pub path: PathBuf,
+    pub format: String,
+    pub bitrate: u64,
+    pub size: u64,
+    pub quality: Quality,
+    pub range_start_ms: Option<u64>,
+    pub range_end_ms: Option<u64>,
+    pub embedded_lyrics: Option<String>,
+    pub sidecar_lrc: Option<PathBuf>,
+    pub has_local_cover: bool,
+    pub has_local_lyrics: bool,
+}
+
+type BackingInfo = (u64, u64, u64, String, Quality, Option<String>);
+
+pub fn scan_folders(folders: &[PathBuf]) -> Vec<ScannedTrack> {
+    let cover_dir = storage::data_dir().join("local-covers");
+    let _ = std::fs::create_dir_all(&cover_dir);
+
+    let mut cue_files = Vec::new();
+    let mut audio_files = Vec::new();
+    let mut seen_dirs = HashSet::new();
+
+    for root in folders {
+        if root.is_dir() {
+            walk_dir(root, &mut seen_dirs, &mut cue_files, &mut audio_files);
+        }
+    }
+
+    let mut folder_covers: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut cue_claimed: HashSet<PathBuf> = HashSet::new();
+    let mut results = Vec::new();
+
+    // 1. Process CUE sheets first and record which backing audio images they own.
+    for cue_path in &cue_files {
+        let Some(cue_tracks) = cue::parse_cue_file(cue_path) else {
+            continue;
+        };
+        // Cache probed properties & cover per backing audio file.
+        let mut backing_cache: HashMap<PathBuf, BackingInfo> = HashMap::new();
+
+        for ct in cue_tracks {
+            let canonical = canonical_key(&ct.audio_path);
+            cue_claimed.insert(canonical);
+
+            let (total_ms, bitrate, size, format, quality, cover_url) = backing_cache
+                .entry(ct.audio_path.clone())
+                .or_insert_with(|| probe_backing(&ct.audio_path, &cover_dir, &mut folder_covers))
+                .clone();
+
+            let end_ms = ct
+                .end_ms
+                .or_else(|| (total_ms > ct.start_ms).then_some(total_ms));
+            let duration_ms = end_ms.map(|e| e.saturating_sub(ct.start_ms)).unwrap_or(0);
+            let id = track_id(&ct.audio_path, Some(ct.track_no));
+            let artists = split_artists(&ct.performer);
+            let album_id = slug_id("alb", &format!("{}::{}", ct.album_artist, ct.album));
+            let has_local_cover = cover_url.is_some();
+
+            results.push(ScannedTrack {
+                track: Track {
+                    key: TrackKey {
+                        provider: ProviderId::Local,
+                        id,
+                    },
+                    name: ct.title,
+                    alias: None,
+                    artists,
+                    album: Album {
+                        id: album_id,
+                        name: ct.album,
+                        cover_url,
+                    },
+                    duration_ms,
+                    vip: false,
+                },
+                path: ct.audio_path,
+                format,
+                bitrate,
+                size,
+                quality,
+                range_start_ms: Some(ct.start_ms),
+                range_end_ms: end_ms,
+                embedded_lyrics: None,
+                sidecar_lrc: None,
+                has_local_cover,
+                has_local_lyrics: false,
+            });
+        }
+    }
+
+    // 2. Process standalone audio files not claimed by a CUE sheet.
+    for audio_path in audio_files {
+        if cue_claimed.contains(&canonical_key(&audio_path)) {
+            continue;
+        }
+        if let Some(scanned) = scan_single_file(&audio_path, &cover_dir, &mut folder_covers) {
+            results.push(scanned);
+        }
+    }
+
+    // Stable deterministic order: album, then path / track start.
+    results.sort_by(|a, b| {
+        a.track
+            .album
+            .name
+            .cmp(&b.track.album.name)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.range_start_ms.cmp(&b.range_start_ms))
+    });
+    results
+}
+
+fn walk_dir(
+    dir: &Path,
+    seen: &mut HashSet<PathBuf>,
+    cue_files: &mut Vec<PathBuf>,
+    audio_files: &mut Vec<PathBuf>,
+) {
+    let canon = canonical_key(dir);
+    if !seen.insert(canon) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with('.')
+        {
+            continue;
+        }
+        if path.is_dir() {
+            walk_dir(&path, seen, cue_files, audio_files);
+        } else if path.is_file()
+            && let Some(ext) = path.extension().and_then(|e| e.to_str())
+        {
+            let lower = ext.to_ascii_lowercase();
+            if lower == "cue" {
+                cue_files.push(path);
+            } else if AUDIO_EXTS.contains(&lower.as_str()) {
+                audio_files.push(path);
+            }
+        }
+    }
+}
+
+fn probe_backing(
+    path: &Path,
+    cover_dir: &Path,
+    folder_covers: &mut HashMap<PathBuf, Option<String>>,
+) -> (u64, u64, u64, String, Quality, Option<String>) {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let format = ext_format(path);
+    let mut duration_ms = 0u64;
+    let mut bitrate = 0u64;
+    let mut bit_depth = None;
+    let mut sample_rate = None;
+    let mut cover = None;
+
+    if let Ok(probe) = Probe::open(path)
+        && let Ok(tagged) = probe.options(ParseOptions::new()).read()
+    {
+        let props = tagged.properties();
+        duration_ms = props.duration().as_millis() as u64;
+        bitrate = props.audio_bitrate().unwrap_or(0) as u64 * 1000;
+        bit_depth = props.bit_depth();
+        sample_rate = props.sample_rate();
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag())
+            && let Some(pic) = tag.pictures().first()
+        {
+            cover = save_embedded_cover(pic.data(), pic.mime_type().map(|m| m.as_str()), cover_dir);
+        }
+    }
+    if cover.is_none() {
+        cover = find_folder_cover(path.parent(), folder_covers);
+    }
+    let quality = infer_quality(&format, bitrate, bit_depth, sample_rate);
+    (duration_ms, bitrate, size, format, quality, cover)
+}
+
+fn scan_single_file(
+    path: &Path,
+    cover_dir: &Path,
+    folder_covers: &mut HashMap<PathBuf, Option<String>>,
+) -> Option<ScannedTrack> {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let format = ext_format(path);
+    let mut title: Option<String> = None;
+    let mut artist_raw: Option<String> = None;
+    let mut album_name: Option<String> = None;
+    let mut duration_ms = 0u64;
+    let mut bitrate = 0u64;
+    let mut bit_depth = None;
+    let mut sample_rate = None;
+    let mut cover: Option<String> = None;
+    let mut embedded_lyrics: Option<String> = None;
+
+    if let Ok(probe) = Probe::open(path)
+        && let Ok(tagged) = probe.options(ParseOptions::new()).read()
+    {
+        let props = tagged.properties();
+        duration_ms = props.duration().as_millis() as u64;
+        bitrate = props.audio_bitrate().unwrap_or(0) as u64 * 1000;
+        bit_depth = props.bit_depth();
+        sample_rate = props.sample_rate();
+
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            title = tag
+                .get_string(&ItemKey::TrackTitle)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            artist_raw = tag
+                .get_string(&ItemKey::TrackArtist)
+                .or_else(|| tag.get_string(&ItemKey::AlbumArtist))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            album_name = tag
+                .get_string(&ItemKey::AlbumTitle)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            embedded_lyrics = tag
+                .get_string(&ItemKey::Lyrics)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(pic) = tag.pictures().first() {
+                cover =
+                    save_embedded_cover(pic.data(), pic.mime_type().map(|m| m.as_str()), cover_dir);
+            }
+        }
+    }
+
+    // Filename fallback (`Artist - Title.ext` or `Title.ext`).
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("未知歌曲");
+    if title.is_none() || artist_raw.is_none() {
+        let (fn_artist, fn_title) = split_filename(stem);
+        if title.is_none() {
+            title = Some(fn_title);
+        }
+        if artist_raw.is_none() {
+            artist_raw = fn_artist;
+        }
+    }
+
+    let name = title.unwrap_or_else(|| stem.to_string());
+    let artist_str = artist_raw.unwrap_or_else(|| "未知歌手".into());
+    let artists = split_artists(&artist_str);
+    let album_str = album_name.unwrap_or_else(|| {
+        path.parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "未知专辑".into())
+    });
+
+    if cover.is_none() {
+        cover = find_folder_cover(path.parent(), folder_covers);
+    }
+    let sidecar_lrc = find_sidecar_lrc(path);
+    let has_local_cover = cover.is_some();
+    let has_local_lyrics = embedded_lyrics.is_some() || sidecar_lrc.is_some();
+    let primary_artist = artists
+        .first()
+        .map(|a| a.name.as_str())
+        .unwrap_or("未知歌手");
+    let album_id = slug_id("alb", &format!("{primary_artist}::{album_str}"));
+    let quality = infer_quality(&format, bitrate, bit_depth, sample_rate);
+
+    Some(ScannedTrack {
+        track: Track {
+            key: TrackKey {
+                provider: ProviderId::Local,
+                id: track_id(path, None),
+            },
+            name,
+            alias: None,
+            artists,
+            album: Album {
+                id: album_id,
+                name: album_str,
+                cover_url: cover,
+            },
+            duration_ms,
+            vip: false,
+        },
+        path: path.to_path_buf(),
+        format,
+        bitrate,
+        size,
+        quality,
+        range_start_ms: None,
+        range_end_ms: None,
+        embedded_lyrics,
+        sidecar_lrc,
+        has_local_cover,
+        has_local_lyrics,
+    })
+}
+
+fn find_sidecar_lrc(audio_path: &Path) -> Option<PathBuf> {
+    let lrc = audio_path.with_extension("lrc");
+    if lrc.is_file() {
+        return Some(lrc);
+    }
+    let lrc_upper = audio_path.with_extension("LRC");
+    if lrc_upper.is_file() {
+        return Some(lrc_upper);
+    }
+    None
+}
+
+fn find_folder_cover(
+    dir: Option<&Path>,
+    cache: &mut HashMap<PathBuf, Option<String>>,
+) -> Option<String> {
+    let dir = dir?;
+    if let Some(found) = cache.get(dir) {
+        return found.clone();
+    }
+    let mut found = None;
+    'outer: for name in COVER_NAMES {
+        for ext in COVER_EXTS {
+            let p = dir.join(format!("{name}.{ext}"));
+            if p.is_file() {
+                found = Some(p.to_string_lossy().into_owned());
+                break 'outer;
+            }
+        }
+    }
+    cache.insert(dir.to_path_buf(), found.clone());
+    found
+}
+
+fn save_embedded_cover(data: &[u8], mime: Option<&str>, cover_dir: &Path) -> Option<String> {
+    if data.is_empty() {
+        return None;
+    }
+    let ext = match mime {
+        Some(m) if m.contains("png") => "png",
+        Some(m) if m.contains("webp") => "webp",
+        _ if data.starts_with(&[0x89, b'P', b'N', b'G']) => "png",
+        _ => "jpg",
+    };
+    let hash = short_hash(data);
+    let out = cover_dir.join(format!("{hash}.{ext}"));
+    if !out.exists()
+        && let Err(e) = std::fs::write(&out, data)
+    {
+        log::warn!("write local cover cache failed: {e}");
+        return None;
+    }
+    Some(out.to_string_lossy().into_owned())
+}
+
+fn split_filename(stem: &str) -> (Option<String>, String) {
+    if let Some((a, b)) = stem.split_once(" - ") {
+        let (a, b) = (a.trim(), b.trim());
+        if !a.is_empty() && !b.is_empty() {
+            return (Some(a.to_string()), b.to_string());
+        }
+    }
+    (None, stem.trim().to_string())
+}
+
+fn split_artists(raw: &str) -> Vec<Artist> {
+    let parts: Vec<&str> = raw
+        .split(['/', ';', '、'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return vec![Artist {
+            id: slug_id("art", "未知歌手"),
+            name: "未知歌手".into(),
+        }];
+    }
+    parts
+        .into_iter()
+        .map(|name| Artist {
+            id: slug_id("art", name),
+            name: name.to_string(),
+        })
+        .collect()
+}
+
+fn ext_format(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "mp3".into())
+}
+
+fn infer_quality(
+    format: &str,
+    bitrate: u64,
+    bit_depth: Option<u8>,
+    sample_rate: Option<u32>,
+) -> Quality {
+    let lossless = matches!(format, "flac" | "wav" | "alac" | "aiff" | "aif");
+    if lossless {
+        if bit_depth.is_some_and(|b| b >= 24) || sample_rate.is_some_and(|sr| sr > 48_000) {
+            return Quality::HiRes;
+        }
+        return Quality::Lossless;
+    }
+    if bitrate >= 256_000 {
+        Quality::Higher
+    } else {
+        Quality::Standard
+    }
+}
+
+fn canonical_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn track_id(path: &Path, cue_track: Option<u32>) -> String {
+    let canon = canonical_key(path);
+    let mut input = canon.to_string_lossy().to_lowercase();
+    if let Some(no) = cue_track {
+        input.push_str(&format!("#cue:{no:02}"));
+    }
+    format!("loc_{}", short_hash(input.as_bytes()))
+}
+
+pub fn slug_id(prefix: &str, key: &str) -> String {
+    format!("{prefix}_{}", short_hash(key.to_lowercase().as_bytes()))
+}
+
+fn short_hash(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(&digest[..12])
+}

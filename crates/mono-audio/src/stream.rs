@@ -43,7 +43,11 @@ impl Shared {
 }
 
 /// Start downloading `url` on a background thread.
-pub fn spawn_download(url: String, size_hint: Option<u64>) -> Arc<Shared> {
+pub fn spawn_download(
+    url: String,
+    size_hint: Option<u64>,
+    headers: Vec<(String, String)>,
+) -> Arc<Shared> {
     let shared = Arc::new(Shared::default());
     if let Some(t) = size_hint.filter(|&t| t > 0) {
         let mut i = shared.inner.lock();
@@ -54,7 +58,7 @@ pub fn spawn_download(url: String, size_hint: Option<u64>) -> Arc<Shared> {
     std::thread::Builder::new()
         .name("mono-audio-download".into())
         .spawn(move || {
-            if let Err(e) = download(&url, &s) {
+            if let Err(e) = download(&url, &headers, &s) {
                 log::warn!("download failed: {e}");
                 s.inner.lock().error = Some(e.to_string());
             }
@@ -65,12 +69,16 @@ pub fn spawn_download(url: String, size_hint: Option<u64>) -> Arc<Shared> {
     shared
 }
 
-fn download(url: &str, s: &Shared) -> anyhow::Result<()> {
+fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Result<()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(None)
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()?;
-    let mut resp = client.get(url).send()?.error_for_status()?;
+    let mut req = client.get(url);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let mut resp = req.send()?.error_for_status()?;
     if let Some(len) = resp.content_length() {
         s.inner.lock().total = Some(len);
     }

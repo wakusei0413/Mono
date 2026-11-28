@@ -65,7 +65,12 @@ fn civil(secs: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-fn comment_row(state: &Entity<AppState>, c: &Comment, accent: Hsla) -> impl IntoElement {
+fn comment_row(
+    state: &Entity<AppState>,
+    c: &Comment,
+    accent: Hsla,
+    can_write: bool,
+) -> impl IntoElement {
     let state = state.clone();
     let id = c.id.clone();
     let liked = c.liked;
@@ -129,12 +134,14 @@ fn comment_row(state: &Entity<AppState>, c: &Comment, accent: Hsla) -> impl Into
                                 .py_1()
                                 .rounded_full()
                                 .items_center()
-                                .cursor_pointer()
-                                .text_color(if liked { accent } else { white().opacity(0.5) })
-                                .hover(|d| d.bg(white().opacity(0.08)))
-                                .on_click(move |_, _, cx| {
-                                    state.update(cx, |s, cx| s.toggle_comment_like(&id, cx))
+                                .when(can_write, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|d| d.bg(white().opacity(0.08)))
+                                        .on_click(move |_, _, cx| {
+                                            state.update(cx, |s, cx| s.toggle_comment_like(&id, cx))
+                                        })
                                 })
+                                .text_color(if liked { accent } else { white().opacity(0.5) })
                                 .child(Icon::new(IconName::ThumbsUp).xsmall())
                                 .when(c.liked_count > 0, |d| {
                                     d.child(format_compact(c.liked_count))
@@ -193,6 +200,9 @@ impl MonoApp {
         let view = s.comment_view;
         let comments = s.comments.clone();
         let loading_more = s.comments_loading_more;
+        let can_write = s
+            .current_track()
+            .is_some_and(|t| s.provider_caps(t.key.provider).supports_comment_write);
         let input = self.comment_input.clone();
 
         // Infinite scroll for 最新: fetch the next page near the bottom.
@@ -217,7 +227,10 @@ impl MonoApp {
                     _ => page.comments.iter().collect(),
                 };
                 v_flex()
-                    .children(rows.into_iter().map(|c| comment_row(&state, c, accent)))
+                    .children(
+                        rows.into_iter()
+                            .map(|c| comment_row(&state, c, accent, can_write)),
+                    )
                     .when(page.hot.is_empty() && page.comments.is_empty(), |d| {
                         d.child(
                             div()
@@ -225,7 +238,11 @@ impl MonoApp {
                                 .text_center()
                                 .text_sm()
                                 .text_color(white().opacity(0.5))
-                                .child("还没有评论，来写第一条吧"),
+                                .child(if can_write {
+                                    "还没有评论，来写第一条吧"
+                                } else {
+                                    "暂无评论"
+                                }),
                         )
                     })
                     .when(view == CommentView::Latest && page.has_more, |d| {
@@ -295,44 +312,46 @@ impl MonoApp {
                     .pr_2()
                     .child(list),
             )
-            // Composer, pinned to the bottom like a chat box.
-            .child(
-                h_flex()
-                    .mt_3()
-                    .mb_4()
-                    .h(sz(44.))
-                    .pl_4()
-                    .pr_1()
-                    .gap_2()
-                    .items_center()
-                    .rounded_full()
-                    .bg(white().opacity(0.10))
-                    .border_1()
-                    .border_color(white().opacity(0.08))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(white())
-                            .child(Input::new(&input).appearance(false).text_color(white())),
-                    )
-                    .child(
-                        div()
-                            .id("send-comment")
-                            .px_4()
-                            .py_1p5()
-                            .rounded_full()
-                            .bg(accent)
-                            .text_color(white())
-                            .text_sm()
-                            .cursor_pointer()
-                            .hover(|d| d.opacity(0.9))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.submit_comment(input.clone(), window, cx)
-                            }))
-                            .child("发布"),
-                    ),
-            )
+            // Composer, pinned to the bottom like a chat box (only for platforms supporting writes).
+            .when(can_write, |d| {
+                d.child(
+                    h_flex()
+                        .mt_3()
+                        .mb_4()
+                        .h(sz(44.))
+                        .pl_4()
+                        .pr_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_full()
+                        .bg(white().opacity(0.10))
+                        .border_1()
+                        .border_color(white().opacity(0.08))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(white())
+                                .child(Input::new(&input).appearance(false).text_color(white())),
+                        )
+                        .child(
+                            div()
+                                .id("send-comment")
+                                .px_4()
+                                .py_1p5()
+                                .rounded_full()
+                                .bg(accent)
+                                .text_color(white())
+                                .text_sm()
+                                .cursor_pointer()
+                                .hover(|d| d.opacity(0.9))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.submit_comment(input.clone(), window, cx)
+                                }))
+                                .child("发布"),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }

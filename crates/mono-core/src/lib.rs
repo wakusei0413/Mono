@@ -11,5 +11,5 @@ pub mod storage;
 
 pub use lyrics::{LyricLine, Lyrics};
 pub use model::*;
-pub use provider::{MusicProvider, QrLogin, QrStatus};
+pub use provider::{LoginMethod, MusicProvider, ProviderCapabilities, QrImage, QrLogin, QrStatus};
 pub use queue::{PlayMode, PlayQueue};

@@ -3,6 +3,7 @@ use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt as _};
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{HomeSection, PlaylistSummary, format_count};
 
@@ -33,7 +34,10 @@ impl MonoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.state.clone();
-        let home = self.state.read(cx).home.clone();
+        let (home, primary) = {
+            let s = self.state.read(cx);
+            (s.home.clone(), s.primary())
+        };
 
         let (cols, card) = grid_metrics(window);
 
@@ -53,7 +57,7 @@ impl MonoApp {
                                     div().flex().flex_wrap().gap(sz(GAP)).children(
                                         items
                                             .into_iter()
-                                            .map(|p| playlist_card(&state, p, card, cx)),
+                                            .map(|p| playlist_card(&state, primary, p, card, cx)),
                                     ),
                                 )
                                 .into_any_element(),
@@ -181,12 +185,14 @@ fn chrono_day() -> String {
 
 pub(super) fn playlist_card(
     state: &Entity<AppState>,
+    provider: mono_core::ProviderId,
     p: PlaylistSummary,
     size: f32,
     cx: &App,
 ) -> impl IntoElement {
     let state = state.clone();
     let id = p.id.clone();
+    let show_count = p.play_count > 0;
     v_flex()
         .id(SharedString::from(format!("card-{}", p.id)))
         .w(sz(size))
@@ -195,31 +201,30 @@ pub(super) fn playlist_card(
         .group("card")
         .on_click(move |_, _, cx| {
             let id = id.clone();
-            state.update(cx, |s, cx| {
-                let p = s.primary();
-                s.navigate(Route::Playlist(p, id), cx)
-            })
+            state.update(cx, |s, cx| s.navigate(Route::Playlist(provider, id), cx))
         })
         .child(
             div()
                 .relative()
                 .child(cover(p.cover_url.as_deref(), size, cx))
-                .child(
-                    h_flex()
-                        .absolute()
-                        .top_2()
-                        .right_2()
-                        .px_2()
-                        .py(sz(2.))
-                        .gap_1()
-                        .rounded_full()
-                        .bg(black().opacity(0.35))
-                        .text_color(white())
-                        .text_xs()
-                        .items_center()
-                        .child(Icon::new(IconName::Play).xsmall())
-                        .child(format_count(p.play_count)),
-                ),
+                .when(show_count, |d| {
+                    d.child(
+                        h_flex()
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .px_2()
+                            .py(sz(2.))
+                            .gap_1()
+                            .rounded_full()
+                            .bg(black().opacity(0.35))
+                            .text_color(white())
+                            .text_xs()
+                            .items_center()
+                            .child(Icon::new(IconName::Play).xsmall())
+                            .child(format_count(p.play_count)),
+                    )
+                }),
         )
         .child(
             div()

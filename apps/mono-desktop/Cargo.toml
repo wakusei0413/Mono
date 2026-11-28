@@ -14,6 +14,8 @@ path = "src/main.rs"
 mono-core.workspace = true
 mono-audio.workspace = true
 mono-provider-netease.workspace = true
+mono-provider-qqmusic.workspace = true
+mono-provider-local.workspace = true
 
 gpui-kit.workspace = true
 reqwest_client.workspace = true

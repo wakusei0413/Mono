@@ -306,7 +306,7 @@ impl Quality {
     }
 }
 
-/// A resolved, directly fetchable audio stream.
+/// A resolved, directly fetchable audio stream (HTTP URL or local file path).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamInfo {
     pub url: String,
@@ -317,6 +317,15 @@ pub struct StreamInfo {
     pub trial: bool,
     /// Quality actually delivered (may be lower than requested).
     pub quality: Option<Quality>,
+    /// Optional HTTP headers required to fetch `url` (e.g. `Referer`).
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// Optional segment start offset in milliseconds (e.g. CUE sheet track).
+    #[serde(default)]
+    pub range_start_ms: Option<u64>,
+    /// Optional segment end offset in milliseconds (e.g. CUE sheet track).
+    #[serde(default)]
+    pub range_end_ms: Option<u64>,
 }
 
 /// Human-friendly play count, e.g. `3280万`, `27.4亿`.

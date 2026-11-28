@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use super::MonoApp;
 use super::player_bar::player_bar_height;
-use super::widgets::{album_link, artist_links, cover, sz, thumb};
+use super::widgets::{album_link, artist_links, cover, img_source, sz};
 use crate::state::{AppState, Load, NowTab};
 use crate::theme::MonoTheme;
 
@@ -180,13 +180,13 @@ impl MonoApp {
                 // Small thumbnail is already cached (player bar); the large one
                 // fades in on top as soon as it is available.
                 .child(
-                    img(thumb(&url, 52. * super::widgets::scale()))
+                    img(img_source(&url, 52. * super::widgets::scale()))
                         .absolute()
                         .size_full()
                         .object_fit(ObjectFit::Cover),
                 )
                 .child(
-                    img(thumb(&url, BIG_COVER * super::widgets::scale()))
+                    img(img_source(&url, BIG_COVER * super::widgets::scale()))
                         .absolute()
                         .size_full()
                         .object_fit(ObjectFit::Cover),
@@ -210,6 +210,12 @@ impl MonoApp {
         let lyrics = s.lyrics.clone();
         let state = self.state.clone();
         let tab = s.now_tab;
+        let supports_comments = s.provider_caps(track.key.provider).supports_comments;
+        let active_tab = if supports_comments {
+            tab
+        } else {
+            NowTab::Lyrics
+        };
         let comment_total = s.comments.ready().map(|c| c.total);
 
         if self.lyrics.track_id.as_deref() != Some(track.id()) {
@@ -220,7 +226,7 @@ impl MonoApp {
         }
 
         let active = lyrics.ready().and_then(|l| l.line_at(position_ms));
-        if tab == NowTab::Lyrics && lyrics.ready().is_some_and(|l| !l.is_empty()) {
+        if active_tab == NowTab::Lyrics && lyrics.ready().is_some_and(|l| !l.is_empty()) {
             self.lyrics
                 .follow(active, mono.lyric_scroll_stiffness, window);
         }
@@ -296,7 +302,7 @@ impl MonoApp {
             // so we get the "flowing color" look without any blur pass.
             .when_some(backdrop.clone(), |d, url| {
                 d.child(
-                    img(thumb(&url, 8.))
+                    img(img_source(&url, 8.))
                         .absolute()
                         .top(sz(-80.))
                         .left(sz(-80.))
@@ -393,8 +399,10 @@ impl MonoApp {
                                         white(),
                                     )),
                             )
-                            .child(now_tabs(&state, tab, comment_total))
-                            .child(div().flex_1().min_h_0().mt_2().child(match tab {
+                            .when(supports_comments, |d| {
+                                d.child(now_tabs(&state, active_tab, comment_total))
+                            })
+                            .child(div().flex_1().min_h_0().mt_2().child(match active_tab {
                                 NowTab::Lyrics => lines,
                                 NowTab::Comments => self.render_comments_column(cx),
                             })),

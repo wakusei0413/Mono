@@ -75,11 +75,18 @@ impl MediaKeys {
             self.shown_playback = None;
             if let Some(t) = track {
                 let artist = t.artist_names();
-                let cover = t
-                    .album
-                    .cover_url
-                    .as_deref()
-                    .map(|u| format!("{u}?param=300y300"));
+                let cover = t.album.cover_url.as_deref().map(|u| {
+                    if u.contains("music.126.net") || u.contains("music.163.com") {
+                        format!("{u}?param=300y300")
+                    } else if u.starts_with("http://")
+                        || u.starts_with("https://")
+                        || u.starts_with("file://")
+                    {
+                        u.to_string()
+                    } else {
+                        format!("file:///{}", u.replace('\\', "/"))
+                    }
+                });
                 let _ = self.controls.set_metadata(MediaMetadata {
                     title: Some(&t.name),
                     artist: Some(&artist),

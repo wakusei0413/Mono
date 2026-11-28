@@ -1,27 +1,33 @@
-//! QR-code login dialog (scan with the NetEase Cloud Music mobile app).
+//! QR-code login dialog (supports NetEase QR text + QQ / WeChat QR PNGs).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 #[allow(unused_imports)]
 use super::widgets::sz;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme, Sizable as _, StyledExt as _, WindowExt as _};
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{ProviderId, QrStatus};
+use mono_core::{LoginMethod, ProviderId, QrImage, QrStatus};
 use qrcode::{Color, QrCode};
 
 use super::MonoApp;
 use crate::runtime;
 use crate::state::AppState;
 
+enum QrVisual {
+    Matrix { modules: Vec<bool>, width: usize },
+    Png(Arc<Image>),
+}
+
 enum Phase {
     Loading,
     Show {
-        modules: Vec<bool>,
-        width: usize,
+        visual: QrVisual,
         scanned: Option<String>,
     },
     Expired,
@@ -31,6 +37,8 @@ enum Phase {
 pub struct LoginView {
     state: Entity<AppState>,
     provider_id: ProviderId,
+    methods: &'static [LoginMethod],
+    method: LoginMethod,
     phase: Phase,
     _poll: Option<Task<()>>,
 }
@@ -42,14 +50,27 @@ impl LoginView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let methods = state.read(cx).provider_caps(provider_id).login_methods;
+        let method = methods.first().copied().unwrap_or(LoginMethod::Default);
         let mut this = Self {
             state,
             provider_id,
+            methods,
+            method,
             phase: Phase::Loading,
             _poll: None,
         };
         this.start(window, cx);
         this
+    }
+
+    fn switch_method(&mut self, method: LoginMethod, window: &mut Window, cx: &mut Context<Self>) {
+        if self.method == method {
+            return;
+        }
+        self.method = method;
+        self.start(window, cx);
+        cx.notify();
     }
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -59,10 +80,11 @@ impl LoginView {
             return;
         };
         let provider_id = self.provider_id;
+        let method = self.method;
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
             let p = provider.clone();
             let created = runtime::handle()
-                .spawn(async move { p.qr_login_create().await })
+                .spawn(async move { p.qr_login_create_with(method).await })
                 .await;
             let qr = match created {
                 Ok(Ok(qr)) => qr,
@@ -81,20 +103,27 @@ impl LoginView {
                     return;
                 }
             };
-            log::info!("qr login key created");
-            let Ok(code) = QrCode::new(qr.url.as_bytes()) else {
-                return;
+            log::info!("qr login key created ({provider_id:?}, {method:?})");
+            let visual = match qr.image {
+                QrImage::Text(url) => {
+                    let Ok(code) = QrCode::new(url.as_bytes()) else {
+                        return;
+                    };
+                    let width = code.width();
+                    let modules = code
+                        .to_colors()
+                        .into_iter()
+                        .map(|c| c == Color::Dark)
+                        .collect();
+                    QrVisual::Matrix { modules, width }
+                }
+                QrImage::Png(bytes) => {
+                    QrVisual::Png(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+                }
             };
-            let width = code.width();
-            let modules = code
-                .to_colors()
-                .into_iter()
-                .map(|c| c == Color::Dark)
-                .collect();
             let _ = this.update(cx, |v, cx| {
                 v.phase = Phase::Show {
-                    modules,
-                    width,
+                    visual,
                     scanned: None,
                 };
                 cx.notify();
@@ -151,45 +180,95 @@ impl LoginView {
 impl Render for LoginView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let body: AnyElement =
-            match &self.phase {
-                Phase::Loading => div()
-                    .size(sz(220.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(Spinner::new().large())
-                    .into_any_element(),
-                Phase::Show {
-                    modules,
-                    width,
-                    scanned,
-                } => {
-                    let cell = (200.0 / *width as f32).floor().max(3.0);
-                    let qr =
-                        v_flex().p_3().bg(white()).rounded_lg().children(
-                            modules.chunks(*width).map(|row| {
+        let method_tabs =
+            (self.methods.len() > 1).then(|| {
+                h_flex()
+                    .p_1()
+                    .gap_1()
+                    .mb_4()
+                    .rounded_full()
+                    .bg(theme.secondary)
+                    .children(self.methods.iter().copied().map(|m| {
+                        let active = m == self.method;
+                        div()
+                            .id(SharedString::from(format!("login-method-{}", m.label())))
+                            .px_4()
+                            .py_1()
+                            .rounded_full()
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| {
+                                d.bg(theme.background)
+                                    .text_color(theme.foreground)
+                                    .font_semibold()
+                                    .shadow_xs()
+                            })
+                            .when(!active, |d| {
+                                d.text_color(theme.muted_foreground)
+                                    .hover(|d| d.text_color(theme.foreground))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.switch_method(m, window, cx)
+                            }))
+                            .child(m.label())
+                    }))
+            });
+
+        let body: AnyElement = match &self.phase {
+            Phase::Loading => div()
+                .size(sz(220.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new().large())
+                .into_any_element(),
+            Phase::Show { visual, scanned } => {
+                let qr: AnyElement = match visual {
+                    QrVisual::Matrix { modules, width } => {
+                        let cell = (200.0 / *width as f32).floor().max(3.0);
+                        v_flex()
+                            .p_3()
+                            .bg(white())
+                            .rounded_lg()
+                            .children(modules.chunks(*width).map(|row| {
                                 h_flex().children(row.iter().map(|&dark| {
                                     div().size(sz(cell)).when(dark, |d| d.bg(black()))
                                 }))
-                            }),
-                        );
-                    v_flex()
-                        .items_center()
-                        .gap_3()
-                        .child(qr)
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(
-                            match scanned {
-                                Some(name) => format!("{name}，请在手机上确认登录"),
-                                None => format!("打开{} App，扫码登录", self.provider_id.name()),
-                            },
-                        ))
-                        .into_any_element()
-                }
-                Phase::Expired => self.retry("二维码已过期", cx),
-                Phase::Failed(e) => self.retry(&format!("获取二维码失败：{e}"), cx),
-            };
-        v_flex().w_full().items_center().py_4().child(body)
+                            }))
+                            .into_any_element()
+                    }
+                    QrVisual::Png(image) => div()
+                        .p_3()
+                        .bg(white())
+                        .rounded_lg()
+                        .child(
+                            img(image.clone())
+                                .size(sz(200.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element(),
+                };
+                v_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(qr)
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        match scanned {
+                            Some(name) => format!("{name}，请在手机上确认登录"),
+                            None => self.method.scan_hint(self.provider_id.name()),
+                        },
+                    ))
+                    .into_any_element()
+            }
+            Phase::Expired => self.retry("二维码已过期", cx),
+            Phase::Failed(e) => self.retry(&format!("登录失败：{e}"), cx),
+        };
+        v_flex()
+            .w_full()
+            .items_center()
+            .py_4()
+            .children(method_tabs)
+            .child(body)
     }
 }
 
@@ -215,8 +294,6 @@ impl LoginView {
             .into_any_element()
     }
 }
-
-use gpui_kit::prelude::FluentBuilder as _;
 
 impl MonoApp {
     pub(crate) fn open_login(
