@@ -1,7 +1,10 @@
 //! Live smoke test against NetEase (anonymous endpoints only).
 //! `cargo run -p mono-provider-netease --example smoke -- [keyword]`
 
-use mono_core::{HomeSection, MusicProvider, Quality, SearchKind, SearchResults};
+use mono_core::{
+    HomeSection, LoginChallenge, LoginMethod, MusicProvider, PlaybackRoute, QrVariant, Quality,
+    SearchKind, SearchResults,
+};
 use mono_provider_netease::NetEaseProvider;
 
 #[tokio::main]
@@ -36,13 +39,15 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(t) = tracks.first() {
         match p.stream(t.id(), Quality::Higher).await {
-            Ok(s) => println!(
-                "[stream] {} {}kbps trial={} {}",
+            Ok(PlaybackRoute::Stream(s)) => println!(
+                "[stream] {} {}kbps trial={} expires_at={:?} {}",
                 s.format,
                 s.bitrate / 1000,
                 s.trial,
+                s.expires_at,
                 &s.url[..60.min(s.url.len())]
             ),
+            Ok(other) => println!("[stream] delegated: {other:?}"),
             Err(e) => println!("[stream] error: {e}"),
         }
         let l = p.lyrics(t.id()).await?;
@@ -64,8 +69,10 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let qr = p.qr_login_create().await?;
-    println!("[qr] {:?}", qr.image);
-    println!("[qr] status = {:?}", p.qr_login_check(&qr.key).await?);
+    let qr = p.login_start(LoginMethod::Qr(QrVariant::App)).await?;
+    if let LoginChallenge::Qr { image, .. } = &qr {
+        println!("[qr] {image:?}");
+    }
+    println!("[qr] status = {:?}", p.login_poll(&qr).await?);
     Ok(())
 }

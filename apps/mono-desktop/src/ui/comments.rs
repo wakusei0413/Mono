@@ -202,7 +202,7 @@ impl MonoApp {
         let loading_more = s.comments_loading_more;
         let can_write = s
             .current_track()
-            .is_some_and(|t| s.provider_caps(t.key.provider).supports_comment_write);
+            .is_some_and(|t| s.provider_caps(t.key.provider).has(mono_core::Capability::CommentWrite));
         let input = self.comment_input.clone();
 
         // Infinite scroll for 最新: fetch the next page near the bottom.

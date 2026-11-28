@@ -82,7 +82,7 @@ impl MonoApp {
         let comments_open = s.show_lyrics && s.now_tab == crate::state::NowTab::Comments;
         let supports_comments = track
             .as_ref()
-            .is_some_and(|t| s.provider_caps(t.key.provider).supports_comments);
+            .is_some_and(|t| s.provider_caps(t.key.provider).has(mono_core::Capability::Comments));
         // Superscript counters, as in NetEase: "100w+" red hearts, "1w+" comments.
         let like_count = s.like_count.clone();
         let comment_count = s

@@ -1,4 +1,5 @@
-//! QR-code login dialog (supports NetEase QR text + QQ / WeChat QR PNGs).
+//! Login dialog: QR codes (NetEase text QR, QQ / WeChat PNGs). Browser
+//! (OAuth PKCE) sign-in is listed but greyed out until a platform needs it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +13,7 @@ use gpui_kit::component::{ActiveTheme, Sizable as _, StyledExt as _, WindowExt a
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{LoginMethod, ProviderId, QrImage, QrStatus};
+use mono_core::{LoginChallenge, LoginMethod, LoginStatus, ProviderId, QrImage, QrVariant};
 use qrcode::{Color, QrCode};
 
 use super::MonoApp;
@@ -51,7 +52,11 @@ impl LoginView {
         cx: &mut Context<Self>,
     ) -> Self {
         let methods = state.read(cx).provider_caps(provider_id).login_methods;
-        let method = methods.first().copied().unwrap_or(LoginMethod::Default);
+        let method = methods
+            .iter()
+            .copied()
+            .find(|m| matches!(m, LoginMethod::Qr(_)))
+            .unwrap_or(LoginMethod::Qr(QrVariant::App));
         let mut this = Self {
             state,
             provider_id,
@@ -81,13 +86,24 @@ impl LoginView {
         };
         let provider_id = self.provider_id;
         let method = self.method;
+        if method == LoginMethod::OAuthPkce {
+            self.phase = Phase::Failed("浏览器登录即将支持".into());
+            return;
+        }
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
             let p = provider.clone();
             let created = runtime::handle()
-                .spawn(async move { p.qr_login_create_with(method).await })
+                .spawn(async move { p.login_start(method).await })
                 .await;
-            let qr = match created {
-                Ok(Ok(qr)) => qr,
+            let challenge = match created {
+                Ok(Ok(c @ LoginChallenge::Qr { .. })) => c,
+                Ok(Ok(LoginChallenge::OAuth { .. })) => {
+                    let _ = this.update(cx, |v, cx| {
+                        v.phase = Phase::Failed("浏览器登录即将支持".into());
+                        cx.notify();
+                    });
+                    return;
+                }
                 Ok(Err(e)) => {
                     let _ = this.update(cx, |v, cx| {
                         v.phase = Phase::Failed(e.to_string());
@@ -104,7 +120,10 @@ impl LoginView {
                 }
             };
             log::info!("qr login key created ({provider_id:?}, {method:?})");
-            let visual = match qr.image {
+            let LoginChallenge::Qr { image, .. } = &challenge else {
+                return;
+            };
+            let visual = match image.clone() {
                 QrImage::Text(url) => {
                     let Ok(code) = QrCode::new(url.as_bytes()) else {
                         return;
@@ -133,9 +152,9 @@ impl LoginView {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 log::debug!("qr login poll");
                 let p = provider.clone();
-                let key = qr.key.clone();
+                let c = challenge.clone();
                 let status = runtime::handle()
-                    .spawn(async move { p.qr_login_check(&key).await })
+                    .spawn(async move { p.login_poll(&c).await })
                     .await;
                 let status = match status {
                     Ok(Ok(s)) => s,
@@ -143,24 +162,24 @@ impl LoginView {
                 };
                 let done = this.update_in(cx, |v, window, cx| {
                     match status {
-                        QrStatus::Waiting => {}
-                        QrStatus::Scanned { nickname } => {
+                        LoginStatus::Waiting => {}
+                        LoginStatus::Scanned { nickname } => {
                             if let Phase::Show { scanned, .. } = &mut v.phase {
                                 *scanned = Some(nickname.unwrap_or_else(|| "已扫码".into()));
                             }
                         }
-                        QrStatus::Confirmed => {
+                        LoginStatus::Confirmed => {
                             v.state
                                 .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
                             window.close_dialog(cx);
                             return true;
                         }
-                        QrStatus::Expired => {
+                        LoginStatus::Expired => {
                             v.phase = Phase::Expired;
                             cx.notify();
                             return true;
                         }
-                        QrStatus::Failed(e) => {
+                        LoginStatus::Failed(e) => {
                             v.phase = Phase::Failed(e);
                             cx.notify();
                             return true;
@@ -190,27 +209,35 @@ impl Render for LoginView {
                     .bg(theme.secondary)
                     .children(self.methods.iter().copied().map(|m| {
                         let active = m == self.method;
+                        let soon = m == LoginMethod::OAuthPkce;
                         div()
                             .id(SharedString::from(format!("login-method-{}", m.label())))
                             .px_4()
                             .py_1()
                             .rounded_full()
                             .text_sm()
-                            .cursor_pointer()
+                            .when(!soon, |d| d.cursor_pointer())
                             .when(active, |d| {
                                 d.bg(theme.background)
                                     .text_color(theme.foreground)
                                     .font_semibold()
                                     .shadow_xs()
                             })
-                            .when(!active, |d| {
+                            .when(!active && !soon, |d| {
                                 d.text_color(theme.muted_foreground)
                                     .hover(|d| d.text_color(theme.foreground))
                             })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.switch_method(m, window, cx)
-                            }))
-                            .child(m.label())
+                            .when(soon, |d| d.text_color(theme.muted_foreground.opacity(0.5)))
+                            .when(!soon, |d| {
+                                d.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.switch_method(m, window, cx)
+                                }))
+                            })
+                            .child(if soon {
+                                format!("{}（即将支持）", m.label())
+                            } else {
+                                m.label().to_string()
+                            })
                     }))
             });
 

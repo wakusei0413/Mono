@@ -347,7 +347,7 @@ impl MonoApp {
 
             let mut actions = h_flex().gap_2().items_center();
             if implemented {
-                if caps.supports_home {
+                if caps.has(mono_core::Capability::Home) {
                     if id == primary {
                         actions = actions.child(Tag::primary().outline().small().child("首页来源"));
                     } else {

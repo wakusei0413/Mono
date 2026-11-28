@@ -11,9 +11,10 @@ use std::collections::BTreeMap;
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Comment, CommentPage, HomeSection, Lyrics, MusicProvider,
-    Playlist, PlaylistSummary, ProviderId, QrImage, QrLogin, QrStatus, Quality, SearchKind,
-    SearchPage, SearchResults, StreamInfo, Track, UserProfile,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, HomeSection,
+    LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute, Playlist,
+    PlaylistSummary, ProviderCapabilities, ProviderId, QrImage, QrVariant, Quality, SearchKind,
+    SearchPage, SearchResults, StreamSource, Track, UserProfile, now_ms, unsupported,
 };
 use parking_lot::Mutex;
 use reqwest::header::{self, HeaderMap, HeaderValue};
@@ -22,6 +23,26 @@ use serde_json::{Value, json};
 const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
 const PC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.0.18.203152";
 const PC_APPVER: &str = "3.0.18.203152";
+
+const LOGIN_METHODS: &[LoginMethod] = &[LoginMethod::Qr(QrVariant::App)];
+const FEATURES: Capabilities = Capabilities::of(&[
+    Capability::Home,
+    Capability::Daily,
+    Capability::UserPlaylists,
+    Capability::LikedTracks,
+    Capability::Like,
+    Capability::SubscribePlaylist,
+    Capability::SavedAlbums,
+    Capability::FollowedArtists,
+    Capability::Albums,
+    Capability::Artists,
+    Capability::ArtistAlbums,
+    Capability::Lyrics,
+    Capability::Qualities,
+    Capability::Comments,
+    Capability::CommentWrite,
+    Capability::LikeCount,
+]);
 
 pub struct NetEaseProvider {
     http: reqwest::Client,
@@ -257,6 +278,14 @@ impl MusicProvider for NetEaseProvider {
         ProviderId::NetEase
     }
 
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            requires_login: true,
+            login_methods: LOGIN_METHODS,
+            features: FEATURES,
+        }
+    }
+
     fn export_session(&self) -> Option<String> {
         serde_json::to_string(&*self.cookies.lock()).ok()
     }
@@ -279,7 +308,10 @@ impl MusicProvider for NetEaseProvider {
         *self.user_id.lock() = None;
     }
 
-    async fn qr_login_create(&self) -> Result<QrLogin> {
+    async fn login_start(&self, method: LoginMethod) -> Result<LoginChallenge> {
+        if method != LoginMethod::Qr(QrVariant::App) {
+            return unsupported("该登录方式");
+        }
         let v = self
             .eapi("/login/qrcode/unikey", json!({ "type": 3 }))
             .await?;
@@ -287,13 +319,16 @@ impl MusicProvider for NetEaseProvider {
             .as_str()
             .ok_or_else(|| anyhow!("missing unikey"))?
             .to_string();
-        Ok(QrLogin {
+        Ok(LoginChallenge::Qr {
             image: QrImage::Text(format!("https://music.163.com/login?codekey={key}")),
             key,
         })
     }
 
-    async fn qr_login_check(&self, key: &str) -> Result<QrStatus> {
+    async fn login_poll(&self, challenge: &LoginChallenge) -> Result<LoginStatus> {
+        let LoginChallenge::Qr { key, .. } = challenge else {
+            return unsupported("该登录方式");
+        };
         let v = self
             .eapi(
                 "/login/qrcode/client/login",
@@ -304,7 +339,7 @@ impl MusicProvider for NetEaseProvider {
             Ok(v) => v,
             Err(e) => {
                 log::warn!("qr login check failed: {e}");
-                return Ok(QrStatus::Failed(e.to_string()));
+                return Ok(LoginStatus::Failed(e.to_string()));
             }
         };
         let code = v["code"].as_i64().unwrap_or(0);
@@ -314,19 +349,19 @@ impl MusicProvider for NetEaseProvider {
                 self.absorb_cookie_str(c);
             }
             if !self.is_logged_in() {
-                return Ok(QrStatus::Failed(
+                return Ok(LoginStatus::Failed(
                     "登录已确认，但未拿到登录凭据 (MUSIC_U)".into(),
                 ));
             }
         }
         Ok(match code {
-            800 => QrStatus::Expired,
-            801 => QrStatus::Waiting,
-            802 => QrStatus::Scanned {
+            800 => LoginStatus::Expired,
+            801 => LoginStatus::Waiting,
+            802 => LoginStatus::Scanned {
                 nickname: v["nickname"].as_str().map(str::to_string),
             },
-            803 => QrStatus::Confirmed,
-            c => QrStatus::Failed(format!("{c}: {}", v["message"].as_str().unwrap_or(""))),
+            803 => LoginStatus::Confirmed,
+            c => LoginStatus::Failed(format!("{c}: {}", v["message"].as_str().unwrap_or(""))),
         })
     }
 
@@ -473,7 +508,7 @@ impl MusicProvider for NetEaseProvider {
         Ok(parse::albums(&v["hotAlbums"]))
     }
 
-    async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo> {
+    async fn stream(&self, track_id: &str, quality: Quality) -> Result<PlaybackRoute> {
         let level = match quality {
             Quality::Standard => "standard",
             Quality::Higher => "exhigh",
@@ -491,8 +526,14 @@ impl MusicProvider for NetEaseProvider {
             .as_str()
             .filter(|u| !u.is_empty())
             .ok_or_else(|| anyhow!("该歌曲暂无可用音源（可能需要会员或无版权）"))?;
-        Ok(StreamInfo {
+        // `expi`: seconds the signed CDN URL stays valid (usually 1200).
+        let expires_at = d["expi"]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .map(|s| now_ms() + s * 1000);
+        Ok(PlaybackRoute::Stream(StreamSource {
             url: url.to_string(),
+            expires_at,
             bitrate: d["br"].as_u64().unwrap_or(0),
             size: d["size"].as_u64().unwrap_or(0),
             format: d["type"].as_str().unwrap_or("mp3").to_lowercase(),
@@ -507,7 +548,7 @@ impl MusicProvider for NetEaseProvider {
             headers: Vec::new(),
             range_start_ms: None,
             range_end_ms: None,
-        })
+        }))
     }
 
     async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>> {

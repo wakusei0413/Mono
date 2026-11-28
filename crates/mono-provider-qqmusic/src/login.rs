@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
-use mono_core::{LoginMethod, QrImage, QrLogin, QrStatus};
+use mono_core::{LoginChallenge, LoginStatus, QrImage};
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -74,14 +74,7 @@ pub enum PendingQr {
 }
 
 impl QqMusicProvider {
-    pub(crate) async fn create_qr(&self, method: LoginMethod) -> Result<QrLogin> {
-        match method {
-            LoginMethod::WeChat => self.create_wechat_qr().await,
-            LoginMethod::Default | LoginMethod::Qq => self.create_qq_qr().await,
-        }
-    }
-
-    async fn create_qq_qr(&self) -> Result<QrLogin> {
+    pub(crate) async fn create_qq_qr(&self) -> Result<LoginChallenge> {
         let t: f64 = rand::random();
         let url = format!(
             "https://ssl.ptlogin2.qq.com/ptqrshow?appid={QQ_APPID}&e=2&l=M&s=3&d=72&v=4&t={t}&daid=383&pt_3rd_aid={QQ_3RD_AID}"
@@ -112,13 +105,13 @@ impl QqMusicProvider {
         self.pending_qr
             .lock()
             .insert(key.clone(), PendingQr::Qq { qrsig });
-        Ok(QrLogin {
+        Ok(LoginChallenge::Qr {
             key,
             image: QrImage::Png(png),
         })
     }
 
-    async fn create_wechat_qr(&self) -> Result<QrLogin> {
+    pub(crate) async fn create_wechat_qr(&self) -> Result<LoginChallenge> {
         let page_url = format!(
             "https://open.weixin.qq.com/connect/qrconnect?appid={WX_APPID}&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D2%26surl%3Dhttps%3A%2F%2Fy.qq.com%2F&response_type=code&scope=snsapi_login&state=STATE&href=https%3A%2F%2Fy.qq.com%2Fmediastyle%2Fmusic_v17%2Fsrc%2Fcss%2Fpopup_wechat.css"
         );
@@ -150,13 +143,13 @@ impl QqMusicProvider {
         self.pending_qr
             .lock()
             .insert(key.clone(), PendingQr::WeChat { uuid });
-        Ok(QrLogin {
+        Ok(LoginChallenge::Qr {
             key,
             image: QrImage::Png(png),
         })
     }
 
-    pub(crate) async fn check_qr(&self, key: &str) -> Result<QrStatus> {
+    pub(crate) async fn check_qr(&self, key: &str) -> Result<LoginStatus> {
         let pending = {
             let guard = self.pending_qr.lock();
             match guard.get(key) {
@@ -166,7 +159,7 @@ impl QqMusicProvider {
             }
         };
         let Some((is_qq, token)) = pending else {
-            return Ok(QrStatus::Expired);
+            return Ok(LoginStatus::Expired);
         };
         if is_qq {
             self.check_qq_qr(key, &token).await
@@ -175,7 +168,7 @@ impl QqMusicProvider {
         }
     }
 
-    async fn check_qq_qr(&self, key: &str, qrsig: &str) -> Result<QrStatus> {
+    async fn check_qq_qr(&self, key: &str, qrsig: &str) -> Result<LoginStatus> {
         let ptqrtoken = sign::hash33(qrsig);
         let ts = chrono::Utc::now().timestamp_millis();
         let url = format!(
@@ -195,13 +188,13 @@ impl QqMusicProvider {
         let parts = parse_ptui_cb(&text);
         let code = parts.first().map(String::as_str).unwrap_or("");
         match code {
-            "66" => Ok(QrStatus::Waiting),
-            "67" => Ok(QrStatus::Scanned {
+            "66" => Ok(LoginStatus::Waiting),
+            "67" => Ok(LoginStatus::Scanned {
                 nickname: parts.get(5).filter(|s| !s.is_empty()).cloned(),
             }),
             "65" => {
                 self.pending_qr.lock().remove(key);
-                Ok(QrStatus::Expired)
+                Ok(LoginStatus::Expired)
             }
             "0" => {
                 let jump_url = parts
@@ -212,13 +205,13 @@ impl QqMusicProvider {
                 let nickname = parts.get(5).cloned().unwrap_or_default();
                 self.pending_qr.lock().remove(key);
                 match self.finish_qq_oauth(&jump_url, &nickname).await {
-                    Ok(()) => Ok(QrStatus::Confirmed),
-                    Err(e) => Ok(QrStatus::Failed(e.to_string())),
+                    Ok(()) => Ok(LoginStatus::Confirmed),
+                    Err(e) => Ok(LoginStatus::Failed(e.to_string())),
                 }
             }
             other => {
                 let msg = parts.get(4).cloned().unwrap_or_default();
-                Ok(QrStatus::Failed(format!(
+                Ok(LoginStatus::Failed(format!(
                     "QQ 登录状态异常 ({other}): {msg}"
                 )))
             }
@@ -294,7 +287,7 @@ impl QqMusicProvider {
             .await
     }
 
-    async fn check_wechat_qr(&self, key: &str, uuid: &str) -> Result<QrStatus> {
+    async fn check_wechat_qr(&self, key: &str, uuid: &str) -> Result<LoginStatus> {
         let ts = chrono::Utc::now().timestamp_millis();
         let url = format!("https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid={uuid}&_={ts}");
         // WeChat long-polls for ~25s when idle; keep timeout short so UI stays responsive.
@@ -308,27 +301,27 @@ impl QqMusicProvider {
             .await;
         let text = match resp {
             Ok(r) => r.text().await.unwrap_or_default(),
-            Err(e) if e.is_timeout() => return Ok(QrStatus::Waiting),
-            Err(e) => return Ok(QrStatus::Failed(e.to_string())),
+            Err(e) if e.is_timeout() => return Ok(LoginStatus::Waiting),
+            Err(e) => return Ok(LoginStatus::Failed(e.to_string())),
         };
         let errcode = parse_wx_errcode(&text).unwrap_or(408);
         match errcode {
-            408 => Ok(QrStatus::Waiting),
-            404 => Ok(QrStatus::Scanned { nickname: None }),
+            408 => Ok(LoginStatus::Waiting),
+            404 => Ok(LoginStatus::Scanned { nickname: None }),
             402 | 403 => {
                 self.pending_qr.lock().remove(key);
-                Ok(QrStatus::Expired)
+                Ok(LoginStatus::Expired)
             }
             405 => {
                 self.pending_qr.lock().remove(key);
                 let code =
                     parse_wx_code(&text).ok_or_else(|| anyhow!("微信扫码成功但未返回授权 code"))?;
                 match self.exchange_oauth_code(&code, 1, WX_APPID, "").await {
-                    Ok(()) => Ok(QrStatus::Confirmed),
-                    Err(e) => Ok(QrStatus::Failed(e.to_string())),
+                    Ok(()) => Ok(LoginStatus::Confirmed),
+                    Err(e) => Ok(LoginStatus::Failed(e.to_string())),
                 }
             }
-            other => Ok(QrStatus::Failed(format!("微信登录状态异常 ({other})"))),
+            other => Ok(LoginStatus::Failed(format!("微信登录状态异常 ({other})"))),
         }
     }
 

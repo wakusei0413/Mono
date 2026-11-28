@@ -55,13 +55,15 @@ async fn main() -> anyhow::Result<()> {
             println!("\n=== 3. Qualities & Stream for {} ===", first.name);
             println!("  Qualities: {:?}", qq.track_qualities(first.id()).await);
             match qq.stream(first.id(), Quality::Higher).await {
-                Ok(s) => println!(
-                    "  Stream: format={} quality={:?} trial={} url={}...",
+                Ok(mono_core::PlaybackRoute::Stream(s)) => println!(
+                    "  Stream: format={} quality={:?} trial={} expires_at={:?} url={}...",
                     s.format,
                     s.quality,
                     s.trial,
+                    s.expires_at,
                     &s.url.chars().take(70).collect::<String>()
                 ),
+                Ok(other) => println!("  Stream: delegated {other:?}"),
                 Err(e) => println!("  Stream ERR: {e}"),
             }
 
@@ -117,15 +119,19 @@ async fn main() -> anyhow::Result<()> {
     }
 
     println!("\n=== 8. QR Login Creation (QQ & WeChat) ===");
-    for method in [mono_core::LoginMethod::Qq, mono_core::LoginMethod::WeChat] {
-        match qq.qr_login_create_with(method).await {
-            Ok(qr) => {
-                let bytes = match &qr.image {
+    for method in [
+        mono_core::LoginMethod::Qr(mono_core::QrVariant::Qq),
+        mono_core::LoginMethod::Qr(mono_core::QrVariant::WeChat),
+    ] {
+        match qq.login_start(method).await {
+            Ok(mono_core::LoginChallenge::Qr { key, image }) => {
+                let bytes = match &image {
                     mono_core::QrImage::Png(b) => b.len(),
                     mono_core::QrImage::Text(t) => t.len(),
                 };
-                println!("  {:?} QR ok: key={} ({} bytes)", method, qr.key, bytes);
+                println!("  {:?} QR ok: key={} ({} bytes)", method, key, bytes);
             }
+            Ok(other) => println!("  {:?} unexpected challenge {other:?}", method),
             Err(e) => println!("  {:?} QR ERR: {e}", method),
         }
     }

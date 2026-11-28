@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use gpui_kit::*;
-use mono_audio::{LoadRequest, PlaybackState, Player, Status};
+use mono_audio::{LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Player, Status};
 use mono_core::{
-    AlbumSummary, ArtistSummary, CommentPage, HomeSection, Lyrics, MusicProvider, PlayMode,
-    PlayQueue, PlaylistSummary, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
-    SearchResults, Track, UserProfile, storage,
+    AlbumSummary, ArtistSummary, BackendKind, Capability, CommentPage, HomeSection, Lyrics,
+    MusicProvider, PlayMode, PlayQueue, PlaybackRoute, PlaylistSummary, ProviderCapabilities,
+    ProviderId, Quality, SearchKind, SearchPage, SearchResults, StreamSource, Track, UserProfile,
+    is_unsupported, storage,
 };
 use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID, LocalPlaylist, LocalProvider};
 use mono_provider_netease::NetEaseProvider;
@@ -196,12 +197,29 @@ impl Account {
     }
 }
 
+/// Why the current track is being (re)loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoadKind {
+    /// A new track: reset lyrics, qualities, comments.
+    Fresh,
+    /// Same track at another quality.
+    QualitySwitch,
+    /// Same track and quality with a fresh URL (the old one expired).
+    Refresh,
+}
+
 pub struct AppState {
     /// Implemented providers. Platforms in `ProviderId::ALL` that are
     /// missing here are shown as "coming soon" in settings.
     accounts: BTreeMap<ProviderId, Account>,
     local: Arc<LocalProvider>,
-    player: Player,
+    /// Playback engines; the player bar and SMTC only see `backend()`.
+    backends: Vec<Arc<dyn PlaybackBackend>>,
+    active_backend: BackendKind,
+    /// Stream behind the current generation (for expiry checks).
+    current_stream: Option<StreamSource>,
+    /// Whether the current track already got one fresh URL after expiring.
+    stream_refreshed: bool,
 
     pub home: Load<Vec<HomeSection>>,
     pages: HashMap<Route, Load<TrackPage>>,
@@ -276,7 +294,7 @@ impl AppState {
         let mut settings: Settings = storage::load(SETTINGS_FILE).unwrap_or_default();
         if !accounts
             .get(&settings.primary)
-            .is_some_and(|a| a.provider.capabilities().supports_home)
+            .is_some_and(|a| a.provider.capabilities().has(Capability::Home))
         {
             settings.primary = ProviderId::NetEase;
         }
@@ -285,8 +303,8 @@ impl AppState {
         let local_playlists = local.custom_playlists();
         crate::ui::widgets::set_scale(settings.ui_scale * UI_BASE);
         crate::theme::reapply(cx);
-        let player = Player::new();
-        player.set_volume(settings.volume);
+        let engine: Arc<dyn PlaybackBackend> = Arc::new(Player::new());
+        engine.set_volume(settings.volume);
         let mut queue = PlayQueue::default();
         queue.set_mode(settings.mode);
 
@@ -325,7 +343,10 @@ impl AppState {
         let mut this = Self {
             accounts,
             local,
-            player,
+            backends: vec![engine],
+            active_backend: BackendKind::Engine,
+            current_stream: None,
+            stream_refreshed: false,
             home: Load::Idle,
             pages: HashMap::new(),
             searches: HashMap::new(),
@@ -952,7 +973,21 @@ impl AppState {
             return;
         };
         self.like_count = None;
-        if !p.capabilities().supports_comments {
+        let caps = p.capabilities();
+        if caps.has(Capability::LikeCount) {
+            let id = track.id().to_string();
+            let p2 = p.clone();
+            self.io(
+                cx,
+                async move { p2.track_like_count(&id).await },
+                move |this, res, _| {
+                    if this.play_token == token {
+                        this.like_count = res.ok().map(|(_, desc)| desc);
+                    }
+                },
+            );
+        }
+        if !caps.has(Capability::Comments) {
             self.comments = Load::Idle;
             if self.now_tab == NowTab::Comments {
                 self.now_tab = NowTab::Lyrics;
@@ -960,17 +995,6 @@ impl AppState {
             return;
         }
         self.comments = Load::Loading;
-        let id = track.id().to_string();
-        let p2 = p.clone();
-        self.io(
-            cx,
-            async move { p2.track_like_count(&id).await },
-            move |this, res, _| {
-                if this.play_token == token {
-                    this.like_count = res.ok().map(|(_, desc)| desc);
-                }
-            },
-        );
         let id = track.id().to_string();
         self.io(
             cx,
@@ -1027,7 +1051,7 @@ impl AppState {
         };
         if !self
             .provider_caps(track.key.provider)
-            .supports_comment_write
+            .has(Capability::CommentWrite)
         {
             return;
         }
@@ -1091,7 +1115,7 @@ impl AppState {
         };
         if !self
             .provider_caps(track.key.provider)
-            .supports_comment_write
+            .has(Capability::CommentWrite)
         {
             return false;
         }
@@ -1368,7 +1392,7 @@ impl AppState {
     /// Choose which platform drives the home page (and default search).
     pub fn set_primary(&mut self, id: ProviderId, cx: &mut Context<Self>) {
         if !self.accounts.contains_key(&id)
-            || !self.provider_caps(id).supports_home
+            || !self.provider_caps(id).has(Capability::Home)
             || self.settings.primary == id
         {
             return;
@@ -1404,7 +1428,7 @@ impl AppState {
         if resume && self.queue.current().is_some() {
             let at = self.status.position;
             let autoplay = self.is_playing();
-            self.load_current(at, autoplay, true, cx);
+            self.load_current(at, autoplay, LoadKind::QualitySwitch, cx);
         } else {
             cx.emit(AppEvent::Notify(format!("音质：{}", q.label())));
         }
@@ -1451,9 +1475,14 @@ impl AppState {
             return;
         }
         // Clicking the track that is already playing just resumes it.
+        // (The queue keeps only the clicked track's platform, so compare that.)
         if let Some(cur) = self.current_track()
             && tracks.get(start).is_some_and(|t| t.key == cur.key)
-            && self.queue.len() == tracks.len()
+            && self.queue.len()
+                == tracks
+                    .iter()
+                    .filter(|t| t.key.provider == cur.key.provider)
+                    .count()
         {
             if !self.is_playing() {
                 self.toggle_play(cx);
@@ -1507,8 +1536,22 @@ impl AppState {
         cx.notify();
     }
 
+    /// The engine playing the current track.
+    fn backend(&self) -> &dyn PlaybackBackend {
+        self.backends
+            .iter()
+            .find(|b| b.kind() == self.active_backend)
+            .unwrap_or(&self.backends[0])
+            .as_ref()
+    }
+
+    fn backend_for(&self, kind: BackendKind) -> Option<Arc<dyn PlaybackBackend>> {
+        self.backends.iter().find(|b| b.kind() == kind).cloned()
+    }
+
     fn stop_playback(&mut self) {
-        self.player.stop();
+        self.backend().stop();
+        self.current_stream = None;
         self.play_token += 1;
         self.loaded_generation = None;
         self.status = Status::default();
@@ -1547,12 +1590,24 @@ impl AppState {
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
         match self.status.state {
             PlaybackState::Playing | PlaybackState::Loading => {
-                self.player.pause();
+                self.backend().pause();
                 self.status.state = PlaybackState::Paused;
             }
             PlaybackState::Paused => {
-                self.player.play();
-                self.status.state = PlaybackState::Playing;
+                // After a long pause the signed URL may be dead before the
+                // download finished: fetch a fresh one and resume in place.
+                if self.status.buffered < 0.999
+                    && self
+                        .current_stream
+                        .as_ref()
+                        .is_some_and(|st| st.expires_within(60_000))
+                {
+                    let at = self.status.position;
+                    self.load_current(at, true, LoadKind::Refresh, cx);
+                } else {
+                    self.backend().play();
+                    self.status.state = PlaybackState::Playing;
+                }
             }
             PlaybackState::Idle | PlaybackState::Ended | PlaybackState::Error(_) => {
                 if self.queue.current().is_some() {
@@ -1566,14 +1621,16 @@ impl AppState {
     }
 
     pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
-        self.player.seek(to);
+        self.backend().seek(to);
         self.status.position = to;
         cx.notify();
     }
 
     pub fn set_volume(&mut self, v: f32, cx: &mut Context<Self>) {
         self.settings.volume = v.clamp(0.0, 1.0);
-        self.player.set_volume(self.settings.volume);
+        for b in &self.backends {
+            b.set_volume(self.settings.volume);
+        }
         self.save_settings();
         cx.notify();
     }
@@ -1592,16 +1649,16 @@ impl AppState {
     }
 
     fn start_current(&mut self, cx: &mut Context<Self>) {
-        self.load_current(Duration::ZERO, true, false, cx);
+        self.load_current(Duration::ZERO, true, LoadKind::Fresh, cx);
     }
 
-    /// Resolve and load the current track. `quality_switch` keeps lyrics and
-    /// reports what quality was actually obtained.
+    /// Resolve and load the current track. `QualitySwitch` and `Refresh`
+    /// keep lyrics / comments and continue from `start_at`.
     fn load_current(
         &mut self,
         start_at: Duration,
         autoplay: bool,
-        quality_switch: bool,
+        kind: LoadKind,
         cx: &mut Context<Self>,
     ) {
         let Some(track) = self.queue.current().cloned() else {
@@ -1617,7 +1674,8 @@ impl AppState {
             duration: Duration::from_millis(track.duration_ms),
             ..Default::default()
         };
-        if !quality_switch {
+        if kind == LoadKind::Fresh {
+            self.stream_refreshed = false;
             self.lyrics = Load::Loading;
             self.stream_quality = None;
             self.track_qualities = None;
@@ -1635,6 +1693,7 @@ impl AppState {
             )));
             return;
         };
+        let caps = p.capabilities();
         let id = track.id().to_string();
         let quality = self.settings.quality;
         let track_meta = track.clone();
@@ -1647,66 +1706,87 @@ impl AppState {
                 if this.play_token != token {
                     return;
                 }
-                match res {
-                    Ok(info) => {
-                        if info.trial {
-                            cx.emit(AppEvent::Notify("该歌曲仅可试听片段".into()));
-                        }
-                        let wanted = this.settings.quality;
-                        this.stream_quality = info.quality;
-                        if quality_switch {
-                            match info.quality {
-                                Some(got) if got != wanted => cx.emit(AppEvent::Notify(format!(
-                                    "这首歌暂无{}音质，已使用{}",
-                                    wanted.label(),
-                                    got.label()
-                                ))),
-                                _ => cx.emit(AppEvent::Notify(format!(
-                                    "已切换到{}音质",
-                                    wanted.label()
-                                ))),
-                            }
-                        }
-                        let generation = this.player.load(LoadRequest {
-                            url: info.url,
-                            size: (info.size > 0).then_some(info.size),
-                            format: Some(info.format),
-                            duration: Duration::from_millis(track.duration_ms),
-                            autoplay,
-                            start_at,
-                            headers: info.headers,
-                            range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
-                            range_end: info.range_end_ms.map(Duration::from_millis),
-                        });
-                        this.loaded_generation = Some(generation);
-                        this.failures = 0;
+                let info = match res {
+                    Ok(PlaybackRoute::Stream(info)) => info,
+                    Ok(PlaybackRoute::Delegated(d)) => {
+                        // Official-SDK playback isn't wired up yet.
+                        let msg = format!("{} 播放暂未支持", d.backend.name());
+                        this.status.state = PlaybackState::Error(msg.clone());
+                        cx.emit(AppEvent::Error(format!("《{}》无法播放：{msg}", track.name)));
+                        return;
                     }
                     Err(e) => {
                         this.status.state = PlaybackState::Error(e.to_string());
                         cx.emit(AppEvent::Error(format!("《{}》无法播放：{e}", track.name)));
                         this.failures += 1;
-                        if this.failures < 3 && this.queue.len() > 1 {
+                        if kind == LoadKind::Fresh && this.failures < 3 && this.queue.len() > 1 {
                             this.next(cx);
                         }
+                        return;
+                    }
+                };
+                if info.trial && kind != LoadKind::Refresh {
+                    cx.emit(AppEvent::Notify("该歌曲仅可试听片段".into()));
+                }
+                let wanted = this.settings.quality;
+                this.stream_quality = info.quality;
+                if kind == LoadKind::QualitySwitch {
+                    match info.quality {
+                        Some(got) if got != wanted => cx.emit(AppEvent::Notify(format!(
+                            "这首歌暂无{}音质，已使用{}",
+                            wanted.label(),
+                            got.label()
+                        ))),
+                        _ => cx.emit(AppEvent::Notify(format!(
+                            "已切换到{}音质",
+                            wanted.label()
+                        ))),
                     }
                 }
+                let Some(backend) = this.backend_for(BackendKind::Engine) else {
+                    return;
+                };
+                if this.active_backend != BackendKind::Engine {
+                    this.backend().stop();
+                    this.active_backend = BackendKind::Engine;
+                }
+                let generation = backend.load(LoadRequest {
+                    url: info.url.clone(),
+                    size: (info.size > 0).then_some(info.size),
+                    format: Some(info.format.clone()),
+                    duration: Duration::from_millis(track.duration_ms),
+                    autoplay,
+                    start_at,
+                    headers: info.headers.clone(),
+                    range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
+                    range_end: info.range_end_ms.map(Duration::from_millis),
+                });
+                this.current_stream = Some(info);
+                this.loaded_generation = Some(generation);
+                this.failures = 0;
             },
         );
 
-        if quality_switch {
+        if kind != LoadKind::Fresh {
             return;
         }
-        let id = track.id().to_string();
-        let p_q = p.clone();
-        self.io(
-            cx,
-            async move { p_q.track_qualities(&id).await },
-            move |this, res, _| {
-                if this.play_token == token {
-                    this.track_qualities = res.ok();
-                }
-            },
-        );
+        if caps.has(Capability::Qualities) {
+            let id = track.id().to_string();
+            let p_q = p.clone();
+            self.io(
+                cx,
+                async move { p_q.track_qualities(&id).await },
+                move |this, res, _| {
+                    if this.play_token == token {
+                        this.track_qualities = res.ok();
+                    }
+                },
+            );
+        }
+        if !caps.has(Capability::Lyrics) {
+            self.lyrics = Load::Ready(Lyrics::default());
+            return;
+        }
         let id = track.id().to_string();
         self.io(
             cx,
@@ -1717,6 +1797,7 @@ impl AppState {
                 }
                 this.lyrics = match res {
                     Ok(l) => Load::Ready(l),
+                    Err(e) if is_unsupported(&e) => Load::Ready(Lyrics::default()),
                     Err(e) => Load::Failed(e.to_string()),
                 };
             },
@@ -1727,7 +1808,50 @@ impl AppState {
         let Some(generation) = self.loaded_generation else {
             return;
         };
-        let s = self.player.status();
+        // Events first: they decide auto-advance and URL refresh.
+        let mut ended = false;
+        for event in self.backend().drain_events() {
+            match event {
+                PlaybackEvent::Ended(g) if g == generation => ended = true,
+                PlaybackEvent::Failed {
+                    generation: g,
+                    error,
+                    expired,
+                } if g == generation => {
+                    let stale = expired
+                        || self
+                            .current_stream
+                            .as_ref()
+                            .is_some_and(|st| st.expires_within(0));
+                    if stale && !self.stream_refreshed {
+                        // Signed URL expired: get a new one, keep the position.
+                        log::info!("stream URL expired, refreshing: {error}");
+                        self.stream_refreshed = true;
+                        let at = self.status.position;
+                        let autoplay = self.status.state != PlaybackState::Paused;
+                        self.load_current(at, autoplay, LoadKind::Refresh, cx);
+                        return;
+                    }
+                    self.status.state = PlaybackState::Error(error.clone());
+                    self.loaded_generation = None;
+                    cx.emit(AppEvent::Error(error));
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ended {
+            if self.queue.advance(true).is_some() {
+                self.start_current(cx);
+            } else {
+                self.status.state = PlaybackState::Ended;
+            }
+            cx.notify();
+            return;
+        }
+
+        let s = self.backend().status();
         if s.generation != generation {
             return;
         }
@@ -1737,19 +1861,11 @@ impl AppState {
         if !changed {
             return;
         }
-        let ended = s.state == PlaybackState::Ended && self.status.state != PlaybackState::Ended;
         // Keep the metadata duration if the decoder doesn't know it.
         let duration = self.status.duration;
         self.status = s;
         if self.status.duration.is_zero() {
             self.status.duration = duration;
-        }
-        if let PlaybackState::Error(e) = &self.status.state {
-            cx.emit(AppEvent::Error(e.clone()));
-            self.loaded_generation = None;
-        }
-        if ended && self.queue.advance(true).is_some() {
-            self.start_current(cx);
         }
         cx.notify();
     }

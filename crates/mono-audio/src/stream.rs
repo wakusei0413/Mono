@@ -13,6 +13,8 @@ struct Inner {
     done: bool,
     cancelled: bool,
     error: Option<String>,
+    /// HTTP status of a rejected request (e.g. 403 for an expired URL).
+    http_status: Option<u16>,
 }
 
 #[derive(Default)]
@@ -29,6 +31,23 @@ impl Shared {
 
     pub fn total(&self) -> Option<u64> {
         self.inner.lock().total
+    }
+
+    /// The download stopped before the whole body arrived.
+    pub fn failed(&self) -> bool {
+        let i = self.inner.lock();
+        i.done
+            && i.error.is_some()
+            && i.total.is_none_or(|t| (i.buf.len() as u64) < t)
+    }
+
+    /// The server rejected the URL as expired / no longer authorised.
+    pub fn url_expired(&self) -> bool {
+        matches!(self.inner.lock().http_status, Some(401 | 403 | 410))
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.inner.lock().error.clone()
     }
 
     /// Fraction downloaded, 0..=1.
@@ -78,7 +97,12 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    let mut resp = req.send()?.error_for_status()?;
+    let mut resp = req.send()?;
+    let status = resp.status();
+    if !status.is_success() {
+        s.inner.lock().http_status = Some(status.as_u16());
+        anyhow::bail!("HTTP {status}");
+    }
     if let Some(len) = resp.content_length() {
         s.inner.lock().total = Some(len);
     }

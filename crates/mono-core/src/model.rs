@@ -306,10 +306,56 @@ impl Quality {
     }
 }
 
-/// A resolved, directly fetchable audio stream (HTTP URL or local file path).
+/// Which playback engine plays a track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum BackendKind {
+    /// Mono's own rodio/symphonia engine (NetEase, QQ Music, Bilibili, local files).
+    #[default]
+    Engine,
+    /// Spotify's official SDK / Connect (DRM-protected audio).
+    Spotify,
+    /// Apple MusicKit (DRM-protected audio).
+    MusicKit,
+}
+
+impl BackendKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            BackendKind::Engine => "Mono",
+            BackendKind::Spotify => "Spotify",
+            BackendKind::MusicKit => "Apple Music",
+        }
+    }
+}
+
+/// How a provider wants a track played.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamInfo {
+pub enum PlaybackRoute {
+    /// A fetchable audio stream (HTTP URL or local file) for Mono's engine.
+    Stream(StreamSource),
+    /// The audio is DRM-protected; an official SDK / WebView must play it.
+    Delegated(DelegatedPlayback),
+}
+
+impl PlaybackRoute {
+    pub fn backend(&self) -> BackendKind {
+        match self {
+            PlaybackRoute::Stream(_) => BackendKind::Engine,
+            PlaybackRoute::Delegated(d) => d.backend,
+        }
+    }
+}
+
+/// A resolved, directly fetchable audio stream (HTTP URL or local file path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct StreamSource {
     pub url: String,
+    /// HTTP headers required to fetch `url` (e.g. Bilibili's `Referer`).
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// When `url` stops working, as unix milliseconds (`None`: never / unknown).
+    #[serde(default)]
+    pub expires_at: Option<u64>,
     pub bitrate: u64,
     pub size: u64,
     pub format: String,
@@ -317,15 +363,36 @@ pub struct StreamInfo {
     pub trial: bool,
     /// Quality actually delivered (may be lower than requested).
     pub quality: Option<Quality>,
-    /// Optional HTTP headers required to fetch `url` (e.g. `Referer`).
-    #[serde(default)]
-    pub headers: Vec<(String, String)>,
-    /// Optional segment start offset in milliseconds (e.g. CUE sheet track).
+    /// Segment start offset in milliseconds (e.g. CUE sheet track).
     #[serde(default)]
     pub range_start_ms: Option<u64>,
-    /// Optional segment end offset in milliseconds (e.g. CUE sheet track).
+    /// Segment end offset in milliseconds (e.g. CUE sheet track).
     #[serde(default)]
     pub range_end_ms: Option<u64>,
+}
+
+impl StreamSource {
+    /// Whether `url` expires within `margin_ms` from now.
+    pub fn expires_within(&self, margin_ms: u64) -> bool {
+        self.expires_at
+            .is_some_and(|at| now_ms().saturating_add(margin_ms) >= at)
+    }
+}
+
+/// A track handed to an official SDK, identified by the platform's URI
+/// (e.g. `spotify:track:...`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedPlayback {
+    pub backend: BackendKind,
+    pub uri: String,
+}
+
+/// Current unix time in milliseconds.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Human-friendly play count, e.g. `3280万`, `27.4亿`.

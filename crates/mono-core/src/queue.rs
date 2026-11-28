@@ -1,7 +1,7 @@
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-use crate::Track;
+use crate::{ProviderId, Track};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlayMode {
@@ -32,6 +32,10 @@ impl PlayMode {
 
 /// Play queue state machine. `order` is the playback order over `tracks`
 /// (identity, or a shuffled permutation).
+///
+/// A queue only ever holds one platform's tracks: platforms may need
+/// different playback engines, and switching engines mid-queue is not
+/// something we want to do silently.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayQueue {
     tracks: Vec<Track>,
@@ -66,23 +70,55 @@ impl PlayQueue {
         self.tracks.is_empty()
     }
 
-    /// Replace the queue and start at `start` (index into `tracks`).
+    /// The platform every track in the queue comes from.
+    pub fn provider(&self) -> Option<ProviderId> {
+        self.tracks.first().map(|t| t.key.provider)
+    }
+
+    /// Replace the queue and start at `start` (index into `tracks`). Tracks
+    /// from other platforms than the starting one are dropped (a mixed list,
+    /// e.g. play history, queues only the clicked track's platform).
     pub fn replace(&mut self, tracks: Vec<Track>, start: usize) {
-        self.tracks = tracks;
+        let Some(provider) = tracks
+            .get(start)
+            .or(tracks.first())
+            .map(|t| t.key.provider)
+        else {
+            self.clear();
+            return;
+        };
+        let start = start.min(tracks.len() - 1);
+        let start = tracks[..start]
+            .iter()
+            .filter(|t| t.key.provider == provider)
+            .count();
+        self.tracks = tracks
+            .into_iter()
+            .filter(|t| t.key.provider == provider)
+            .collect();
         self.rebuild_order(Some(start));
     }
 
+    /// Whether `track` can join the queue without replacing it.
+    pub fn accepts(&self, track: &Track) -> bool {
+        self.provider().is_none_or(|p| p == track.key.provider)
+    }
+
     /// Insert after the current track (or append when idle), make it current
-    /// and return its index.
-    pub fn play_next(&mut self, track: Track) -> usize {
+    /// and return its index. `None` (queue untouched) when the track is from
+    /// another platform: the caller decides whether to replace the queue.
+    pub fn play_next(&mut self, track: Track) -> Option<usize> {
+        if !self.accepts(&track) {
+            return None;
+        }
         if let Some(existing) = self.tracks.iter().position(|t| t.key == track.key) {
             self.jump_to(existing);
-            return existing;
+            return Some(existing);
         }
         let at = self.current_index().map_or(self.tracks.len(), |i| i + 1);
         self.tracks.insert(at, track);
         self.rebuild_order(Some(at));
-        at
+        Some(at)
     }
 
     pub fn set_mode(&mut self, mode: PlayMode) {
@@ -171,9 +207,13 @@ mod tests {
     use crate::{Album, ProviderId, TrackKey};
 
     fn t(id: &str) -> Track {
+        on(ProviderId::NetEase, id)
+    }
+
+    fn on(provider: ProviderId, id: &str) -> Track {
         Track {
             key: TrackKey {
-                provider: ProviderId::NetEase,
+                provider,
                 id: id.into(),
             },
             name: id.into(),
@@ -225,5 +265,27 @@ mod tests {
         assert_eq!(q.tracks()[1].id(), "x");
         q.remove(1);
         assert_eq!(q.current().unwrap().id(), "b");
+    }
+
+    #[test]
+    fn one_platform_per_queue() {
+        let mut q = PlayQueue::default();
+        // Mixed history: clicking the QQ track queues only QQ tracks.
+        q.replace(
+            vec![
+                t("a"),
+                on(ProviderId::QqMusic, "q1"),
+                t("b"),
+                on(ProviderId::QqMusic, "q2"),
+            ],
+            3,
+        );
+        assert_eq!(q.provider(), Some(ProviderId::QqMusic));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.current().unwrap().id(), "q2");
+        // Another platform's track is refused, the queue is untouched.
+        assert_eq!(q.play_next(t("x")), None);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.play_next(on(ProviderId::QqMusic, "q3")), Some(2));
     }
 }

@@ -6,6 +6,7 @@ publish.workspace = true
 description = "Mono audio engine: progressive HTTP streaming + rodio/symphonia playback."
 
 [dependencies]
+mono-core.workspace = true
 anyhow.workspace = true
 log.workspace = true
 parking_lot.workspace = true

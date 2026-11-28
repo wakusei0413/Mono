@@ -16,10 +16,25 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Comment, CommentPage, HomeSection, Lyrics, MusicProvider,
-    Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, QrLogin, QrStatus, Quality,
-    SearchKind, SearchPage, SearchResults, StreamInfo, Track, UserProfile,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Lyrics, MusicProvider, PlaybackRoute,
+    Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
+    SearchResults, StreamSource, Track, UserProfile,
 };
+
+/// The local library: its albums and artists stand in for "saved albums" and
+/// "followed artists". No home, daily feed or comments.
+const FEATURES: Capabilities = Capabilities::of(&[
+    Capability::UserPlaylists,
+    Capability::LikedTracks,
+    Capability::Like,
+    Capability::SavedAlbums,
+    Capability::FollowedArtists,
+    Capability::Albums,
+    Capability::Artists,
+    Capability::ArtistAlbums,
+    Capability::Lyrics,
+    Capability::Qualities,
+]);
 use parking_lot::RwLock;
 
 use scanner::ScannedTrack;
@@ -400,11 +415,8 @@ impl MusicProvider for LocalProvider {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             requires_login: false,
-            supports_home: false,
-            supports_daily: false,
-            supports_comments: false,
-            supports_comment_write: false,
             login_methods: &[],
+            features: FEATURES,
         }
     }
 
@@ -420,28 +432,12 @@ impl MusicProvider for LocalProvider {
 
     fn logout(&self) {}
 
-    async fn qr_login_create(&self) -> Result<QrLogin> {
-        bail!("本地音乐无需登录")
-    }
-
-    async fn qr_login_check(&self, _key: &str) -> Result<QrStatus> {
-        bail!("本地音乐无需登录")
-    }
-
     async fn current_user(&self) -> Result<Option<UserProfile>> {
         Ok(Some(UserProfile {
             id: "local".into(),
             nickname: "本地音乐".into(),
             avatar_url: None,
         }))
-    }
-
-    async fn home(&self) -> Result<Vec<HomeSection>> {
-        Ok(Vec::new())
-    }
-
-    async fn daily_tracks(&self) -> Result<Vec<Track>> {
-        Ok(Vec::new())
     }
 
     async fn user_playlists(&self, _user_id: &str) -> Result<Vec<PlaylistSummary>> {
@@ -686,7 +682,7 @@ impl MusicProvider for LocalProvider {
         Ok(list)
     }
 
-    async fn stream(&self, track_id: &str, _quality: Quality) -> Result<StreamInfo> {
+    async fn stream(&self, track_id: &str, _quality: Quality) -> Result<PlaybackRoute> {
         let inner = self.inner.read();
         let &ix = inner
             .by_id
@@ -696,8 +692,9 @@ impl MusicProvider for LocalProvider {
         if !st.path.is_file() {
             bail!("文件不存在：{}", st.path.display());
         }
-        Ok(StreamInfo {
+        Ok(PlaybackRoute::Stream(StreamSource {
             url: st.path.to_string_lossy().into_owned(),
+            expires_at: None,
             bitrate: st.bitrate,
             size: st.size,
             format: st.format.clone(),
@@ -706,7 +703,7 @@ impl MusicProvider for LocalProvider {
             headers: Vec::new(),
             range_start_ms: st.range_start_ms,
             range_end_ms: st.range_end_ms,
-        })
+        }))
     }
 
     async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>> {
@@ -765,10 +762,6 @@ impl MusicProvider for LocalProvider {
         inner.store.save()
     }
 
-    async fn set_playlist_subscribed(&self, _playlist_id: &str, _subscribed: bool) -> Result<()> {
-        Ok(())
-    }
-
     async fn saved_albums(&self) -> Result<Vec<AlbumSummary>> {
         let inner = self.inner.read();
         Ok(Self::build_albums(&inner))
@@ -785,26 +778,5 @@ impl MusicProvider for LocalProvider {
 
     async fn set_artist_followed(&self, _artist_id: &str, _followed: bool) -> Result<()> {
         Ok(())
-    }
-
-    async fn track_like_count(&self, _track_id: &str) -> Result<(u64, String)> {
-        bail!("本地音乐不支持喜欢统计")
-    }
-
-    async fn comments(&self, _track_id: &str, _offset: u32, _limit: u32) -> Result<CommentPage> {
-        Ok(CommentPage::default())
-    }
-
-    async fn set_comment_liked(
-        &self,
-        _track_id: &str,
-        _comment_id: &str,
-        _liked: bool,
-    ) -> Result<()> {
-        bail!("本地音乐不支持评论")
-    }
-
-    async fn post_comment(&self, _track_id: &str, _content: &str) -> Result<Comment> {
-        bail!("本地音乐不支持评论")
     }
 }

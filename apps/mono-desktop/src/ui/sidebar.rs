@@ -87,7 +87,7 @@ impl MonoApp {
         for (i, (pid, account)) in accounts.into_iter().enumerate() {
             let caps = s.provider_caps(pid);
             let mut mine = SidebarMenu::new();
-            if caps.supports_daily {
+            if caps.has(mono_core::Capability::Daily) {
                 mine = mine.child(nav(
                     state,
                     &route,

@@ -1,8 +1,14 @@
 //! Mono audio engine.
 //!
+//! [`PlaybackBackend`] is what the UI drives: load / play / pause / seek,
+//! a polled [`Status`], and [`PlaybackEvent`]s for "finished" and "failed".
+//! [`Player`] is the backend for every platform whose audio we can fetch
+//! ourselves (NetEase, QQ Music, Bilibili, local files). DRM platforms
+//! (Spotify, Apple Music) will get their own backends wrapping the official
+//! SDKs.
+//!
 //! A dedicated audio thread owns the output device (`rodio::OutputStream` is
-//! not `Send`). The UI talks to it through a cheap, cloneable [`Player`]
-//! handle and polls [`Player::status`] for position / state.
+//! not `Send`); [`Player`] is a cheap, cloneable handle to it.
 
 mod stream;
 
@@ -13,6 +19,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
+pub use mono_core::BackendKind;
 use parking_lot::Mutex;
 use rodio::{Decoder, OutputStreamBuilder, Sink};
 
@@ -39,6 +46,37 @@ pub struct Status {
     pub buffered: f32,
     /// Increments for every `load`, so callers can tell sources apart.
     pub generation: u64,
+}
+
+/// Something the UI must react to (as opposed to [`Status`], which it polls).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaybackEvent {
+    /// The source of `generation` played to its end.
+    Ended(u64),
+    /// The source of `generation` could not be played. `expired` means the
+    /// server rejected the URL (403/410): resolve a fresh one and retry.
+    Failed {
+        generation: u64,
+        error: String,
+        expired: bool,
+    },
+}
+
+/// A playback engine. The player bar, SMTC and auto-advance only talk to
+/// this trait, so a delegated (SDK) backend can slot in next to [`Player`].
+pub trait PlaybackBackend: Send + Sync {
+    fn kind(&self) -> BackendKind;
+    /// Replace the current source. Returns the new generation.
+    fn load(&self, req: LoadRequest) -> u64;
+    fn play(&self);
+    fn pause(&self);
+    fn seek(&self, to: Duration);
+    /// 0.0 ..= 1.0
+    fn set_volume(&self, v: f32);
+    fn stop(&self);
+    fn status(&self) -> Status;
+    /// Events since the last call, oldest first.
+    fn drain_events(&self) -> Vec<PlaybackEvent>;
 }
 
 pub struct LoadRequest {
@@ -92,7 +130,11 @@ enum Command {
         range_start: Duration,
         range_end: Option<Duration>,
     },
-    Failed(u64, String),
+    Failed {
+        generation: u64,
+        error: String,
+        expired: bool,
+    },
     Play,
     Pause,
     Seek(Duration),
@@ -100,10 +142,12 @@ enum Command {
     Stop,
 }
 
+/// The rodio/symphonia backend.
 #[derive(Clone)]
 pub struct Player {
     tx: Sender<Command>,
     status: Arc<Mutex<Status>>,
+    events: Arc<Mutex<Vec<PlaybackEvent>>>,
     generation: Arc<Mutex<u64>>,
 }
 
@@ -111,15 +155,17 @@ impl Player {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
-        let s = status.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (s, e) = (status.clone(), events.clone());
         let loop_tx = tx.clone();
         std::thread::Builder::new()
             .name("mono-audio".into())
-            .spawn(move || audio_thread(rx, loop_tx, s))
+            .spawn(move || audio_thread(rx, loop_tx, s, e))
             .expect("spawn audio thread");
         Self {
             tx,
             status,
+            events,
             generation: Arc::new(Mutex::new(0)),
         }
     }
@@ -177,6 +223,36 @@ impl Default for Player {
     }
 }
 
+impl PlaybackBackend for Player {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Engine
+    }
+    fn load(&self, req: LoadRequest) -> u64 {
+        Player::load(self, req)
+    }
+    fn play(&self) {
+        Player::play(self)
+    }
+    fn pause(&self) {
+        Player::pause(self)
+    }
+    fn seek(&self, to: Duration) {
+        Player::seek(self, to)
+    }
+    fn set_volume(&self, v: f32) {
+        Player::set_volume(self, v)
+    }
+    fn stop(&self) {
+        Player::stop(self)
+    }
+    fn status(&self) -> Status {
+        Player::status(self)
+    }
+    fn drain_events(&self) -> Vec<PlaybackEvent> {
+        std::mem::take(&mut *self.events.lock())
+    }
+}
+
 fn local_file_path(url: &str) -> Option<PathBuf> {
     if url.starts_with("http://") || url.starts_with("https://") {
         return None;
@@ -193,7 +269,12 @@ fn local_file_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url))
 }
 
-fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<Status>>) {
+fn audio_thread(
+    rx: Receiver<Command>,
+    tx: Sender<Command>,
+    status: Arc<Mutex<Status>>,
+    events: Arc<Mutex<Vec<PlaybackEvent>>>,
+) {
     let mut stream = match OutputStreamBuilder::open_default_stream() {
         Ok(s) => s,
         Err(e) => {
@@ -212,6 +293,9 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
     let mut want_playing = false;
     let mut range_start = Duration::ZERO;
     let mut range_end: Option<Duration> = None;
+    // Whether the active generation already reported Ended / Failed.
+    let mut reported = false;
+    let emit = |e: PlaybackEvent| events.lock().push(e);
 
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -223,6 +307,7 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                     sink.clear();
                     active_gen = generation;
                     source_loaded = false;
+                    reported = false;
                     want_playing = req.autoplay;
                     range_start = req.range_start;
                     range_end = req.range_end;
@@ -235,10 +320,11 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                                 let file = match File::open(&path) {
                                     Ok(f) => f,
                                     Err(e) => {
-                                        let _ = tx.send(Command::Failed(
+                                        let _ = tx.send(Command::Failed {
                                             generation,
-                                            format!("无法打开本地文件: {e}"),
-                                        ));
+                                            error: format!("无法打开本地文件: {e}"),
+                                            expired: false,
+                                        });
                                         return;
                                     }
                                 };
@@ -260,10 +346,11 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                                         range_start: req.range_start,
                                         range_end: req.range_end,
                                     }),
-                                    Err(e) => tx.send(Command::Failed(
+                                    Err(e) => tx.send(Command::Failed {
                                         generation,
-                                        format!("无法解码音频: {e}"),
-                                    )),
+                                        error: format!("无法解码音频: {e}"),
+                                        expired: false,
+                                    }),
                                 };
                             })
                             .expect("spawn probe thread");
@@ -292,10 +379,18 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                                         range_start: req.range_start,
                                         range_end: req.range_end,
                                     }),
-                                    Err(e) => tx.send(Command::Failed(
+                                    // A rejected download surfaces here as a decode error;
+                                    // report the real cause.
+                                    Err(e) => tx.send(Command::Failed {
                                         generation,
-                                        format!("无法解码音频: {e}"),
-                                    )),
+                                        error: match shared.error() {
+                                            Some(http) if shared.failed() => {
+                                                format!("音频下载失败: {http}")
+                                            }
+                                            _ => format!("无法解码音频: {e}"),
+                                        },
+                                        expired: shared.url_expired(),
+                                    }),
                                 };
                             })
                             .expect("spawn probe thread");
@@ -327,9 +422,19 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                         sink.pause();
                     }
                 }
-                Command::Failed(generation, err) => {
-                    if generation == active_gen {
-                        status.lock().state = PlaybackState::Error(err);
+                Command::Failed {
+                    generation,
+                    error,
+                    expired,
+                } => {
+                    if generation == active_gen && !reported {
+                        reported = true;
+                        status.lock().state = PlaybackState::Error(error.clone());
+                        emit(PlaybackEvent::Failed {
+                            generation,
+                            error,
+                            expired,
+                        });
                     }
                 }
                 Command::Play => {
@@ -387,9 +492,34 @@ fn audio_thread(rx: Receiver<Command>, tx: Sender<Command>, status: Arc<Mutex<St
                 sink.clear();
                 s.position = end.saturating_sub(range_start);
                 s.state = PlaybackState::Ended;
+                if !reported {
+                    reported = true;
+                    emit(PlaybackEvent::Ended(active_gen));
+                }
                 continue;
             }
             s.position = abs_pos.saturating_sub(range_start);
+            if sink.empty() && !reported {
+                reported = true;
+                // The decoder also stops when the download breaks off; that
+                // is a failure, not the end of the song.
+                match current.as_ref().filter(|c| c.failed()) {
+                    Some(cur) => {
+                        let error = format!(
+                            "音频下载中断: {}",
+                            cur.error().unwrap_or_default()
+                        );
+                        s.state = PlaybackState::Error(error.clone());
+                        emit(PlaybackEvent::Failed {
+                            generation: active_gen,
+                            error,
+                            expired: cur.url_expired(),
+                        });
+                        continue;
+                    }
+                    None => emit(PlaybackEvent::Ended(active_gen)),
+                }
+            }
             s.state = if sink.empty() {
                 PlaybackState::Ended
             } else if sink.is_paused() {

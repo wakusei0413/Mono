@@ -14,9 +14,10 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Comment, CommentPage, HomeSection, LoginMethod, Lyrics,
-    MusicProvider, Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, QrLogin, QrStatus,
-    Quality, SearchKind, SearchPage, SearchResults, StreamInfo, Track, UserProfile,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, CommentPage, HomeSection,
+    LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute, Playlist,
+    PlaylistSummary, ProviderCapabilities, ProviderId, QrVariant, Quality, SearchKind, SearchPage,
+    SearchResults, StreamSource, Track, UserProfile, now_ms, unsupported,
 };
 use parking_lot::Mutex;
 use reqwest::header;
@@ -26,7 +27,27 @@ use login::{PendingQr, QqSession};
 
 pub(crate) const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
-const LOGIN_METHODS: &[LoginMethod] = &[LoginMethod::Qq, LoginMethod::WeChat];
+const LOGIN_METHODS: &[LoginMethod] = &[
+    LoginMethod::Qr(QrVariant::Qq),
+    LoginMethod::Qr(QrVariant::WeChat),
+];
+/// No red-heart counter, and comments are read-only for now.
+const FEATURES: Capabilities = Capabilities::of(&[
+    Capability::Home,
+    Capability::Daily,
+    Capability::UserPlaylists,
+    Capability::LikedTracks,
+    Capability::Like,
+    Capability::SubscribePlaylist,
+    Capability::SavedAlbums,
+    Capability::FollowedArtists,
+    Capability::Albums,
+    Capability::Artists,
+    Capability::ArtistAlbums,
+    Capability::Lyrics,
+    Capability::Qualities,
+    Capability::Comments,
+]);
 
 #[derive(Debug, Clone, Default)]
 struct TrackCacheEntry {
@@ -260,7 +281,7 @@ impl QqMusicProvider {
         &self,
         song_mid: &str,
         filename: Option<&str>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, Option<u64>)> {
         let uin = {
             let s = self.session.lock();
             if s.is_valid() {
@@ -304,7 +325,7 @@ impl QqMusicProvider {
             opi30s
         };
         if path.is_empty() {
-            return Ok((String::new(), None));
+            return Ok((String::new(), None, None));
         }
         let full = if path.starts_with("http") {
             path.to_string()
@@ -312,7 +333,12 @@ impl QqMusicProvider {
             format!("{sip}{path}")
         };
         let returned_file = info["filename"].as_str().map(str::to_string);
-        Ok((full, returned_file))
+        // `expiration`: seconds the vkey stays valid.
+        let expires_at = data["expiration"]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .map(|s| now_ms() + s * 1000);
+        Ok((full, returned_file, expires_at))
     }
 
     fn require_login(&self) -> Result<QqSession> {
@@ -361,11 +387,8 @@ impl MusicProvider for QqMusicProvider {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             requires_login: true,
-            supports_home: true,
-            supports_daily: true,
-            supports_comments: true,
-            supports_comment_write: false,
             login_methods: LOGIN_METHODS,
+            features: FEATURES,
         }
     }
 
@@ -393,16 +416,19 @@ impl MusicProvider for QqMusicProvider {
         self.pending_qr.lock().clear();
     }
 
-    async fn qr_login_create(&self) -> Result<QrLogin> {
-        self.create_qr(LoginMethod::Qq).await
+    async fn login_start(&self, method: LoginMethod) -> Result<LoginChallenge> {
+        match method {
+            LoginMethod::Qr(QrVariant::WeChat) => self.create_wechat_qr().await,
+            LoginMethod::Qr(QrVariant::Qq | QrVariant::App) => self.create_qq_qr().await,
+            LoginMethod::OAuthPkce => unsupported("该登录方式"),
+        }
     }
 
-    async fn qr_login_create_with(&self, method: LoginMethod) -> Result<QrLogin> {
-        self.create_qr(method).await
-    }
-
-    async fn qr_login_check(&self, key: &str) -> Result<QrStatus> {
-        self.check_qr(key).await
+    async fn login_poll(&self, challenge: &LoginChallenge) -> Result<LoginStatus> {
+        match challenge {
+            LoginChallenge::Qr { key, .. } => self.check_qr(key).await,
+            LoginChallenge::OAuth { .. } => unsupported("该登录方式"),
+        }
     }
 
     async fn current_user(&self) -> Result<Option<UserProfile>> {
@@ -911,21 +937,22 @@ impl MusicProvider for QqMusicProvider {
         Ok(list)
     }
 
-    async fn stream(&self, track_id: &str, quality: Quality) -> Result<StreamInfo> {
+    async fn stream(&self, track_id: &str, quality: Quality) -> Result<PlaybackRoute> {
         let media_mid = self.song_media_mid(track_id).await;
 
         // Walk down from requested quality until the account returns a playable URL.
         for &(q, prefix, ext, bitrate) in quality_candidates(quality) {
             let fname = format!("{prefix}{media_mid}.{ext}");
-            if let Ok((url, returned)) = self.request_vkey(track_id, Some(&fname)).await
+            if let Ok((url, returned, expires_at)) = self.request_vkey(track_id, Some(&fname)).await
                 && !url.is_empty()
             {
                 let trial = returned
                     .as_deref()
                     .is_some_and(|f| f.starts_with("RS02") || f.contains("_trial"))
                     || url.contains("RS02");
-                return Ok(StreamInfo {
+                return Ok(PlaybackRoute::Stream(StreamSource {
                     url,
+                    expires_at,
                     bitrate,
                     size: 0,
                     format: ext.to_string(),
@@ -934,12 +961,12 @@ impl MusicProvider for QqMusicProvider {
                     headers: stream_headers(),
                     range_start_ms: None,
                     range_end_ms: None,
-                });
+                }));
             }
         }
 
         // Last-resort: let QQ Music pick default/trial URL without forcing filename.
-        if let Ok((url, returned)) = self.request_vkey(track_id, None).await
+        if let Ok((url, returned, expires_at)) = self.request_vkey(track_id, None).await
             && !url.is_empty()
         {
             let ext = returned
@@ -948,8 +975,9 @@ impl MusicProvider for QqMusicProvider {
                 .unwrap_or("m4a")
                 .to_ascii_lowercase();
             let trial = returned.as_deref().is_some_and(|f| f.starts_with("RS02"));
-            return Ok(StreamInfo {
+            return Ok(PlaybackRoute::Stream(StreamSource {
                 url,
+                expires_at,
                 bitrate: 128_000,
                 size: 0,
                 format: ext,
@@ -958,7 +986,7 @@ impl MusicProvider for QqMusicProvider {
                 headers: stream_headers(),
                 range_start_ms: None,
                 range_end_ms: None,
-            });
+            }));
         }
 
         if !self.is_logged_in() {
@@ -1138,11 +1166,6 @@ impl MusicProvider for QqMusicProvider {
         Ok(())
     }
 
-    async fn track_like_count(&self, _track_id: &str) -> Result<(u64, String)> {
-        // QQ Music does not expose a public red-heart counter per song; degrade cleanly.
-        bail!("QQ 音乐暂不提供红心数")
-    }
-
     async fn comments(&self, track_id: &str, offset: u32, limit: u32) -> Result<CommentPage> {
         let song_id = self.song_numeric_id(track_id).await?;
         let page_num = offset / limit.max(1);
@@ -1200,18 +1223,5 @@ impl MusicProvider for QqMusicProvider {
             comments,
             has_more,
         })
-    }
-
-    async fn set_comment_liked(
-        &self,
-        _track_id: &str,
-        _comment_id: &str,
-        _liked: bool,
-    ) -> Result<()> {
-        bail!("QQ 音乐评论当前为只读模式")
-    }
-
-    async fn post_comment(&self, _track_id: &str, _content: &str) -> Result<Comment> {
-        bail!("QQ 音乐评论当前为只读模式")
     }
 }

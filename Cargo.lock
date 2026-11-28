@@ -4493,6 +4493,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "log",
+ "mono-core",
  "parking_lot",
  "reqwest",
  "rodio",
