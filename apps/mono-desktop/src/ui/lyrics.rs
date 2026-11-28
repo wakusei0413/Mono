@@ -210,7 +210,9 @@ impl MonoApp {
         let lyrics = s.lyrics.clone();
         let state = self.state.clone();
         let tab = s.now_tab;
-        let supports_comments = s.provider_caps(track.key.provider).has(mono_core::Capability::Comments);
+        let supports_comments = s
+            .provider_caps(track.key.provider)
+            .has(mono_core::Capability::Comments);
         let active_tab = if supports_comments {
             tab
         } else {

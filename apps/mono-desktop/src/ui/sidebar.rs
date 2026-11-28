@@ -1,19 +1,31 @@
+//! Sidebar: category first, platform second.
+//!
+//! Each category (我喜欢的音乐, 每日推荐, 创建的歌单 …) lists the signed-in
+//! platforms that support it, gated by `MusicProvider::capabilities()`.
+//! A category with no platform is hidden; with exactly one it skips the
+//! platform level and goes straight to its entry / playlists. Open state is
+//! ours (persisted in settings), not gpui-kit's positional submenu state.
+
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarGroup, SidebarMenu, SidebarMenuItem,
 };
-use gpui_kit::component::{ActiveTheme, Icon, IconName};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _};
 use gpui_kit::*;
-use mono_core::{PlaylistSummary, ProviderId};
+use mono_core::{Capability, ProviderId};
 use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID};
 
 use super::MonoApp;
-use super::widgets::{lucide, own_icon, sz};
+use super::widgets::{lucide, own_icon, provider_icon, sz};
 use crate::assets::own;
 use crate::state::{AppState, Route};
 
 pub fn sidebar_width() -> Pixels {
     sz(240.)
 }
+
+/// Indent of platform rows and of playlists under a platform.
+const INDENT_1: f32 = 26.;
+const INDENT_2: f32 = 44.;
 
 fn nav(
     state: &Entity<AppState>,
@@ -32,23 +44,48 @@ fn nav(
         })
 }
 
-fn playlist_items(
+/// A collapsible category / platform row with a chevron at the end.
+fn toggle_row(
     state: &Entity<AppState>,
-    current: &Route,
-    provider: ProviderId,
-    list: &[&PlaylistSummary],
-) -> Vec<SidebarMenuItem> {
-    list.iter()
-        .map(|p| {
-            nav(
-                state,
-                current,
-                p.name.clone(),
-                lucide("list-music"),
-                Route::Playlist(provider, p.id.clone()),
-            )
+    key: String,
+    open: bool,
+    label: impl Into<SharedString>,
+    icon: impl Into<Icon>,
+    contains_current: bool,
+    muted: Hsla,
+) -> SidebarMenuItem {
+    let state = state.clone();
+    SidebarMenuItem::new(label)
+        .icon(icon)
+        // Collapsed over the current page: keep the trail visible.
+        .active(!open && contains_current)
+        .suffix(move |_, _| {
+            Icon::new(if open {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            })
+            .xsmall()
+            .text_color(muted)
         })
-        .collect()
+        .on_click(move |_, _, cx| {
+            let key = key.clone();
+            state.update(cx, |s, cx| s.toggle_sidebar_node(&key, cx));
+        })
+}
+
+/// One platform's entry in a leaf category (e.g. 每日推荐 → 网易云音乐).
+struct Leaf {
+    provider: ProviderId,
+    route: Route,
+}
+
+/// One platform's playlists in a playlist category.
+struct PlaylistSet {
+    provider: ProviderId,
+    items: Vec<(SharedString, Route)>,
+    /// "新建本地歌单" row (local playlists only).
+    create_local: bool,
 }
 
 impl MonoApp {
@@ -60,6 +97,260 @@ impl MonoApp {
         let state = &self.state;
         let s = state.read(cx);
         let route = s.route.clone();
+        let muted = cx.theme().muted_foreground;
+        let primary = s.primary();
+
+        // Platforms with data in the sidebar: signed-in online accounts
+        // (primary first) and the local library.
+        let mut platforms: Vec<_> = s.signed_in();
+        platforms.sort_by_key(|(pid, _)| *pid != primary);
+        if let Some(local) = s.account(ProviderId::Local) {
+            platforms.push((ProviderId::Local, local));
+        }
+        let has_local_music = s.local_track_count > 0;
+
+        // ---- leaf categories
+        let leaves =
+            |cap: Capability,
+             pick: &dyn Fn(ProviderId, &crate::state::Account) -> Option<Route>| {
+                platforms
+                    .iter()
+                    .filter(|(pid, _)| s.provider_caps(*pid).has(cap))
+                    .filter_map(|(pid, a)| {
+                        pick(*pid, a).map(|route| Leaf {
+                            provider: *pid,
+                            route,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+        let liked = leaves(Capability::LikedTracks, &|pid, a| {
+            if pid == ProviderId::Local {
+                (!a.liked.is_empty()).then(|| Route::Playlist(pid, LOCAL_LIKED_ID.into()))
+            } else {
+                a.liked_playlist()
+                    .map(|p| Route::Playlist(pid, p.id.clone()))
+            }
+        });
+        let daily = leaves(Capability::Daily, &|pid, _| Some(Route::Daily(pid)));
+        let albums = leaves(Capability::SavedAlbums, &|pid, a| {
+            (!a.saved_albums.is_empty()).then_some(Route::SavedAlbums(pid))
+        });
+        let artists = leaves(Capability::FollowedArtists, &|pid, a| {
+            (!a.followed_artists.is_empty()).then_some(Route::FollowedArtists(pid))
+        });
+
+        // ---- playlist categories
+        let mut created = Vec::new();
+        let mut subscribed = Vec::new();
+        for (pid, account) in &platforms {
+            if !s.provider_caps(*pid).has(Capability::UserPlaylists) {
+                continue;
+            }
+            let pid = *pid;
+            if pid == ProviderId::Local {
+                if has_local_music || !s.local_playlists.is_empty() {
+                    created.push(PlaylistSet {
+                        provider: pid,
+                        items: s
+                            .local_playlists
+                            .iter()
+                            .map(|p| (p.name.clone().into(), Route::Playlist(pid, p.id.clone())))
+                            .collect(),
+                        create_local: true,
+                    });
+                }
+                continue;
+            }
+            let (mine, theirs) = account.split_playlists();
+            let items = |list: Vec<&mono_core::PlaylistSummary>| {
+                list.into_iter()
+                    .map(|p| (p.name.clone().into(), Route::Playlist(pid, p.id.clone())))
+                    .collect::<Vec<_>>()
+            };
+            if !mine.is_empty() {
+                created.push(PlaylistSet {
+                    provider: pid,
+                    items: items(mine),
+                    create_local: false,
+                });
+            }
+            if !theirs.is_empty() {
+                subscribed.push(PlaylistSet {
+                    provider: pid,
+                    items: items(theirs),
+                    create_local: false,
+                });
+            }
+        }
+
+        // ---- build menus
+        let leaf_category = |menu: SidebarMenu,
+                             key: &str,
+                             label: &str,
+                             icon: Icon,
+                             entries: &[Leaf]|
+         -> SidebarMenu {
+            match entries {
+                [] => menu,
+                // One platform: the category itself is the entry.
+                [only] => menu.child(nav(
+                    state,
+                    &route,
+                    label.to_string(),
+                    icon,
+                    only.route.clone(),
+                )),
+                many => {
+                    let open = s.sidebar_node_open(key, true);
+                    let current = many.iter().any(|l| l.route == route);
+                    let mut menu = menu.child(toggle_row(
+                        state,
+                        key.into(),
+                        open,
+                        label.to_string(),
+                        icon,
+                        current,
+                        muted,
+                    ));
+                    if open {
+                        for l in many {
+                            menu = menu.child(
+                                nav(
+                                    state,
+                                    &route,
+                                    l.provider.name(),
+                                    provider_icon(l.provider).text_color(rgb(l.provider.color())),
+                                    l.route.clone(),
+                                )
+                                .pl(sz(INDENT_1)),
+                            );
+                        }
+                    }
+                    menu
+                }
+            }
+        };
+
+        let mine = SidebarMenu::new();
+        let mine = leaf_category(
+            mine,
+            "my:liked",
+            "我喜欢的音乐",
+            own_icon(own::HEART_FILL),
+            &liked,
+        );
+        let mine = leaf_category(
+            mine,
+            "my:daily",
+            "每日推荐",
+            Icon::new(IconName::Calendar),
+            &daily,
+        );
+        let mine = mine.child(nav(
+            state,
+            &route,
+            "最近播放",
+            lucide("clock"),
+            Route::Recent,
+        ));
+        let mine = leaf_category(mine, "my:albums", "收藏的专辑", lucide("disc-3"), &albums);
+        let mine = leaf_category(
+            mine,
+            "my:artists",
+            "关注的歌手",
+            lucide("mic-vocal"),
+            &artists,
+        );
+        let local_label = if has_local_music {
+            format!("本地文件 {}", s.local_track_count)
+        } else {
+            "本地文件".to_string()
+        };
+        let mine = mine.child(nav(
+            state,
+            &route,
+            local_label,
+            lucide("hard-drive"),
+            Route::Playlist(ProviderId::Local, LOCAL_ALL_ID.into()),
+        ));
+
+        let create_row = |indent: f32| {
+            SidebarMenuItem::new("新建本地歌单")
+                .icon(Icon::new(IconName::Plus))
+                .pl(sz(indent))
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_create_local_playlist(window, cx)),
+                )
+        };
+        let playlist_category =
+            |menu: SidebarMenu, key: &str, label: &str, sets: &[PlaylistSet]| -> SidebarMenu {
+                if sets.is_empty() {
+                    return menu;
+                }
+                let total: usize = sets.iter().map(|p| p.items.len()).sum();
+                let open = s.sidebar_node_open(key, true);
+                let current = sets
+                    .iter()
+                    .any(|p| p.items.iter().any(|(_, r)| *r == route));
+                let mut menu = menu.child(toggle_row(
+                    state,
+                    key.into(),
+                    open,
+                    format!("{label} {total}"),
+                    lucide("list-music"),
+                    current,
+                    muted,
+                ));
+                if !open {
+                    return menu;
+                }
+                let rows = |menu: SidebarMenu, set: &PlaylistSet, indent: f32| {
+                    let mut menu = menu;
+                    if set.create_local {
+                        menu = menu.child(create_row(indent));
+                    }
+                    for (name, r) in &set.items {
+                        menu = menu.child(
+                            nav(state, &route, name.clone(), lucide("list-music"), r.clone())
+                                .pl(sz(indent)),
+                        );
+                    }
+                    menu
+                };
+                match sets {
+                    // One platform: playlists straight under the category.
+                    [only] => rows(menu, only, INDENT_1),
+                    many => {
+                        for set in many {
+                            let pkey = format!("{key}:{}", set.provider.key());
+                            // Only the primary platform starts expanded.
+                            let open = s.sidebar_node_open(&pkey, set.provider == primary);
+                            let current = set.items.iter().any(|(_, r)| *r == route);
+                            menu = menu.child(
+                                toggle_row(
+                                    state,
+                                    pkey,
+                                    open,
+                                    format!("{} {}", set.provider.name(), set.items.len()),
+                                    provider_icon(set.provider)
+                                        .text_color(rgb(set.provider.color())),
+                                    current,
+                                    muted,
+                                )
+                                .pl(sz(INDENT_1)),
+                            );
+                            if open {
+                                menu = rows(menu, set, INDENT_2);
+                            }
+                        }
+                        menu
+                    }
+                }
+            };
+        let lists = SidebarMenu::new();
+        let lists = playlist_category(lists, "pl:created", "创建的歌单", &created);
+        let lists = playlist_category(lists, "pl:subscribed", "收藏的歌单", &subscribed);
 
         let mut sidebar = Sidebar::new("sidebar")
             .collapsible(SidebarCollapsible::None)
@@ -74,154 +365,11 @@ impl MonoApp {
                     lucide("sparkles"),
                     Route::Home,
                 ))),
-            );
-
-        // One group per signed-in online platform, so more sources slot in naturally.
-        let accounts = s.signed_in();
-        let multi = accounts.len() > 1;
-        let recent = || nav(state, &route, "最近播放", lucide("clock"), Route::Recent);
-        if accounts.is_empty() {
-            sidebar = sidebar
-                .child(SidebarGroup::new("我的音乐").child(SidebarMenu::new().child(recent())));
+            )
+            .child(SidebarGroup::new("我的音乐").child(mine));
+        if !created.is_empty() || !subscribed.is_empty() {
+            sidebar = sidebar.child(SidebarGroup::new("歌单").child(lists));
         }
-        for (i, (pid, account)) in accounts.into_iter().enumerate() {
-            let caps = s.provider_caps(pid);
-            let mut mine = SidebarMenu::new();
-            if caps.has(mono_core::Capability::Daily) {
-                mine = mine.child(nav(
-                    state,
-                    &route,
-                    "每日推荐",
-                    Icon::new(IconName::Calendar),
-                    Route::Daily(pid),
-                ));
-            }
-            if let Some(liked) = account.liked_playlist() {
-                mine = mine.child(nav(
-                    state,
-                    &route,
-                    "我喜欢的音乐",
-                    own_icon(own::HEART_FILL),
-                    Route::Playlist(pid, liked.id.clone()),
-                ));
-            }
-            if i == 0 {
-                mine = mine.child(recent());
-            }
-            if !account.saved_albums.is_empty() {
-                mine = mine.child(nav(
-                    state,
-                    &route,
-                    "收藏的专辑",
-                    lucide("disc-3"),
-                    Route::SavedAlbums(pid),
-                ));
-            }
-            if !account.followed_artists.is_empty() {
-                mine = mine.child(nav(
-                    state,
-                    &route,
-                    "关注的歌手",
-                    lucide("mic-vocal"),
-                    Route::FollowedArtists(pid),
-                ));
-            }
-            let title = if multi {
-                format!("我的音乐 · {}", pid.name())
-            } else {
-                "我的音乐".to_string()
-            };
-            sidebar = sidebar.child(SidebarGroup::new(title).child(mine));
-
-            let (created, subscribed) = account.split_playlists();
-            if !created.is_empty() {
-                sidebar = sidebar.child(
-                    SidebarGroup::new(format!("创建的歌单 {}", created.len())).child(
-                        SidebarMenu::new().children(playlist_items(state, &route, pid, &created)),
-                    ),
-                );
-            }
-            if !subscribed.is_empty() {
-                sidebar = sidebar.child(
-                    SidebarGroup::new(format!("收藏的歌单 {}", subscribed.len())).child(
-                        SidebarMenu::new().children(playlist_items(
-                            state,
-                            &route,
-                            pid,
-                            &subscribed,
-                        )),
-                    ),
-                );
-            }
-        }
-
-        // ---- Dedicated Local Music library section
-        let local_count = s.local_track_count;
-        let local_account = s.account(ProviderId::Local);
-        let local_playlists = s.local_playlists.clone();
-        let all_label = if local_count > 0 {
-            format!("全部歌曲 ({local_count})")
-        } else {
-            "全部歌曲".to_string()
-        };
-        let mut local_menu = SidebarMenu::new()
-            .child(nav(
-                state,
-                &route,
-                all_label,
-                lucide("hard-drive"),
-                Route::Playlist(ProviderId::Local, LOCAL_ALL_ID.into()),
-            ))
-            .child(nav(
-                state,
-                &route,
-                "我喜欢的本地音乐",
-                own_icon(own::HEART_FILL),
-                Route::Playlist(ProviderId::Local, LOCAL_LIKED_ID.into()),
-            ));
-        if local_account.is_some_and(|a| !a.saved_albums.is_empty()) {
-            local_menu = local_menu.child(nav(
-                state,
-                &route,
-                "本地专辑",
-                lucide("disc-3"),
-                Route::SavedAlbums(ProviderId::Local),
-            ));
-        }
-        if local_account.is_some_and(|a| !a.followed_artists.is_empty()) {
-            local_menu = local_menu.child(nav(
-                state,
-                &route,
-                "本地歌手",
-                lucide("mic-vocal"),
-                Route::FollowedArtists(ProviderId::Local),
-            ));
-        }
-        sidebar = sidebar.child(SidebarGroup::new("本地音乐").child(local_menu));
-
-        let mut local_pl_menu = SidebarMenu::new().child(
-            SidebarMenuItem::new("新建本地歌单")
-                .icon(Icon::new(IconName::Plus))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.open_create_local_playlist(window, cx)),
-                ),
-        );
-        for pl in &local_playlists {
-            local_pl_menu = local_pl_menu.child(nav(
-                state,
-                &route,
-                pl.name.clone(),
-                lucide("list-music"),
-                Route::Playlist(ProviderId::Local, pl.id.clone()),
-            ));
-        }
-        let pl_title = if local_playlists.is_empty() {
-            "本地歌单".to_string()
-        } else {
-            format!("本地歌单 {}", local_playlists.len())
-        };
-        sidebar = sidebar.child(SidebarGroup::new(pl_title).child(local_pl_menu));
-
         sidebar
     }
 }

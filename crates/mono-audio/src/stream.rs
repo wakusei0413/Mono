@@ -36,9 +36,7 @@ impl Shared {
     /// The download stopped before the whole body arrived.
     pub fn failed(&self) -> bool {
         let i = self.inner.lock();
-        i.done
-            && i.error.is_some()
-            && i.total.is_none_or(|t| (i.buf.len() as u64) < t)
+        i.done && i.error.is_some() && i.total.is_none_or(|t| (i.buf.len() as u64) < t)
     }
 
     /// The server rejected the URL as expired / no longer authorised.

@@ -199,47 +199,46 @@ impl LoginView {
 impl Render for LoginView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let method_tabs =
-            (self.methods.len() > 1).then(|| {
-                h_flex()
-                    .p_1()
-                    .gap_1()
-                    .mb_4()
-                    .rounded_full()
-                    .bg(theme.secondary)
-                    .children(self.methods.iter().copied().map(|m| {
-                        let active = m == self.method;
-                        let soon = m == LoginMethod::OAuthPkce;
-                        div()
-                            .id(SharedString::from(format!("login-method-{}", m.label())))
-                            .px_4()
-                            .py_1()
-                            .rounded_full()
-                            .text_sm()
-                            .when(!soon, |d| d.cursor_pointer())
-                            .when(active, |d| {
-                                d.bg(theme.background)
-                                    .text_color(theme.foreground)
-                                    .font_semibold()
-                                    .shadow_xs()
-                            })
-                            .when(!active && !soon, |d| {
-                                d.text_color(theme.muted_foreground)
-                                    .hover(|d| d.text_color(theme.foreground))
-                            })
-                            .when(soon, |d| d.text_color(theme.muted_foreground.opacity(0.5)))
-                            .when(!soon, |d| {
-                                d.on_click(cx.listener(move |this, _, window, cx| {
-                                    this.switch_method(m, window, cx)
-                                }))
-                            })
-                            .child(if soon {
-                                format!("{}（即将支持）", m.label())
-                            } else {
-                                m.label().to_string()
-                            })
-                    }))
-            });
+        let method_tabs = (self.methods.len() > 1).then(|| {
+            h_flex()
+                .p_1()
+                .gap_1()
+                .mb_4()
+                .rounded_full()
+                .bg(theme.secondary)
+                .children(self.methods.iter().copied().map(|m| {
+                    let active = m == self.method;
+                    let soon = m == LoginMethod::OAuthPkce;
+                    div()
+                        .id(SharedString::from(format!("login-method-{}", m.label())))
+                        .px_4()
+                        .py_1()
+                        .rounded_full()
+                        .text_sm()
+                        .when(!soon, |d| d.cursor_pointer())
+                        .when(active, |d| {
+                            d.bg(theme.background)
+                                .text_color(theme.foreground)
+                                .font_semibold()
+                                .shadow_xs()
+                        })
+                        .when(!active && !soon, |d| {
+                            d.text_color(theme.muted_foreground)
+                                .hover(|d| d.text_color(theme.foreground))
+                        })
+                        .when(soon, |d| d.text_color(theme.muted_foreground.opacity(0.5)))
+                        .when(!soon, |d| {
+                            d.on_click(cx.listener(move |this, _, window, cx| {
+                                this.switch_method(m, window, cx)
+                            }))
+                        })
+                        .child(if soon {
+                            format!("{}（即将支持）", m.label())
+                        } else {
+                            m.label().to_string()
+                        })
+                }))
+        });
 
         let body: AnyElement = match &self.phase {
             Phase::Loading => div()

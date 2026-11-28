@@ -79,11 +79,7 @@ impl PlayQueue {
     /// from other platforms than the starting one are dropped (a mixed list,
     /// e.g. play history, queues only the clicked track's platform).
     pub fn replace(&mut self, tracks: Vec<Track>, start: usize) {
-        let Some(provider) = tracks
-            .get(start)
-            .or(tracks.first())
-            .map(|t| t.key.provider)
-        else {
+        let Some(provider) = tracks.get(start).or(tracks.first()).map(|t| t.key.provider) else {
             self.clear();
             return;
         };

@@ -243,3 +243,16 @@ pub fn icon_button(
         .on_click(on_click)
         .child(icon.into().size(sz(17.)))
 }
+
+/// The platform's logo (brand SVG; a drive icon for local files).
+pub fn provider_icon(id: mono_core::ProviderId) -> Icon {
+    use mono_core::ProviderId;
+    match id {
+        ProviderId::NetEase => Icon::empty().path("brands/neteasecloudmusic.svg"),
+        ProviderId::QqMusic => Icon::empty().path("brands/qqmusic.svg"),
+        ProviderId::Spotify => Icon::empty().path("brands/spotify.svg"),
+        ProviderId::AppleMusic => Icon::empty().path("brands/applemusic.svg"),
+        ProviderId::Bilibili => Icon::empty().path("brands/bilibili.svg"),
+        ProviderId::Local => lucide("hard-drive"),
+    }
+}

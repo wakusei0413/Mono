@@ -5,8 +5,8 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -53,14 +53,7 @@ fn card(cx: &App) -> Div {
 }
 
 fn badge(id: ProviderId) -> impl IntoElement {
-    let icon = match id {
-        ProviderId::NetEase => Icon::empty().path("brands/neteasecloudmusic.svg"),
-        ProviderId::QqMusic => Icon::empty().path("brands/qqmusic.svg"),
-        ProviderId::Spotify => Icon::empty().path("brands/spotify.svg"),
-        ProviderId::AppleMusic => Icon::empty().path("brands/applemusic.svg"),
-        ProviderId::Bilibili => Icon::empty().path("brands/bilibili.svg"),
-        ProviderId::Local => lucide("hard-drive"),
-    };
+    let icon = super::widgets::provider_icon(id);
     div()
         .size(sz(44.))
         .flex_none()

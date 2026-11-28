@@ -2,7 +2,7 @@
 //! play queue and all loaded data. Views read it and call its methods; every
 //! user-visible change is applied optimistically before any I/O finishes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -93,6 +93,8 @@ pub struct Settings {
     pub ui_scale: f32,
     /// Platform used for the home page and search.
     pub primary: ProviderId,
+    /// Sidebar nodes whose open state differs from their default.
+    pub sidebar_toggled: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -103,6 +105,7 @@ impl Default for Settings {
             mode: PlayMode::RepeatAll,
             ui_scale: 1.0,
             primary: ProviderId::NetEase,
+            sidebar_toggled: BTreeSet::new(),
         }
     }
 }
@@ -507,6 +510,19 @@ impl AppState {
 
     pub fn primary(&self) -> ProviderId {
         self.settings.primary
+    }
+
+    /// Whether a sidebar category / platform node is expanded.
+    pub fn sidebar_node_open(&self, key: &str, default: bool) -> bool {
+        default != self.settings.sidebar_toggled.contains(key)
+    }
+
+    pub fn toggle_sidebar_node(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.settings.sidebar_toggled.remove(key) {
+            self.settings.sidebar_toggled.insert(key.to_string());
+        }
+        self.save_settings();
+        cx.notify();
     }
 
     pub fn primary_user(&self) -> Option<&UserProfile> {
@@ -1712,7 +1728,10 @@ impl AppState {
                         // Official-SDK playback isn't wired up yet.
                         let msg = format!("{} 播放暂未支持", d.backend.name());
                         this.status.state = PlaybackState::Error(msg.clone());
-                        cx.emit(AppEvent::Error(format!("《{}》无法播放：{msg}", track.name)));
+                        cx.emit(AppEvent::Error(format!(
+                            "《{}》无法播放：{msg}",
+                            track.name
+                        )));
                         return;
                     }
                     Err(e) => {
@@ -1737,10 +1756,7 @@ impl AppState {
                             wanted.label(),
                             got.label()
                         ))),
-                        _ => cx.emit(AppEvent::Notify(format!(
-                            "已切换到{}音质",
-                            wanted.label()
-                        ))),
+                        _ => cx.emit(AppEvent::Notify(format!("已切换到{}音质", wanted.label()))),
                     }
                 }
                 let Some(backend) = this.backend_for(BackendKind::Engine) else {

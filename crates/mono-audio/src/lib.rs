@@ -505,10 +505,7 @@ fn audio_thread(
                 // is a failure, not the end of the song.
                 match current.as_ref().filter(|c| c.failed()) {
                     Some(cur) => {
-                        let error = format!(
-                            "音频下载中断: {}",
-                            cur.error().unwrap_or_default()
-                        );
+                        let error = format!("音频下载中断: {}", cur.error().unwrap_or_default());
                         s.state = PlaybackState::Error(error.clone());
                         emit(PlaybackEvent::Failed {
                             generation: active_gen,
