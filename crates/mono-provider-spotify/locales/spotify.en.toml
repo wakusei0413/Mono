@@ -1,0 +1,34 @@
+_version = 1
+
+[fallback]
+liked_playlist = "Liked Songs"
+
+[login]
+instructions = "Click the button below to sign in to Spotify in the pop-up window (free accounts work).\nOnce the Spotify web player opens, Mono reads the sign-in state automatically and closes the window.\nPlayback uses Spotify's official player, so free accounts can listen in full too."
+placeholder = "Optional: paste the Cookie from open.spotify.com (must include sp_dc), a cURL command, or Cookie-Editor JSON…"
+cookie_not_signed_in = "The Cookie is not signed in. Sign in to Spotify again."
+
+[error]
+daily_empty = "Spotify has not generated your Daily Mixes yet. Listen to a few more songs and check back."
+daily_failed = "Failed to load Daily Mixes"
+playlist_forbidden = "Playlist not found or access denied"
+playlist_invalid = "Invalid playlist data"
+playlist_missing = "Playlist not found"
+album_missing = "Album not found"
+album_invalid = "Invalid album data"
+artist_missing = "Artist not found"
+artist_invalid = "Invalid artist data"
+login_required = "Sign in to Spotify first"
+
+[client]
+no_sp_dc = "No sp_dc sign-in Cookie found. Sign in to open.spotify.com in your browser first."
+expired = "Spotify sign-in expired. Sign in again."
+no_session_data = "Spotify's page structure changed (session data missing)"
+no_token = "Spotify did not return an access token"
+op_unavailable = "Spotify API %{op} is unavailable"
+rate_limited = "Too many Spotify requests. Try again later."
+http_error = "Spotify API %{op} failed (HTTP %{status})"
+unknown = "Unknown error"
+error = "Spotify API %{op} failed: %{msg}"
+no_web_interface = "Could not read the Spotify web player's API information"
+no_web_script = "Could not find the Spotify web player script"

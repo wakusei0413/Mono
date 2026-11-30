@@ -1,0 +1,43 @@
+_version = 1
+
+[error]
+proxy_hint = "Could not connect to YouTube Music. If you are in mainland China, turn on a proxy and try again."
+request_failed = "YouTube Music request failed: %{error}"
+non_json = "YouTube Music returned invalid JSON (%{status}, %{endpoint}): %{body}"
+unknown = "Unknown error"
+auth_failed = "YouTube Music authentication failed (%{code}): the Cookie may have expired. Sign in again."
+api = "YouTube Music API error %{code}: %{msg} (%{endpoint})"
+http = "YouTube Music HTTP error %{status} (%{endpoint})"
+album_collection = "Could not find the saved collection for this album"
+playlist_missing = "Playlist not found"
+album_missing = "Album not found"
+artist_missing = "Artist not found"
+login_required = "Sign in to YouTube Music first"
+comment_like_unsupported = "This comment cannot be liked right now. Refresh the comments and try again."
+comments_disabled = "This video does not accept comments (they may be disabled)."
+
+[login]
+instructions = "Make sure a proxy is enabled, then click the button below to sign in to Google in the sign-in window.\nOnce you reach the YouTube Music home page, Mono reads the sign-in state automatically and closes the window; no manual copying is needed."
+placeholder = "Advanced/optional: paste a Cookie, cURL command, Cookie-Editor JSON, or cookies.txt…"
+invalid_cookie = "The Cookie is not a valid sign-in. Make sure you are signed in to Google in your browser and copy it again."
+empty = "Paste a browser Cookie, request headers, or cURL command first"
+no_google_cookie = "No valid Google sign-in Cookie found (SAPISID / __Secure-3PAPISID is missing). Make sure you are signed in to music.youtube.com in your browser and copy the full Cookie or request headers."
+
+[home]
+quick_picks = "Quick Picks"
+quick_picks_personal = "Based on your YouTube Music listening"
+quick_picks_popular = "Popular picks on YouTube Music"
+
+[fallback]
+me = "Me"
+youtube_user = "YouTube User"
+recommended_playlists = "Recommended Playlists"
+liked_music = "Liked Music"
+ytmusic_playlist = "YouTube Music Playlist"
+
+[stream]
+rejected = "Audio source URL rejected (HTTP 403)"
+no_m4a = "No directly decodable M4A audio stream was returned"
+no_source = "No playable source"
+fetch_failed = "Could not get the audio stream for this track (%{reason})"
+player_parse_failed = "Failed to parse the player response (%{status}): %{error}"

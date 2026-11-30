@@ -1,0 +1,34 @@
+_version = 1
+
+[fallback]
+liked_playlist = "已点赞的歌曲"
+
+[login]
+instructions = "点击下方按钮，在弹出的窗口中登录 Spotify（免费账号即可）。\n进入 Spotify 网页版后，Mono 会自动读取登录状态并关闭窗口。\n播放使用 Spotify 官方播放器，免费账号同样可以完整收听。"
+placeholder = "备用：粘贴 open.spotify.com 的 Cookie（需含 sp_dc）、cURL 或 Cookie-Editor JSON…"
+cookie_not_signed_in = "Cookie 未处于登录状态，请重新登录 Spotify"
+
+[error]
+daily_empty = "Spotify 还没有为你生成每日推荐，多听几首歌后再来看看"
+daily_failed = "每日推荐加载失败"
+playlist_forbidden = "歌单不存在或无权访问"
+playlist_invalid = "歌单数据异常"
+playlist_missing = "歌单不存在"
+album_missing = "专辑不存在"
+album_invalid = "专辑数据异常"
+artist_missing = "歌手不存在"
+artist_invalid = "歌手数据异常"
+login_required = "请先登录 Spotify"
+
+[client]
+no_sp_dc = "没有找到 sp_dc 登录 Cookie，请先在浏览器登录 open.spotify.com"
+expired = "Spotify 登录已失效，请重新登录"
+no_session_data = "Spotify 页面结构已变化（缺少会话数据）"
+no_token = "Spotify 未返回访问令牌"
+op_unavailable = "Spotify 接口 %{op} 不可用"
+rate_limited = "Spotify 请求过于频繁，请稍后再试"
+http_error = "Spotify 接口 %{op} 出错 (HTTP %{status})"
+unknown = "未知错误"
+error = "Spotify 接口 %{op} 出错：%{msg}"
+no_web_interface = "无法读取 Spotify 网页播放器的接口信息"
+no_web_script = "找不到 Spotify 网页播放器脚本"

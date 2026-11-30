@@ -1,0 +1,43 @@
+_version = 1
+
+[error]
+proxy_hint = "无法连接 YouTube Music，国内网络环境请先开启代理（梯子）后重试"
+request_failed = "YouTube Music 请求失败：%{error}"
+non_json = "YouTube Music 返回非 JSON (%{status}, %{endpoint}): %{body}"
+unknown = "未知错误"
+auth_failed = "YouTube Music 鉴权失败（%{code}）：Cookie 可能已过期，请重新登录"
+api = "YouTube Music 接口错误 %{code}: %{msg} (%{endpoint})"
+http = "YouTube Music HTTP 错误 %{status} (%{endpoint})"
+album_collection = "未找到该专辑对应的收藏 ID"
+playlist_missing = "歌单不存在"
+album_missing = "专辑不存在"
+artist_missing = "歌手不存在"
+login_required = "请先登录 YouTube Music"
+comment_like_unsupported = "这条评论暂不支持点赞，请刷新评论后重试"
+comments_disabled = "该视频暂不支持发表评论（可能已关闭评论）"
+
+[login]
+instructions = "请确保已开启网络代理（梯子），点击下方按钮在登录窗口中登录 Google 账号。\n登录成功进入 YouTube Music 首页后，Mono 会自动读取登录态并关闭窗口，无需手动复制。"
+placeholder = "高级/备用：粘贴 Cookie、cURL、Cookie-Editor JSON 或 cookies.txt…"
+invalid_cookie = "Cookie 未处于有效登录状态，请确认已在浏览器登录 Google 账号后重新复制"
+empty = "请先粘贴浏览器 Cookie、请求头或 cURL 命令"
+no_google_cookie = "未找到有效的 Google 登录 Cookie（缺少 SAPISID / __Secure-3PAPISID）。请确认已在浏览器中登录 music.youtube.com，并复制完整 Cookie 或请求头。"
+
+[home]
+quick_picks = "快速精选"
+quick_picks_personal = "根据你的 YouTube Music 听歌偏好推荐"
+quick_picks_popular = "YouTube Music 精选热门歌曲"
+
+[fallback]
+me = "我"
+youtube_user = "YouTube 用户"
+recommended_playlists = "推荐歌单"
+liked_music = "赞过的音乐"
+ytmusic_playlist = "YouTube Music 歌单"
+
+[stream]
+rejected = "音源链接被拒绝 (HTTP 403)"
+no_m4a = "未返回可直接解码的 M4A 音频流"
+no_source = "暂无可用音源"
+fetch_failed = "无法获取该歌曲的音频流（%{reason}）"
+player_parse_failed = "player 响应解析失败 (%{status}): %{error}"

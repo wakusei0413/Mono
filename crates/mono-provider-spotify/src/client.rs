@@ -1,0 +1,483 @@
+//! HTTP side of the provider: the signed-in web session (cookies), the access
+//! token Spotify's embed page issues for it, and GraphQL ("pathfinder") calls
+//! made with the persisted-query hashes of Spotify's own web player.
+//!
+//! Nothing here is reverse-engineered crypto: the token is the one Spotify
+//! server-renders into `open.spotify.com/embed/...` for the cookie's account,
+//! and the query hashes are read from the public web-player bundle whenever
+//! the built-in ones stop working (HTTP 412 "Invalid query hash").
+
+use rust_i18n::t;
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use mono_core::{Database, now_ms};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// Any public embed page carries a session token for the cookie's account.
+const TOKEN_PAGE: &str = "https://open.spotify.com/embed/track/4uLU6hMCjMI75M1A2tKUQC";
+const PATHFINDER: &str = "https://api-partner.spotify.com/pathfinder/v2/query";
+const WEB_PLAYER: &str = "https://open.spotify.com/";
+const OPS_KV_KEY: &str = "spotify_ops";
+/// Don't re-scan the web-player bundle more often than this.
+const OPS_REFRESH_GAP: Duration = Duration::from_secs(600);
+
+/// Persisted-query hashes of the operations Mono uses, as shipped by the web
+/// player when this was written. Refreshed from the live bundle on 412.
+const BUILTIN_OPS: &[(&str, &str)] = &[
+    (
+        "searchTracks",
+        "b02683192a98dde7966b5e6655a79eeb62713eab703eda9902c932818dd52751",
+    ),
+    (
+        "searchPlaylists",
+        "d520014e748f9ea44f7707d8df1819867ac1205e8b7f3e28f22fe5fc858921b1",
+    ),
+    (
+        "searchAlbums",
+        "202cb3305e31e5a0767ba7925f28bd728cf8f8b0217e6da43909056071cd70e9",
+    ),
+    (
+        "searchArtists",
+        "7bf95d754fdbe32c8b161fbbe54d1ae50974900df4dce4c8f1afcbcad153224d",
+    ),
+    (
+        "searchSuggestions",
+        "f244254b94c0e824d458ac216e0f8406a73f2f69a9ff52831a2f78fa774ff6ce",
+    ),
+    (
+        "profileAttributes",
+        "08ffb4730af3746e04a8301396f20875dbbce10c75243803091a9274eacc8ac0",
+    ),
+    (
+        "libraryV3",
+        "390c78e5b951029bad359785e69b07b536a509c581cbcd0aded5e5067f187455",
+    ),
+    (
+        "fetchLibraryTracks",
+        "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240",
+    ),
+    (
+        "fetchPlaylist",
+        "21ea11a6ac75a5f3e01fd365d29c18e0a4a8b7dc09f89bbb5d73910190c6acaf",
+    ),
+    (
+        "getAlbum",
+        "0b6ce3511e1b02e4a40fa95440f992acbe85080eb308af9194322d708fc1914f",
+    ),
+    (
+        "queryArtistOverview",
+        "eafb1620d783ece118e72fbfede2b0064483e029d3c1aafafa1c2de0e25a89e7",
+    ),
+    (
+        "queryArtistDiscographyAll",
+        "5e07d323febb57b4a56a42abbf781490e58764aa45feb6e3dc0591564fc56599",
+    ),
+    (
+        "home",
+        "5fb7da7a03ee2776c0670856609cb85a189a3cecc36cc160b91cde79063b9cf1",
+    ),
+    (
+        "addToLibrary",
+        "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+    ),
+    (
+        "removeFromLibrary",
+        "896ebcb47815681340860d121cb5d494e157e2a78d3950385cd54e0393c67148",
+    ),
+    (
+        "areEntitiesInLibrary",
+        "134337999233cc6fdd6b1e6dbf94841409f04a946c5c7b744b09ba0dfe5a85ed",
+    ),
+];
+
+/// Web-player chunks that hold the lazily loaded operations we need.
+const OP_CHUNKS: &[&str] = &[
+    "xpui-routes-search",
+    "xpui-routes-artist",
+    "xpui-routes-playlist",
+];
+
+// ---------------------------------------------------------------- session
+
+/// The browser session: `.spotify.com` cookies captured at login.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotifySession {
+    pub cookies: BTreeMap<String, String>,
+}
+
+impl SpotifySession {
+    pub fn is_valid(&self) -> bool {
+        self.cookies.get("sp_dc").is_some_and(|v| !v.is_empty())
+    }
+
+    pub fn cookie_header(&self) -> String {
+        self.cookies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Accepts a `Cookie:` header / `k=v; k=v` string, a cURL command, a
+    /// Cookie-Editor JSON export or a Netscape cookies.txt. Only Spotify's own
+    /// `sp_*` cookies are kept.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let mut cookies = mono_core::parse_cookie_input(raw);
+        cookies.retain(|k, _| k.starts_with("sp_"));
+        let s = Self { cookies };
+        if !s.is_valid() {
+            bail!(t!("client.no_sp_dc").into_owned());
+        }
+        Ok(s)
+    }
+}
+
+// ---------------------------------------------------------------- token
+
+#[derive(Debug, Clone)]
+struct Token {
+    value: String,
+    expires_at: u64,
+    anonymous: bool,
+    /// Cookie header the token was issued for; a new login invalidates it.
+    cookie: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct OpsCache {
+    fetched_at: u64,
+    ops: HashMap<String, String>,
+}
+
+pub struct Client {
+    http: reqwest::Client,
+    pub session: Mutex<SpotifySession>,
+    token: tokio::sync::Mutex<Option<Token>>,
+    ops: Mutex<HashMap<String, String>>,
+    ops_refresh: tokio::sync::Mutex<Option<Instant>>,
+}
+
+impl Client {
+    pub fn new() -> Self {
+        let mut ops: HashMap<String, String> = BUILTIN_OPS
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        if let Some(cached) = Database::shared().kv_get::<OpsCache>(OPS_KV_KEY) {
+            ops.extend(cached.ops);
+        }
+        Self {
+            http: reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .timeout(Duration::from_secs(20))
+                .build()
+                .expect("http client"),
+            session: Mutex::new(SpotifySession::default()),
+            token: tokio::sync::Mutex::new(None),
+            ops: Mutex::new(ops),
+            ops_refresh: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn is_logged_in(&self) -> bool {
+        self.session.lock().is_valid()
+    }
+
+    /// A valid access token for the current session (cached until shortly
+    /// before it expires).
+    async fn access_token(&self, force: bool) -> Result<String> {
+        let mut slot = self.token.lock().await;
+        let cookie = self.session.lock().cookie_header();
+        if !force
+            && let Some(t) = slot.as_ref()
+            && t.cookie == cookie
+            && t.expires_at > now_ms() + 60_000
+        {
+            return Ok(t.value.clone());
+        }
+        let t = self.fetch_token().await?;
+        let logged_in = self.is_logged_in();
+        if logged_in && t.anonymous {
+            bail!(t!("client.expired").into_owned());
+        }
+        let value = t.value.clone();
+        *slot = Some(t);
+        Ok(value)
+    }
+
+    async fn fetch_token(&self) -> Result<Token> {
+        let mut req = self
+            .http
+            .get(TOKEN_PAGE)
+            .header("Accept", "text/html")
+            .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+        let cookie = self.session.lock().cookie_header();
+        if !cookie.is_empty() {
+            req = req.header("Cookie", cookie.clone());
+        }
+        let html = req.send().await?.error_for_status()?.text().await?;
+        let data =
+            next_data(&html).ok_or_else(|| anyhow!(t!("client.no_session_data").into_owned()))?;
+        let s = &data["props"]["pageProps"]["state"]["settings"]["session"];
+        let value = s["accessToken"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| anyhow!(t!("client.no_token").into_owned()))?
+            .to_string();
+        Ok(Token {
+            value,
+            expires_at: s["accessTokenExpirationTimestampMs"]
+                .as_u64()
+                .unwrap_or_else(|| now_ms() + 30 * 60_000),
+            anonymous: s["isAnonymous"].as_bool().unwrap_or(true),
+            cookie,
+        })
+    }
+
+    /// Runs a persisted GraphQL operation and returns its `data`.
+    pub async fn query(&self, op: &str, variables: Value) -> Result<Value> {
+        let mut refreshed_token = false;
+        let mut refreshed_ops = false;
+        loop {
+            let known = self.ops.lock().get(op).cloned();
+            let hash = match known {
+                Some(h) => h,
+                None if !refreshed_ops => {
+                    refreshed_ops = true;
+                    self.refresh_ops(true).await?;
+                    continue;
+                }
+                None => bail!(t!("client.op_unavailable", op = op).into_owned()),
+            };
+            let token = self.access_token(false).await?;
+            let body = json!({
+                "variables": variables,
+                "operationName": op,
+                "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } },
+            });
+            let resp = self
+                .http
+                .post(PATHFINDER)
+                .bearer_auth(&token)
+                .header("app-platform", "WebPlayer")
+                .header("Accept", "application/json")
+                .header("Accept-Language", "zh-CN")
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status().as_u16();
+            match status {
+                401 if !refreshed_token => {
+                    refreshed_token = true;
+                    self.access_token(true).await?;
+                    continue;
+                }
+                412 if !refreshed_ops => {
+                    log::info!("spotify: query hash for {op} rejected, rescanning web player");
+                    refreshed_ops = true;
+                    self.refresh_ops(false).await?;
+                    continue;
+                }
+                429 => bail!(t!("client.rate_limited").into_owned()),
+                _ => {}
+            }
+            let text = resp.text().await?;
+            if !(200..300).contains(&status) {
+                bail!(t!("client.http_error", op = op, status = status).into_owned());
+            }
+            let mut v: Value = serde_json::from_str(&text)?;
+            let data = v["data"].take();
+            if data.is_null() {
+                let msg = v["errors"][0]["message"]
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| t!("client.unknown").into_owned());
+                bail!(t!("client.error", op = op, msg = msg).into_owned());
+            }
+            return Ok(data);
+        }
+    }
+
+    // ------------------------------------------------------------ query hashes
+
+    /// Re-reads operation hashes from the live web-player bundle. `missing`
+    /// means an op isn't known at all (always rescan); otherwise a recent scan
+    /// is trusted.
+    async fn refresh_ops(&self, missing: bool) -> Result<()> {
+        let mut last = self.ops_refresh.lock().await;
+        if !missing && last.is_some_and(|t| t.elapsed() < OPS_REFRESH_GAP) {
+            return Ok(());
+        }
+        *last = Some(Instant::now());
+        let found = self.scan_web_player().await?;
+        if found.is_empty() {
+            bail!(t!("client.no_web_interface").into_owned());
+        }
+        let mut ops = self.ops.lock();
+        let needed: HashMap<String, String> = BUILTIN_OPS
+            .iter()
+            .filter_map(|(k, _)| found.get(*k).map(|h| (k.to_string(), h.clone())))
+            .collect();
+        log::info!("spotify: refreshed {} query hashes", needed.len());
+        ops.extend(needed.clone());
+        let _ = Database::shared().kv_set(
+            OPS_KV_KEY,
+            &OpsCache {
+                fetched_at: now_ms(),
+                ops: needed,
+            },
+        );
+        Ok(())
+    }
+
+    async fn scan_web_player(&self) -> Result<HashMap<String, String>> {
+        let html = self.get_text(WEB_PLAYER).await?;
+        let main = html
+            .split('"')
+            .find(|s| s.contains("/web-player.") && s.ends_with(".js"))
+            .ok_or_else(|| anyhow!(t!("client.no_web_script").into_owned()))?
+            .to_string();
+        let base = main[..main.rfind('/').unwrap_or(0) + 1].to_string();
+        let js = self.get_text(&main).await?;
+        let mut ops = HashMap::new();
+        scan_ops(&js, &mut ops);
+        for chunk in chunk_urls(&js, &base, OP_CHUNKS) {
+            if let Ok(body) = self.get_text(&chunk).await {
+                scan_ops(&body, &mut ops);
+            }
+        }
+        Ok(ops)
+    }
+
+    async fn get_text(&self, url: &str) -> Result<String> {
+        Ok(self
+            .http
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?)
+    }
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The `__NEXT_DATA__` JSON of a Next.js page.
+fn next_data(html: &str) -> Option<Value> {
+    let start = html.find("id=\"__NEXT_DATA__\"")?;
+    let body = &html[start..];
+    let open = body.find('>')? + 1;
+    let close = body[open..].find("</script>")? + open;
+    serde_json::from_str(&body[open..close]).ok()
+}
+
+/// Collects `"name","query"|"mutation","<sha256>"` triples from a JS bundle.
+fn scan_ops(js: &str, out: &mut HashMap<String, String>) {
+    for marker in ["\",\"query\",\"", "\",\"mutation\",\""] {
+        let mut from = 0;
+        while let Some(i) = js[from..].find(marker) {
+            let at = from + i;
+            let hash_start = at + marker.len();
+            from = hash_start;
+            let Some(hash) = js.get(hash_start..hash_start + 64) else {
+                continue;
+            };
+            if !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || js.as_bytes().get(hash_start + 64) != Some(&b'"')
+            {
+                continue;
+            }
+            let Some(q) = js[..at].rfind('"') else {
+                continue;
+            };
+            let name = &js[q + 1..at];
+            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                out.insert(name.to_string(), hash.to_string());
+            }
+        }
+    }
+}
+
+/// URLs of the lazily loaded web-player chunks whose names contain one of
+/// `wanted`, from webpack's `u.u=e=>""+(({id:"name"})[e]||e)+"."+({id:"hash"})[e]+".js"`.
+fn chunk_urls(js: &str, base: &str, wanted: &[&str]) -> Vec<String> {
+    let Some(start) = js.find(".u=e=>\"\"+(({") else {
+        return Vec::new();
+    };
+    let rest = &js[start + 13..];
+    let Some(names_end) = rest.find("})[e]||e)+\".\"+({") else {
+        return Vec::new();
+    };
+    let names = parse_js_map(&rest[..names_end]);
+    let rest = &rest[names_end + 17..];
+    let Some(hashes_end) = rest.find("})[e]+\".js\"") else {
+        return Vec::new();
+    };
+    let hashes = parse_js_map(&rest[..hashes_end]);
+    names
+        .iter()
+        .filter(|(_, name)| wanted.iter().any(|w| name.contains(w)))
+        .filter_map(|(id, name)| hashes.get(id).map(|h| format!("{base}{name}.{h}.js")))
+        .collect()
+}
+
+/// `123:"abc",45:"def"` → map.
+fn parse_js_map(s: &str) -> HashMap<String, String> {
+    s.split(',')
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once(':')?;
+            Some((k.trim().to_string(), v.trim().trim_matches('"').to_string()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cookie_inputs() {
+        let s = SpotifySession::parse("sp_dc=abc; sp_key=k; _ga=1").unwrap();
+        assert_eq!(s.cookies.len(), 2);
+        assert_eq!(s.cookie_header(), "sp_dc=abc; sp_key=k");
+        let s = SpotifySession::parse("curl 'https://x' -H 'cookie: sp_t=t; sp_dc=d' -H 'a: b'")
+            .unwrap();
+        assert_eq!(s.cookies["sp_dc"], "d");
+        let s = SpotifySession::parse(r#"[{"name":"sp_dc","value":"j"}]"#).unwrap();
+        assert_eq!(s.cookies["sp_dc"], "j");
+        assert!(SpotifySession::parse("foo=bar").is_err());
+    }
+
+    #[test]
+    fn scans_ops_and_chunks() {
+        let h = "a".repeat(64);
+        let js = format!(
+            r#"x=new a.l("searchTracks","query","{h}",null);y=new a.l("bad","query","zz");u.u=e=>""+(({{12:"xpui-routes-search",13:"other"}})[e]||e)+"."+({{12:"ab12",13:"cd34"}})[e]+".js""#
+        );
+        let mut ops = HashMap::new();
+        scan_ops(&js, &mut ops);
+        assert_eq!(ops.get("searchTracks"), Some(&h));
+        assert_eq!(ops.len(), 1);
+        assert_eq!(
+            chunk_urls(&js, "https://cdn/", &["xpui-routes-search"]),
+            vec!["https://cdn/xpui-routes-search.ab12.js".to_string()]
+        );
+    }
+
+    #[test]
+    fn reads_next_data() {
+        let html =
+            r#"<html><script id="__NEXT_DATA__" type="application/json">{"a":1}</script></html>"#;
+        assert_eq!(next_data(html).unwrap()["a"], 1);
+    }
+}
