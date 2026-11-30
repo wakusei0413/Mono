@@ -1,0 +1,8 @@
+_version = 1
+
+[playback]
+open_local_failed = "Could not open the local file: %{error}"
+decode_failed = "Could not decode the audio: %{error}"
+device_failed = "Could not open the audio device: %{error}"
+download_failed = "Audio download failed: %{error}"
+download_interrupted = "Audio download interrupted: %{error}"

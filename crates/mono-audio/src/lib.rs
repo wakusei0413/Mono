@@ -10,7 +10,11 @@
 //! A dedicated audio thread owns the output device (`rodio::OutputStream` is
 //! not `Send`); [`Player`] is a cheap, cloneable handle to it.
 
+pub mod cache;
 mod stream;
+rust_i18n::i18n!("locales", fallback = "en");
+
+use rust_i18n::t;
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -19,11 +23,17 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
+pub use cache::{
+    AudioCache, CacheStats, CachedAudio, CachedAudioMeta, DEFAULT_CACHE_LIMIT_MB, cache_key,
+};
 pub use mono_core::BackendKind;
 use parking_lot::Mutex;
-use rodio::{Decoder, OutputStreamBuilder, Sink};
+use rodio::{Decoder, OutputStreamBuilder, Sink, Source as _};
 
-use stream::{Shared, StreamReader};
+use stream::{CacheTarget, Shared, StreamReader};
+
+/// Default opening segment prefetched for the next track (~2 MiB).
+pub const DEFAULT_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum PlaybackState {
@@ -68,6 +78,10 @@ pub trait PlaybackBackend: Send + Sync {
     fn kind(&self) -> BackendKind;
     /// Replace the current source. Returns the new generation.
     fn load(&self, req: LoadRequest) -> u64;
+    /// Warm the opening segment of the upcoming track in the background.
+    fn prefetch(&self, _req: PrefetchRequest) {}
+    /// Cancel any in-flight next-track prefetch.
+    fn cancel_prefetch(&self) {}
     fn play(&self);
     fn pause(&self);
     fn seek(&self, to: Duration);
@@ -97,6 +111,20 @@ pub struct LoadRequest {
     pub range_start: Duration,
     /// Optional segment end offset (for CUE sheet tracks).
     pub range_end: Option<Duration>,
+    /// Optional disk-cache / prefetch key (omitted for local files & trial clips).
+    pub cache_key: Option<String>,
+    /// Metadata saved alongside the cached audio bytes when download completes.
+    pub cache_meta: Option<CachedAudioMeta>,
+}
+
+pub struct PrefetchRequest {
+    pub cache_key: String,
+    pub url: String,
+    pub size: Option<u64>,
+    pub headers: Vec<(String, String)>,
+    pub cache_meta: Option<CachedAudioMeta>,
+    /// Stop downloading after this many bytes until promoted to active playback.
+    pub limit_bytes: u64,
 }
 
 enum AudioReader {
@@ -124,6 +152,8 @@ impl Seek for AudioReader {
 
 enum Command {
     Load(LoadRequest, u64),
+    Prefetch(PrefetchRequest),
+    CancelPrefetch,
     Ready {
         generation: u64,
         decoder: Decoder<AudioReader>,
@@ -149,25 +179,35 @@ pub struct Player {
     status: Arc<Mutex<Status>>,
     events: Arc<Mutex<Vec<PlaybackEvent>>>,
     generation: Arc<Mutex<u64>>,
+    cache: Arc<AudioCache>,
 }
 
 impl Player {
     pub fn new() -> Self {
+        Self::with_cache(Arc::new(AudioCache::new(DEFAULT_CACHE_LIMIT_MB)))
+    }
+
+    pub fn with_cache(cache: Arc<AudioCache>) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let (s, e) = (status.clone(), events.clone());
+        let (s, e, c) = (status.clone(), events.clone(), cache.clone());
         let loop_tx = tx.clone();
         std::thread::Builder::new()
             .name("mono-audio".into())
-            .spawn(move || audio_thread(rx, loop_tx, s, e))
+            .spawn(move || audio_thread(rx, loop_tx, s, e, c))
             .expect("spawn audio thread");
         Self {
             tx,
             status,
             events,
             generation: Arc::new(Mutex::new(0)),
+            cache,
         }
+    }
+
+    pub fn cache(&self) -> &Arc<AudioCache> {
+        &self.cache
     }
 
     pub fn status(&self) -> Status {
@@ -181,7 +221,11 @@ impl Player {
             *g += 1;
             *g
         };
-        let is_local = local_file_path(&req.url).is_some();
+        let is_local = local_file_path(&req.url).is_some()
+            || req
+                .cache_key
+                .as_deref()
+                .is_some_and(|k| self.cache.lookup(k).is_some());
         {
             let mut s = self.status.lock();
             s.state = PlaybackState::Loading;
@@ -192,6 +236,14 @@ impl Player {
         }
         let _ = self.tx.send(Command::Load(req, generation));
         generation
+    }
+
+    pub fn prefetch(&self, req: PrefetchRequest) {
+        let _ = self.tx.send(Command::Prefetch(req));
+    }
+
+    pub fn cancel_prefetch(&self) {
+        let _ = self.tx.send(Command::CancelPrefetch);
     }
 
     pub fn play(&self) {
@@ -229,6 +281,12 @@ impl PlaybackBackend for Player {
     }
     fn load(&self, req: LoadRequest) -> u64 {
         Player::load(self, req)
+    }
+    fn prefetch(&self, req: PrefetchRequest) {
+        Player::prefetch(self, req)
+    }
+    fn cancel_prefetch(&self) {
+        Player::cancel_prefetch(self)
     }
     fn play(&self) {
         Player::play(self)
@@ -269,16 +327,68 @@ fn local_file_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url))
 }
 
+fn spawn_file_probe(
+    path: PathBuf,
+    format: Option<String>,
+    range_start: Duration,
+    range_end: Option<Duration>,
+    generation: u64,
+    tx: Sender<Command>,
+) {
+    std::thread::Builder::new()
+        .name("mono-audio-probe".into())
+        .spawn(move || {
+            let file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = tx.send(Command::Failed {
+                        generation,
+                        error: t!("playback.open_local_failed", error = e).into_owned(),
+                        expired: false,
+                    });
+                    return;
+                }
+            };
+            let file_len = file.metadata().ok().map(|m| m.len());
+            let reader = AudioReader::File(BufReader::new(file));
+            let mut b = Decoder::builder().with_data(reader).with_gapless(true);
+            if let Some(len) = file_len.filter(|&l| l > 0) {
+                b = b.with_byte_len(len);
+            } else {
+                b = b.with_seekable(true);
+            }
+            if let Some(f) = &format {
+                b = b.with_hint(f);
+            }
+            let _ = match b.build() {
+                Ok(decoder) => tx.send(Command::Ready {
+                    generation,
+                    decoder,
+                    range_start,
+                    range_end,
+                }),
+                Err(e) => tx.send(Command::Failed {
+                    generation,
+                    error: t!("playback.decode_failed", error = e).into_owned(),
+                    expired: false,
+                }),
+            };
+        })
+        .expect("spawn probe thread");
+}
+
 fn audio_thread(
     rx: Receiver<Command>,
     tx: Sender<Command>,
     status: Arc<Mutex<Status>>,
     events: Arc<Mutex<Vec<PlaybackEvent>>>,
+    cache: Arc<AudioCache>,
 ) {
     let mut stream = match OutputStreamBuilder::open_default_stream() {
         Ok(s) => s,
         Err(e) => {
-            status.lock().state = PlaybackState::Error(format!("无法打开音频设备: {e}"));
+            status.lock().state =
+                PlaybackState::Error(t!("playback.device_failed", error = e).into_owned());
             // Keep draining so senders never block or error.
             while rx.recv().is_ok() {}
             return;
@@ -288,6 +398,7 @@ fn audio_thread(
     let sink = Sink::connect_new(stream.mixer());
 
     let mut current: Option<Arc<Shared>> = None;
+    let mut prefetched: Option<(String, Arc<Shared>)> = None;
     let mut active_gen = 0u64;
     let mut source_loaded = false;
     let mut want_playing = false;
@@ -300,6 +411,38 @@ fn audio_thread(
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(cmd) => match cmd {
+                Command::Prefetch(req) => {
+                    if cache.lookup(&req.cache_key).is_some() {
+                        continue;
+                    }
+                    if let Some((k, s)) = &prefetched
+                        && k == &req.cache_key
+                        && s.is_usable()
+                    {
+                        continue;
+                    }
+                    if let Some((_, old)) = prefetched.take() {
+                        old.cancel();
+                    }
+                    let target = req.cache_meta.map(|meta| CacheTarget {
+                        cache: cache.clone(),
+                        key: req.cache_key.clone(),
+                        meta,
+                    });
+                    let shared = stream::spawn_download(
+                        req.url,
+                        req.size,
+                        req.headers,
+                        Some(req.limit_bytes.max(256 * 1024)),
+                        target,
+                    );
+                    prefetched = Some((req.cache_key, shared));
+                }
+                Command::CancelPrefetch => {
+                    if let Some((_, old)) = prefetched.take() {
+                        old.cancel();
+                    }
+                }
                 Command::Load(req, generation) => {
                     if let Some(old) = current.take() {
                         old.cancel();
@@ -314,48 +457,52 @@ fn audio_thread(
 
                     let tx = tx.clone();
                     if let Some(path) = local_file_path(&req.url) {
-                        std::thread::Builder::new()
-                            .name("mono-audio-probe".into())
-                            .spawn(move || {
-                                let file = match File::open(&path) {
-                                    Ok(f) => f,
-                                    Err(e) => {
-                                        let _ = tx.send(Command::Failed {
-                                            generation,
-                                            error: format!("无法打开本地文件: {e}"),
-                                            expired: false,
-                                        });
-                                        return;
-                                    }
-                                };
-                                let file_len = file.metadata().ok().map(|m| m.len());
-                                let reader = AudioReader::File(BufReader::new(file));
-                                let mut b = Decoder::builder().with_data(reader).with_gapless(true);
-                                if let Some(len) = file_len.filter(|&l| l > 0) {
-                                    b = b.with_byte_len(len);
-                                } else {
-                                    b = b.with_seekable(true);
-                                }
-                                if let Some(f) = &req.format {
-                                    b = b.with_hint(f);
-                                }
-                                let _ = match b.build() {
-                                    Ok(decoder) => tx.send(Command::Ready {
-                                        generation,
-                                        decoder,
-                                        range_start: req.range_start,
-                                        range_end: req.range_end,
-                                    }),
-                                    Err(e) => tx.send(Command::Failed {
-                                        generation,
-                                        error: format!("无法解码音频: {e}"),
-                                        expired: false,
-                                    }),
-                                };
-                            })
-                            .expect("spawn probe thread");
+                        spawn_file_probe(
+                            path,
+                            req.format,
+                            req.range_start,
+                            req.range_end,
+                            generation,
+                            tx,
+                        );
+                    } else if let Some(key) = req.cache_key.as_deref()
+                        && let Some(hit) = cache.lookup(key)
+                    {
+                        log::debug!("audio cache hit: {key}");
+                        spawn_file_probe(
+                            hit.path,
+                            req.format.or(Some(hit.meta.format)),
+                            req.range_start,
+                            req.range_end,
+                            generation,
+                            tx,
+                        );
                     } else {
-                        let shared = stream::spawn_download(req.url, req.size, req.headers);
+                        // Reuse an in-flight prefetch when it matches this track.
+                        let promoted = req.cache_key.as_deref().and_then(|key| {
+                            if prefetched
+                                .as_ref()
+                                .is_some_and(|(k, s)| k == key && s.is_usable())
+                            {
+                                let (_, s) = prefetched.take()?;
+                                s.promote();
+                                log::debug!("promoted prefetched stream: {key}");
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        });
+                        let shared = promoted.unwrap_or_else(|| {
+                            let target =
+                                req.cache_key
+                                    .zip(req.cache_meta)
+                                    .map(|(key, meta)| CacheTarget {
+                                        cache: cache.clone(),
+                                        key,
+                                        meta,
+                                    });
+                            stream::spawn_download(req.url, req.size, req.headers, None, target)
+                        });
                         current = Some(shared.clone());
                         std::thread::Builder::new()
                             .name("mono-audio-probe".into())
@@ -385,9 +532,12 @@ fn audio_thread(
                                         generation,
                                         error: match shared.error() {
                                             Some(http) if shared.failed() => {
-                                                format!("音频下载失败: {http}")
+                                                t!("playback.download_failed", error = http)
+                                                    .into_owned()
                                             }
-                                            _ => format!("无法解码音频: {e}"),
+                                            _ => {
+                                                t!("playback.decode_failed", error = e).into_owned()
+                                            }
                                         },
                                         expired: shared.url_expired(),
                                     }),
@@ -407,6 +557,14 @@ fn audio_thread(
                     }
                     range_start = rs;
                     range_end = re;
+                    if let Some(d) = decoder.total_duration() {
+                        let mut s = status.lock();
+                        if s.duration.is_zero() {
+                            s.duration = re
+                                .map(|end| end.saturating_sub(rs))
+                                .unwrap_or_else(|| d.saturating_sub(rs));
+                        }
+                    }
                     sink.append(decoder);
                     source_loaded = true;
                     let rel_pos = status.lock().position;
@@ -458,6 +616,9 @@ fn audio_thread(
                     if let Some(old) = current.take() {
                         old.cancel();
                     }
+                    if let Some((_, old)) = prefetched.take() {
+                        old.cancel();
+                    }
                     sink.clear();
                     source_loaded = false;
                     want_playing = false;
@@ -505,7 +666,11 @@ fn audio_thread(
                 // is a failure, not the end of the song.
                 match current.as_ref().filter(|c| c.failed()) {
                     Some(cur) => {
-                        let error = format!("音频下载中断: {}", cur.error().unwrap_or_default());
+                        let error = t!(
+                            "playback.download_interrupted",
+                            error = cur.error().unwrap_or_default()
+                        )
+                        .into_owned();
                         s.state = PlaybackState::Error(error.clone());
                         emit(PlaybackEvent::Failed {
                             generation: active_gen,

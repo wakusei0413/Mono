@@ -1,15 +1,24 @@
 //! Progressive HTTP download exposed as a blocking `Read + Seek` source, so
 //! playback starts as soon as the first few KB arrive.
+//!
+//! Supports bounded prefetching (`prefetch_limit`): downloads the opening bytes
+//! of the upcoming track, releases the HTTP connection cleanly, and resumes via
+//! HTTP `Range` as soon as the track is promoted to active playback.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
+
+use crate::cache::{AudioCache, CachedAudioMeta};
 
 #[derive(Default)]
 struct Inner {
     buf: Vec<u8>,
     total: Option<u64>,
+    /// When `Some(n)`, pause downloading once `buf.len() >= n` until promoted.
+    limit: Option<u64>,
     done: bool,
     cancelled: bool,
     error: Option<String>,
@@ -27,6 +36,19 @@ impl Shared {
     pub fn cancel(&self) {
         self.inner.lock().cancelled = true;
         self.cv.notify_all();
+    }
+
+    /// Lift any prefetch byte limit so the download continues to completion.
+    pub fn promote(&self) {
+        let mut i = self.inner.lock();
+        if i.limit.take().is_some() {
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn is_usable(&self) -> bool {
+        let i = self.inner.lock();
+        !(i.cancelled || (i.done && i.error.is_some()))
     }
 
     pub fn total(&self) -> Option<u64> {
@@ -57,64 +79,193 @@ impl Shared {
             _ => 0.0,
         }
     }
+
+    /// Write the completed buffer to `file` in chunks under brief locks so we
+    /// never duplicate the full audio buffer in RAM.
+    fn write_to_file(&self, file: &mut File) -> io::Result<u64> {
+        let mut offset = 0usize;
+        let mut scratch = vec![0u8; 256 * 1024];
+        loop {
+            let n = {
+                let i = self.inner.lock();
+                if offset >= i.buf.len() {
+                    0
+                } else {
+                    let take = scratch.len().min(i.buf.len() - offset);
+                    scratch[..take].copy_from_slice(&i.buf[offset..offset + take]);
+                    take
+                }
+            };
+            if n == 0 {
+                return Ok(offset as u64);
+            }
+            file.write_all(&scratch[..n])?;
+            offset += n;
+        }
+    }
+}
+
+pub struct CacheTarget {
+    pub cache: Arc<AudioCache>,
+    pub key: String,
+    pub meta: CachedAudioMeta,
 }
 
 /// Start downloading `url` on a background thread.
+///
+/// When `prefetch_limit` is `Some(n)`, the thread downloads at least `n` bytes
+/// (or until EOF), closes the connection, and waits until `Shared::promote()`
+/// or `Shared::cancel()` is called.
 pub fn spawn_download(
     url: String,
     size_hint: Option<u64>,
     headers: Vec<(String, String)>,
+    prefetch_limit: Option<u64>,
+    cache_target: Option<CacheTarget>,
 ) -> Arc<Shared> {
     let shared = Arc::new(Shared::default());
-    if let Some(t) = size_hint.filter(|&t| t > 0) {
+    {
         let mut i = shared.inner.lock();
-        i.total = Some(t);
-        i.buf.reserve(t as usize);
+        i.limit = prefetch_limit;
+        if let Some(t) = size_hint.filter(|&t| t > 0) {
+            i.total = Some(t);
+            let reserve = match prefetch_limit {
+                Some(lim) => (t.min(lim + 64 * 1024)) as usize,
+                None => (t.min(32 * 1024 * 1024)) as usize,
+            };
+            i.buf.reserve(reserve);
+        }
     }
     let s = shared.clone();
     std::thread::Builder::new()
         .name("mono-audio-download".into())
         .spawn(move || {
-            if let Err(e) = download(&url, &headers, &s) {
-                log::warn!("download failed: {e}");
-                s.inner.lock().error = Some(e.to_string());
+            let finished_ok = match download(&url, &headers, &s) {
+                Ok(completed) => completed,
+                Err(e) => {
+                    log::warn!("download failed: {e}");
+                    s.inner.lock().error = Some(e.to_string());
+                    false
+                }
+            };
+            {
+                let mut i = s.inner.lock();
+                i.done = true;
+                if finished_ok && i.total.is_none() {
+                    i.total = Some(i.buf.len() as u64);
+                }
             }
-            s.inner.lock().done = true;
             s.cv.notify_all();
+
+            if finished_ok
+                && !s.inner.lock().cancelled
+                && let Some(target) = cache_target
+                && let Err(e) = target
+                    .cache
+                    .store_with(&target.key, &target.meta, |f| s.write_to_file(f))
+            {
+                log::warn!("audio cache store failed ({}): {e}", target.key);
+            }
         })
         .expect("spawn download thread");
     shared
 }
 
-fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Result<()> {
+/// Returns `Ok(true)` if the entire stream completed cleanly, `Ok(false)` if cancelled.
+fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Result<bool> {
     let client = reqwest::blocking::Client::builder()
         .timeout(None)
         .connect_timeout(std::time::Duration::from_secs(15))
         .build()?;
-    let mut req = client.get(url);
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    let mut resp = req.send()?;
-    let status = resp.status();
-    if !status.is_success() {
-        s.inner.lock().http_status = Some(status.as_u16());
-        anyhow::bail!("HTTP {status}");
-    }
-    if let Some(len) = resp.content_length() {
-        s.inner.lock().total = Some(len);
-    }
+
     let mut chunk = vec![0u8; 64 * 1024];
+
     loop {
-        if s.inner.lock().cancelled {
-            return Ok(());
+        let have = {
+            let i = s.inner.lock();
+            if i.cancelled {
+                return Ok(false);
+            }
+            i.buf.len() as u64
+        };
+
+        let mut req = client.get(url);
+        for (k, v) in headers {
+            req = req.header(k.as_str(), v.as_str());
         }
-        let n = resp.read(&mut chunk)?;
-        if n == 0 {
-            return Ok(());
+        if have > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
         }
-        s.inner.lock().buf.extend_from_slice(&chunk[..n]);
-        s.cv.notify_all();
+
+        let mut resp = req.send()?;
+        let status = resp.status();
+        if have > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            // Already downloaded the full body.
+            return Ok(true);
+        }
+        if !status.is_success() {
+            s.inner.lock().http_status = Some(status.as_u16());
+            anyhow::bail!("HTTP {status}");
+        }
+
+        let mut skip = 0u64;
+        if have == 0 {
+            if let Some(len) = resp.content_length() {
+                s.inner.lock().total = Some(len);
+            }
+        } else if status == reqwest::StatusCode::OK {
+            // Server ignored `Range` and restarted from byte 0; skip what we already have.
+            skip = have;
+            if let Some(len) = resp.content_length() {
+                s.inner.lock().total = Some(len);
+            }
+        } else if let Some(len) = resp.content_length() {
+            let mut i = s.inner.lock();
+            if i.total.is_none() {
+                i.total = Some(have + len);
+            }
+        }
+
+        loop {
+            {
+                let i = s.inner.lock();
+                if i.cancelled {
+                    return Ok(false);
+                }
+                if let Some(lim) = i.limit
+                    && (i.buf.len() as u64) >= lim
+                {
+                    break;
+                }
+            }
+            let n = resp.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(true);
+            }
+            if skip > 0 {
+                let drop_n = (skip as usize).min(n);
+                skip -= drop_n as u64;
+                if drop_n < n {
+                    s.inner.lock().buf.extend_from_slice(&chunk[drop_n..n]);
+                    s.cv.notify_all();
+                }
+            } else {
+                s.inner.lock().buf.extend_from_slice(&chunk[..n]);
+                s.cv.notify_all();
+            }
+        }
+
+        // Release HTTP connection while waiting for promotion or cancellation.
+        drop(resp);
+
+        let mut i = s.inner.lock();
+        while !i.cancelled && i.limit.is_some() {
+            s.cv.wait(&mut i);
+        }
+        if i.cancelled {
+            return Ok(false);
+        }
+        // Promoted: loop around and resume with `Range: bytes=<have>-`.
     }
 }
 
