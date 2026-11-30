@@ -1,5 +1,6 @@
 //! QQ Music QR login (QQ QR + WeChat QR) and session credential storage.
 
+use rust_i18n::t;
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
@@ -96,10 +97,10 @@ impl QqMusicProvider {
                 qrsig = Some(v.trim().to_string());
             }
         }
-        let qrsig = qrsig.ok_or_else(|| anyhow!("未能获取 QQ 登录二维码票据 (qrsig)"))?;
+        let qrsig = qrsig.ok_or_else(|| anyhow!(t!("login.qrsig_missing").into_owned()))?;
         let png = resp.bytes().await?.to_vec();
         if png.is_empty() {
-            bail!("QQ 登录二维码为空");
+            bail!(t!("login.qr_empty").into_owned());
         }
         let key = format!("qq:{}", rand::random::<u64>());
         self.pending_qr
@@ -107,7 +108,7 @@ impl QqMusicProvider {
             .insert(key.clone(), PendingQr::Qq { qrsig });
         Ok(LoginChallenge::Qr {
             key,
-            image: QrImage::Png(png),
+            image: QrImage::Image(png),
         })
     }
 
@@ -124,7 +125,8 @@ impl QqMusicProvider {
             .await?
             .text()
             .await?;
-        let uuid = extract_wx_uuid(&html).ok_or_else(|| anyhow!("未能解析微信登录二维码 uuid"))?;
+        let uuid = extract_wx_uuid(&html)
+            .ok_or_else(|| anyhow!(t!("login.wx_uuid_missing").into_owned()))?;
         let qr_url = format!("https://open.weixin.qq.com/connect/qrcode/{uuid}");
         let png = self
             .http
@@ -137,7 +139,7 @@ impl QqMusicProvider {
             .await?
             .to_vec();
         if png.is_empty() {
-            bail!("微信登录二维码为空");
+            bail!(t!("login.wx_qr_empty").into_owned());
         }
         let key = format!("wx:{}", rand::random::<u64>());
         self.pending_qr
@@ -145,7 +147,7 @@ impl QqMusicProvider {
             .insert(key.clone(), PendingQr::WeChat { uuid });
         Ok(LoginChallenge::Qr {
             key,
-            image: QrImage::Png(png),
+            image: QrImage::Image(png),
         })
     }
 
@@ -200,7 +202,7 @@ impl QqMusicProvider {
                 let jump_url = parts
                     .get(2)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("QQ 扫码确认后缺少跳转地址"))?
+                    .ok_or_else(|| anyhow!(t!("login.qq_redirect_missing").into_owned()))?
                     .clone();
                 let nickname = parts.get(5).cloned().unwrap_or_default();
                 self.pending_qr.lock().remove(key);
@@ -211,9 +213,9 @@ impl QqMusicProvider {
             }
             other => {
                 let msg = parts.get(4).cloned().unwrap_or_default();
-                Ok(LoginStatus::Failed(format!(
-                    "QQ 登录状态异常 ({other}): {msg}"
-                )))
+                Ok(LoginStatus::Failed(
+                    t!("login.qq_status", other = other, msg = msg).into_owned(),
+                ))
             }
         }
     }
@@ -237,7 +239,7 @@ impl QqMusicProvider {
             .get("p_skey")
             .or_else(|| cookies.get("skey"))
             .cloned()
-            .ok_or_else(|| anyhow!("未能获取 QQ 授权票据 (p_skey)"))?;
+            .ok_or_else(|| anyhow!(t!("login.p_skey_missing").into_owned()))?;
         let gtk = sign::g_tk(&p_skey);
         let cookie_hdr: String = cookies
             .iter()
@@ -278,9 +280,9 @@ impl QqMusicProvider {
             .headers()
             .get(header::LOCATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| anyhow!("QQ OAuth 授权未返回 code 跳转"))?;
+            .ok_or_else(|| anyhow!(t!("login.oauth_no_code_redirect").into_owned()))?;
         let code = extract_query_param(location, "code")
-            .ok_or_else(|| anyhow!("QQ OAuth 跳转地址中缺少 code"))?;
+            .ok_or_else(|| anyhow!(t!("login.oauth_no_code").into_owned()))?;
 
         // Step 3: exchange code for QQ Music musickey / musicid.
         self.exchange_oauth_code(&code, 2, QQ_3RD_AID, nickname)
@@ -314,14 +316,16 @@ impl QqMusicProvider {
             }
             405 => {
                 self.pending_qr.lock().remove(key);
-                let code =
-                    parse_wx_code(&text).ok_or_else(|| anyhow!("微信扫码成功但未返回授权 code"))?;
+                let code = parse_wx_code(&text)
+                    .ok_or_else(|| anyhow!(t!("login.wx_no_code").into_owned()))?;
                 match self.exchange_oauth_code(&code, 1, WX_APPID, "").await {
                     Ok(()) => Ok(LoginStatus::Confirmed),
                     Err(e) => Ok(LoginStatus::Failed(e.to_string())),
                 }
             }
-            other => Ok(LoginStatus::Failed(format!("微信登录状态异常 ({other})"))),
+            other => Ok(LoginStatus::Failed(
+                t!("login.wx_status", other = other).into_owned(),
+            )),
         }
     }
 
@@ -367,44 +371,84 @@ impl QqMusicProvider {
             )
             .await?
         };
-        let data = &v["data"];
-        let musickey = data["musickey"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("QQ 音乐登录接口未返回 musickey: {v}"))?
-            .to_string();
-        let musicid = data["musicid"]
+        *self.session.lock() = session_from_login(&v, login_mode, fallback_nick)?;
+        Ok(())
+    }
+
+    /// Comm block of the QQ Music app's phone sign-in.
+    fn phone_comm() -> serde_json::Value {
+        json!({
+            "tmeAppID": "qqmusic",
+            "tmeLoginMethod": "3",
+            "tmeLoginType": "0",
+            "ct": "11",
+            "cv": "13020508",
+            "v": "13020508",
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+        })
+    }
+
+    pub(crate) async fn send_sms_code(&self, phone: &str, country_code: &str) -> Result<()> {
+        let req0 = self
+            .musicu_unchecked(
+                Self::phone_comm(),
+                "music.login.LoginServer",
+                "SendPhoneAuthCode",
+                json!({
+                    "tmeAppid": "qqmusic",
+                    "phoneNo": phone,
+                    "areaCode": country_code,
+                }),
+            )
+            .await?;
+        let code = req0["code"].as_i64().unwrap_or(-1);
+        log::info!("qqmusic: sms code sent, code {code}");
+        match code {
+            0 => Ok(()),
+            20276 | 104400 => bail!(t!("login.bad_phone").into_owned()),
+            100001 => bail!(t!("login.too_frequent").into_owned()),
+            20271 => bail!(t!("login.needs_captcha").into_owned()),
+            c => {
+                log::warn!("qqmusic: SendPhoneAuthCode: {req0}");
+                bail!(t!("login.sms_failed", code = c).into_owned())
+            }
+        }
+    }
+
+    pub(crate) async fn sms_login(
+        &self,
+        phone: &str,
+        code: &str,
+        country_code: &str,
+    ) -> Result<()> {
+        let req0 = self
+            .musicu_unchecked(
+                Self::phone_comm(),
+                "music.login.LoginServer",
+                "Login",
+                json!({
+                    "code": code,
+                    "phoneNo": phone,
+                    "areaCode": country_code,
+                    "loginMode": 1,
+                }),
+            )
+            .await?;
+        match req0["code"].as_i64().unwrap_or(-1) {
+            0 => {}
+            20271 | 20274 => bail!(t!("login.wrong_code").into_owned()),
+            c => {
+                log::warn!("qqmusic: phone Login: {req0}");
+                bail!(t!("login.sms_login_failed", code = c).into_owned())
+            }
+        }
+        let login_type = req0["data"]["loginType"]
             .as_u64()
-            .or_else(|| data["str_musicid"].as_str().and_then(|s| s.parse().ok()))
+            .and_then(|t| u8::try_from(t).ok())
             .unwrap_or(0);
-        let str_musicid = data["str_musicid"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| musicid.to_string());
-        let session = QqSession {
-            musicid,
-            str_musicid,
-            musickey,
-            refresh_key: data["refresh_key"].as_str().unwrap_or("").to_string(),
-            refresh_token: data["refresh_token"].as_str().unwrap_or("").to_string(),
-            openid: data["openid"].as_str().unwrap_or("").to_string(),
-            unionid: data["unionid"].as_str().unwrap_or("").to_string(),
-            encrypt_uin: data["encryptUin"].as_str().unwrap_or("").to_string(),
-            login_type: login_mode,
-            nickname: data["nick"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback_nick)
-                .to_string(),
-            avatar_url: crate::parse::https_url(&data["logo"])
-                .or_else(|| crate::parse::https_url(&data["headimgurl"])),
-            musickey_created_at: data["musickeyCreateTime"]
-                .as_i64()
-                .unwrap_or_else(|| chrono::Utc::now().timestamp()),
-            key_expires_in: data["keyExpiresIn"].as_i64().unwrap_or(259_200),
-        };
-        *self.session.lock() = session;
+        *self.session.lock() = session_from_login(&req0, login_type, "")?;
         Ok(())
     }
 
@@ -451,6 +495,51 @@ impl QqMusicProvider {
             cur.key_expires_in = v["data"]["keyExpiresIn"].as_i64().unwrap_or(259_200);
         }
     }
+}
+
+/// The session a `music.login.LoginServer` / QQ Connect response carries.
+fn session_from_login(
+    v: &serde_json::Value,
+    login_type: u8,
+    fallback_nick: &str,
+) -> Result<QqSession> {
+    let data = &v["data"];
+    let musickey = data["musickey"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!(t!("login.musickey_missing", v = v).into_owned()))?
+        .to_string();
+    let musicid = data["musicid"]
+        .as_u64()
+        .or_else(|| data["str_musicid"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0);
+    let str_musicid = data["str_musicid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| musicid.to_string());
+    Ok(QqSession {
+        musicid,
+        str_musicid,
+        musickey,
+        refresh_key: data["refresh_key"].as_str().unwrap_or("").to_string(),
+        refresh_token: data["refresh_token"].as_str().unwrap_or("").to_string(),
+        openid: data["openid"].as_str().unwrap_or("").to_string(),
+        unionid: data["unionid"].as_str().unwrap_or("").to_string(),
+        encrypt_uin: data["encryptUin"].as_str().unwrap_or("").to_string(),
+        login_type,
+        nickname: data["nick"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_nick)
+            .to_string(),
+        avatar_url: crate::parse::https_url(&data["logo"])
+            .or_else(|| crate::parse::https_url(&data["headimgurl"])),
+        musickey_created_at: data["musickeyCreateTime"]
+            .as_i64()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+        key_expires_in: data["keyExpiresIn"].as_i64().unwrap_or(259_200),
+    })
 }
 
 fn collect_set_cookies(headers: &header::HeaderMap, out: &mut BTreeMap<String, String>) {

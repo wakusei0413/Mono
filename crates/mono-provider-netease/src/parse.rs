@@ -4,6 +4,7 @@ use mono_core::{
     Album, AlbumSummary, Artist, ArtistSummary, Comment, PlaylistSummary, ProviderId, Track,
     TrackKey, UserProfile,
 };
+use rust_i18n::t;
 use serde_json::Value;
 
 pub fn id(v: &Value) -> Option<String> {
@@ -32,7 +33,8 @@ pub fn track(v: &Value) -> Option<Track> {
             a.iter()
                 .map(|ar| Artist {
                     id: self::id(&ar["id"]).unwrap_or_default(),
-                    name: s(&ar["name"]).unwrap_or_else(|| "未知歌手".into()),
+                    name: s(&ar["name"])
+                        .unwrap_or_else(|| t!("fallback.unknown_artist").into_owned()),
                 })
                 .collect()
         })
@@ -156,7 +158,7 @@ pub fn comment(v: &Value) -> Option<Comment> {
         id: id(&v["commentId"])?,
         user: user(&v["user"]).unwrap_or(UserProfile {
             id: String::new(),
-            nickname: "网易云用户".into(),
+            nickname: t!("fallback.netease_user").into_owned(),
             avatar_url: None,
         }),
         content: s(&v["content"]).unwrap_or_default(),

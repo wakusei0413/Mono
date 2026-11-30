@@ -5,16 +5,19 @@
 
 pub mod crypto;
 mod parse;
+rust_i18n::i18n!("locales", fallback = "en");
+
+use rust_i18n::t;
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, HomeSection,
-    LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute, Playlist,
-    PlaylistSummary, ProviderCapabilities, ProviderId, QrImage, QrVariant, Quality, SearchKind,
-    SearchPage, SearchResults, StreamSource, Track, UserProfile, now_ms, unsupported,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, Credentials,
+    HomeSection, LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute,
+    Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, QrImage, QrVariant, Quality,
+    SearchKind, SearchPage, SearchResults, StreamSource, Track, UserProfile, now_ms, unsupported,
 };
 use parking_lot::Mutex;
 use reqwest::header::{self, HeaderMap, HeaderValue};
@@ -24,7 +27,13 @@ const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 const PC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.0.18.203152";
 const PC_APPVER: &str = "3.0.18.203152";
 
-const LOGIN_METHODS: &[LoginMethod] = &[LoginMethod::Qr(QrVariant::App)];
+const LOGIN_METHODS: &[LoginMethod] = &[
+    LoginMethod::Password,
+    LoginMethod::SmsCode,
+    LoginMethod::Qr(QrVariant::App),
+];
+/// Cookies that make up a signed-in session.
+const SESSION_COOKIES: [&str; 4] = ["MUSIC_U", "__csrf", "MUSIC_R_T", "MUSIC_A_T"];
 const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Home,
     Capability::Daily,
@@ -42,6 +51,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Comments,
     Capability::CommentWrite,
     Capability::LikeCount,
+    Capability::PlaylistWrite,
 ]);
 
 pub struct NetEaseProvider {
@@ -133,7 +143,13 @@ impl NetEaseProvider {
     }
 
     /// POST a weapi request. `path` is the part after `/weapi`, e.g. `/user/playlist`.
-    async fn weapi(&self, path: &str, mut data: Value) -> Result<Value> {
+    async fn weapi(&self, path: &str, data: Value) -> Result<Value> {
+        let v = self.weapi_unchecked(path, data).await?;
+        check_code(&v, path)?;
+        Ok(v)
+    }
+
+    async fn weapi_unchecked(&self, path: &str, mut data: Value) -> Result<Value> {
         let csrf = self.csrf();
         if let Value::Object(map) = &mut data {
             map.insert("csrf_token".into(), Value::String(csrf.clone()));
@@ -150,14 +166,18 @@ impl NetEaseProvider {
             .form(&[("params", params), ("encSecKey", enc_sec_key)])
             .send()
             .await?;
-        let v = self.read_json(resp).await?;
-        check_code(&v, path)?;
-        Ok(v)
+        self.read_json(resp).await
     }
 
     /// POST an eapi request. `path` is the API path without prefix, e.g.
     /// `/song/enhance/player/url/v1`.
-    async fn eapi(&self, path: &str, mut data: Value) -> Result<Value> {
+    async fn eapi(&self, path: &str, data: Value) -> Result<Value> {
+        let v = self.eapi_unchecked(path, data).await?;
+        check_code(&v, path)?;
+        Ok(v)
+    }
+
+    async fn eapi_unchecked(&self, path: &str, mut data: Value) -> Result<Value> {
         let csrf = self.csrf();
         let device_id = self.cookie("_ntes_nuid").unwrap_or_default();
         let request_id = format!(
@@ -207,9 +227,7 @@ impl NetEaseProvider {
             .form(&[("params", params)])
             .send()
             .await?;
-        let v = self.read_json(resp).await?;
-        check_code(&v, path)?;
-        Ok(v)
+        self.read_json(resp).await
     }
 
     /// Raw weapi call, for probing endpoints in examples/tests.
@@ -236,6 +254,18 @@ impl NetEaseProvider {
         }
     }
 
+    /// Sign-in calls report their own codes (502 wrong password, 8821 needs
+    /// a captcha, ...), so they skip `check_code`. The desktop client's eapi
+    /// goes first since it sees less risk control; weapi is the fallback.
+    async fn login_call(&self, path: &str, data: Value) -> Result<Value> {
+        let v = self.eapi_unchecked(path, data.clone()).await?;
+        if matches!(v["code"].as_i64(), Some(-460 | -462)) {
+            log::info!("{path}: eapi blocked, retrying via weapi");
+            return self.weapi_unchecked(path, data).await;
+        }
+        Ok(v)
+    }
+
     async fn song_details(&self, ids: &[String]) -> Result<Vec<Track>> {
         let mut out = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(500) {
@@ -256,6 +286,30 @@ fn truncate(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
+/// Maps a sign-in / SMS response code to a user-facing error.
+fn login_result(v: &Value) -> Result<()> {
+    let code = v["code"].as_i64().unwrap_or(0);
+    if code == 200 {
+        return Ok(());
+    }
+    log::warn!("netease login: code {code}: {v}");
+    let server = v["message"]
+        .as_str()
+        .or_else(|| v["msg"].as_str())
+        .filter(|m| !m.is_empty());
+    let msg = match (code, server) {
+        (8821 | 8810 | 10004 | -460 | -462, _) => t!("login.needs_verification").into_owned(),
+        (_, Some(m)) => m.to_string(),
+        (400, None) => t!("login.bad_phone").into_owned(),
+        (501, None) => t!("login.no_account").into_owned(),
+        (502, None) => t!("login.wrong_password").into_owned(),
+        (503, None) => t!("login.wrong_code").into_owned(),
+        (405 | 509, None) => t!("login.too_frequent").into_owned(),
+        (_, None) => t!("error.unknown").into_owned(),
+    };
+    bail!(t!("login.failed_code", code = code, msg = msg).into_owned())
+}
+
 fn check_code(v: &Value, path: &str) -> Result<()> {
     let code = v["code"].as_i64().unwrap_or(200);
     // QR login uses 800..=803 as status codes.
@@ -265,11 +319,12 @@ fn check_code(v: &Value, path: &str) -> Result<()> {
     let msg = v["message"]
         .as_str()
         .or_else(|| v["msg"].as_str())
-        .unwrap_or("未知错误");
+        .map(str::to_string)
+        .unwrap_or_else(|| t!("error.unknown").into_owned());
     if code == 301 {
-        bail!("需要登录 ({path})");
+        bail!(t!("error.login_required", path = path).into_owned());
     }
-    bail!("网易云接口错误 {code}: {msg} ({path})")
+    bail!(t!("error.api", code = code, msg = msg, path = path).into_owned())
 }
 
 #[async_trait]
@@ -302,7 +357,7 @@ impl MusicProvider for NetEaseProvider {
 
     fn logout(&self) {
         let mut c = self.cookies.lock();
-        for k in ["MUSIC_U", "__csrf", "MUSIC_R_T", "MUSIC_A_T"] {
+        for k in SESSION_COOKIES {
             c.remove(k);
         }
         *self.user_id.lock() = None;
@@ -310,7 +365,7 @@ impl MusicProvider for NetEaseProvider {
 
     async fn login_start(&self, method: LoginMethod) -> Result<LoginChallenge> {
         if method != LoginMethod::Qr(QrVariant::App) {
-            return unsupported("该登录方式");
+            return unsupported("unsupported.login_method");
         }
         let v = self
             .eapi("/login/qrcode/unikey", json!({ "type": 3 }))
@@ -327,7 +382,7 @@ impl MusicProvider for NetEaseProvider {
 
     async fn login_poll(&self, challenge: &LoginChallenge) -> Result<LoginStatus> {
         let LoginChallenge::Qr { key, .. } = challenge else {
-            return unsupported("该登录方式");
+            return unsupported("unsupported.login_method");
         };
         let v = self
             .eapi(
@@ -350,7 +405,7 @@ impl MusicProvider for NetEaseProvider {
             }
             if !self.is_logged_in() {
                 return Ok(LoginStatus::Failed(
-                    "登录已确认，但未拿到登录凭据 (MUSIC_U)".into(),
+                    t!("login.confirm_missing").into_owned(),
                 ));
             }
         }
@@ -363,6 +418,75 @@ impl MusicProvider for NetEaseProvider {
             803 => LoginStatus::Confirmed,
             c => LoginStatus::Failed(format!("{c}: {}", v["message"].as_str().unwrap_or(""))),
         })
+    }
+
+    async fn login_send_code(&self, phone: &str, country_code: &str) -> Result<()> {
+        let v = self
+            .login_call(
+                "/sms/captcha/sent",
+                json!({
+                    "ctcode": country_code,
+                    "secrete": "music_middleuser_pclogin",
+                    "cellphone": phone,
+                }),
+            )
+            .await?;
+        login_result(&v)
+    }
+
+    async fn login_with(&self, credentials: &Credentials) -> Result<()> {
+        let (path, data) = match credentials {
+            Credentials::Password {
+                account, password, ..
+            } if account.contains('@') => (
+                "/w/login",
+                json!({
+                    "type": "0",
+                    "https": "true",
+                    "username": account,
+                    "password": crypto::md5_hex(password),
+                    "rememberLogin": "true",
+                }),
+            ),
+            Credentials::Password {
+                account,
+                password,
+                country_code,
+            } => (
+                "/w/login/cellphone",
+                json!({
+                    "type": "1",
+                    "https": "true",
+                    "phone": account,
+                    "countrycode": country_code,
+                    "password": crypto::md5_hex(password),
+                    "remember": "true",
+                }),
+            ),
+            Credentials::SmsCode {
+                phone,
+                code,
+                country_code,
+            } => (
+                "/w/login/cellphone",
+                json!({
+                    "type": "1",
+                    "https": "true",
+                    "phone": phone,
+                    "countrycode": country_code,
+                    "captcha": code,
+                    "remember": "true",
+                }),
+            ),
+        };
+        let v = self.login_call(path, data).await?;
+        login_result(&v)?;
+        // The session arrives as `Set-Cookie`, absorbed by `read_json`.
+        if !self.is_logged_in() {
+            bail!(t!("login.confirm_missing").into_owned());
+        }
+        self.current_user().await?;
+        Ok(())
     }
 
     async fn current_user(&self) -> Result<Option<UserProfile>> {
@@ -379,8 +503,8 @@ impl MusicProvider for NetEaseProvider {
         let mut sections = Vec::new();
         let items = if self.is_logged_in() {
             sections.push(HomeSection::DailyHero {
-                title: "每日推荐".into(),
-                subtitle: "根据你的音乐口味生成，每天 6:00 更新".into(),
+                title: t!("home.daily_title").into_owned(),
+                subtitle: t!("home.daily_subtitle").into_owned(),
             });
             let v = self
                 .weapi("/v1/discovery/recommend/resource", json!({}))
@@ -396,7 +520,7 @@ impl MusicProvider for NetEaseProvider {
             parse::playlists(&v["result"])
         };
         sections.push(HomeSection::PlaylistGrid {
-            title: "推荐歌单".into(),
+            title: t!("home.recommended_playlists").into_owned(),
             items,
         });
         Ok(sections)
@@ -427,7 +551,8 @@ impl MusicProvider for NetEaseProvider {
             )
             .await?;
         let p = &v["playlist"];
-        let summary = parse::playlist(p).ok_or_else(|| anyhow!("歌单不存在"))?;
+        let summary =
+            parse::playlist(p).ok_or_else(|| anyhow!(t!("error.playlist_missing").into_owned()))?;
         let mut tracks = parse::tracks(&p["tracks"]);
         let ids: Vec<String> = p["trackIds"]
             .as_array()
@@ -441,6 +566,33 @@ impl MusicProvider for NetEaseProvider {
             description: p["description"].as_str().map(str::to_string),
             tracks,
         })
+    }
+
+    async fn hot_searches(&self) -> Result<Vec<String>> {
+        let v = self.weapi("/hotsearchlist/get", json!({})).await?;
+        let words = v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["searchWord"].as_str());
+        Ok(mono_core::clean_keywords(words, 10))
+    }
+
+    async fn search_suggestions(&self, keyword: &str) -> Result<Vec<String>> {
+        let data = json!({ "s": keyword });
+        // eapi when the web endpoint is rejected by risk control.
+        let v = match self.weapi("/search/suggest/keyword", data.clone()).await {
+            Err(e) if e.to_string().contains("-46") => {
+                self.eapi("/search/suggest/keyword", data).await?
+            }
+            other => other?,
+        };
+        let words = v["result"]["allMatch"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["keyword"].as_str());
+        Ok(mono_core::clean_keywords(words, 10))
     }
 
     async fn search(
@@ -488,13 +640,15 @@ impl MusicProvider for NetEaseProvider {
 
     async fn album(&self, id: &str) -> Result<(AlbumSummary, Vec<Track>)> {
         let v = self.weapi(&format!("/v1/album/{id}"), json!({})).await?;
-        let album = parse::album(&v["album"]).ok_or_else(|| anyhow!("专辑不存在"))?;
+        let album = parse::album(&v["album"])
+            .ok_or_else(|| anyhow!(t!("error.album_missing").into_owned()))?;
         Ok((album, parse::tracks(&v["songs"])))
     }
 
     async fn artist(&self, id: &str) -> Result<(ArtistSummary, Vec<Track>)> {
         let v = self.weapi(&format!("/v1/artist/{id}"), json!({})).await?;
-        let artist = parse::artist(&v["artist"]).ok_or_else(|| anyhow!("歌手不存在"))?;
+        let artist = parse::artist(&v["artist"])
+            .ok_or_else(|| anyhow!(t!("error.artist_missing").into_owned()))?;
         Ok((artist, parse::tracks(&v["hotSongs"])))
     }
 
@@ -525,7 +679,7 @@ impl MusicProvider for NetEaseProvider {
         let url = d["url"]
             .as_str()
             .filter(|u| !u.is_empty())
-            .ok_or_else(|| anyhow!("该歌曲暂无可用音源（可能需要会员或无版权）"))?;
+            .ok_or_else(|| anyhow!(t!("error.no_source").into_owned()))?;
         // `expi`: seconds the signed CDN URL stays valid (usually 1200).
         let expires_at = d["expi"]
             .as_u64()
@@ -548,6 +702,7 @@ impl MusicProvider for NetEaseProvider {
             headers: Vec::new(),
             range_start_ms: None,
             range_end_ms: None,
+            duration_ms: None,
         }))
     }
 
@@ -566,6 +721,44 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
+        // Request desktop eapi `/song/lyric/v1` first so we get word-by-word YRC
+        // lyrics when available; fall back to the public LRC endpoint otherwise.
+        if let Ok(v) = self
+            .eapi(
+                "/song/lyric/v1",
+                json!({
+                    "id": track_id,
+                    "cp": false,
+                    "tv": 0,
+                    "lv": 0,
+                    "rv": 0,
+                    "kv": 0,
+                    "yv": 0,
+                    "ytv": 0,
+                    "yrv": 0,
+                }),
+            )
+            .await
+        {
+            let yrc = v["yrc"]["lyric"].as_str().filter(|s| !s.trim().is_empty());
+            let ytr = v["ytlrc"]["lyric"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty());
+            let tr = v["tlyric"]["lyric"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty());
+            if let Some(yrc) = yrc {
+                let parsed = Lyrics::from_yrc(yrc, ytr.or(tr));
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+            }
+            let lrc = v["lrc"]["lyric"].as_str().unwrap_or_default();
+            if !lrc.trim().is_empty() {
+                return Ok(Lyrics::from_lrc(lrc, tr));
+            }
+        }
+
         let resp = self
             .http
             .get(format!(
@@ -604,7 +797,7 @@ impl MusicProvider for NetEaseProvider {
                 .current_user()
                 .await?
                 .map(|u| u.id)
-                .ok_or_else(|| anyhow!("需要登录"))?,
+                .ok_or_else(|| anyhow!(t!("error.login_required_simple").into_owned()))?,
         };
         self.eapi(
             "/song/like",
@@ -622,6 +815,87 @@ impl MusicProvider for NetEaseProvider {
         };
         self.write(&format!("/playlist/{action}"), json!({ "id": playlist_id }))
             .await?;
+        Ok(())
+    }
+
+    async fn create_playlist(&self, name: &str) -> Result<PlaylistSummary> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!(t!("error.playlist_name_empty").into_owned());
+        }
+        let v = self
+            .write(
+                "/playlist/create",
+                json!({ "name": name, "privacy": 0, "type": "NORMAL" }),
+            )
+            .await?;
+        if let Some(pl) = parse::playlist(&v["playlist"]) {
+            return Ok(pl);
+        }
+        let id = parse::id(&v["id"])
+            .ok_or_else(|| anyhow!(t!("error.create_playlist_no_id").into_owned()))?;
+        let uid = self.user_id.lock().clone();
+        Ok(PlaylistSummary {
+            id,
+            name: name.to_string(),
+            cover_url: None,
+            play_count: 0,
+            track_count: 0,
+            creator: uid.map(|id| UserProfile {
+                id,
+                nickname: String::new(),
+                avatar_url: None,
+            }),
+            is_liked: false,
+        })
+    }
+
+    async fn add_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        let res = self
+            .write(
+                "/playlist/tracks",
+                json!({
+                    "op": "add",
+                    "pid": playlist_id,
+                    "trackIds": format!("[{track_id}]"),
+                    "imme": "true",
+                }),
+            )
+            .await;
+        match res {
+            Ok(v) => {
+                // eapi sometimes wraps inner status in `body.code`.
+                let inner = v["body"]["code"].as_i64().unwrap_or(200);
+                if inner == 502 {
+                    bail!(t!("error.already_in_playlist").into_owned());
+                }
+                if inner != 200 {
+                    let msg = v["body"]["message"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| t!("error.add_failed").into_owned());
+                    bail!(t!("error.api_inner", code = inner, msg = msg).into_owned());
+                }
+                Ok(())
+            }
+            Err(e) if e.to_string().contains("502") => {
+                bail!(t!("error.already_in_playlist").into_owned())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn remove_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        self.write(
+            "/playlist/tracks",
+            json!({
+                "op": "del",
+                "pid": playlist_id,
+                "trackIds": format!("[{track_id}]"),
+                "imme": "true",
+            }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -711,6 +985,7 @@ impl MusicProvider for NetEaseProvider {
                 json!({ "threadId": format!("R_SO_4_{track_id}"), "content": content }),
             )
             .await?;
-        parse::comment(&v["comment"]).ok_or_else(|| anyhow!("评论发布失败"))
+        parse::comment(&v["comment"])
+            .ok_or_else(|| anyhow!(t!("error.comment_post_failed").into_owned()))
     }
 }

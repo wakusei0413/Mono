@@ -126,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
         match qq.login_start(method).await {
             Ok(mono_core::LoginChallenge::Qr { key, image }) => {
                 let bytes = match &image {
-                    mono_core::QrImage::Png(b) => b.len(),
+                    mono_core::QrImage::Image(b) => b.len(),
                     mono_core::QrImage::Text(t) => t.len(),
                 };
                 println!("  {:?} QR ok: key={} ({} bytes)", method, key, bytes);

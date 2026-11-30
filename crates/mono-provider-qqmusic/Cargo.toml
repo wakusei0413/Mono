@@ -8,6 +8,7 @@ description = "QQ Music provider for Mono (direct musicu.fcg + zzcSign + QQ/WeCh
 [dependencies]
 mono-core.workspace = true
 anyhow.workspace = true
+rust-i18n.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
@@ -20,6 +21,8 @@ hex = "0.4"
 rand = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 url = "2"
+flate2 = "1"
 
 [dev-dependencies]
 tokio.workspace = true
+

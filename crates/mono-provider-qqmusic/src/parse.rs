@@ -5,6 +5,7 @@ use mono_core::{
     Album, AlbumSummary, Artist, ArtistSummary, Comment, PlaylistSummary, ProviderId, Quality,
     Track, TrackKey, UserProfile,
 };
+use rust_i18n::t;
 use serde_json::Value;
 
 pub fn album_cover(album_mid: &str) -> Option<String> {
@@ -199,6 +200,7 @@ pub fn playlist_summary(v: &Value) -> Option<PlaylistSummary> {
         .or_else(|| id_str(&v["id"]))?;
     let name = v["title"]
         .as_str()
+        .or_else(|| v["dirName"].as_str())
         .or_else(|| v["dissname"].as_str())
         .or_else(|| v["diss_name"].as_str())
         .or_else(|| v["name"].as_str())?
@@ -211,6 +213,8 @@ pub fn playlist_summary(v: &Value) -> Option<PlaylistSummary> {
         .or_else(|| https_url(&v["cover"]["medium_url"]))
         .or_else(|| https_url(&v["cover"]["default_url"]))
         .or_else(|| https_url(&v["cover"]["small_url"]))
+        .or_else(|| https_url(&v["bigpicUrl"]))
+        .or_else(|| https_url(&v["picUrl"]))
         .or_else(|| https_url(&v["imgurl"]))
         .or_else(|| https_url(&v["logo"]))
         .or_else(|| https_url(&v["cover_url_big"]))
@@ -222,6 +226,7 @@ pub fn playlist_summary(v: &Value) -> Option<PlaylistSummary> {
         .max(num_u64(&v["visitnum"]));
     let track_count = num_u64(&v["song_cnt"])
         .max(num_u64(&v["song_count"]))
+        .max(num_u64(&v["songNum"]))
         .max(num_u64(&v["songnum"]))
         .max(num_u64(&v["total_song_num"]));
     let creator_name = v["creator"]["nick"]
@@ -237,6 +242,7 @@ pub fn playlist_summary(v: &Value) -> Option<PlaylistSummary> {
         .or_else(|| id_str(&v["creator"]["uin"]))
         .or_else(|| id_str(&v["creator"]["qq"]))
         .or_else(|| id_str(&v["creator_info"]["uin"]))
+        .or_else(|| id_str(&v["encrypt_uin"]))
         .or_else(|| id_str(&v["uin"]))
         .unwrap_or_default();
     let creator = creator_name.map(|nickname| UserProfile {
@@ -246,8 +252,8 @@ pub fn playlist_summary(v: &Value) -> Option<PlaylistSummary> {
             .or_else(|| https_url(&v["creator"]["avatarUrl"]))
             .or_else(|| https_url(&v["creator_info"]["avatar"])),
     });
-    let dirid = num_u64(&v["dirid"]);
-    let is_liked = dirid == 201 || name == "我喜欢";
+    let dirid = num_u64(&v["dirid"]).max(num_u64(&v["dirId"]));
+    let is_liked = dirid == 201 || name.as_str() == t!("fallback.liked_playlist").as_ref();
     Some(PlaylistSummary {
         id,
         name,
@@ -281,8 +287,9 @@ pub fn album_summary(v: &Value) -> Option<AlbumSummary> {
         .or_else(|| v["singername"].as_str())
         .map(str::to_string)
         .or_else(|| {
-            v["singer_list"]
+            v["v_singer"]
                 .as_array()
+                .or_else(|| v["singer_list"].as_array())
                 .or_else(|| v["singers"].as_array())
                 .map(|arr| {
                     arr.iter()
@@ -298,6 +305,7 @@ pub fn album_summary(v: &Value) -> Option<AlbumSummary> {
         })
         .unwrap_or_default();
     let cover_url = https_url(&v["albumPic"])
+        .or_else(|| https_url(&v["logo"]))
         .or_else(|| https_url(&v["pic"]))
         .or_else(|| album_cover(&id));
     let track_count = num_u64(&v["song_count"])
@@ -316,10 +324,12 @@ pub fn artist_summary(v: &Value) -> Option<ArtistSummary> {
     let id = id_str(&v["singerMID"])
         .or_else(|| id_str(&v["singerMid"]))
         .or_else(|| id_str(&v["singer_mid"]))
+        .or_else(|| id_str(&v["MID"]))
         .or_else(|| id_str(&v["mid"]))?;
     let name = v["singerName"]
         .as_str()
         .or_else(|| v["singer_name"].as_str())
+        .or_else(|| v["Name"].as_str())
         .or_else(|| v["name"].as_str())?
         .trim()
         .to_string();
@@ -327,6 +337,7 @@ pub fn artist_summary(v: &Value) -> Option<ArtistSummary> {
         return None;
     }
     let avatar_url = https_url(&v["singerPic"])
+        .or_else(|| https_url(&v["AvatarUrl"]))
         .or_else(|| https_url(&v["pic"]))
         .or_else(|| singer_avatar(&id));
     let album_count = num_u64(&v["albumNum"])
@@ -363,8 +374,8 @@ pub fn comment(v: &Value) -> Option<Comment> {
     let nickname = v["Nick"]
         .as_str()
         .or_else(|| v["nick"].as_str())
-        .unwrap_or("QQ音乐用户")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or_else(|| t!("fallback.qq_user_generic").into_owned());
     let uid = id_str(&v["EncryptUin"])
         .or_else(|| id_str(&v["uin"]))
         .unwrap_or_default();
@@ -383,6 +394,15 @@ pub fn comment(v: &Value) -> Option<Comment> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let reply_to = v["RepliedComments"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|r| {
+            let who = r["Nick"].as_str()?.trim();
+            let text = r["Content"].as_str()?.trim();
+            (!who.is_empty() && !text.is_empty()).then(|| (who.to_string(), text.to_string()))
+        });
+
     Some(Comment {
         id,
         user: UserProfile {
@@ -395,6 +415,6 @@ pub fn comment(v: &Value) -> Option<Comment> {
         liked_count,
         liked,
         location,
-        reply_to: None,
+        reply_to,
     })
 }

@@ -5,7 +5,11 @@
 
 mod login;
 mod parse;
+mod qrc;
 pub mod sign;
+rust_i18n::i18n!("locales", fallback = "en");
+
+use rust_i18n::t;
 
 use std::collections::HashMap;
 
@@ -14,10 +18,10 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Capabilities, Capability, CommentPage, HomeSection,
-    LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute, Playlist,
-    PlaylistSummary, ProviderCapabilities, ProviderId, QrVariant, Quality, SearchKind, SearchPage,
-    SearchResults, StreamSource, Track, UserProfile, now_ms, unsupported,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, Credentials,
+    HomeSection, LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute,
+    Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, QrVariant, Quality, SearchKind,
+    SearchPage, SearchResults, StreamSource, Track, UserProfile, now_ms, unsupported,
 };
 use parking_lot::Mutex;
 use reqwest::header;
@@ -28,10 +32,11 @@ use login::{PendingQr, QqSession};
 pub(crate) const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 const LOGIN_METHODS: &[LoginMethod] = &[
+    LoginMethod::SmsCode,
     LoginMethod::Qr(QrVariant::Qq),
     LoginMethod::Qr(QrVariant::WeChat),
 ];
-/// No red-heart counter, and comments are read-only for now.
+/// No red-heart counter.
 const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Home,
     Capability::Daily,
@@ -47,7 +52,18 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Lyrics,
     Capability::Qualities,
     Capability::Comments,
+    Capability::CommentWrite,
+    Capability::PlaylistWrite,
 ]);
+
+/// `data.code` of a comment write, which can fail even when `req_0.code` is 0.
+fn comment_write_code(v: &Value) -> i64 {
+    v["data"]["code"]
+        .as_i64()
+        .or_else(|| v["data"]["Code"].as_i64())
+        .or_else(|| v["data"]["ret"].as_i64())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Default)]
 struct TrackCacheEntry {
@@ -61,6 +77,10 @@ pub struct QqMusicProvider {
     pub(crate) pending_qr: Mutex<HashMap<String, PendingQr>>,
     /// Cached `songmid -> (numeric song_id, media_mid)` populated while parsing tracks.
     track_cache: Mutex<HashMap<String, TrackCacheEntry>>,
+    /// Cached `track_id -> LastCommentSeqNo` for infinite-scroll pagination.
+    comment_cursors: Mutex<HashMap<String, String>>,
+    /// Cached `tid (disstid) -> user dirId` needed by `PlaylistDetailWrite`.
+    playlist_dir_ids: Mutex<HashMap<String, u64>>,
     guid: String,
 }
 
@@ -86,6 +106,8 @@ impl QqMusicProvider {
             session: Mutex::new(QqSession::default()),
             pending_qr: Mutex::new(HashMap::new()),
             track_cache: Mutex::new(HashMap::new()),
+            comment_cursors: Mutex::new(HashMap::new()),
+            playlist_dir_ids: Mutex::new(HashMap::new()),
             guid,
         }
     }
@@ -113,10 +135,10 @@ impl QqMusicProvider {
 
     fn comm_block(&self) -> Value {
         let s = self.session.lock();
-        let uin = if s.is_valid() {
-            s.uin_str()
+        let (uin, gtk) = if s.is_valid() {
+            (s.uin_str(), sign::g_tk(&s.musickey))
         } else {
-            "0".into()
+            ("0".into(), 5381)
         };
         let mut comm = json!({
             "ct": "11",
@@ -131,8 +153,8 @@ impl QqMusicProvider {
             "platform": "yqq.json",
             "needNewCode": 1,
             "uin": uin,
-            "g_tk_new_20200303": 5381,
-            "g_tk": 5381,
+            "g_tk_new_20200303": gtk,
+            "g_tk": gtk,
         });
         if s.is_valid()
             && let Value::Object(map) = &mut comm
@@ -148,6 +170,46 @@ impl QqMusicProvider {
 
     /// Call `musicu.fcg` with a custom `comm` object (used by QQ / WeChat login).
     pub(crate) async fn musicu_with_comm(
+        &self,
+        comm: Value,
+        module: &str,
+        method: &str,
+        param: Value,
+    ) -> Result<Value> {
+        let req0 = self.musicu_unchecked(comm, module, method, param).await?;
+        let code = req0["code"].as_i64().unwrap_or(0);
+        if code != 0 {
+            let msg = req0["data"]["errMsg"]
+                .as_str()
+                .or_else(|| req0["data"]["errtip"].as_str())
+                .filter(|s| !s.is_empty());
+            if let Some(m) = msg {
+                bail!(
+                    t!(
+                        "error.api",
+                        code = code,
+                        msg = m,
+                        module = module,
+                        method = method
+                    )
+                    .into_owned()
+                );
+            }
+            bail!(
+                t!(
+                    "error.api_code",
+                    code = code,
+                    module = module,
+                    method = method
+                )
+                .into_owned()
+            );
+        }
+        Ok(req0)
+    }
+
+    /// `req_0` of a `musics.fcg` call, whatever its `code`.
+    pub(crate) async fn musicu_unchecked(
         &self,
         comm: Value,
         module: &str,
@@ -181,22 +243,12 @@ impl QqMusicProvider {
         let resp = req.send().await?;
         let status = resp.status();
         let text = resp.text().await?;
-        let v: Value = serde_json::from_str(&text)
-            .with_context(|| format!("QQ音乐返回非 JSON ({status}): {}", truncate(&text)))?;
+        let v: Value = serde_json::from_str(&text).with_context(|| {
+            t!("error.non_json", status = status, body = truncate(&text)).into_owned()
+        })?;
         let req0 = &v["req_0"];
         if req0.is_null() {
-            bail!("QQ音乐网关响应缺少 req_0: {}", truncate(&text));
-        }
-        let code = req0["code"].as_i64().unwrap_or(0);
-        if code != 0 {
-            let msg = req0["data"]["errMsg"]
-                .as_str()
-                .or_else(|| req0["data"]["errtip"].as_str())
-                .filter(|s| !s.is_empty());
-            if let Some(m) = msg {
-                bail!("QQ音乐接口错误 {code}: {m} ({module}.{method})");
-            }
-            bail!("QQ音乐接口错误 {code} ({module}.{method})");
+            bail!(t!("error.no_req0", body = truncate(&text)).into_owned());
         }
         Ok(req0.clone())
     }
@@ -255,7 +307,7 @@ impl QqMusicProvider {
         let info = self.resolve_song_detail(song_mid).await?;
         let id = parse::num_u64(&info["id"]);
         if id == 0 {
-            bail!("无法获取歌曲数字 ID ({song_mid})");
+            bail!(t!("error.song_id", mid = song_mid).into_owned());
         }
         Ok(id)
     }
@@ -282,13 +334,30 @@ impl QqMusicProvider {
         song_mid: &str,
         filename: Option<&str>,
     ) -> Result<(String, Option<String>, Option<u64>)> {
-        let uin = {
+        let (uin, comm) = {
             let s = self.session.lock();
-            if s.is_valid() {
+            let uin = if s.is_valid() {
                 s.uin_str()
             } else {
                 "0".into()
+            };
+            // `UrlGetVkey` rejects fake QIMEI36 / string ct with 104009; use clean web comm.
+            let mut c = json!({
+                "uin": uin,
+                "format": "json",
+                "ct": 24,
+                "cv": 0,
+            });
+            if s.is_valid()
+                && let Value::Object(map) = &mut c
+            {
+                map.insert("authst".into(), Value::String(s.musickey.clone()));
+                map.insert("tmeLoginType".into(), Value::Number(s.login_type.into()));
+                if !s.openid.is_empty() {
+                    map.insert("openid".into(), Value::String(s.openid.clone()));
+                }
             }
+            (uin, c)
         };
         let mut param = json!({
             "guid": self.guid,
@@ -297,6 +366,7 @@ impl QqMusicProvider {
             "uin": uin,
             "loginflag": 1,
             "platform": "20",
+            "ctx": 1,
         });
         if let Some(fname) = filename
             && let Value::Object(map) = &mut param
@@ -304,7 +374,7 @@ impl QqMusicProvider {
             map.insert("filename".into(), json!([fname]));
         }
         let v = self
-            .musicu_raw("music.vkey.GetVkey", "UrlGetVkey", param)
+            .musicu_with_comm(comm, "music.vkey.GetVkey", "UrlGetVkey", param)
             .await?;
         let data = &v["data"];
         let sip = data["sip"]
@@ -344,14 +414,81 @@ impl QqMusicProvider {
     fn require_login(&self) -> Result<QqSession> {
         let s = self.session.lock().clone();
         if !s.is_valid() {
-            bail!("请先登录 QQ 音乐");
+            bail!(t!("error.login_required").into_owned());
         }
         Ok(s)
+    }
+
+    fn remember_dir_id(&self, tid: &str, item: &Value) {
+        let dir_id = parse::num_u64(&item["dirId"]).max(parse::num_u64(&item["dirid"]));
+        if dir_id > 0 {
+            self.playlist_dir_ids.lock().insert(tid.to_string(), dir_id);
+        }
+    }
+
+    async fn resolve_playlist_dir_id(&self, playlist_id: &str) -> Result<u64> {
+        if let Some(&dir_id) = self.playlist_dir_ids.lock().get(playlist_id) {
+            return Ok(dir_id);
+        }
+        let s = self.require_login()?;
+        // Try listing user's own playlists first.
+        if let Ok(v) = self
+            .musicu_raw(
+                "music.musicasset.PlaylistBaseRead",
+                "GetPlaylistByUin",
+                json!({ "uin": s.uin_str() }),
+            )
+            .await
+            && let Some(arr) = v["data"]["v_playlist"].as_array()
+        {
+            for item in arr {
+                if let Some(pl) = parse::playlist_summary(item) {
+                    self.remember_dir_id(&pl.id, item);
+                }
+            }
+        }
+        if let Some(&dir_id) = self.playlist_dir_ids.lock().get(playlist_id) {
+            return Ok(dir_id);
+        }
+        // Fallback: fetch playlist detail (`uniform_get_Dissinfo`) which includes `dirinfo.dirid`.
+        if let Ok(disstid) = playlist_id.parse::<u64>()
+            && let Ok(v) = self
+                .musicu_raw(
+                    "music.srfDissInfo.aiDissInfo",
+                    "uniform_get_Dissinfo",
+                    json!({
+                        "disstid": disstid,
+                        "userinfo": 0,
+                        "tag": 0,
+                        "orderlist": 0,
+                        "song_begin": 0,
+                        "song_num": 1,
+                        "onlysonglist": 0,
+                        "enc_host_uin": "",
+                    }),
+                )
+                .await
+        {
+            self.remember_dir_id(playlist_id, &v["data"]["dirinfo"]);
+            if let Some(&dir_id) = self.playlist_dir_ids.lock().get(playlist_id) {
+                return Ok(dir_id);
+            }
+        }
+        bail!(t!("error.playlist_dir", id = playlist_id).into_owned())
     }
 }
 
 fn truncate(s: &str) -> String {
     s.chars().take(200).collect()
+}
+
+fn unescape_html(s: &str) -> String {
+    s.replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 fn quality_candidates(requested: Quality) -> &'static [(Quality, &'static str, &'static str, u64)] {
@@ -420,14 +557,34 @@ impl MusicProvider for QqMusicProvider {
         match method {
             LoginMethod::Qr(QrVariant::WeChat) => self.create_wechat_qr().await,
             LoginMethod::Qr(QrVariant::Qq | QrVariant::App) => self.create_qq_qr().await,
-            LoginMethod::OAuthPkce => unsupported("该登录方式"),
+            LoginMethod::Password
+            | LoginMethod::SmsCode
+            | LoginMethod::BrowserCookie
+            | LoginMethod::OAuthPkce => unsupported("unsupported.login_method"),
+        }
+    }
+
+    async fn login_send_code(&self, phone: &str, country_code: &str) -> Result<()> {
+        self.send_sms_code(phone, country_code).await
+    }
+
+    async fn login_with(&self, credentials: &Credentials) -> Result<()> {
+        match credentials {
+            Credentials::SmsCode {
+                phone,
+                code,
+                country_code,
+            } => self.sms_login(phone, code, country_code).await,
+            Credentials::Password { .. } => unsupported("unsupported.login_method"),
         }
     }
 
     async fn login_poll(&self, challenge: &LoginChallenge) -> Result<LoginStatus> {
         match challenge {
             LoginChallenge::Qr { key, .. } => self.check_qr(key).await,
-            LoginChallenge::OAuth { .. } => unsupported("该登录方式"),
+            LoginChallenge::Cookie { .. } | LoginChallenge::OAuth { .. } => {
+                unsupported("unsupported.login_method")
+            }
         }
     }
 
@@ -455,11 +612,17 @@ impl MusicProvider for QqMusicProvider {
             .await
         {
             let d = &v["data"];
-            if let Some(n) = d["nick"].as_str().filter(|x| !x.is_empty()) {
+            let info = if d["info"].is_object() { &d["info"] } else { d };
+            if let Some(n) = info["nick"]
+                .as_str()
+                .or_else(|| d["nick"].as_str())
+                .filter(|x| !x.is_empty())
+            {
                 nickname = n.to_string();
             }
-            if let Some(a) =
-                parse::https_url(&d["headurl"]).or_else(|| parse::https_url(&d["headimgurl"]))
+            if let Some(a) = parse::https_url(&info["logo"])
+                .or_else(|| parse::https_url(&d["headurl"]))
+                .or_else(|| parse::https_url(&d["headimgurl"]))
             {
                 avatar_url = Some(a);
             }
@@ -481,7 +644,7 @@ impl MusicProvider for QqMusicProvider {
         }
 
         if nickname.is_empty() {
-            nickname = format!("QQ用户 {}", s.uin_str());
+            nickname = t!("fallback.qq_user", uin = s.uin_str()).into_owned();
         }
         Ok(Some(UserProfile {
             id: uid,
@@ -494,8 +657,8 @@ impl MusicProvider for QqMusicProvider {
         let mut sections = Vec::new();
         if self.is_logged_in() {
             sections.push(HomeSection::DailyHero {
-                title: "每日推荐".into(),
-                subtitle: "QQ 音乐每日 30 首，为你精选".into(),
+                title: t!("home.daily_title").into_owned(),
+                subtitle: t!("home.daily_subtitle").into_owned(),
             });
         }
         let v = self
@@ -553,7 +716,7 @@ impl MusicProvider for QqMusicProvider {
         }
 
         sections.push(HomeSection::PlaylistGrid {
-            title: "推荐歌单".into(),
+            title: t!("home.recommended_playlists").into_owned(),
             items,
         });
         Ok(sections)
@@ -561,8 +724,7 @@ impl MusicProvider for QqMusicProvider {
 
     async fn daily_tracks(&self) -> Result<Vec<Track>> {
         self.require_login()?;
-        // Try the modern RecommendFeed daily-30 module.
-        if let Ok(v) = self
+        let v = self
             .musicu_raw(
                 "music.recommend.RecommendFeed",
                 "get_recommend_feed",
@@ -574,39 +736,48 @@ impl MusicProvider for QqMusicProvider {
                     "s_num": 0,
                 }),
             )
-            .await
-        {
-            // Locate the daily 30 playlist / song card in the feed.
-            if let Some(cards) = v["data"]["v_card"].as_array() {
-                for card in cards {
-                    if let Some(songs) = card["v_song"].as_array()
-                        && !songs.is_empty()
-                    {
-                        let parsed = self.cache_tracks(&Value::Array(songs.clone()));
-                        if !parsed.is_empty() {
-                            return Ok(parsed);
+            .await?;
+
+        // Daily 30 lives inside `data.v_shelf[].v_niche[].v_card[]` with `subtype == 510`
+        // (or title containing "每日"); its `id` is a dynamic playlist disstid.
+        let mut candidate_tids: Vec<String> = Vec::new();
+        if let Some(shelves) = v["data"]["v_shelf"].as_array() {
+            for shelf in shelves {
+                let Some(niches) = shelf["v_niche"].as_array() else {
+                    continue;
+                };
+                for niche in niches {
+                    let Some(cards) = niche["v_card"].as_array() else {
+                        continue;
+                    };
+                    for card in cards {
+                        let subtype = card["subtype"].as_i64().unwrap_or(0);
+                        let title = card["title"].as_str().unwrap_or("");
+                        if (subtype == 510
+                            || title.contains("每日30")
+                            || title.contains("每日推荐"))
+                            && let Some(tid) = parse::id_str(&card["id"])
+                        {
+                            if subtype == 510 {
+                                candidate_tids.insert(0, tid);
+                            } else {
+                                candidate_tids.push(tid);
+                            }
                         }
-                    }
-                    // Some accounts get a daily playlist tid on the card.
-                    if let Some(tid) = parse::id_str(&card["id"])
-                        && card["title"].as_str().is_some_and(|t| t.contains("每日"))
-                        && let Ok(pl) = self.playlist(&tid).await
-                        && !pl.tracks.is_empty()
-                    {
-                        return Ok(pl.tracks);
                     }
                 }
             }
         }
-        // Fallback: guess-you-like radio tracks.
-        let v = self
-            .musicu_raw(
-                "music.radio.RadioSvr",
-                "GetRadioSongs",
-                json!({ "id": 99, "num": 30, "firstplay": 1 }),
-            )
-            .await?;
-        Ok(self.cache_tracks(&v["data"]["tracks"]))
+
+        for tid in candidate_tids {
+            if let Ok(pl) = self.playlist(&tid).await
+                && !pl.tracks.is_empty()
+            {
+                return Ok(pl.tracks);
+            }
+        }
+
+        bail!(t!("error.daily_missing").into_owned())
     }
 
     async fn user_playlists(&self, _user_id: &str) -> Result<Vec<PlaylistSummary>> {
@@ -622,7 +793,7 @@ impl MusicProvider for QqMusicProvider {
             avatar_url: s.avatar_url.clone(),
         };
 
-        // 1. Created playlists (includes dirid 201 = 我喜欢).
+        // 1. Created playlists (includes dirId 201 = 我喜欢).
         if let Ok(v) = self
             .musicu_raw(
                 "music.musicasset.PlaylistBaseRead",
@@ -634,9 +805,9 @@ impl MusicProvider for QqMusicProvider {
         {
             for item in arr {
                 if let Some(mut pl) = parse::playlist_summary(item) {
-                    if pl.creator.is_none() {
-                        pl.creator = Some(owner.clone());
-                    }
+                    self.remember_dir_id(&pl.id, item);
+                    // Always tag created playlists with `owner` so `split_playlists()` classifies them as created.
+                    pl.creator = Some(owner.clone());
                     out.push(pl);
                 }
             }
@@ -661,6 +832,7 @@ impl MusicProvider for QqMusicProvider {
             {
                 for item in arr {
                     if let Some(mut pl) = parse::playlist_summary(item) {
+                        self.remember_dir_id(&pl.id, item);
                         pl.creator = Some(owner.clone());
                         out.push(pl);
                     }
@@ -668,24 +840,21 @@ impl MusicProvider for QqMusicProvider {
             }
         }
 
-        // 2. Subscribed / collected playlists.
-        let euin = if !s.encrypt_uin.is_empty() {
-            s.encrypt_uin.clone()
-        } else {
+        // 2. Subscribed / collected playlists via `fcg_get_profile_order_asset.fcg`.
+        let fav_url = format!(
+            "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid={}&reqtype=3&sin=0&ein=200&format=json",
             s.uin_str()
-        };
-        if let Ok(v) = self
-            .musicu_raw(
-                "music.musicasset.PlaylistFavRead",
-                "GetFavPlaylist",
-                json!({
-                    "uin": euin,
-                    "start": 0,
-                    "num": 200,
-                }),
-            )
+        );
+        if let Ok(resp) = self
+            .http
+            .get(&fav_url)
+            .header(header::USER_AGENT, WEB_UA)
+            .header(header::REFERER, "https://y.qq.com/")
+            .header(header::COOKIE, s.cookie_header())
+            .send()
             .await
-            && let Some(arr) = v["data"]["v_playlist"].as_array()
+            && let Ok(v) = resp.json::<Value>().await
+            && let Some(arr) = v["data"]["cdlist"].as_array()
         {
             for item in arr {
                 if let Some(mut pl) = parse::playlist_summary(item) {
@@ -720,9 +889,13 @@ impl MusicProvider for QqMusicProvider {
             .await?;
         let data = &v["data"];
         let dir = &data["dirinfo"];
+        self.remember_dir_id(id, dir);
         let summary = PlaylistSummary {
             id: id.to_string(),
-            name: dir["title"].as_str().unwrap_or("歌单").to_string(),
+            name: dir["title"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| t!("fallback.playlist").into_owned()),
             cover_url: parse::https_url(&dir["picurl"]).or_else(|| parse::https_url(&dir["pic"])),
             play_count: parse::num_u64(&dir["listennum"]),
             track_count: parse::num_u64(&dir["songnum"]),
@@ -744,6 +917,38 @@ impl MusicProvider for QqMusicProvider {
         })
     }
 
+    async fn hot_searches(&self) -> Result<Vec<String>> {
+        let v = self
+            .musicu_raw(
+                "music.musicsearch.HotkeyService",
+                "GetHotkeyForQQMusicMobile",
+                json!({ "searchid": "", "remoteplace": "txt.yqq.top", "from": "music_search" }),
+            )
+            .await?;
+        let words = v["data"]["vec_hotkey"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["query"].as_str().or_else(|| d["title"].as_str()));
+        Ok(mono_core::clean_keywords(words, 10))
+    }
+
+    async fn search_suggestions(&self, keyword: &str) -> Result<Vec<String>> {
+        let v = self
+            .musicu_raw(
+                "music.smartboxCgi.SmartBoxCgi",
+                "GetSmartBoxResult",
+                json!({ "search_id": "", "query": keyword, "num_per_page": 10, "page_idx": 1 }),
+            )
+            .await?;
+        let words = v["data"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["hint"].as_str());
+        Ok(mono_core::clean_keywords(words, 10))
+    }
+
     async fn search(
         &self,
         keyword: &str,
@@ -757,7 +962,13 @@ impl MusicProvider for QqMusicProvider {
             SearchKind::Albums => 2,
             SearchKind::Playlists => 3,
         };
-        let page_num = (offset / limit.max(1)) + 1;
+        let max_per_page = match kind {
+            // QQ Music silently returns 0 artists when `num_per_page > 30`.
+            SearchKind::Artists => 30,
+            _ => 60,
+        };
+        let per_page = limit.clamp(1, max_per_page);
+        let page_num = (offset / per_page) + 1;
         let v = self
             .musicu_raw(
                 "music.search.SearchCgiService",
@@ -765,7 +976,7 @@ impl MusicProvider for QqMusicProvider {
                 json!({
                     "query": keyword,
                     "page_num": page_num,
-                    "num_per_page": limit.min(60),
+                    "num_per_page": per_page,
                     "search_type": search_type,
                     "grp": 1,
                 }),
@@ -855,7 +1066,8 @@ impl MusicProvider for QqMusicProvider {
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| tracks.first().map(|t| t.album.name.as_str()))
-            .unwrap_or("专辑")
+            .map(str::to_string)
+            .unwrap_or_else(|| t!("fallback.album").into_owned())
             .to_string();
         let album = AlbumSummary {
             id: id.to_string(),
@@ -905,7 +1117,7 @@ impl MusicProvider for QqMusicProvider {
             album_count = parse::num_u64(&d["total_album"]);
         }
         if name.is_empty() {
-            name = "歌手".into();
+            name = t!("fallback.artist").into_owned();
         }
         let artist = ArtistSummary {
             id: id.to_string(),
@@ -961,38 +1173,47 @@ impl MusicProvider for QqMusicProvider {
                     headers: stream_headers(),
                     range_start_ms: None,
                     range_end_ms: None,
+                    duration_ms: None,
                 }));
             }
         }
 
-        // Last-resort: let QQ Music pick default/trial URL without forcing filename.
-        if let Ok((url, returned, expires_at)) = self.request_vkey(track_id, None).await
-            && !url.is_empty()
-        {
-            let ext = returned
-                .as_deref()
-                .and_then(|f| f.rsplit('.').next())
-                .unwrap_or("m4a")
-                .to_ascii_lowercase();
-            let trial = returned.as_deref().is_some_and(|f| f.starts_with("RS02"));
-            return Ok(PlaybackRoute::Stream(StreamSource {
-                url,
-                expires_at,
-                bitrate: 128_000,
-                size: 0,
-                format: ext,
-                trial,
-                quality: Some(Quality::Standard),
-                headers: stream_headers(),
-                range_start_ms: None,
-                range_end_ms: None,
-            }));
+        // Last-resort: let QQ Music pick default URL, or 30s trial preview (`RS02`) for VIP tracks.
+        let fallbacks: [Option<String>; 2] = [None, Some(format!("RS02{media_mid}.mp3"))];
+        for fname in fallbacks {
+            if let Ok((url, returned, expires_at)) =
+                self.request_vkey(track_id, fname.as_deref()).await
+                && !url.is_empty()
+            {
+                let is_rs02 = fname.as_deref().is_some_and(|f| f.starts_with("RS02"));
+                let ext = returned
+                    .as_deref()
+                    .and_then(|f| f.rsplit('.').next())
+                    .unwrap_or(if is_rs02 { "mp3" } else { "m4a" })
+                    .to_ascii_lowercase();
+                let trial = is_rs02
+                    || returned.as_deref().is_some_and(|f| f.starts_with("RS02"))
+                    || url.contains("RS02");
+                return Ok(PlaybackRoute::Stream(StreamSource {
+                    url,
+                    expires_at,
+                    bitrate: 128_000,
+                    size: 0,
+                    format: ext,
+                    trial,
+                    quality: Some(Quality::Standard),
+                    headers: stream_headers(),
+                    range_start_ms: None,
+                    range_end_ms: None,
+                    duration_ms: None,
+                }));
+            }
         }
 
         if !self.is_logged_in() {
-            bail!("QQ 音乐需要登录后才能播放，请在设置页扫码登录");
+            bail!(t!("error.login_to_play").into_owned());
         }
-        bail!("该歌曲暂无可用音源（可能需要 QQ 音乐绿钻会员或无版权）")
+        bail!(t!("error.no_source").into_owned())
     }
 
     async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>> {
@@ -1001,7 +1222,61 @@ impl MusicProvider for QqMusicProvider {
     }
 
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
-        let v = self
+        let decode_field = |field: &Value| -> Option<String> {
+            let s = field.as_str()?.trim();
+            if s.is_empty() {
+                return None;
+            }
+            if let Ok(decrypted) = qrc::decrypt_qrc_hex(s) {
+                return Some(decrypted);
+            }
+            let decoded = if let Ok(bytes) = STANDARD.decode(s)
+                && let Ok(text) = String::from_utf8(bytes)
+            {
+                text
+            } else {
+                s.to_string()
+            };
+            Some(unescape_html(&decoded))
+        };
+
+        // 1. Try word-by-word QRC first (`qrc: 1, crypt: 1`).
+        match self
+            .musicu_raw(
+                "music.musichallSong.PlayLyricInfo",
+                "GetPlayLyricInfo",
+                json!({
+                    "songMID": track_id,
+                    "crypt": 1,
+                    "qrc": 1,
+                    "qrc_t": 0,
+                    "lrc_t": 0,
+                    "roma": 0,
+                    "trans": 1,
+                    "trans_t": 0,
+                }),
+            )
+            .await
+        {
+            Ok(v) => {
+                let d = &v["data"];
+                if let Some(raw_qrc) = decode_field(&d["lyric"]) {
+                    let tr = decode_field(&d["trans"]).filter(|s| !s.trim().is_empty());
+                    let parsed = Lyrics::from_qrc(&raw_qrc, tr.as_deref());
+                    if !parsed.is_empty() {
+                        return Ok(parsed);
+                    }
+                }
+            }
+            Err(e) if e.to_string().contains("24001") => {
+                // Error 24001 means no lyrics exist for this track (e.g. instrumental).
+                return Ok(Lyrics::default());
+            }
+            Err(_) => {}
+        }
+
+        // 2. Fallback to standard line-level LRC.
+        let v = match self
             .musicu_raw(
                 "music.musichallSong.PlayLyricInfo",
                 "GetPlayLyricInfo",
@@ -1014,22 +1289,15 @@ impl MusicProvider for QqMusicProvider {
                     "trans_t": 0,
                 }),
             )
-            .await?;
-        let d = &v["data"];
-        let decode_b64 = |field: &Value| -> Option<String> {
-            let s = field.as_str()?.trim();
-            if s.is_empty() {
-                return None;
-            }
-            if let Ok(bytes) = STANDARD.decode(s)
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                return Some(text);
-            }
-            Some(s.to_string())
+            .await
+        {
+            Ok(v) => v,
+            Err(e) if e.to_string().contains("24001") => return Ok(Lyrics::default()),
+            Err(e) => return Err(e),
         };
-        let lrc = decode_b64(&d["lyric"]).unwrap_or_default();
-        let tr = decode_b64(&d["trans"]).filter(|s| !s.trim().is_empty());
+        let d = &v["data"];
+        let lrc = decode_field(&d["lyric"]).unwrap_or_default();
+        let tr = decode_field(&d["trans"]).filter(|s| !s.trim().is_empty());
         Ok(Lyrics::from_lrc(&lrc, tr.as_deref()))
     }
 
@@ -1059,6 +1327,7 @@ impl MusicProvider for QqMusicProvider {
             method,
             json!({
                 "dirId": 201,
+                "bFmtUtf8": true,
                 "v_songInfo": [{
                     "songType": 0,
                     "songId": song_id,
@@ -1073,16 +1342,133 @@ impl MusicProvider for QqMusicProvider {
         self.require_login()?;
         let tid: u64 = playlist_id.parse().unwrap_or(0);
         let method = if subscribed {
-            "AddFavPlaylist"
+            "FavPlaylist"
         } else {
-            "DelFavPlaylist"
+            "CancelFavPlaylist"
         };
         self.musicu_raw(
             "music.musicasset.PlaylistFavWrite",
             method,
-            json!({ "v_tid": [tid] }),
+            json!({ "v_tid": [tid], "dissid": tid }),
         )
         .await?;
+        Ok(())
+    }
+
+    async fn create_playlist(&self, name: &str) -> Result<PlaylistSummary> {
+        let s = self.require_login()?;
+        let name = name.trim();
+        if name.is_empty() {
+            bail!(t!("error.playlist_name_empty").into_owned());
+        }
+        let v = self
+            .musicu_raw(
+                "music.musicasset.PlaylistBaseWrite",
+                "AddPlaylist",
+                json!({
+                    "bFmtUtf8": true,
+                    "dirName": name,
+                }),
+            )
+            .await?;
+        let d = &v["data"];
+        let ret = d["retCode"].as_i64().unwrap_or(0);
+        if ret != 0 {
+            let msg = d["errMsg"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| t!("error.create_failed").into_owned());
+            bail!(t!("error.create_api", code = ret, msg = msg).into_owned());
+        }
+        let tid = parse::id_str(&d["tid"])
+            .or_else(|| parse::id_str(&d["dissid"]))
+            .or_else(|| parse::id_str(&d["result"]["tid"]))
+            .unwrap_or_default();
+        let dir_id = parse::num_u64(&d["dirId"])
+            .max(parse::num_u64(&d["dirid"]))
+            .max(parse::num_u64(&d["result"]["dirId"]));
+        if !tid.is_empty() && dir_id > 0 {
+            self.playlist_dir_ids.lock().insert(tid.clone(), dir_id);
+        }
+        let owner = UserProfile {
+            id: if !s.encrypt_uin.is_empty() {
+                s.encrypt_uin.clone()
+            } else {
+                s.uin_str()
+            },
+            nickname: s.nickname,
+            avatar_url: s.avatar_url,
+        };
+        Ok(PlaylistSummary {
+            id: tid,
+            name: name.to_string(),
+            cover_url: None,
+            play_count: 0,
+            track_count: 0,
+            creator: Some(owner),
+            is_liked: false,
+        })
+    }
+
+    async fn add_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        self.require_login()?;
+        let dir_id = self.resolve_playlist_dir_id(playlist_id).await?;
+        let song_id = self.song_numeric_id(track_id).await?;
+        let tid: u64 = playlist_id.parse().unwrap_or(0);
+        let v = self
+            .musicu_raw(
+                "music.musicasset.PlaylistDetailWrite",
+                "AddSonglist",
+                json!({
+                    "dirId": dir_id,
+                    "tid": tid,
+                    "bFmtUtf8": true,
+                    "v_songInfo": [{
+                        "songType": 0,
+                        "songId": song_id,
+                    }],
+                }),
+            )
+            .await?;
+        let ret = v["data"]["retCode"].as_i64().unwrap_or(0);
+        if ret != 0 {
+            let msg = v["data"]["errMsg"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| t!("error.add_failed").into_owned());
+            bail!(t!("error.add_api", code = ret, msg = msg).into_owned());
+        }
+        Ok(())
+    }
+
+    async fn remove_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        self.require_login()?;
+        let dir_id = self.resolve_playlist_dir_id(playlist_id).await?;
+        let song_id = self.song_numeric_id(track_id).await?;
+        let tid: u64 = playlist_id.parse().unwrap_or(0);
+        let v = self
+            .musicu_raw(
+                "music.musicasset.PlaylistDetailWrite",
+                "DelSonglist",
+                json!({
+                    "dirId": dir_id,
+                    "tid": tid,
+                    "bFmtUtf8": true,
+                    "v_songInfo": [{
+                        "songType": 0,
+                        "songId": song_id,
+                    }],
+                }),
+            )
+            .await?;
+        let ret = v["data"]["retCode"].as_i64().unwrap_or(0);
+        if ret != 0 {
+            let msg = v["data"]["errMsg"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| t!("error.remove_failed").into_owned());
+            bail!(t!("error.remove_api", code = ret, msg = msg).into_owned());
+        }
         Ok(())
     }
 
@@ -1096,16 +1482,17 @@ impl MusicProvider for QqMusicProvider {
         let v = self
             .musicu_raw(
                 "music.musicasset.AlbumFavRead",
-                "GetFavAlbum",
+                "GetAlbumFavInfo_v2",
                 json!({
-                    "uin": euin,
-                    "start": 0,
-                    "num": 200,
+                    "euin": euin,
+                    "offset": 0,
+                    "size": 200,
                 }),
             )
             .await?;
-        let list = v["data"]["v_album"]
+        let list = v["data"]["v_list"]
             .as_array()
+            .or_else(|| v["data"]["v_album"].as_array())
             .or_else(|| v["data"]["list"].as_array())
             .map(|a| a.iter().filter_map(parse::album_summary).collect())
             .unwrap_or_default();
@@ -1114,11 +1501,11 @@ impl MusicProvider for QqMusicProvider {
 
     async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()> {
         self.require_login()?;
-        let method = if saved { "AddFavAlbum" } else { "DelFavAlbum" };
+        let method = if saved { "FavAlbum" } else { "CancelFavAlbum" };
         self.musicu_raw(
             "music.musicasset.AlbumFavWrite",
             method,
-            json!({ "v_albumMid": [album_id] }),
+            json!({ "albumMID": album_id, "v_albumMid": [album_id] }),
         )
         .await?;
         Ok(())
@@ -1166,9 +1553,101 @@ impl MusicProvider for QqMusicProvider {
         Ok(())
     }
 
+    async fn set_comment_liked(
+        &self,
+        _track_id: &str,
+        comment_id: &str,
+        liked: bool,
+    ) -> Result<()> {
+        if !self.is_logged_in() {
+            bail!(t!("error.login_qqmusic").into_owned());
+        }
+        let v = self
+            .musicu_raw(
+                "music.globalComment.CommentWrite",
+                "PraiseComment",
+                json!({
+                    "new_": i32::from(liked),
+                    "CmId": comment_id,
+                    "Type": 1,
+                    "IMEI": "",
+                    "Ext": "",
+                }),
+            )
+            .await?;
+        match comment_write_code(&v) {
+            0 => Ok(()),
+            code => bail!(t!("error.like_failed", code = code).into_owned()),
+        }
+    }
+
+    async fn post_comment(&self, track_id: &str, content: &str) -> Result<Comment> {
+        if !self.is_logged_in() {
+            bail!(t!("error.login_qqmusic").into_owned());
+        }
+        let song_id = self.song_numeric_id(track_id).await?;
+        let v = self
+            .musicu_raw(
+                "music.globalComment.CommentWriteServer",
+                "AddComment",
+                json!({
+                    "Content": content,
+                    "BizType": 1,
+                    "BizId": song_id.to_string(),
+                    "BizSubType": 2,
+                }),
+            )
+            .await?;
+        match comment_write_code(&v) {
+            0 => {}
+            10009 => bail!(t!("error.comment_verify").into_owned()),
+            code => bail!(t!("error.comment_post_failed", code = code).into_owned()),
+        }
+        let data = &v["data"];
+        if let Some(c) = parse::comment(&data["Comment"]).or_else(|| parse::comment(data)) {
+            return Ok(c);
+        }
+        // The response may only carry the new id: show it with our profile.
+        let s = self.session.lock().clone();
+        let id = data["CmId"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("local-{}", mono_core::now_ms()));
+        Ok(Comment {
+            id,
+            user: UserProfile {
+                id: s.uin_str(),
+                nickname: if s.nickname.is_empty() {
+                    t!("fallback.me").into_owned()
+                } else {
+                    s.nickname.clone()
+                },
+                avatar_url: s.avatar_url.clone(),
+            },
+            content: content.to_string(),
+            time_ms: mono_core::now_ms(),
+            liked_count: 0,
+            liked: false,
+            location: None,
+            reply_to: None,
+        })
+    }
+
     async fn comments(&self, track_id: &str, offset: u32, limit: u32) -> Result<CommentPage> {
         let song_id = self.song_numeric_id(track_id).await?;
-        let page_num = offset / limit.max(1);
+        // QQ Music's `GetNewCommentList` rejects `PageSize > 25` with error 10000.
+        let page_size = limit.clamp(1, 25);
+        let page_num = offset / page_size;
+        let last_seq = if offset == 0 {
+            self.comment_cursors.lock().remove(track_id);
+            String::new()
+        } else {
+            self.comment_cursors
+                .lock()
+                .get(track_id)
+                .cloned()
+                .unwrap_or_default()
+        };
         let latest = self
             .musicu_raw(
                 "music.globalComment.CommentRead",
@@ -1176,23 +1655,40 @@ impl MusicProvider for QqMusicProvider {
                 json!({
                     "BizType": 1,
                     "BizId": song_id.to_string(),
-                    "LastCommentSeqNo": "",
-                    "PageSize": limit.min(30),
+                    "LastCommentSeqNo": last_seq,
+                    "PageSize": page_size,
                     "PageNum": page_num,
                     "FromCommentId": "",
-                    "WithHot": 1,
+                    "WithHot": i32::from(offset == 0),
                     "PicEnable": 1,
+                    "LastTotal": 0,
+                    "LastTotalVer": "0",
                 }),
             )
             .await?;
         let latest_list = &latest["data"]["CommentList"];
         let total = parse::num_u64(&latest["data"]["TotalCmNum"])
             .max(parse::num_u64(&latest_list["Total"]));
-        let comments = parse::comments(&latest_list["Comments"]);
-        let has_more = (offset as u64 + comments.len() as u64) < total && !comments.is_empty();
+        let raw_comments = &latest_list["Comments"];
+        if let Some(seq) = raw_comments
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|c| c["SeqNo"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.comment_cursors
+                .lock()
+                .insert(track_id.to_string(), seq.to_string());
+        }
+        let comments = parse::comments(raw_comments);
+        let has_more = latest_list["HasMore"].as_i64().unwrap_or(0) == 1
+            || ((offset as u64 + comments.len() as u64) < total && !comments.is_empty());
 
         let hot = if offset == 0 {
-            if let Ok(hot_resp) = self
+            let embedded_hot = parse::comments(&latest["data"]["CommentList2"]["Comments"]);
+            if !embedded_hot.is_empty() {
+                embedded_hot
+            } else if let Ok(hot_resp) = self
                 .musicu_raw(
                     "music.globalComment.CommentRead",
                     "GetHotCommentList",

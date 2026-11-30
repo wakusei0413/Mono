@@ -1,0 +1,36 @@
+_version = 1
+
+[error]
+unknown = "Unknown error"
+login_required = "Sign-in required (%{path})"
+api = "NetEase API error %{code}: %{msg} (%{path})"
+playlist_missing = "Playlist not found"
+album_missing = "Album not found"
+artist_missing = "Artist not found"
+no_source = "No playable source for this track (membership may be required, or it may be unavailable)"
+login_required_simple = "Sign-in required"
+playlist_name_empty = "Playlist name cannot be empty"
+create_playlist_no_id = "Failed to create playlist: no playlist ID returned"
+already_in_playlist = "Track is already in the playlist"
+add_failed = "Add failed"
+api_inner = "NetEase API error %{code}: %{msg}"
+comment_post_failed = "Failed to post comment"
+
+[login]
+confirm_missing = "Sign-in confirmed, but no credential (MUSIC_U) was returned"
+needs_verification = "NetEase requires a security check. Sign in with an SMS code or a QR code instead."
+bad_phone = "Invalid phone number"
+no_account = "Account not found"
+wrong_password = "Wrong account or password"
+wrong_code = "Wrong verification code"
+too_frequent = "Too many attempts. Try again later."
+failed_code = "%{msg} (%{code})"
+
+[home]
+daily_title = "Daily Mixes"
+daily_subtitle = "Made for your taste, refreshed daily at 6:00"
+recommended_playlists = "Recommended Playlists"
+
+[fallback]
+unknown_artist = "Unknown Artist"
+netease_user = "NetEase User"

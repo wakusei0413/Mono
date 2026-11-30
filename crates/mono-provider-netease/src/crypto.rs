@@ -57,6 +57,11 @@ pub fn eapi(path: &str, json: &str) -> String {
     hex::encode_upper(enc)
 }
 
+/// Lowercase hex MD5, as the login endpoints expect for passwords.
+pub fn md5_hex(s: &str) -> String {
+    hex::encode(Md5::digest(s.as_bytes()))
+}
+
 pub fn random_hex(len: usize) -> String {
     let mut rng = rand::rng();
     (0..len)

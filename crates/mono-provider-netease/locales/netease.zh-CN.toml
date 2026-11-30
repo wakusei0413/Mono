@@ -1,0 +1,36 @@
+_version = 1
+
+[error]
+unknown = "未知错误"
+login_required = "需要登录 (%{path})"
+api = "网易云接口错误 %{code}: %{msg} (%{path})"
+playlist_missing = "歌单不存在"
+album_missing = "专辑不存在"
+artist_missing = "歌手不存在"
+no_source = "该歌曲暂无可用音源（可能需要会员或无版权）"
+login_required_simple = "需要登录"
+playlist_name_empty = "歌单名称不能为空"
+create_playlist_no_id = "创建歌单失败：未返回歌单 ID"
+already_in_playlist = "歌曲已在歌单中"
+add_failed = "添加失败"
+api_inner = "网易云接口错误 %{code}: %{msg}"
+comment_post_failed = "评论发布失败"
+
+[login]
+confirm_missing = "登录已确认，但未拿到登录凭据 (MUSIC_U)"
+needs_verification = "网易云要求安全验证，请改用验证码登录或扫码登录"
+bad_phone = "手机号格式不正确"
+no_account = "账号不存在"
+wrong_password = "账号或密码错误"
+wrong_code = "验证码错误"
+too_frequent = "操作太频繁，请稍后再试"
+failed_code = "%{msg}（%{code}）"
+
+[home]
+daily_title = "每日推荐"
+daily_subtitle = "根据你的音乐口味生成，每天 6:00 更新"
+recommended_playlists = "推荐歌单"
+
+[fallback]
+unknown_artist = "未知歌手"
+netease_user = "网易云用户"

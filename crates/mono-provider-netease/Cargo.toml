@@ -8,6 +8,7 @@ description = "NetEase Cloud Music provider for Mono (pure Rust weapi/eapi clien
 [dependencies]
 mono-core.workspace = true
 anyhow.workspace = true
+rust-i18n.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
@@ -26,3 +27,4 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 tokio.workspace = true
+
