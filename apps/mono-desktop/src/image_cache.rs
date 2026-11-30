@@ -52,6 +52,19 @@ impl LruImageCache {
         cache
     }
 
+    /// Start (or keep) loading `resource` before any element shows it, so the
+    /// first frame that does finds it decoded. Re-renders the current view
+    /// once it is ready.
+    pub fn prefetch(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) {
+        let _ = self.load(resource, window, cx);
+    }
+
+    /// Return the decoded image for `resource` if it has already finished loading.
+    pub fn get(&self, resource: &Resource) -> Option<Arc<RenderImage>> {
+        let entry = self.entries.get(&hash(resource))?;
+        entry.item.get().and_then(Result::ok)
+    }
+
     fn size_of(image: &RenderImage) -> usize {
         let s = image.size(0);
         (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4

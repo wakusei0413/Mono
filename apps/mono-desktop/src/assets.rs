@@ -37,6 +37,7 @@ gpui_kit::assets::icon_assets!(
         Pencil,
         Ellipsis,
         ListPlus,
+        ExternalLink,
     ]
 );
 
@@ -48,6 +49,10 @@ const OWN: &[(&str, &[u8])] = &[
     (
         "brands/qqmusic.svg",
         include_bytes!("../assets/brands/qqmusic.svg"),
+    ),
+    (
+        "brands/youtubemusic.svg",
+        include_bytes!("../assets/brands/youtubemusic.svg"),
     ),
     (
         "brands/spotify.svg",
