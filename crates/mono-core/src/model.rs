@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 /// Identifies which music platform an item came from.
@@ -5,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub enum ProviderId {
     NetEase,
     QqMusic,
+    YouTubeMusic,
     Spotify,
     AppleMusic,
     Bilibili,
@@ -13,9 +17,10 @@ pub enum ProviderId {
 
 impl ProviderId {
     /// Every platform Mono plans to support, in display order.
-    pub const ALL: [ProviderId; 6] = [
+    pub const ALL: [ProviderId; 7] = [
         ProviderId::NetEase,
         ProviderId::QqMusic,
+        ProviderId::YouTubeMusic,
         ProviderId::Spotify,
         ProviderId::AppleMusic,
         ProviderId::Bilibili,
@@ -27,6 +32,7 @@ impl ProviderId {
         match self {
             ProviderId::NetEase => "netease",
             ProviderId::QqMusic => "qqmusic",
+            ProviderId::YouTubeMusic => "ytmusic",
             ProviderId::Spotify => "spotify",
             ProviderId::AppleMusic => "applemusic",
             ProviderId::Bilibili => "bilibili",
@@ -38,26 +44,34 @@ impl ProviderId {
         Self::ALL.into_iter().find(|p| p.key() == key)
     }
 
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> Cow<'static, str> {
         match self {
-            ProviderId::NetEase => "网易云音乐",
-            ProviderId::QqMusic => "QQ 音乐",
-            ProviderId::Spotify => "Spotify",
-            ProviderId::AppleMusic => "Apple Music",
-            ProviderId::Bilibili => "哔哩哔哩",
-            ProviderId::Local => "本地音乐",
+            ProviderId::NetEase => t!("provider.netease.name"),
+            ProviderId::QqMusic => t!("provider.qqmusic.name"),
+            ProviderId::YouTubeMusic => t!("provider.ytmusic.name"),
+            ProviderId::Spotify => t!("provider.spotify.name"),
+            ProviderId::AppleMusic => t!("provider.applemusic.name"),
+            ProviderId::Bilibili => t!("provider.bilibili.name"),
+            ProviderId::Local => t!("provider.local.name"),
         }
     }
 
-    pub fn description(self) -> &'static str {
+    pub fn description(self) -> Cow<'static, str> {
         match self {
-            ProviderId::NetEase => "扫码登录，同步歌单、每日推荐与红心",
-            ProviderId::QqMusic => "QQ 音乐账号与歌单",
-            ProviderId::Spotify => "通过官方 SDK 播放（需 Premium）",
-            ProviderId::AppleMusic => "通过 MusicKit 播放（需订阅）",
-            ProviderId::Bilibili => "收听视频中的音乐与二创作品",
-            ProviderId::Local => "本机文件夹中的音乐，支持无损格式",
+            ProviderId::NetEase => t!("provider.netease.description"),
+            ProviderId::QqMusic => t!("provider.qqmusic.description"),
+            ProviderId::YouTubeMusic => t!("provider.ytmusic.description"),
+            ProviderId::Spotify => t!("provider.spotify.description"),
+            ProviderId::AppleMusic => t!("provider.applemusic.description"),
+            ProviderId::Bilibili => t!("provider.bilibili.description"),
+            ProviderId::Local => t!("provider.local.description"),
         }
+    }
+
+    /// Audio is played by the platform's own official player (DRM), so Mono
+    /// has no say in the quality.
+    pub fn official_player(self) -> bool {
+        matches!(self, ProviderId::Spotify | ProviderId::AppleMusic)
     }
 
     /// Brand-ish accent used for badges, as `0xRRGGBB`.
@@ -65,6 +79,7 @@ impl ProviderId {
         match self {
             ProviderId::NetEase => 0xe60026,
             ProviderId::QqMusic => 0x31c27c,
+            ProviderId::YouTubeMusic => 0xff0000,
             ProviderId::Spotify => 0x1db954,
             ProviderId::AppleMusic => 0xfa2d48,
             ProviderId::Bilibili => 0x00a1d6,
@@ -182,12 +197,12 @@ impl SearchKind {
         SearchKind::Artists,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            SearchKind::Tracks => "单曲",
-            SearchKind::Playlists => "歌单",
-            SearchKind::Albums => "专辑",
-            SearchKind::Artists => "歌手",
+            SearchKind::Tracks => t!("search_kind.tracks"),
+            SearchKind::Playlists => t!("search_kind.playlists"),
+            SearchKind::Albums => t!("search_kind.albums"),
+            SearchKind::Artists => t!("search_kind.artists"),
         }
     }
 }
@@ -248,12 +263,19 @@ pub struct CommentPage {
 
 /// Compact count as NetEase shows it: `999+`, `1w+`, `10w+`, `100w+`.
 pub fn format_compact(n: u64) -> String {
+    format_compact_for(n, rust_i18n::locale().starts_with("zh"))
+}
+
+fn format_compact_for(n: u64, chinese: bool) -> String {
     match n {
         0..=999 => n.to_string(),
         1_000..=9_999 => "999+".into(),
-        10_000..=99_999 => format!("{}w+", n / 10_000),
-        100_000..=999_999 => "10w+".into(),
-        _ => "100w+".into(),
+        10_000..=99_999 if chinese => format!("{}w+", n / 10_000),
+        10_000..=99_999 => format!("{}K+", n / 1_000),
+        100_000..=999_999 if chinese => "10w+".into(),
+        100_000..=999_999 => format!("{}K+", n / 1_000),
+        _ if chinese => "100w+".into(),
+        _ => format!("{}K+", n / 1_000),
     }
 }
 
@@ -280,12 +302,12 @@ pub enum Quality {
 }
 
 impl Quality {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            Quality::Standard => "标准",
-            Quality::Higher => "极高",
-            Quality::Lossless => "无损",
-            Quality::HiRes => "Hi-Res",
+            Quality::Standard => t!("quality.standard"),
+            Quality::Higher => t!("quality.higher"),
+            Quality::Lossless => t!("quality.lossless"),
+            Quality::HiRes => t!("quality.hires"),
         }
     }
 
@@ -312,18 +334,18 @@ pub enum BackendKind {
     /// Mono's own rodio/symphonia engine (NetEase, QQ Music, Bilibili, local files).
     #[default]
     Engine,
-    /// Spotify's official SDK / Connect (DRM-protected audio).
+    /// Spotify's official embed player in a WebView (DRM-protected audio).
     Spotify,
     /// Apple MusicKit (DRM-protected audio).
     MusicKit,
 }
 
 impl BackendKind {
-    pub fn name(self) -> &'static str {
+    pub fn name(self) -> Cow<'static, str> {
         match self {
-            BackendKind::Engine => "Mono",
-            BackendKind::Spotify => "Spotify",
-            BackendKind::MusicKit => "Apple Music",
+            BackendKind::Engine => Cow::Borrowed("Mono"),
+            BackendKind::Spotify => Cow::Borrowed("Spotify"),
+            BackendKind::MusicKit => Cow::Borrowed("Apple Music"),
         }
     }
 }
@@ -369,6 +391,9 @@ pub struct StreamSource {
     /// Segment end offset in milliseconds (e.g. CUE sheet track).
     #[serde(default)]
     pub range_end_ms: Option<u64>,
+    /// Track duration reported by the stream endpoint when metadata lacked it.
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
 impl StreamSource {
@@ -425,10 +450,14 @@ mod tests {
 
     #[test]
     fn compact() {
-        assert_eq!(format_compact(12), "12");
-        assert_eq!(format_compact(5_000), "999+");
-        assert_eq!(format_compact(19_430), "1w+");
-        assert_eq!(format_compact(1_506_489), "100w+");
+        assert_eq!(format_compact_for(12, true), "12");
+        assert_eq!(format_compact_for(5_000, true), "999+");
+        assert_eq!(format_compact_for(19_430, true), "1w+");
+        assert_eq!(format_compact_for(1_506_489, true), "100w+");
+        assert_eq!(format_compact_for(12, false), "12");
+        assert_eq!(format_compact_for(5_000, false), "999+");
+        assert_eq!(format_compact_for(19_430, false), "19K+");
+        assert_eq!(format_compact_for(1_506_489, false), "1506K+");
     }
 
     #[test]

@@ -1,9 +1,25 @@
 use serde::{Deserialize, Serialize};
 
+/// A single word or syllable span inside a synced [`LyricLine`] (YRC / QRC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricWord {
+    /// Absolute start time in milliseconds.
+    pub time_ms: u64,
+    /// Duration of this syllable/word in milliseconds.
+    pub duration_ms: u64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
     pub time_ms: u64,
+    /// Line duration in milliseconds when provided by YRC/QRC (0 if unknown).
+    #[serde(default)]
+    pub duration_ms: u64,
     pub text: String,
+    /// Word-by-word (karaoke / syllable) spans when available (YRC / QRC).
+    #[serde(default)]
+    pub words: Vec<LyricWord>,
     pub translation: Option<String>,
 }
 
@@ -19,19 +35,117 @@ impl Lyrics {
             .into_iter()
             .map(|(time_ms, text)| LyricLine {
                 time_ms,
+                duration_ms: 0,
                 text,
+                words: Vec::new(),
                 translation: None,
             })
             .collect();
 
         if let Some(tr) = translation {
-            let tr = parse_lrc(tr);
-            for line in &mut lines {
-                // Translations share timestamps with the original (allow small drift).
-                if let Some((_, t)) = tr.iter().find(|(ms, _)| ms.abs_diff(line.time_ms) <= 10) {
-                    line.translation = Some(t.clone());
-                }
+            merge_translations(&mut lines, &parse_lrc(tr), 10);
+        }
+
+        Self { lines }
+    }
+
+    /// Build lyrics from NetEase YRC (word-by-word) and an optional LRC translation.
+    ///
+    /// Format per line:
+    /// `[line_start_ms,line_dur_ms](word_start_ms,word_dur_ms,0)word...`
+    pub fn from_yrc(yrc: &str, translation: Option<&str>) -> Self {
+        let mut lines = Vec::new();
+        for raw in yrc.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('{') {
+                continue;
             }
+            let Some(rest) = trimmed.strip_prefix('[') else {
+                continue;
+            };
+            let Some(close) = rest.find(']') else {
+                continue;
+            };
+            let Some((line_start, line_dur)) = parse_pair_ms(&rest[..close]) else {
+                continue;
+            };
+            let body = &rest[close + 1..];
+            let words = parse_yrc_words(body);
+            let text: String = if words.is_empty() {
+                body.trim().to_string()
+            } else {
+                words.iter().map(|w| w.text.as_str()).collect()
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            lines.push(LyricLine {
+                time_ms: line_start,
+                duration_ms: line_dur,
+                text,
+                words,
+                translation: None,
+            });
+        }
+        lines.sort_by_key(|l| l.time_ms);
+
+        if let Some(tr) = translation {
+            let parsed_tr = parse_lrc(tr);
+            merge_translations(&mut lines, &parsed_tr, 400);
+        }
+
+        Self { lines }
+    }
+
+    /// Build lyrics from QQ Music QRC (word-by-word XML or raw QRC) and an
+    /// optional LRC translation.
+    ///
+    /// Format per line:
+    /// `[line_start_ms,line_dur_ms]word(word_start_ms,word_dur_ms)...`
+    pub fn from_qrc(qrc: &str, translation: Option<&str>) -> Self {
+        let content = extract_qrc_xml_content(qrc).unwrap_or_else(|| qrc.to_string());
+        let mut lines = Vec::new();
+        for raw in content.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some(rest) = trimmed.strip_prefix('[') else {
+                continue;
+            };
+            let Some(close) = rest.find(']') else {
+                continue;
+            };
+            let Some((line_start, line_dur)) = parse_pair_ms(&rest[..close]) else {
+                continue;
+            };
+            let body = &rest[close + 1..];
+            let words = parse_qrc_words(body);
+            let text: String = if words.is_empty() {
+                body.trim().to_string()
+            } else {
+                words.iter().map(|w| w.text.as_str()).collect()
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            lines.push(LyricLine {
+                time_ms: line_start,
+                duration_ms: line_dur,
+                text,
+                words,
+                translation: None,
+            });
+        }
+        if lines.is_empty() {
+            // Some songs return plain LRC inside the QRC XML wrapper.
+            return Self::from_lrc(&content, translation);
+        }
+        lines.sort_by_key(|l| l.time_ms);
+
+        if let Some(tr) = translation {
+            let parsed_tr = parse_lrc(tr);
+            merge_translations(&mut lines, &parsed_tr, 400);
         }
 
         Self { lines }
@@ -41,6 +155,11 @@ impl Lyrics {
         self.lines.is_empty()
     }
 
+    /// Whether any line carries word-by-word timing spans (YRC / QRC).
+    pub fn has_word_timing(&self) -> bool {
+        self.lines.iter().any(|l| !l.words.is_empty())
+    }
+
     /// Index of the line active at `position_ms`.
     pub fn line_at(&self, position_ms: u64) -> Option<usize> {
         match self.lines.partition_point(|l| l.time_ms <= position_ms) {
@@ -48,6 +167,152 @@ impl Lyrics {
             n => Some(n - 1),
         }
     }
+
+    /// Fill missing line translations from `fallback` (e.g. when upgrading
+    /// line-level LRC lyrics with cross-platform word-by-word QRC/YRC lyrics
+    /// that lack a translation track).
+    pub fn fill_missing_translations(&mut self, fallback: &Lyrics) {
+        if self.lines.is_empty() || self.lines.iter().any(|l| l.translation.is_some()) {
+            return;
+        }
+        let tr: Vec<(u64, String)> = fallback
+            .lines
+            .iter()
+            .filter_map(|l| l.translation.as_ref().map(|t| (l.time_ms, t.clone())))
+            .collect();
+        if !tr.is_empty() {
+            merge_translations(&mut self.lines, &tr, 600);
+        }
+    }
+}
+
+fn merge_translations(lines: &mut [LyricLine], tr: &[(u64, String)], max_drift_ms: u64) {
+    if tr.is_empty() || lines.is_empty() {
+        return;
+    }
+    for line in lines.iter_mut() {
+        // Pick the closest translation timestamp within `max_drift_ms`.
+        if let Some((_, t)) = tr
+            .iter()
+            .filter(|(ms, _)| ms.abs_diff(line.time_ms) <= max_drift_ms)
+            .min_by_key(|(ms, _)| ms.abs_diff(line.time_ms))
+        {
+            line.translation = Some(t.clone());
+        }
+    }
+}
+
+fn parse_pair_ms(tag: &str) -> Option<(u64, u64)> {
+    let (a, b) = tag.split_once(',')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+/// Parse `(start,dur,flag)text(start,dur,flag)text...` (NetEase YRC).
+fn parse_yrc_words(body: &str) -> Vec<LyricWord> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+
+    // Collect positions of all valid `(start,dur,flag)` markers.
+    let mut markers: Vec<(usize, usize, u64, u64)> = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(rel_end) = body[i + 1..].find(')')
+        {
+            let inner = &body[i + 1..i + 1 + rel_end];
+            if let Some((start, dur)) = parse_yrc_tuple(inner) {
+                let after = i + 1 + rel_end + 1;
+                markers.push((i, after, start, dur));
+                i = after;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    for (idx, &(_, after, time_ms, duration_ms)) in markers.iter().enumerate() {
+        let end = markers
+            .get(idx + 1)
+            .map_or(body.len(), |&(next_start, ..)| next_start);
+        let text = &body[after..end];
+        if !text.is_empty() {
+            out.push(LyricWord {
+                time_ms,
+                duration_ms,
+                text: text.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn parse_yrc_tuple(s: &str) -> Option<(u64, u64)> {
+    let mut parts = s.split(',');
+    let start: u64 = parts.next()?.trim().parse().ok()?;
+    let dur: u64 = parts.next()?.trim().parse().ok()?;
+    // 3rd field is an integer flag (usually 0); require it so lyrics containing
+    // normal parentheses like `(1,2)` aren't misread unless 3-tuple.
+    let _flag: i64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((start, dur))
+}
+
+/// Parse `word(start,dur)word(start,dur)...` (QQ Music QRC).
+fn parse_qrc_words(body: &str) -> Vec<LyricWord> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut text_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(rel_end) = body[i + 1..].find(')')
+        {
+            let inner = &body[i + 1..i + 1 + rel_end];
+            if let Some((time_ms, duration_ms)) = parse_pair_ms(inner) {
+                let text = &body[text_start..i];
+                if !text.is_empty() {
+                    out.push(LyricWord {
+                        time_ms,
+                        duration_ms,
+                        text: text.to_string(),
+                    });
+                }
+                i = i + 1 + rel_end + 1;
+                text_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extract and XML-unescape `LyricContent="..."` from a QQ Music QRC XML document.
+fn extract_qrc_xml_content(xml: &str) -> Option<String> {
+    let key = "LyricContent=\"";
+    let start = xml.find(key)? + key.len();
+    let rest = &xml[start..];
+    // Find closing quote followed by `/>` or `>` or whitespace + attribute.
+    let end = rest
+        .rfind("\"/>")
+        .or_else(|| rest.rfind("\" />"))
+        .or_else(|| rest.rfind('"'))?;
+    let raw = &rest[..end];
+    Some(unescape_xml(raw))
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#10;", "\n")
+        .replace("&#13;", "\r")
+        .replace("&amp;", "&")
 }
 
 /// Parse `[mm:ss.xx]text` lines. Multiple timestamps per line are supported.
@@ -106,8 +371,64 @@ mod tests {
         assert_eq!(l.lines[0].translation.as_deref(), Some("你好"));
         assert_eq!(l.lines[1].time_ms, 3123);
         assert_eq!(l.lines[1].translation.as_deref(), Some("世界"));
+        assert!(!l.has_word_timing());
         assert_eq!(l.line_at(0), None);
         assert_eq!(l.line_at(4000), Some(1));
         assert_eq!(l.line_at(99_000), Some(3));
+    }
+
+    #[test]
+    fn parses_yrc_with_translation() {
+        let yrc = concat!(
+            "{\"t\":0,\"c\":[{\"tx\":\"作词\"}]}\n",
+            "[12340,2100](12340,400,0)故(12740,500,0)事(13240,600,0)的(13840,600,0)小黄花\n",
+            "[15000,1800](15000,900,0)Hello (15900,900,0)world\n",
+        );
+        let tr = "[00:15.05]你好世界";
+        let l = Lyrics::from_yrc(yrc, Some(tr));
+        assert!(l.has_word_timing());
+        assert_eq!(l.lines.len(), 2);
+        assert_eq!(l.lines[0].time_ms, 12340);
+        assert_eq!(l.lines[0].duration_ms, 2100);
+        assert_eq!(l.lines[0].text, "故事的小黄花");
+        assert_eq!(l.lines[0].words.len(), 4);
+        assert_eq!(l.lines[0].words[0].text, "故");
+        assert_eq!(l.lines[0].words[0].time_ms, 12340);
+        assert_eq!(l.lines[0].words[0].duration_ms, 400);
+        assert_eq!(l.lines[1].text, "Hello world");
+        assert_eq!(l.lines[1].words[0].text, "Hello ");
+        assert_eq!(l.lines[1].translation.as_deref(), Some("你好世界"));
+    }
+
+    #[test]
+    fn parses_qrc_xml_with_translation() {
+        let qrc = r#"<?xml version="1.0" encoding="utf-8"?>
+<QrcInfos><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[ti:晴天]
+[29264,3100]故(29264,340)事(29604,280)的(29884,300)小(30184,320)黄(30504,400)花(30904,1460)
+[33000,2000]Say (33000,1000)&quot;hi&quot;(34000,1000)"/></LyricInfo></QrcInfos>"#;
+        let tr = "[00:33.00]说嗨";
+        let l = Lyrics::from_qrc(qrc, Some(tr));
+        assert!(l.has_word_timing());
+        assert_eq!(l.lines.len(), 2);
+        assert_eq!(l.lines[0].time_ms, 29264);
+        assert_eq!(l.lines[0].duration_ms, 3100);
+        assert_eq!(l.lines[0].text, "故事的小黄花");
+        assert_eq!(l.lines[0].words.len(), 6);
+        assert_eq!(l.lines[0].words[5].text, "花");
+        assert_eq!(l.lines[0].words[5].time_ms, 30904);
+        assert_eq!(l.lines[0].words[5].duration_ms, 1460);
+        assert_eq!(l.lines[1].text, "Say \"hi\"");
+        assert_eq!(l.lines[1].translation.as_deref(), Some("说嗨"));
+    }
+
+    #[test]
+    fn fills_missing_translations_from_fallback() {
+        let mut word_lyrics = Lyrics::from_qrc(
+            "[1000,1500]風(1000,500)が(1500,500)吹(2000,500)く(2500,200)",
+            None,
+        );
+        let fallback = Lyrics::from_lrc("[00:01.10]風が吹く", Some("[00:01.10]风在吹"));
+        word_lyrics.fill_missing_translations(&fallback);
+        assert_eq!(word_lyrics.lines[0].translation.as_deref(), Some("风在吹"));
     }
 }

@@ -1,0 +1,1599 @@
+//! Local-First SQLite persistence layer (`<data_dir>/mono.db`).
+//!
+//! Stores application settings, play history, playback queue & position,
+//! multi-platform library/page/lyrics caches, and the local music library
+//! index. Legacy JSON files from earlier versions are transparently migrated
+//! on first open and preserved as `.json.bak`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{
+    Lyrics, PlayMode, PlayQueue, ProviderId, Quality, Track, UserProfile, now_ms, storage,
+};
+
+const DB_FILE: &str = "mono.db";
+const SCHEMA_VERSION: i32 = 1;
+const PAGE_CACHE_MAX: usize = 200;
+const LYRICS_CACHE_MAX: usize = 2000;
+
+/// Cached playback queue and progress snapshot.
+#[derive(Debug, Clone)]
+pub struct PlaybackRecord {
+    pub queue: PlayQueue,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+}
+
+/// Cached lyrics entry alongside metadata for staleness/upgrade checks.
+#[derive(Debug, Clone)]
+pub struct CachedLyrics {
+    pub lyrics: Lyrics,
+    pub has_word_timing: bool,
+    pub updated_at_ms: u64,
+}
+
+/// Persisted scan result for a single local audio track (standalone or CUE).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTrackRecord {
+    pub track: Track,
+    pub path: PathBuf,
+    pub file_mtime_ms: u64,
+    pub file_size: u64,
+    pub cue_path: Option<PathBuf>,
+    pub cue_mtime_ms: Option<u64>,
+    pub format: String,
+    pub bitrate: u64,
+    pub size: u64,
+    pub quality: Quality,
+    pub range_start_ms: Option<u64>,
+    pub range_end_ms: Option<u64>,
+    pub embedded_lyrics: Option<String>,
+    pub sidecar_lrc: Option<PathBuf>,
+    pub sidecar_lrc_mtime_ms: Option<u64>,
+    pub has_local_cover: bool,
+    pub has_local_lyrics: bool,
+}
+
+/// Persisted custom local playlist.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalPlaylistRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub track_ids: Vec<String>,
+}
+
+/// Persisted online-matched cover/lyrics metadata for a local track.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalEnrichmentRecord {
+    pub cover_url: Option<String>,
+    pub lrc: Option<String>,
+    pub tlyric: Option<String>,
+    #[serde(default)]
+    pub attempted: bool,
+}
+
+/// Thread-safe handle to Mono's local SQLite database.
+pub struct Database {
+    conn: Mutex<Connection>,
+    path: Option<PathBuf>,
+}
+
+static SHARED_DB: OnceLock<Arc<Database>> = OnceLock::new();
+
+impl Database {
+    /// Process-wide database under `storage::data_dir()/mono.db`.
+    /// Falls back to an in-memory database if opening on disk fails.
+    pub fn shared() -> Arc<Self> {
+        SHARED_DB
+            .get_or_init(|| {
+                let dir = storage::data_dir();
+                match Self::open_in_dir(&dir) {
+                    Ok(db) => Arc::new(db),
+                    Err(e) => {
+                        log::error!(
+                            "failed to open SQLite database in {}: {e}; falling back to in-memory DB",
+                            dir.display()
+                        );
+                        Arc::new(Self::open_in_memory().expect("in-memory SQLite"))
+                    }
+                }
+            })
+            .clone()
+    }
+
+    /// Open `<dir>/mono.db`, run schema migrations, and transparently migrate
+    /// any legacy JSON files present in `dir`.
+    pub fn open_in_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("create data dir {}", dir.display()))?;
+        let db = Self::open(dir.join(DB_FILE))?;
+        db.migrate_legacy_json(dir);
+        Ok(db)
+    }
+
+    /// Open a SQLite database at an explicit file path and run migrations.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(&path)
+            .with_context(|| format!("open sqlite db {}", path.display()))?;
+        Self::init_connection(conn, Some(path))
+    }
+
+    /// Open an isolated in-memory SQLite database (for unit tests).
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().context("open in-memory sqlite db")?;
+        Self::init_connection(conn, None)
+    }
+
+    fn init_connection(conn: Connection, path: Option<PathBuf>) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;",
+        )
+        .context("configure sqlite pragmas")?;
+
+        let db = Self {
+            conn: Mutex::new(conn),
+            path,
+        };
+        db.migrate_schema()?;
+        Ok(db)
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn migrate_schema(&self) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        let tx = conn.transaction()?;
+        if version < 1 {
+            tx.execute_batch(SCHEMA_V1)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // --------------------------------------------------------------------- kv
+
+    pub fn kv_get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn kv_set<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let json = serde_json::to_string(value)?;
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO kv (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms",
+            params![key, json, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn kv_remove(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
+    // ----------------------------------------------------------- play history
+
+    /// Record a track play (deduplicated per track, newest first, increments play_count).
+    pub fn record_play(&self, track: &Track) -> Result<()> {
+        let json = serde_json::to_string(track)?;
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO play_history (provider, track_id, track_json, played_at_ms, play_count)
+             VALUES (?1, ?2, ?3, ?4, 1)
+             ON CONFLICT(provider, track_id) DO UPDATE SET
+                track_json = excluded.track_json,
+                played_at_ms = excluded.played_at_ms,
+                play_count = play_history.play_count + 1",
+            params![track.key.provider.key(), track.key.id, json, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Return up to `limit` most recently played tracks.
+    pub fn list_play_history(&self, limit: usize) -> Vec<Track> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT track_json FROM play_history ORDER BY played_at_ms DESC LIMIT ?1")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([limit as i64], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter_map(|json| serde_json::from_str::<Track>(&json).ok())
+            .collect()
+    }
+
+    pub fn play_history_count(&self) -> u64 {
+        let conn = self.conn.lock();
+        conn.query_row("SELECT COUNT(*) FROM play_history", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+        .max(0) as u64
+    }
+
+    pub fn clear_play_history(&self) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM play_history", [])?;
+        Ok(())
+    }
+
+    // --------------------------------------------------------------- playback
+
+    pub fn load_playback(&self) -> Option<PlaybackRecord> {
+        let conn = self.conn.lock();
+        let state: (String, Option<i64>, i64, i64) = conn
+            .query_row(
+                "SELECT mode, cursor, position_ms, duration_ms FROM playback_state WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()??;
+
+        let mode = decode_play_mode(&state.0);
+        let cursor = state.1.and_then(|c| usize::try_from(c).ok());
+        let position_ms = state.2.max(0) as u64;
+        let duration_ms = state.3.max(0) as u64;
+
+        let mut stmt = conn
+            .prepare("SELECT order_idx, track_json FROM playback_queue ORDER BY idx ASC")
+            .ok()?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .ok()?;
+
+        let mut tracks = Vec::new();
+        let mut order = Vec::new();
+        for row in rows.flatten() {
+            if let Ok(track) = serde_json::from_str::<Track>(&row.1) {
+                tracks.push(track);
+                order.push(row.0.max(0) as usize);
+            }
+        }
+        if tracks.is_empty() {
+            return None;
+        }
+        let queue = PlayQueue::from_parts(tracks, order, cursor, mode);
+        Some(PlaybackRecord {
+            queue,
+            position_ms,
+            duration_ms,
+        })
+    }
+
+    /// Persist both the full queue and playback state atomically.
+    /// Call when queue contents, order, mode, or current track change.
+    pub fn save_playback_full(
+        &self,
+        queue: &PlayQueue,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> Result<()> {
+        let ts = now_ms() as i64;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if queue.is_empty() {
+            tx.execute("DELETE FROM playback_state", [])?;
+            tx.execute("DELETE FROM playback_queue", [])?;
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO playback_state (id, mode, cursor, position_ms, duration_ms, updated_at_ms)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+                mode = excluded.mode,
+                cursor = excluded.cursor,
+                position_ms = excluded.position_ms,
+                duration_ms = excluded.duration_ms,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                encode_play_mode(queue.mode()),
+                queue.cursor().map(|c| c as i64),
+                position_ms as i64,
+                duration_ms as i64,
+                ts,
+            ],
+        )?;
+        tx.execute("DELETE FROM playback_queue", [])?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO playback_queue (idx, order_idx, track_json) VALUES (?1, ?2, ?3)",
+            )?;
+            let tracks = queue.tracks();
+            let order = queue.order();
+            for (idx, track) in tracks.iter().enumerate() {
+                let order_idx = order.get(idx).copied().unwrap_or(idx) as i64;
+                let json = serde_json::to_string(track)?;
+                stmt.execute(params![idx as i64, order_idx, json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lightweight single-row update for periodic playback progress saves.
+    /// Does not touch `playback_queue`.
+    pub fn save_playback_position(&self, position_ms: u64, duration_ms: u64) -> Result<bool> {
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        let updated = conn.execute(
+            "UPDATE playback_state
+             SET position_ms = ?1, duration_ms = ?2, updated_at_ms = ?3
+             WHERE id = 1",
+            params![position_ms as i64, duration_ms as i64, ts],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn clear_playback(&self) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM playback_state", [])?;
+        tx.execute("DELETE FROM playback_queue", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // --------------------------------------------------------- account cache
+
+    pub fn load_account_profile(&self, provider: ProviderId) -> Option<UserProfile> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT user_json FROM account_profiles WHERE provider = ?1",
+                [provider.key()],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_account_profile(&self, provider: ProviderId, user: &UserProfile) -> Result<()> {
+        let json = serde_json::to_string(user)?;
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO account_profiles (provider, user_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider) DO UPDATE SET
+                user_json = excluded.user_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![provider.key(), json, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_collection<T: DeserializeOwned>(
+        &self,
+        provider: ProviderId,
+        kind: &str,
+    ) -> Option<T> {
+        let conn = self.conn.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT payload_json FROM account_collections WHERE provider = ?1 AND kind = ?2",
+                params![provider.key(), kind],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_collection<T: Serialize>(
+        &self,
+        provider: ProviderId,
+        kind: &str,
+        value: &T,
+    ) -> Result<()> {
+        let json = serde_json::to_string(value)?;
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO account_collections (provider, kind, payload_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider, kind) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![provider.key(), kind, json, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Remove cached account profile, collections, and pages for a provider (e.g. on logout).
+    pub fn clear_provider_cache(&self, provider: ProviderId) -> Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let key = provider.key();
+        tx.execute("DELETE FROM account_profiles WHERE provider = ?1", [key])?;
+        tx.execute("DELETE FROM account_collections WHERE provider = ?1", [key])?;
+        tx.execute("DELETE FROM page_cache WHERE provider = ?1", [key])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------- page cache
+
+    pub fn load_page<T: DeserializeOwned>(&self, cache_key: &str) -> Option<(T, u64)> {
+        let conn = self.conn.lock();
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT payload_json, updated_at_ms FROM page_cache WHERE cache_key = ?1",
+                [cache_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (json, ts) = row?;
+        let value = serde_json::from_str(&json).ok()?;
+        Some((value, ts.max(0) as u64))
+    }
+
+    pub fn save_page<T: Serialize>(
+        &self,
+        cache_key: &str,
+        provider: ProviderId,
+        value: &T,
+    ) -> Result<()> {
+        let json = serde_json::to_string(value)?;
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO page_cache (cache_key, provider, payload_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                provider = excluded.provider,
+                payload_json = excluded.payload_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![cache_key, provider.key(), json, ts],
+        )?;
+        conn.execute(
+            "DELETE FROM page_cache WHERE cache_key IN (
+                SELECT cache_key FROM page_cache
+                ORDER BY updated_at_ms DESC
+                LIMIT -1 OFFSET ?1
+            )",
+            [PAGE_CACHE_MAX as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_page(&self, cache_key: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM page_cache WHERE cache_key = ?1", [cache_key])?;
+        Ok(())
+    }
+
+    // ----------------------------------------------------------- lyrics cache
+
+    pub fn load_lyrics(&self, provider: ProviderId, track_id: &str) -> Option<CachedLyrics> {
+        let conn = self.conn.lock();
+        let row: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT lyrics_json, has_word_timing, updated_at_ms
+                 FROM lyrics_cache WHERE provider = ?1 AND track_id = ?2",
+                params![provider.key(), track_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (json, word_timing, ts) = row?;
+        let lyrics = serde_json::from_str(&json).ok()?;
+        Some(CachedLyrics {
+            lyrics,
+            has_word_timing: word_timing != 0,
+            updated_at_ms: ts.max(0) as u64,
+        })
+    }
+
+    pub fn save_lyrics(&self, provider: ProviderId, track_id: &str, lyrics: &Lyrics) -> Result<()> {
+        let json = serde_json::to_string(lyrics)?;
+        let word_timing = i64::from(lyrics.has_word_timing());
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO lyrics_cache (provider, track_id, lyrics_json, has_word_timing, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(provider, track_id) DO UPDATE SET
+                lyrics_json = excluded.lyrics_json,
+                has_word_timing = excluded.has_word_timing,
+                updated_at_ms = excluded.updated_at_ms",
+            params![provider.key(), track_id, json, word_timing, ts],
+        )?;
+        conn.execute(
+            "DELETE FROM lyrics_cache WHERE rowid IN (
+                SELECT rowid FROM lyrics_cache
+                ORDER BY updated_at_ms DESC
+                LIMIT -1 OFFSET ?1
+            )",
+            [LYRICS_CACHE_MAX as i64],
+        )?;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------- local library
+
+    pub fn local_folders(&self) -> Vec<PathBuf> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare("SELECT path FROM local_folders ORDER BY added_at_ms ASC")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.flatten().map(PathBuf::from).collect()
+    }
+
+    pub fn local_add_folders(&self, folders: &[PathBuf]) -> Result<()> {
+        if folders.is_empty() {
+            return Ok(());
+        }
+        let mut ts = now_ms() as i64;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO local_folders (path, added_at_ms) VALUES (?1, ?2)",
+            )?;
+            for f in folders {
+                stmt.execute(params![f.to_string_lossy().as_ref(), ts])?;
+                ts += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn local_remove_folder(&self, folder: &Path) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM local_folders WHERE path = ?1",
+            [folder.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
+    }
+
+    pub fn local_load_tracks(&self) -> Vec<LocalTrackRecord> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT path, file_mtime_ms, file_size, cue_path, cue_mtime_ms,
+                    track_json, format, bitrate, size, quality,
+                    range_start_ms, range_end_ms, embedded_lyrics,
+                    sidecar_lrc, sidecar_lrc_mtime_ms, has_local_cover, has_local_lyrics
+             FROM local_tracks",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, Option<i64>>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<i64>>(14)?,
+                r.get::<_, i64>(15)?,
+                r.get::<_, i64>(16)?,
+            ))
+        }) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            let Ok(track) = serde_json::from_str::<Track>(&row.5) else {
+                continue;
+            };
+            out.push(LocalTrackRecord {
+                track,
+                path: PathBuf::from(row.0),
+                file_mtime_ms: row.1.max(0) as u64,
+                file_size: row.2.max(0) as u64,
+                cue_path: row.3.map(PathBuf::from),
+                cue_mtime_ms: row.4.map(|v| v.max(0) as u64),
+                format: row.6,
+                bitrate: row.7.max(0) as u64,
+                size: row.8.max(0) as u64,
+                quality: decode_quality(&row.9),
+                range_start_ms: row.10.map(|v| v.max(0) as u64),
+                range_end_ms: row.11.map(|v| v.max(0) as u64),
+                embedded_lyrics: row.12,
+                sidecar_lrc: row.13.map(PathBuf::from),
+                sidecar_lrc_mtime_ms: row.14.map(|v| v.max(0) as u64),
+                has_local_cover: row.15 != 0,
+                has_local_lyrics: row.16 != 0,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.track
+                .album
+                .name
+                .cmp(&b.track.album.name)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.range_start_ms.cmp(&b.range_start_ms))
+        });
+        out
+    }
+
+    /// Atomically replace the cached local track index after a scan.
+    pub fn local_replace_tracks(&self, tracks: &[LocalTrackRecord]) -> Result<()> {
+        let ts = now_ms() as i64;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM local_tracks", [])?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO local_tracks (
+                    track_id, path, file_mtime_ms, file_size, cue_path, cue_mtime_ms,
+                    track_json, format, bitrate, size, quality,
+                    range_start_ms, range_end_ms, embedded_lyrics,
+                    sidecar_lrc, sidecar_lrc_mtime_ms, has_local_cover, has_local_lyrics,
+                    updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14,
+                    ?15, ?16, ?17, ?18,
+                    ?19
+                 )",
+            )?;
+            for rec in tracks {
+                let track_json = serde_json::to_string(&rec.track)?;
+                let path = rec.path.to_string_lossy();
+                let cue_path = rec
+                    .cue_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let sidecar_lrc = rec
+                    .sidecar_lrc
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                stmt.execute(params![
+                    rec.track.key.id,
+                    path.as_ref(),
+                    rec.file_mtime_ms as i64,
+                    rec.file_size as i64,
+                    cue_path,
+                    rec.cue_mtime_ms.map(|v| v as i64),
+                    track_json,
+                    rec.format,
+                    rec.bitrate as i64,
+                    rec.size as i64,
+                    encode_quality(rec.quality),
+                    rec.range_start_ms.map(|v| v as i64),
+                    rec.range_end_ms.map(|v| v as i64),
+                    rec.embedded_lyrics,
+                    sidecar_lrc,
+                    rec.sidecar_lrc_mtime_ms.map(|v| v as i64),
+                    i64::from(rec.has_local_cover),
+                    i64::from(rec.has_local_lyrics),
+                    ts,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn local_liked_ids(&self) -> Vec<String> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) =
+            conn.prepare("SELECT track_id FROM local_liked ORDER BY liked_at_ms DESC")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn local_set_liked(&self, track_id: &str, liked: bool) -> Result<()> {
+        let conn = self.conn.lock();
+        if liked {
+            let ts = now_ms() as i64;
+            conn.execute(
+                "INSERT INTO local_liked (track_id, liked_at_ms)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(track_id) DO UPDATE SET liked_at_ms = excluded.liked_at_ms",
+                params![track_id, ts],
+            )?;
+        } else {
+            conn.execute("DELETE FROM local_liked WHERE track_id = ?1", [track_id])?;
+        }
+        Ok(())
+    }
+
+    pub fn local_playlists(&self) -> Vec<LocalPlaylistRecord> {
+        let conn = self.conn.lock();
+        let Ok(mut pl_stmt) =
+            conn.prepare("SELECT id, name FROM local_playlists ORDER BY created_at_ms ASC")
+        else {
+            return Vec::new();
+        };
+        let Ok(pl_rows) =
+            pl_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        else {
+            return Vec::new();
+        };
+        let mut playlists: Vec<LocalPlaylistRecord> = pl_rows
+            .flatten()
+            .map(|(id, name)| LocalPlaylistRecord {
+                id,
+                name,
+                track_ids: Vec::new(),
+            })
+            .collect();
+
+        if let Ok(mut tr_stmt) = conn.prepare(
+            "SELECT playlist_id, track_id FROM local_playlist_tracks ORDER BY position ASC",
+        ) && let Ok(tr_rows) =
+            tr_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            let mut by_id: HashMap<String, usize> = HashMap::new();
+            for (i, pl) in playlists.iter().enumerate() {
+                by_id.insert(pl.id.clone(), i);
+            }
+            for (pl_id, tr_id) in tr_rows.flatten() {
+                if let Some(&i) = by_id.get(&pl_id) {
+                    playlists[i].track_ids.push(tr_id);
+                }
+            }
+        }
+        playlists
+    }
+
+    pub fn local_create_playlist(&self, id: &str, name: &str) -> Result<()> {
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO local_playlists (id, name, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?3)",
+            params![id, name, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn local_rename_playlist(&self, id: &str, new_name: &str) -> Result<bool> {
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        let changed = conn.execute(
+            "UPDATE local_playlists SET name = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![new_name, ts, id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn local_delete_playlist(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM local_playlists WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn local_add_track_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<bool> {
+        let ts = now_ms() as i64;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM local_playlist_tracks WHERE playlist_id = ?1",
+            [playlist_id],
+            |r| r.get(0),
+        )?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO local_playlist_tracks (playlist_id, track_id, position)
+             VALUES (?1, ?2, ?3)",
+            params![playlist_id, track_id, next_pos],
+        )?;
+        if inserted > 0 {
+            tx.execute(
+                "UPDATE local_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+                params![ts, playlist_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(inserted > 0)
+    }
+
+    pub fn local_remove_track_from_playlist(
+        &self,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> Result<()> {
+        let ts = now_ms() as i64;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM local_playlist_tracks WHERE playlist_id = ?1 AND track_id = ?2",
+            params![playlist_id, track_id],
+        )?;
+        tx.execute(
+            "UPDATE local_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+            params![ts, playlist_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn local_load_enrichments(&self) -> HashMap<String, LocalEnrichmentRecord> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn
+            .prepare("SELECT track_id, cover_url, lrc, tlyric, attempted FROM local_enrichment")
+        else {
+            return HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                LocalEnrichmentRecord {
+                    cover_url: r.get(1)?,
+                    lrc: r.get(2)?,
+                    tlyric: r.get(3)?,
+                    attempted: r.get::<_, i64>(4)? != 0,
+                },
+            ))
+        }) else {
+            return HashMap::new();
+        };
+        rows.flatten().collect()
+    }
+
+    pub fn local_upsert_enrichment(
+        &self,
+        track_id: &str,
+        record: &LocalEnrichmentRecord,
+    ) -> Result<()> {
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO local_enrichment (track_id, cover_url, lrc, tlyric, attempted, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(track_id) DO UPDATE SET
+                cover_url = excluded.cover_url,
+                lrc = excluded.lrc,
+                tlyric = excluded.tlyric,
+                attempted = excluded.attempted,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                track_id,
+                record.cover_url,
+                record.lrc,
+                record.tlyric,
+                i64::from(record.attempted),
+                ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    // --------------------------------------------------- legacy JSON migration
+
+    fn migrate_legacy_json(&self, dir: &Path) {
+        self.migrate_kv_file(dir, "settings.json", "settings");
+        self.migrate_kv_file(dir, "spotify-ops.json", "spotify_ops");
+        self.migrate_recent_file(dir);
+        self.migrate_playback_file(dir);
+        self.migrate_local_library_file(dir);
+    }
+
+    fn migrate_kv_file(&self, dir: &Path, filename: &str, kv_key: &str) {
+        let path = dir.join(filename);
+        if !path.is_file() {
+            return;
+        }
+        if self.kv_get::<serde_json::Value>(kv_key).is_some() {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            log::warn!("skipping invalid legacy JSON {}", path.display());
+            return;
+        };
+        if let Err(e) = self.kv_set(kv_key, &val) {
+            log::warn!("failed migrating {} to SQLite: {e}", path.display());
+            return;
+        }
+        backup_legacy_file(&path);
+        log::info!("migrated {} -> SQLite kv/{kv_key}", filename);
+    }
+
+    fn migrate_recent_file(&self, dir: &Path) {
+        let path = dir.join("recent.json");
+        if !path.is_file() || self.play_history_count() > 0 {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(tracks) = serde_json::from_slice::<Vec<Track>>(&bytes) else {
+            log::warn!("skipping invalid legacy JSON {}", path.display());
+            return;
+        };
+        let base_ts = now_ms() as i64;
+        let result: Result<()> = (|| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO play_history
+                     (provider, track_id, track_json, played_at_ms, play_count)
+                     VALUES (?1, ?2, ?3, ?4, 1)",
+                )?;
+                for (idx, track) in tracks.iter().enumerate() {
+                    let json = serde_json::to_string(track)?;
+                    stmt.execute(params![
+                        track.key.provider.key(),
+                        track.key.id,
+                        json,
+                        base_ts - idx as i64,
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            log::warn!("failed migrating recent.json to SQLite: {e}");
+            return;
+        }
+        backup_legacy_file(&path);
+        log::info!("migrated {} play history entries -> SQLite", tracks.len());
+    }
+
+    fn migrate_playback_file(&self, dir: &Path) {
+        #[derive(Deserialize)]
+        struct LegacyPlayback {
+            queue: PlayQueue,
+            position_ms: u64,
+            duration_ms: u64,
+        }
+
+        let path = dir.join("playback.json");
+        if !path.is_file() || self.load_playback().is_some() {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(mut legacy) = serde_json::from_slice::<LegacyPlayback>(&bytes) else {
+            log::warn!("skipping invalid legacy JSON {}", path.display());
+            return;
+        };
+        legacy.queue.sanitize();
+        if let Err(e) =
+            self.save_playback_full(&legacy.queue, legacy.position_ms, legacy.duration_ms)
+        {
+            log::warn!("failed migrating playback.json to SQLite: {e}");
+            return;
+        }
+        backup_legacy_file(&path);
+        log::info!("migrated playback.json -> SQLite");
+    }
+
+    fn migrate_local_library_file(&self, dir: &Path) {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct LegacyLocalLibrary {
+            folders: Vec<PathBuf>,
+            liked_ids: Vec<String>,
+            playlists: Vec<LocalPlaylistRecord>,
+            enrichment: HashMap<String, LocalEnrichmentRecord>,
+        }
+
+        let path = dir.join("local-library.json");
+        if !path.is_file() {
+            return;
+        }
+        if !self.local_folders().is_empty()
+            || !self.local_liked_ids().is_empty()
+            || !self.local_playlists().is_empty()
+            || !self.local_load_enrichments().is_empty()
+        {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(legacy) = serde_json::from_slice::<LegacyLocalLibrary>(&bytes) else {
+            log::warn!("skipping invalid legacy JSON {}", path.display());
+            return;
+        };
+
+        let base_ts = now_ms() as i64;
+        let result: Result<()> = (|| {
+            let mut conn = self.conn.lock();
+            let tx = conn.transaction()?;
+            for (idx, folder) in legacy.folders.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_folders (path, added_at_ms) VALUES (?1, ?2)",
+                    params![folder.to_string_lossy().as_ref(), base_ts + idx as i64],
+                )?;
+            }
+            for (idx, id) in legacy.liked_ids.iter().enumerate() {
+                // Legacy vec was newest-first.
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_liked (track_id, liked_at_ms) VALUES (?1, ?2)",
+                    params![id, base_ts - idx as i64],
+                )?;
+            }
+            for (pl_idx, pl) in legacy.playlists.iter().enumerate() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_playlists (id, name, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?3)",
+                    params![pl.id, pl.name, base_ts + pl_idx as i64],
+                )?;
+                for (pos, tid) in pl.track_ids.iter().enumerate() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO local_playlist_tracks (playlist_id, track_id, position)
+                         VALUES (?1, ?2, ?3)",
+                        params![pl.id, tid, pos as i64],
+                    )?;
+                }
+            }
+            for (tid, rec) in &legacy.enrichment {
+                tx.execute(
+                    "INSERT OR REPLACE INTO local_enrichment
+                     (track_id, cover_url, lrc, tlyric, attempted, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        tid,
+                        rec.cover_url,
+                        rec.lrc,
+                        rec.tlyric,
+                        i64::from(rec.attempted),
+                        base_ts,
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            log::warn!("failed migrating local-library.json to SQLite: {e}");
+            return;
+        }
+        backup_legacy_file(&path);
+        log::info!(
+            "migrated local-library.json ({} folders, {} likes, {} playlists, {} enrichments) -> SQLite",
+            legacy.folders.len(),
+            legacy.liked_ids.len(),
+            legacy.playlists.len(),
+            legacy.enrichment.len(),
+        );
+    }
+}
+
+fn backup_legacy_file(path: &Path) {
+    let mut bak = path.as_os_str().to_os_string();
+    bak.push(".bak");
+    let bak_path = PathBuf::from(bak);
+    if bak_path.exists() {
+        let _ = std::fs::remove_file(&bak_path);
+    }
+    if let Err(e) = std::fs::rename(path, &bak_path) {
+        log::warn!(
+            "migrated {} but failed to rename backup: {e}",
+            path.display()
+        );
+    }
+}
+
+fn encode_play_mode(mode: PlayMode) -> &'static str {
+    match mode {
+        PlayMode::RepeatAll => "repeat_all",
+        PlayMode::RepeatOne => "repeat_one",
+        PlayMode::Shuffle => "shuffle",
+    }
+}
+
+fn decode_play_mode(s: &str) -> PlayMode {
+    match s {
+        "repeat_one" => PlayMode::RepeatOne,
+        "shuffle" => PlayMode::Shuffle,
+        _ => PlayMode::RepeatAll,
+    }
+}
+
+fn encode_quality(q: Quality) -> &'static str {
+    match q {
+        Quality::Standard => "standard",
+        Quality::Higher => "higher",
+        Quality::Lossless => "lossless",
+        Quality::HiRes => "hires",
+    }
+}
+
+fn decode_quality(s: &str) -> Quality {
+    match s {
+        "standard" => Quality::Standard,
+        "lossless" => Quality::Lossless,
+        "hires" => Quality::HiRes,
+        _ => Quality::Higher,
+    }
+}
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS kv (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS play_history (
+    provider TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    track_json TEXT NOT NULL,
+    played_at_ms INTEGER NOT NULL,
+    play_count INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (provider, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_play_history_played_at
+    ON play_history(played_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS playback_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mode TEXT NOT NULL,
+    cursor INTEGER,
+    position_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playback_queue (
+    idx INTEGER PRIMARY KEY NOT NULL,
+    order_idx INTEGER NOT NULL,
+    track_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_profiles (
+    provider TEXT PRIMARY KEY NOT NULL,
+    user_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_collections (
+    provider TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider, kind)
+);
+
+CREATE TABLE IF NOT EXISTS page_cache (
+    cache_key TEXT PRIMARY KEY NOT NULL,
+    provider TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_page_cache_provider
+    ON page_cache(provider);
+CREATE INDEX IF NOT EXISTS idx_page_cache_updated
+    ON page_cache(updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS lyrics_cache (
+    provider TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    lyrics_json TEXT NOT NULL,
+    has_word_timing INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lyrics_cache_updated
+    ON lyrics_cache(updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS local_folders (
+    path TEXT PRIMARY KEY NOT NULL,
+    added_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_tracks (
+    track_id TEXT PRIMARY KEY NOT NULL,
+    path TEXT NOT NULL,
+    file_mtime_ms INTEGER NOT NULL,
+    file_size INTEGER NOT NULL,
+    cue_path TEXT,
+    cue_mtime_ms INTEGER,
+    track_json TEXT NOT NULL,
+    format TEXT NOT NULL,
+    bitrate INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    quality TEXT NOT NULL,
+    range_start_ms INTEGER,
+    range_end_ms INTEGER,
+    embedded_lyrics TEXT,
+    sidecar_lrc TEXT,
+    sidecar_lrc_mtime_ms INTEGER,
+    has_local_cover INTEGER NOT NULL DEFAULT 0,
+    has_local_lyrics INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_tracks_path
+    ON local_tracks(path);
+
+CREATE TABLE IF NOT EXISTS local_liked (
+    track_id TEXT PRIMARY KEY NOT NULL,
+    liked_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_liked_at
+    ON local_liked(liked_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS local_playlists (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_playlist_tracks (
+    playlist_id TEXT NOT NULL REFERENCES local_playlists(id) ON DELETE CASCADE,
+    track_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_local_playlist_tracks_pos
+    ON local_playlist_tracks(playlist_id, position ASC);
+
+CREATE TABLE IF NOT EXISTS local_enrichment (
+    track_id TEXT PRIMARY KEY NOT NULL,
+    cover_url TEXT,
+    lrc TEXT,
+    tlyric TEXT,
+    attempted INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Album, Artist, LyricLine, LyricWord, TrackKey};
+
+    fn sample_track(provider: ProviderId, id: &str) -> Track {
+        Track {
+            key: TrackKey {
+                provider,
+                id: id.into(),
+            },
+            name: format!("Track {id}"),
+            alias: None,
+            artists: vec![Artist {
+                id: "a1".into(),
+                name: "Artist".into(),
+            }],
+            album: Album {
+                id: "alb1".into(),
+                name: "Album".into(),
+                cover_url: Some("https://example.com/c.jpg".into()),
+            },
+            duration_ms: 210_000,
+            vip: false,
+        }
+    }
+
+    #[test]
+    fn kv_round_trip() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.kv_get::<String>("k"), None);
+        db.kv_set("k", &"hello".to_string()).unwrap();
+        assert_eq!(db.kv_get::<String>("k").as_deref(), Some("hello"));
+        db.kv_set("k", &"world".to_string()).unwrap();
+        assert_eq!(db.kv_get::<String>("k").as_deref(), Some("world"));
+        db.kv_remove("k").unwrap();
+        assert_eq!(db.kv_get::<String>("k"), None);
+    }
+
+    #[test]
+    fn play_history_deduplicates_and_orders_newest_first() {
+        let db = Database::open_in_memory().unwrap();
+        let t1 = sample_track(ProviderId::NetEase, "1");
+        let t2 = sample_track(ProviderId::QqMusic, "2");
+        db.record_play(&t1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        db.record_play(&t2).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        db.record_play(&t1).unwrap();
+
+        let list = db.list_play_history(10);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].key, t1.key);
+        assert_eq!(list[1].key, t2.key);
+        assert_eq!(db.play_history_count(), 2);
+
+        db.clear_play_history().unwrap();
+        assert_eq!(db.play_history_count(), 0);
+    }
+
+    #[test]
+    fn playback_full_save_and_position_only_update() {
+        let db = Database::open_in_memory().unwrap();
+        let mut q = PlayQueue::default();
+        q.replace(
+            vec![
+                sample_track(ProviderId::NetEase, "a"),
+                sample_track(ProviderId::NetEase, "b"),
+                sample_track(ProviderId::NetEase, "c"),
+            ],
+            1,
+        );
+        q.set_mode(PlayMode::Shuffle);
+        let expected_order = q.order().to_vec();
+        let expected_cursor = q.cursor();
+
+        db.save_playback_full(&q, 12_345, 210_000).unwrap();
+        assert!(db.save_playback_position(54_321, 210_000).unwrap());
+
+        let loaded = db.load_playback().unwrap();
+        assert_eq!(loaded.position_ms, 54_321);
+        assert_eq!(loaded.duration_ms, 210_000);
+        assert_eq!(loaded.queue.mode(), PlayMode::Shuffle);
+        assert_eq!(loaded.queue.order(), expected_order.as_slice());
+        assert_eq!(loaded.queue.cursor(), expected_cursor);
+        assert_eq!(loaded.queue.current().unwrap().id(), "b");
+
+        db.clear_playback().unwrap();
+        assert!(db.load_playback().is_none());
+        assert!(!db.save_playback_position(1_000, 2_000).unwrap());
+    }
+
+    #[test]
+    fn account_page_and_lyrics_caches() {
+        let db = Database::open_in_memory().unwrap();
+        let user = UserProfile {
+            id: "u1".into(),
+            nickname: "Alice".into(),
+            avatar_url: None,
+        };
+        db.save_account_profile(ProviderId::NetEase, &user).unwrap();
+        assert_eq!(db.load_account_profile(ProviderId::NetEase), Some(user));
+
+        db.save_collection(ProviderId::NetEase, "liked", &vec!["1", "2"])
+            .unwrap();
+        assert_eq!(
+            db.load_collection::<Vec<String>>(ProviderId::NetEase, "liked"),
+            Some(vec!["1".into(), "2".into()])
+        );
+
+        db.save_page("playlist:netease:100", ProviderId::NetEase, &"cached")
+            .unwrap();
+        let (val, ts) = db.load_page::<String>("playlist:netease:100").unwrap();
+        assert_eq!(val, "cached");
+        assert!(ts > 0);
+
+        db.clear_provider_cache(ProviderId::NetEase).unwrap();
+        assert!(db.load_account_profile(ProviderId::NetEase).is_none());
+        assert!(
+            db.load_collection::<Vec<String>>(ProviderId::NetEase, "liked")
+                .is_none()
+        );
+        assert!(db.load_page::<String>("playlist:netease:100").is_none());
+
+        let lyrics = Lyrics {
+            lines: vec![LyricLine {
+                time_ms: 1000,
+                duration_ms: 2000,
+                text: "hello".into(),
+                words: vec![LyricWord {
+                    time_ms: 1000,
+                    duration_ms: 2000,
+                    text: "hello".into(),
+                }],
+                translation: Some("你好".into()),
+            }],
+        };
+        db.save_lyrics(ProviderId::Spotify, "sp1", &lyrics).unwrap();
+        let cached = db.load_lyrics(ProviderId::Spotify, "sp1").unwrap();
+        assert!(cached.has_word_timing);
+        assert_eq!(cached.lyrics, lyrics);
+    }
+
+    #[test]
+    fn local_library_crud() {
+        let db = Database::open_in_memory().unwrap();
+        let folder = PathBuf::from("D:/Music");
+        db.local_add_folders(&[folder.clone()]).unwrap();
+        assert_eq!(db.local_folders(), vec![folder.clone()]);
+
+        let rec = LocalTrackRecord {
+            track: sample_track(ProviderId::Local, "loc1"),
+            path: PathBuf::from("D:/Music/song.flac"),
+            file_mtime_ms: 123456,
+            file_size: 987654,
+            cue_path: None,
+            cue_mtime_ms: None,
+            format: "flac".into(),
+            bitrate: 1_000_000,
+            size: 987654,
+            quality: Quality::Lossless,
+            range_start_ms: None,
+            range_end_ms: None,
+            embedded_lyrics: None,
+            sidecar_lrc: None,
+            sidecar_lrc_mtime_ms: None,
+            has_local_cover: true,
+            has_local_lyrics: false,
+        };
+        db.local_replace_tracks(&[rec.clone()]).unwrap();
+        assert_eq!(db.local_load_tracks(), vec![rec]);
+
+        db.local_set_liked("loc1", true).unwrap();
+        assert_eq!(db.local_liked_ids(), vec!["loc1"]);
+        db.local_set_liked("loc1", false).unwrap();
+        assert!(db.local_liked_ids().is_empty());
+
+        db.local_create_playlist("pl1", "My Mix").unwrap();
+        assert!(db.local_add_track_to_playlist("pl1", "loc1").unwrap());
+        assert!(!db.local_add_track_to_playlist("pl1", "loc1").unwrap());
+        assert!(db.local_rename_playlist("pl1", "Renamed").unwrap());
+        let pls = db.local_playlists();
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].name, "Renamed");
+        assert_eq!(pls[0].track_ids, vec!["loc1"]);
+        db.local_remove_track_from_playlist("pl1", "loc1").unwrap();
+        assert!(db.local_playlists()[0].track_ids.is_empty());
+        db.local_delete_playlist("pl1").unwrap();
+        assert!(db.local_playlists().is_empty());
+
+        let enrich = LocalEnrichmentRecord {
+            cover_url: Some("https://img".into()),
+            lrc: Some("[00:01.00]hi".into()),
+            tlyric: None,
+            attempted: true,
+        };
+        db.local_upsert_enrichment("loc1", &enrich).unwrap();
+        assert_eq!(db.local_load_enrichments().get("loc1"), Some(&enrich));
+
+        db.local_remove_folder(&folder).unwrap();
+        assert!(db.local_folders().is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_json_files_and_backs_them_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "mono-db-migrate-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"volume":0.5,"language":"en"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("spotify-ops.json"),
+            r#"{"fetched_at":1,"ops":{"a":"b"}}"#,
+        )
+        .unwrap();
+
+        let t1 = sample_track(ProviderId::NetEase, "10");
+        let t2 = sample_track(ProviderId::NetEase, "20");
+        std::fs::write(
+            dir.join("recent.json"),
+            serde_json::to_vec(&vec![t1.clone(), t2.clone()]).unwrap(),
+        )
+        .unwrap();
+
+        let mut q = PlayQueue::default();
+        q.replace(vec![t1.clone(), t2.clone()], 1);
+        std::fs::write(
+            dir.join("playback.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "queue": q,
+                "position_ms": 42_000,
+                "duration_ms": 210_000,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("local-library.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "folders": ["D:/Songs"],
+                "liked_ids": ["l1", "l2"],
+                "playlists": [{"id": "p1", "name": "Favs", "track_ids": ["l1"]}],
+                "enrichment": {"l1": {"cover_url": "https://c", "lrc": "[00:00.00]x", "tlyric": null, "attempted": true}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let db = Database::open_in_dir(&dir).unwrap();
+        assert_eq!(
+            db.kv_get::<serde_json::Value>("settings").unwrap()["language"],
+            "en"
+        );
+        assert_eq!(
+            db.kv_get::<serde_json::Value>("spotify_ops").unwrap()["ops"]["a"],
+            "b"
+        );
+
+        let recent = db.list_play_history(10);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].id(), "10");
+        assert_eq!(recent[1].id(), "20");
+
+        let pb = db.load_playback().unwrap();
+        assert_eq!(pb.position_ms, 42_000);
+        assert_eq!(pb.queue.current().unwrap().id(), "20");
+
+        assert_eq!(db.local_folders(), vec![PathBuf::from("D:/Songs")]);
+        assert_eq!(db.local_liked_ids(), vec!["l1", "l2"]);
+        assert_eq!(db.local_playlists()[0].name, "Favs");
+        assert_eq!(db.local_playlists()[0].track_ids, vec!["l1"]);
+        assert_eq!(
+            db.local_load_enrichments()["l1"].cover_url.as_deref(),
+            Some("https://c")
+        );
+
+        // Original files were safely backed up.
+        assert!(!dir.join("settings.json").exists());
+        assert!(dir.join("settings.json.bak").exists());
+        assert!(dir.join("recent.json.bak").exists());
+        assert!(dir.join("playback.json.bak").exists());
+        assert!(dir.join("local-library.json.bak").exists());
+        assert!(dir.join("spotify-ops.json.bak").exists());
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

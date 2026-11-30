@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+
 use rand::seq::SliceRandom;
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 use crate::{ProviderId, Track};
@@ -21,11 +24,11 @@ impl PlayMode {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            PlayMode::RepeatAll => "列表循环",
-            PlayMode::RepeatOne => "单曲循环",
-            PlayMode::Shuffle => "随机播放",
+            PlayMode::RepeatAll => t!("play_mode.repeat_all"),
+            PlayMode::RepeatOne => t!("play_mode.repeat_one"),
+            PlayMode::Shuffle => t!("play_mode.shuffle"),
         }
     }
 }
@@ -50,8 +53,33 @@ impl PlayQueue {
         &self.tracks
     }
 
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    pub fn cursor(&self) -> Option<usize> {
+        self.cursor
+    }
+
     pub fn mode(&self) -> PlayMode {
         self.mode
+    }
+
+    /// Reconstruct a queue from persisted parts and repair any broken invariants.
+    pub fn from_parts(
+        tracks: Vec<Track>,
+        order: Vec<usize>,
+        cursor: Option<usize>,
+        mode: PlayMode,
+    ) -> Self {
+        let mut q = Self {
+            tracks,
+            order,
+            cursor,
+            mode,
+        };
+        q.sanitize();
+        q
     }
 
     pub fn current(&self) -> Option<&Track> {
@@ -117,6 +145,42 @@ impl PlayQueue {
         Some(at)
     }
 
+    /// Insert `track` right after the current track without interrupting
+    /// playback. Returns `false` if `track` belongs to another platform.
+    pub fn enqueue_next(&mut self, track: Track) -> bool {
+        if !self.accepts(&track) {
+            return false;
+        }
+        let Some(cur_pos) = self.cursor else {
+            self.replace(vec![track], 0);
+            return true;
+        };
+        let cur_idx = self.order[cur_pos];
+        if self.tracks[cur_idx].key == track.key {
+            return true;
+        }
+        // If already in the queue, move its order slot right after `cur_pos`.
+        if let Some(existing_idx) = self.tracks.iter().position(|t| t.key == track.key) {
+            if let Some(old_pos) = self.order.iter().position(|&i| i == existing_idx) {
+                self.order.remove(old_pos);
+                let new_cur = if old_pos < cur_pos {
+                    cur_pos - 1
+                } else {
+                    cur_pos
+                };
+                self.cursor = Some(new_cur);
+                self.order
+                    .insert((new_cur + 1).min(self.order.len()), existing_idx);
+            }
+            return true;
+        }
+        let new_idx = self.tracks.len();
+        self.tracks.push(track);
+        self.order
+            .insert((cur_pos + 1).min(self.order.len()), new_idx);
+        true
+    }
+
     pub fn set_mode(&mut self, mode: PlayMode) {
         if self.mode == mode {
             return;
@@ -147,6 +211,51 @@ impl PlayQueue {
         };
         self.cursor = Some(next);
         self.current()
+    }
+
+    /// Look ahead at the track `advance(auto)` would move to, without mutating
+    /// the queue (used for preloading the upcoming track).
+    pub fn peek_next(&self, auto: bool) -> Option<&Track> {
+        if self.order.is_empty() {
+            return None;
+        }
+        let c = self.cursor.unwrap_or(0);
+        let next = if auto && self.mode == PlayMode::RepeatOne {
+            c
+        } else {
+            (c + 1) % self.order.len()
+        };
+        self.tracks.get(*self.order.get(next)?)
+    }
+
+    /// Validate and repair invariants after deserialising from disk.
+    pub fn sanitize(&mut self) {
+        let n = self.tracks.len();
+        if n == 0 {
+            self.clear();
+            return;
+        }
+        let valid_order = self.order.len() == n && {
+            let mut seen = vec![false; n];
+            self.order.iter().all(|&i| {
+                if i < n && !seen[i] {
+                    seen[i] = true;
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        if !valid_order {
+            let cur = self
+                .cursor
+                .and_then(|c| self.order.get(c).copied())
+                .filter(|&i| i < n)
+                .or(Some(0));
+            self.rebuild_order(cur);
+        } else if self.cursor.is_some_and(|c| c >= n) {
+            self.cursor = Some(0);
+        }
     }
 
     pub fn back(&mut self) -> Option<&Track> {
@@ -283,5 +392,21 @@ mod tests {
         assert_eq!(q.play_next(t("x")), None);
         assert_eq!(q.len(), 2);
         assert_eq!(q.play_next(on(ProviderId::QqMusic, "q3")), Some(2));
+    }
+
+    #[test]
+    fn peek_next_and_sanitize() {
+        let mut q = PlayQueue::default();
+        q.replace(vec![t("a"), t("b"), t("c")], 1);
+        assert_eq!(q.peek_next(true).unwrap().id(), "c");
+        q.set_mode(PlayMode::RepeatOne);
+        assert_eq!(q.peek_next(true).unwrap().id(), "b");
+        assert_eq!(q.peek_next(false).unwrap().id(), "c");
+        // Corrupt order/cursor and repair.
+        q.order = vec![99];
+        q.cursor = Some(5);
+        q.sanitize();
+        assert_eq!(q.order.len(), 3);
+        assert!(q.current().is_some());
     }
 }

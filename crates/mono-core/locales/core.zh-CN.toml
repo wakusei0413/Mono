@@ -1,0 +1,96 @@
+_version = 1
+
+[provider.netease]
+name = "网易云音乐"
+description = "扫码登录，同步歌单、每日推荐与红心"
+
+[provider.qqmusic]
+name = "QQ 音乐"
+description = "QQ 音乐账号与歌单"
+
+[provider.ytmusic]
+name = "YouTube Music"
+description = "网页登录 Google 账号，同步歌单与推荐（国内访问需开启代理）"
+
+[provider.spotify]
+name = "Spotify"
+description = "网页登录，官方播放器播放，免费账号也能完整收听"
+
+[provider.applemusic]
+name = "Apple Music"
+description = "通过 MusicKit 播放（需订阅）"
+
+[provider.bilibili]
+name = "哔哩哔哩"
+description = "收听视频中的音乐与二创作品"
+
+[provider.local]
+name = "本地音乐"
+description = "本机文件夹中的音乐，支持无损格式"
+
+[search_kind]
+tracks = "单曲"
+playlists = "歌单"
+albums = "专辑"
+artists = "歌手"
+
+[quality]
+standard = "标准"
+higher = "极高"
+lossless = "无损"
+hires = "Hi-Res"
+
+[play_mode]
+repeat_all = "列表循环"
+repeat_one = "单曲循环"
+shuffle = "随机播放"
+
+[login_method]
+qr_app = "扫码登录"
+qr_qq = "QQ 扫码"
+qr_wechat = "微信扫码"
+password = "密码登录"
+sms = "验证码登录"
+browser_cookie = "网页登录"
+oauth = "浏览器登录"
+
+[login_hint]
+qr_app = "打开%{provider} App，扫码登录"
+qr_qq = "打开手机 QQ，扫码登录"
+qr_wechat = "打开微信，扫码登录"
+password = "使用%{provider}账号（手机号或邮箱）和密码登录"
+sms = "使用手机号和短信验证码登录%{provider}"
+browser_cookie = "在浏览器登录%{provider}后粘贴请求头或 Cookie"
+oauth = "在浏览器中登录%{provider}"
+
+[unsupported]
+login = "登录"
+oauth = "浏览器登录"
+login_method = "该登录方式"
+hot_searches = "热搜"
+suggestions = "搜索建议"
+home = "精选"
+daily = "每日推荐"
+playlists = "歌单"
+album = "专辑"
+artist = "歌手"
+artist_albums = "歌手专辑"
+qualities = "音质选择"
+lyrics = "歌词"
+liked = "我喜欢的音乐"
+like = "喜欢"
+subscribe_playlist = "收藏歌单"
+create_playlist = "新建歌单"
+add_to_playlist = "添加到歌单"
+remove_from_playlist = "从歌单移除"
+saved_albums = "收藏的专辑"
+save_album = "收藏专辑"
+followed_artists = "关注的歌手"
+follow_artist = "关注歌手"
+like_count = "红心数"
+comments = "评论"
+comment_like = "评论点赞"
+post_comment = "发表评论"
+
+[error]
+unsupported = "该平台不支持：%{what}"

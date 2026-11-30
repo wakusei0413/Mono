@@ -5,10 +5,12 @@
 //! [`Unsupported`], and [`MusicProvider::capabilities`] tells the UI which
 //! entries to show, so a new platform only implements what it really has.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use rust_i18n::t;
 
 use crate::{
     AlbumSummary, ArtistSummary, Comment, CommentPage, HomeSection, Lyrics, PlaybackRoute,
@@ -24,7 +26,7 @@ pub struct Unsupported(pub &'static str);
 
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "该平台不支持：{}", self.0)
+        write!(f, "{}", t!("error.unsupported", what = t!(self.0)))
     }
 }
 
@@ -33,6 +35,26 @@ impl std::error::Error for Unsupported {}
 /// `Err(Unsupported(what))`, for default trait methods.
 pub fn unsupported<T>(what: &'static str) -> Result<T> {
     Err(Unsupported(what).into())
+}
+
+/// Trimmed, de-duplicated, non-empty keywords (at most `max`), for
+/// [`MusicProvider::hot_searches`] / [`MusicProvider::search_suggestions`].
+pub fn clean_keywords<I, S>(items: I, max: usize) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out: Vec<String> = Vec::new();
+    for s in items {
+        let s = s.as_ref().trim();
+        if !s.is_empty() && !out.iter().any(|o| o == s) {
+            out.push(s.to_string());
+            if out.len() >= max {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Whether `e` is (or wraps) an [`Unsupported`] error.
@@ -78,6 +100,8 @@ pub enum Capability {
     CommentWrite,
     /// The number of people who liked a track.
     LikeCount,
+    /// Creating playlists and adding/removing tracks in user-owned playlists.
+    PlaylistWrite,
 }
 
 /// A set of [`Capability`] values.
@@ -144,27 +168,44 @@ pub enum QrVariant {
 pub enum LoginMethod {
     /// Scan a QR code with a phone app.
     Qr(QrVariant),
+    /// Account (phone number or email) and password, via [`MusicProvider::login_with`].
+    Password,
+    /// Phone number and an SMS code from [`MusicProvider::login_send_code`].
+    SmsCode,
+    /// Paste browser Cookie / Request Headers / cURL (e.g. YouTube Music).
+    BrowserCookie,
     /// OAuth 2.0 authorization code with PKCE in the system browser
     /// (Spotify, Apple Music).
     OAuthPkce,
 }
 
 impl LoginMethod {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> Cow<'static, str> {
         match self {
-            LoginMethod::Qr(QrVariant::App) => "扫码登录",
-            LoginMethod::Qr(QrVariant::Qq) => "QQ 扫码",
-            LoginMethod::Qr(QrVariant::WeChat) => "微信扫码",
-            LoginMethod::OAuthPkce => "浏览器登录",
+            LoginMethod::Qr(QrVariant::App) => t!("login_method.qr_app"),
+            LoginMethod::Qr(QrVariant::Qq) => t!("login_method.qr_qq"),
+            LoginMethod::Qr(QrVariant::WeChat) => t!("login_method.qr_wechat"),
+            LoginMethod::Password => t!("login_method.password"),
+            LoginMethod::SmsCode => t!("login_method.sms"),
+            LoginMethod::BrowserCookie => t!("login_method.browser_cookie"),
+            LoginMethod::OAuthPkce => t!("login_method.oauth"),
         }
     }
 
     pub fn scan_hint(self, provider_name: &str) -> String {
+        let provider = provider_name;
         match self {
-            LoginMethod::Qr(QrVariant::App) => format!("打开{provider_name} App，扫码登录"),
-            LoginMethod::Qr(QrVariant::Qq) => "打开手机 QQ，扫码登录".into(),
-            LoginMethod::Qr(QrVariant::WeChat) => "打开微信，扫码登录".into(),
-            LoginMethod::OAuthPkce => format!("在浏览器中登录{provider_name}"),
+            LoginMethod::Qr(QrVariant::App) => {
+                t!("login_hint.qr_app", provider = provider).into_owned()
+            }
+            LoginMethod::Qr(QrVariant::Qq) => t!("login_hint.qr_qq").into_owned(),
+            LoginMethod::Qr(QrVariant::WeChat) => t!("login_hint.qr_wechat").into_owned(),
+            LoginMethod::Password => t!("login_hint.password", provider = provider).into_owned(),
+            LoginMethod::SmsCode => t!("login_hint.sms", provider = provider).into_owned(),
+            LoginMethod::BrowserCookie => {
+                t!("login_hint.browser_cookie", provider = provider).into_owned()
+            }
+            LoginMethod::OAuthPkce => t!("login_hint.oauth", provider = provider).into_owned(),
         }
     }
 }
@@ -174,8 +215,8 @@ impl LoginMethod {
 pub enum QrImage {
     /// Text/URL to be encoded into a QR matrix locally.
     Text(String),
-    /// Raw PNG image bytes returned by the platform.
-    Png(Vec<u8>),
+    /// Encoded image bytes returned by the platform (QQ: PNG, WeChat: JPEG).
+    Image(Vec<u8>),
 }
 
 /// A sign-in attempt in progress, returned by [`MusicProvider::login_start`].
@@ -186,6 +227,16 @@ pub enum LoginChallenge {
         key: String,
         image: QrImage,
     },
+    /// User pastes browser Cookie / raw Request Headers / cURL command and
+    /// submits it to [`MusicProvider::login_complete`].
+    Cookie {
+        /// URL to open in the system browser for signing in.
+        open_url: String,
+        /// Step-by-step guidance shown in the dialog.
+        instructions: String,
+        /// Input placeholder text.
+        placeholder: String,
+    },
     OAuth {
         /// Page to open in the system browser.
         authorize_url: String,
@@ -195,6 +246,32 @@ pub enum LoginChallenge {
         /// PKCE code verifier, kept until the code is exchanged.
         verifier: String,
     },
+}
+
+/// What the user typed for [`LoginMethod::Password`] / [`LoginMethod::SmsCode`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum Credentials {
+    Password {
+        /// Phone number or email.
+        account: String,
+        password: String,
+        /// Calling code without `+`, e.g. `86`.
+        country_code: String,
+    },
+    SmsCode {
+        phone: String,
+        code: String,
+        country_code: String,
+    },
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Credentials::Password { .. } => f.write_str("Credentials::Password(..)"),
+            Credentials::SmsCode { .. } => f.write_str("Credentials::SmsCode(..)"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,15 +308,23 @@ pub trait MusicProvider: Send + Sync {
 
     /// Begin signing in with one of `capabilities().login_methods`.
     async fn login_start(&self, _method: LoginMethod) -> Result<LoginChallenge> {
-        unsupported("登录")
+        unsupported("unsupported.login")
     }
     /// Poll a QR challenge.
     async fn login_poll(&self, _challenge: &LoginChallenge) -> Result<LoginStatus> {
-        unsupported("登录")
+        unsupported("unsupported.login")
     }
     /// Finish an OAuth challenge with the `code` from the redirect.
     async fn login_complete(&self, _challenge: &LoginChallenge, _code: &str) -> Result<()> {
-        unsupported("浏览器登录")
+        unsupported("unsupported.oauth")
+    }
+    /// Send an SMS code for [`LoginMethod::SmsCode`].
+    async fn login_send_code(&self, _phone: &str, _country_code: &str) -> Result<()> {
+        unsupported("unsupported.login_method")
+    }
+    /// Sign in with a password or an SMS code.
+    async fn login_with(&self, _credentials: &Credentials) -> Result<()> {
+        unsupported("unsupported.login_method")
     }
     async fn current_user(&self) -> Result<Option<UserProfile>> {
         Ok(None)
@@ -256,29 +341,38 @@ pub trait MusicProvider: Send + Sync {
     ) -> Result<SearchPage>;
     async fn playlist(&self, id: &str) -> Result<Playlist>;
 
+    /// Keywords trending on the platform, for the empty search box.
+    async fn hot_searches(&self) -> Result<Vec<String>> {
+        unsupported("unsupported.hot_searches")
+    }
+    /// Autocomplete keywords for what is typed in the search box.
+    async fn search_suggestions(&self, _keyword: &str) -> Result<Vec<String>> {
+        unsupported("unsupported.suggestions")
+    }
+
     /// [`Capability::Home`]
     async fn home(&self) -> Result<Vec<HomeSection>> {
-        unsupported("精选")
+        unsupported("unsupported.home")
     }
     /// [`Capability::Daily`]
     async fn daily_tracks(&self) -> Result<Vec<Track>> {
-        unsupported("每日推荐")
+        unsupported("unsupported.daily")
     }
     /// [`Capability::UserPlaylists`]
     async fn user_playlists(&self, _user_id: &str) -> Result<Vec<PlaylistSummary>> {
-        unsupported("歌单")
+        unsupported("unsupported.playlists")
     }
     /// [`Capability::Albums`]
     async fn album(&self, _id: &str) -> Result<(AlbumSummary, Vec<Track>)> {
-        unsupported("专辑")
+        unsupported("unsupported.album")
     }
     /// An artist and their popular tracks. [`Capability::Artists`]
     async fn artist(&self, _id: &str) -> Result<(ArtistSummary, Vec<Track>)> {
-        unsupported("歌手")
+        unsupported("unsupported.artist")
     }
     /// An artist's albums, newest first. [`Capability::ArtistAlbums`]
     async fn artist_albums(&self, _id: &str) -> Result<Vec<AlbumSummary>> {
-        unsupported("歌手专辑")
+        unsupported("unsupported.artist_albums")
     }
 
     // ---- playback (required: stream)
@@ -289,54 +383,66 @@ pub trait MusicProvider: Send + Sync {
     /// Qualities this account can actually play for the track (empty when the
     /// track is unavailable, e.g. no copyright). [`Capability::Qualities`]
     async fn track_qualities(&self, _track_id: &str) -> Result<Vec<Quality>> {
-        unsupported("音质选择")
+        unsupported("unsupported.qualities")
     }
     /// [`Capability::Lyrics`]
     async fn lyrics(&self, _track_id: &str) -> Result<Lyrics> {
-        unsupported("歌词")
+        unsupported("unsupported.lyrics")
     }
 
     // ---- library
 
     /// [`Capability::LikedTracks`]
     async fn liked_track_ids(&self, _user_id: &str) -> Result<Vec<String>> {
-        unsupported("我喜欢的音乐")
+        unsupported("unsupported.liked")
     }
     /// [`Capability::Like`]
     async fn set_liked(&self, _track_id: &str, _liked: bool) -> Result<()> {
-        unsupported("喜欢")
+        unsupported("unsupported.like")
     }
     /// Subscribe to (collect) someone else's playlist. [`Capability::SubscribePlaylist`]
     async fn set_playlist_subscribed(&self, _playlist_id: &str, _subscribed: bool) -> Result<()> {
-        unsupported("收藏歌单")
+        unsupported("unsupported.subscribe_playlist")
+    }
+    /// Create a new user-owned playlist. [`Capability::PlaylistWrite`]
+    async fn create_playlist(&self, _name: &str) -> Result<PlaylistSummary> {
+        unsupported("unsupported.create_playlist")
+    }
+    /// Add a track to a user-owned playlist. [`Capability::PlaylistWrite`]
+    async fn add_to_playlist(&self, _playlist_id: &str, _track_id: &str) -> Result<()> {
+        unsupported("unsupported.add_to_playlist")
+    }
+    /// Remove a track from a user-owned playlist. [`Capability::PlaylistWrite`]
+    async fn remove_from_playlist(&self, _playlist_id: &str, _track_id: &str) -> Result<()> {
+        unsupported("unsupported.remove_from_playlist")
     }
     /// [`Capability::SavedAlbums`]
     async fn saved_albums(&self) -> Result<Vec<AlbumSummary>> {
-        unsupported("收藏的专辑")
+        unsupported("unsupported.saved_albums")
     }
     /// [`Capability::SavedAlbums`]
     async fn set_album_saved(&self, _album_id: &str, _saved: bool) -> Result<()> {
-        unsupported("收藏专辑")
+        unsupported("unsupported.save_album")
     }
     /// [`Capability::FollowedArtists`]
     async fn followed_artists(&self) -> Result<Vec<ArtistSummary>> {
-        unsupported("关注的歌手")
+        unsupported("unsupported.followed_artists")
     }
     /// [`Capability::FollowedArtists`]
     async fn set_artist_followed(&self, _artist_id: &str, _followed: bool) -> Result<()> {
-        unsupported("关注歌手")
+        unsupported("unsupported.follow_artist")
     }
 
     // ---- social
 
     /// How many people liked the track: (count, display text). [`Capability::LikeCount`]
     async fn track_like_count(&self, _track_id: &str) -> Result<(u64, String)> {
-        unsupported("红心数")
+        unsupported("unsupported.like_count")
     }
     /// Track comments; `offset == 0` also returns the highlighted ones.
     /// [`Capability::Comments`]
     async fn comments(&self, _track_id: &str, _offset: u32, _limit: u32) -> Result<CommentPage> {
-        unsupported("评论")
+        unsupported("unsupported.comments")
     }
     /// [`Capability::CommentWrite`]
     async fn set_comment_liked(
@@ -345,11 +451,11 @@ pub trait MusicProvider: Send + Sync {
         _comment_id: &str,
         _liked: bool,
     ) -> Result<()> {
-        unsupported("评论点赞")
+        unsupported("unsupported.comment_like")
     }
     /// [`Capability::CommentWrite`]
     async fn post_comment(&self, _track_id: &str, _content: &str) -> Result<Comment> {
-        unsupported("发表评论")
+        unsupported("unsupported.post_comment")
     }
 }
 
@@ -368,9 +474,19 @@ mod tests {
 
     #[test]
     fn unsupported_is_detectable() {
-        let e = unsupported::<()>("评论").unwrap_err();
+        let e = unsupported::<()>("unsupported.comments").unwrap_err();
         assert!(is_unsupported(&e));
         assert!(is_unsupported(&e.context("loading comments")));
         assert!(!is_unsupported(&anyhow::anyhow!("network")));
+    }
+
+    #[test]
+    fn unsupported_message_is_localized() {
+        rust_i18n::set_locale("en");
+        assert_eq!(
+            Unsupported("unsupported.comments").to_string(),
+            "Not supported by this platform: comments"
+        );
+        rust_i18n::set_locale("zh-CN");
     }
 }

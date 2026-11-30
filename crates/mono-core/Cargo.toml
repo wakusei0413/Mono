@@ -7,8 +7,13 @@ description = "Mono shared core: domain models, provider abstraction, play queue
 
 [dependencies]
 anyhow.workspace = true
+rust-i18n.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait = "0.1"
 rand = "0.9"
 dirs.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+

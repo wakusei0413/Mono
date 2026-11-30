@@ -1,15 +1,21 @@
-//! Tiny local persistence: JSON files under the platform config dir.
-//! To be replaced by Local-First SQLite in a later phase.
+//! Data directory resolution and small JSON file helpers (used for provider
+//! session files and sidecars; structured local-first data lives in `db`).
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use serde::{Serialize, de::DeserializeOwned};
 
+/// `%APPDATA%\Mono` (or the platform config dir). `MONO_DATA_DIR` overrides
+/// it, so a development instance can run next to the user's own.
 pub fn data_dir() -> PathBuf {
-    let dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Mono");
+    let dir = std::env::var_os("MONO_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::config_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("Mono")
+        });
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

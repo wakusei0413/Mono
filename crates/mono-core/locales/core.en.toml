@@ -1,0 +1,96 @@
+_version = 1
+
+[provider.netease]
+name = "NetEase Cloud Music"
+description = "Scan to sign in; sync playlists, daily mixes and liked songs"
+
+[provider.qqmusic]
+name = "QQ Music"
+description = "QQ Music account and playlists"
+
+[provider.ytmusic]
+name = "YouTube Music"
+description = "Sign in with Google on the web to sync playlists and recommendations (a proxy may be needed in mainland China)"
+
+[provider.spotify]
+name = "Spotify"
+description = "Web sign-in; plays in Spotify's official player, free accounts included"
+
+[provider.applemusic]
+name = "Apple Music"
+description = "Plays through MusicKit (subscription required)"
+
+[provider.bilibili]
+name = "Bilibili"
+description = "Listen to music and covers from videos"
+
+[provider.local]
+name = "Local Music"
+description = "Music from folders on this device; lossless formats supported"
+
+[search_kind]
+tracks = "Songs"
+playlists = "Playlists"
+albums = "Albums"
+artists = "Artists"
+
+[quality]
+standard = "Standard"
+higher = "Very High"
+lossless = "Lossless"
+hires = "Hi-Res"
+
+[play_mode]
+repeat_all = "Repeat All"
+repeat_one = "Repeat One"
+shuffle = "Shuffle"
+
+[login_method]
+qr_app = "Scan QR code"
+qr_qq = "QQ QR code"
+qr_wechat = "WeChat QR code"
+password = "Password"
+sms = "SMS code"
+browser_cookie = "Web Sign-In"
+oauth = "Browser sign-in"
+
+[login_hint]
+qr_app = "Open the %{provider} app and scan the QR code to sign in"
+qr_qq = "Open mobile QQ and scan the QR code to sign in"
+qr_wechat = "Open WeChat and scan the QR code to sign in"
+password = "Sign in with your %{provider} phone number or email and password"
+sms = "Sign in to %{provider} with a code sent to your phone"
+browser_cookie = "Sign in to %{provider} in your browser, then paste the request headers or Cookie"
+oauth = "Sign in to %{provider} in your browser"
+
+[unsupported]
+login = "Sign in"
+oauth = "Browser sign-in"
+login_method = "this sign-in method"
+hot_searches = "hot searches"
+suggestions = "search suggestions"
+home = "Home"
+daily = "Daily Mixes"
+playlists = "playlists"
+album = "albums"
+artist = "artists"
+artist_albums = "artist albums"
+qualities = "audio quality"
+lyrics = "lyrics"
+liked = "liked songs"
+like = "likes"
+subscribe_playlist = "saving playlists"
+create_playlist = "creating playlists"
+add_to_playlist = "adding to playlists"
+remove_from_playlist = "removing from playlists"
+saved_albums = "saved albums"
+save_album = "saving albums"
+followed_artists = "followed artists"
+follow_artist = "following artists"
+like_count = "like counts"
+comments = "comments"
+comment_like = "liking comments"
+post_comment = "posting comments"
+
+[error]
+unsupported = "Not supported by this platform: %{what}"
