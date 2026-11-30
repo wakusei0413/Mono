@@ -9,6 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_audio::PlaybackState;
 use mono_core::{PlayMode, Quality, format_duration};
+use rust_i18n::t;
 
 /// An icon button with a small counter at its top-right, like "100w+".
 fn with_count(count: Option<String>, color: Hsla, button: impl IntoElement) -> impl IntoElement {
@@ -30,12 +31,12 @@ fn with_count(count: Option<String>, color: Hsla, button: impl IntoElement) -> i
         })
 }
 
-fn quality_menu_label(q: Quality) -> &'static str {
+fn quality_menu_label(q: Quality) -> String {
     match q {
-        Quality::Standard => "标准 · 128k",
-        Quality::Higher => "极高 · 320k",
-        Quality::Lossless => "无损 · FLAC",
-        Quality::HiRes => "Hi-Res · 24bit",
+        Quality::Standard => t!("player.quality_standard").into_owned(),
+        Quality::Higher => t!("player.quality_higher").into_owned(),
+        Quality::Lossless => t!("player.quality_lossless").into_owned(),
+        Quality::HiRes => t!("player.quality_hires").into_owned(),
     }
 }
 
@@ -73,6 +74,8 @@ impl MonoApp {
         let quality = s.settings.quality;
         // Show what is actually playing; fall back to the chosen quality.
         let shown_quality = s.stream_quality.unwrap_or(quality);
+        // Official players (Spotify) pick the quality themselves.
+        let official = s.on_official_player();
         // Qualities this song can't be played at are greyed out up front.
         let playable = s.track_qualities.clone();
         let volume = s.settings.volume;
@@ -97,6 +100,7 @@ impl MonoApp {
             PlaybackState::Playing | PlaybackState::Loading
         );
         let state = self.state.clone();
+        let app = cx.entity().clone();
         let cover_in_flight = self.lyrics_anim.is_some();
         let bar_cover_bounds = self.bar_cover_bounds.clone();
         // 0 = normal bar, 1 = fully immersed in the lyrics page.
@@ -141,7 +145,7 @@ impl MonoApp {
                     // Left: now playing
                     .child(
                         h_flex()
-                            .w(sz(320.))
+                            .w(sz(350.))
                             .flex_none()
                             .gap_3()
                             .items_center()
@@ -153,7 +157,14 @@ impl MonoApp {
                                 let state_like = state.clone();
                                 let state_comments = state.clone();
                                 let state_links = state.clone();
+                                let state_more = state.clone();
+                                let app_more = app.clone();
                                 let t_like = t.clone();
+                                let t_more = t.clone();
+                                let can_playlist_write = state
+                                    .read(cx)
+                                    .provider_caps(t.key.provider)
+                                    .has(mono_core::Capability::PlaylistWrite);
                                 this.child(
                                     div()
                                         .id("now-cover")
@@ -168,7 +179,7 @@ impl MonoApp {
                                         .rounded_md()
                                         .tooltip(|window, cx| {
                                             gpui_kit::component::tooltip::Tooltip::new(
-                                                "打开歌词页 (Ctrl+L)",
+                                                t!("player.open_lyrics").to_string(),
                                             )
                                             .build(window, cx)
                                         })
@@ -180,7 +191,11 @@ impl MonoApp {
                                         })
                                         // Hidden while it "flies" to/from the lyrics page.
                                         .when(cover_in_flight, |d| d.opacity(0.))
-                                        .child(cover(t.album.cover_url.as_deref(), 52., cx))
+                                        .child(cover(
+                                            t.album.cover_url.as_deref(),
+                                            super::widgets::BAR_COVER,
+                                            cx,
+                                        ))
                                         .child(
                                             div()
                                                 .absolute()
@@ -249,9 +264,9 @@ impl MonoApp {
                                     .tooltip(
                                         move |window, cx| {
                                             gpui_kit::component::tooltip::Tooltip::new(if liked {
-                                                "取消喜欢"
+                                                t!("player.unlike").to_string()
                                             } else {
-                                                "喜欢"
+                                                t!("player.like").to_string()
                                             })
                                             .build(window, cx)
                                         },
@@ -273,11 +288,98 @@ impl MonoApp {
                                         )
                                         .tooltip(
                                             |window, cx| {
-                                                gpui_kit::component::tooltip::Tooltip::new("评论")
-                                                    .build(window, cx)
+                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                    t!("player.comments").to_string(),
+                                                )
+                                                .build(window, cx)
                                             },
                                         ),
                                     ))
+                                })
+                                .child({
+                                    let pid = t_more.key.provider;
+                                    let has_album = !t_more.album.id.is_empty();
+                                    let first_artist = t_more
+                                        .artists
+                                        .first()
+                                        .filter(|a| !a.id.is_empty())
+                                        .cloned();
+                                    Button::new("more-now")
+                                        .ghost()
+                                        .small()
+                                        .text_color(fg)
+                                        .icon(lucide("ellipsis"))
+                                        .tooltip(t!("player.more"))
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomLeft,
+                                            move |mut menu, _, _| {
+                                                if can_playlist_write {
+                                                    let app = app_more.clone();
+                                                    let track = t_more.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(t!(
+                                                            "player.add_to_playlist"
+                                                        ))
+                                                        .icon(lucide("list-music"))
+                                                        .on_click(move |_, window, cx| {
+                                                            let track = track.clone();
+                                                            app.update(cx, |this, cx| {
+                                                                this.open_add_to_playlist(
+                                                                    track, window, cx,
+                                                                )
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                                if can_playlist_write
+                                                    && (has_album || first_artist.is_some())
+                                                {
+                                                    menu = menu.item(PopupMenuItem::separator());
+                                                }
+                                                if has_album {
+                                                    let state = state_more.clone();
+                                                    let album_id = t_more.album.id.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(t!("player.view_album"))
+                                                            .icon(lucide("disc-3"))
+                                                            .on_click(move |_, _, cx| {
+                                                                let id = album_id.clone();
+                                                                state.update(cx, |s, cx| {
+                                                                    s.navigate(
+                                                                        crate::state::Route::Album(
+                                                                            pid, id,
+                                                                        ),
+                                                                        cx,
+                                                                    )
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                if let Some(artist) = first_artist.clone() {
+                                                    let state = state_more.clone();
+                                                    let artist_id = artist.id;
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(t!(
+                                                            "player.view_artist",
+                                                            name = artist.name
+                                                        ))
+                                                        .icon(lucide("mic-vocal"))
+                                                        .on_click(move |_, _, cx| {
+                                                            let id = artist_id.clone();
+                                                            state.update(cx, |s, cx| {
+                                                                s.navigate(
+                                                                    crate::state::Route::Artist(
+                                                                        pid, id,
+                                                                    ),
+                                                                    cx,
+                                                                )
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                                menu
+                                            },
+                                        )
                                 })
                             })
                             .when(!has_track, |this| {
@@ -285,7 +387,7 @@ impl MonoApp {
                                     div()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
-                                        .child("Mono · 单声道"),
+                                        .child(t!("player.brand")),
                                 )
                             }),
                     )
@@ -313,7 +415,7 @@ impl MonoApp {
                                     .text_color(fg)
                                     .icon(own_icon(own::PREV))
                                     .disabled(!has_track)
-                                    .tooltip("上一首 (Ctrl+←)")
+                                    .tooltip(t!("player.previous"))
                                     .on_click({
                                         let state = state.clone();
                                         move |_, _, cx| state.update(cx, |s, cx| s.previous(cx))
@@ -332,6 +434,12 @@ impl MonoApp {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.primary_hover))
                                     .active(|s| s.bg(theme.primary_active))
+                                    .tooltip(|window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            t!("player.play_pause").to_string(),
+                                        )
+                                        .build(window, cx)
+                                    })
                                     .child(if playing && !loading {
                                         own_icon(own::PAUSE).size_5()
                                     } else if loading {
@@ -350,7 +458,7 @@ impl MonoApp {
                                     .text_color(fg)
                                     .icon(own_icon(own::NEXT))
                                     .disabled(!has_track)
-                                    .tooltip("下一首 (Ctrl+→)")
+                                    .tooltip(t!("player.next"))
                                     .on_click({
                                         let state = state.clone();
                                         move |_, _, cx| state.update(cx, |s, cx| s.next(cx))
@@ -361,7 +469,7 @@ impl MonoApp {
                                     .ghost()
                                     .text_color(if show_queue { theme.primary } else { fg })
                                     .icon(lucide("list-music"))
-                                    .tooltip("播放队列")
+                                    .tooltip(t!("player.queue"))
                                     .on_click({
                                         let state = state.clone();
                                         move |_, _, cx| state.update(cx, |s, cx| s.toggle_queue(cx))
@@ -381,42 +489,45 @@ impl MonoApp {
                                 format_duration(status.position.as_millis() as u64),
                                 format_duration(status.duration.as_millis() as u64)
                             )))
-                            .child({
+                            .when(!official, |d| {
                                 let state = state.clone();
-                                Button::new("quality")
-                                    .outline()
-                                    .xsmall()
-                                    .text_color(muted)
-                                    // In the lyrics page the bar is transparent; keep the
-                                    // badge transparent too instead of a white chip.
-                                    .when(p > 0.0, |b| {
-                                        b.bg(transparent_black()).border_color(muted.opacity(0.6))
-                                    })
-                                    .label(shown_quality.label())
-                                    .tooltip("音质")
-                                    .dropdown_menu_with_anchor(
-                                        Anchor::BottomRight,
-                                        move |menu, _, _| {
-                                            let playable = playable.clone();
-                                            Quality::ALL.iter().rev().fold(menu, |menu, &q| {
-                                                let state = state.clone();
-                                                menu.item(
-                                                    PopupMenuItem::new(quality_menu_label(q))
-                                                        .checked(q == quality)
-                                                        .disabled(
-                                                            playable
-                                                                .as_ref()
-                                                                .is_some_and(|a| !a.contains(&q)),
-                                                        )
-                                                        .on_click(move |_, _, cx| {
-                                                            state.update(cx, |s, cx| {
-                                                                s.set_quality(q, cx)
-                                                            })
-                                                        }),
-                                                )
-                                            })
-                                        },
-                                    )
+                                d.child(
+                                    Button::new("quality")
+                                        .outline()
+                                        .xsmall()
+                                        .text_color(muted)
+                                        // In the lyrics page the bar is transparent; keep the
+                                        // badge transparent too instead of a white chip.
+                                        .when(p > 0.0, |b| {
+                                            b.bg(transparent_black())
+                                                .border_color(muted.opacity(0.6))
+                                        })
+                                        .label(shown_quality.label())
+                                        .tooltip(t!("player.quality"))
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomRight,
+                                            move |menu, _, _| {
+                                                let playable = playable.clone();
+                                                Quality::ALL.iter().rev().fold(menu, |menu, &q| {
+                                                    let state = state.clone();
+                                                    menu.item(
+                                                        PopupMenuItem::new(quality_menu_label(q))
+                                                            .checked(q == quality)
+                                                            .disabled(
+                                                                playable.as_ref().is_some_and(
+                                                                    |a| !a.contains(&q),
+                                                                ),
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                state.update(cx, |s, cx| {
+                                                                    s.set_quality(q, cx)
+                                                                })
+                                                            }),
+                                                    )
+                                                })
+                                            },
+                                        ),
+                                )
                             })
                             .child(
                                 Button::new("mute")

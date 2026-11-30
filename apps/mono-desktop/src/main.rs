@@ -4,13 +4,22 @@
 
 mod app_identity;
 mod assets;
+mod backdrop;
+mod hotkeys;
+mod i18n;
 mod image_cache;
 mod media;
 mod runtime;
 mod smooth_scroll;
+mod spotify_player;
 mod state;
 mod theme;
+mod touch;
+mod tray;
 mod ui;
+mod webview_login;
+
+rust_i18n::i18n!("locales", fallback = "en");
 
 use std::sync::Arc;
 
@@ -24,6 +33,10 @@ fn main() {
 
     // Must run before any window exists.
     app_identity::register();
+
+    // Resolve the UI language before the first frame (and before gpui-kit's
+    // own localized component strings are used).
+    i18n::init_from_settings();
 
     gpui_kit::application()
         .with_assets(assets::Assets)

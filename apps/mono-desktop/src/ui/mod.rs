@@ -4,13 +4,18 @@ mod home;
 mod login;
 mod lyrics;
 mod player_bar;
+mod playlist_picker;
 mod queue;
 mod search;
+mod search_box;
 mod settings;
 mod sidebar;
 mod title_bar;
 mod tracks;
 pub mod widgets;
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 #[allow(unused_imports)]
 use self::widgets::sz;
@@ -21,6 +26,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use rust_i18n::t;
 
 use crate::state::{AppEvent, AppState, Route};
 
@@ -33,7 +39,10 @@ actions!(
         PrevTrack,
         ToggleLyrics,
         GoBack,
-        FocusSearch
+        FocusSearch,
+        OpenSettings,
+        CloseSettings,
+        QuitApp
     ]
 );
 
@@ -41,12 +50,91 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", CloseOverlay, Some("MonoApp")),
         KeyBinding::new("ctrl-p", TogglePlay, Some("MonoApp")),
+        KeyBinding::new("space", TogglePlay, Some("MonoApp && !Input && !PopupMenu")),
         KeyBinding::new("ctrl-right", NextTrack, Some("MonoApp")),
         KeyBinding::new("ctrl-left", PrevTrack, Some("MonoApp")),
         KeyBinding::new("ctrl-l", ToggleLyrics, Some("MonoApp")),
         KeyBinding::new("alt-left", GoBack, Some("MonoApp")),
         KeyBinding::new("ctrl-f", FocusSearch, Some("MonoApp")),
+        KeyBinding::new("ctrl-,", OpenSettings, Some("MonoApp")),
+        KeyBinding::new("ctrl-q", QuitApp, Some("MonoApp")),
+        KeyBinding::new("ctrl-w", CloseSettings, Some("SettingsWindow")),
+        KeyBinding::new(
+            "escape",
+            CloseSettings,
+            Some("SettingsWindow && !Input && !PopupMenu"),
+        ),
     ]);
+}
+
+#[cfg(target_os = "windows")]
+fn win32_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+fn hide_window_to_tray(window: &mut Window, cx: &mut App) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = cx;
+        if let Some(hwnd) = win32_hwnd(window) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+                );
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        cx.hide();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = cx;
+        window.minimize_window();
+    }
+}
+
+fn show_window_from_tray(window: &mut Window, cx: &mut App) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = win32_hwnd(window) {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+            };
+            unsafe {
+                let cmd = if IsIconic(hwnd).as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_SHOW
+                };
+                let _ = ShowWindow(hwnd, cmd);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+    cx.activate(true);
+    window.activate_window();
+}
+
+fn is_window_hidden(window: &Window, hidden_flag: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(hwnd) = win32_hwnd(window) {
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+            unsafe {
+                return !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool();
+            }
+        }
+    }
+    let _ = window;
+    hidden_flag
 }
 
 pub struct MonoApp {
@@ -61,6 +149,7 @@ pub struct MonoApp {
     home_scroll: ScrollHandle,
     track_list: tracks::TrackListState,
     search_list: search::SearchListState,
+    search_box: search_box::SearchBox,
     lyrics: lyrics::LyricsScroll,
     /// Lyrics page slide / cover transition in progress.
     lyrics_anim: Option<lyrics::LyricsAnim>,
@@ -78,21 +167,38 @@ pub struct MonoApp {
     queue_shown: bool,
     /// System media controls (SMTC on Windows); `None` if unavailable.
     media: Option<crate::media::MediaKeys>,
-    _media_poll: Task<()>,
+    /// System tray icon + context menu; `None` if unavailable.
+    tray: Option<crate::tray::TrayController>,
+    /// System-wide global hotkeys; `None` if unavailable.
+    hotkeys: Option<crate::hotkeys::GlobalHotkeys>,
+    /// Set to `true` when explicitly quitting (tray Exit / Ctrl+Q) so
+    /// `on_window_should_close` allows the window to close.
+    force_quit: Rc<Cell<bool>>,
+    /// Tracks whether the window was hidden to the tray.
+    window_hidden: Rc<Cell<bool>>,
+    _system_poll: Task<()>,
     /// Bounded cover-art cache shared by every `img()` in the window.
     image_cache: Entity<crate::image_cache::LruImageCache>,
+    /// Cover-derived color-blended ambient backdrop for the now-playing page.
+    backdrop: crate::backdrop::BackdropController,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
+    /// Open standalone Settings window, if any (single-instance).
+    settings_window: Rc<Cell<Option<AnyWindowHandle>>>,
+    _touch: Option<crate::touch::WindowsTouch>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl MonoApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = cx.new(AppState::new);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索音乐、歌手、歌单"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search.placeholder")));
         let comment_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("说点什么…（回车发布）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("comments.input_placeholder")));
         let progress = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
-        let volume_value = state.read(cx).settings.volume;
+        let (volume_value, global_hotkeys_enabled) = {
+            let s = state.read(cx);
+            (s.settings.volume, s.settings.global_hotkeys)
+        };
         let volume = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -101,9 +207,47 @@ impl MonoApp {
                 .default_value(volume_value)
         });
 
+        let force_quit = Rc::new(Cell::new(false));
+        let window_hidden = Rc::new(Cell::new(false));
+        let settings_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
+        let tray = crate::tray::TrayController::new();
+        let has_tray = tray.is_some();
+
+        // Intercept window close (X button / Alt+F4): persist playback state and
+        // hide to the system tray when `close_to_tray` is enabled.
+        {
+            let state_close = state.clone();
+            let force_quit_close = force_quit.clone();
+            let hidden_close = window_hidden.clone();
+            let settings_close = settings_window.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                let close_to_tray = state_close.update(cx, |s, _| {
+                    s.save_playback();
+                    s.settings.close_to_tray
+                });
+                if !force_quit_close.get() && has_tray && close_to_tray {
+                    hide_window_to_tray(window, cx);
+                    hidden_close.set(true);
+                    return false;
+                }
+                if let Some(handle) = settings_close.take() {
+                    let _ = handle.update(cx, |_, w, _| w.remove_window());
+                }
+                true
+            });
+        }
+
         let subscriptions = vec![
+            // Back in the foreground: pick up library changes made in other
+            // clients (likes, collected playlists / albums …).
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.state.update(cx, |s, cx| s.on_window_activated(cx));
+                }
+            }),
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.sync_progress(window, cx);
+                this.sync_volume_and_hotkeys(window, cx);
                 cx.notify();
             }),
             cx.subscribe_in(
@@ -111,33 +255,55 @@ impl MonoApp {
                 window,
                 |this, _, event: &AppEvent, window, cx| match event {
                     AppEvent::Notify(msg) => {
-                        window.push_notification(Notification::new().message(msg.clone()), cx);
+                        if !this.is_settings_active(cx) {
+                            window.push_notification(Notification::new().message(msg.clone()), cx);
+                        }
                     }
                     AppEvent::Error(msg) => {
-                        window.push_notification(Notification::error(msg.clone()), cx);
+                        if !this.is_settings_active(cx) {
+                            window.push_notification(Notification::error(msg.clone()), cx);
+                        }
                     }
                     AppEvent::Navigated => {
                         this.home_scroll.set_offset(point(sz(0.), sz(0.)));
                         this.track_list.invalidate();
                     }
+                    AppEvent::LanguageChanged => {
+                        this.refresh_placeholders(window, cx);
+                        this.retranslate_tray();
+                        cx.notify();
+                    }
                 },
             ),
-            cx.subscribe_in(&search, window, |this, input, event: &InputEvent, _, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    let q = input.read(cx).value().trim().to_string();
-                    if !q.is_empty() {
-                        this.state
-                            .update(cx, |s, cx| s.navigate(Route::Search(q), cx));
+            cx.subscribe_in(
+                &search,
+                window,
+                |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        let q = input.read(cx).value().trim().to_string();
+                        this.close_search_dropdown(cx);
+                        if !q.is_empty() {
+                            this.state
+                                .update(cx, |s, cx| s.navigate(Route::Search(q), cx));
+                        }
                     }
-                }
-            }),
+                    InputEvent::Focus => this.search_focused(cx),
+                    InputEvent::Change => this.search_changed(window, cx),
+                    InputEvent::Blur => {
+                        this.search_blurred(window, cx);
+                        this.reclaim_root_focus_if_unfocused(window, cx)
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &comment_input,
                 window,
-                |this, input, event: &InputEvent, window, cx| {
-                    if let InputEvent::PressEnter { .. } = event {
+                |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
                         this.submit_comment(input.clone(), window, cx);
                     }
+                    InputEvent::Blur => this.reclaim_root_focus_if_unfocused(window, cx),
+                    _ => {}
                 },
             ),
             cx.subscribe(&progress, |this, _, event: &SliderEvent, cx| match event {
@@ -158,14 +324,14 @@ impl MonoApp {
             }),
         ];
 
-        // Media keys / SMTC: poll button events and publish now-playing info.
-        let media_poll = cx.spawn_in(window, async move |this, cx| {
+        // Poll SMTC media keys, system tray events, and global hotkeys.
+        let system_poll = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(120))
+                    .timer(std::time::Duration::from_millis(90))
                     .await;
                 if this
-                    .update_in(cx, |this, window, cx| this.pump_media(window, cx))
+                    .update_in(cx, |this, window, cx| this.pump_system(window, cx))
                     .is_err()
                 {
                     break;
@@ -184,6 +350,7 @@ impl MonoApp {
             home_scroll: ScrollHandle::new(),
             track_list: tracks::TrackListState::default(),
             search_list: search::SearchListState::default(),
+            search_box: Default::default(),
             lyrics: lyrics::LyricsScroll::default(),
             lyrics_anim: None,
             lyrics_shown: false,
@@ -195,12 +362,42 @@ impl MonoApp {
             queue_anim: None,
             queue_shown: false,
             media: crate::media::MediaKeys::new(window),
-            _media_poll: media_poll,
+            tray,
+            hotkeys: crate::hotkeys::GlobalHotkeys::new(global_hotkeys_enabled),
+            force_quit,
+            window_hidden,
+            _system_poll: system_poll,
             image_cache: crate::image_cache::LruImageCache::new(cx),
+            backdrop: crate::backdrop::BackdropController::new(),
             smooth_scroll: Default::default(),
+            settings_window,
+            _touch: crate::touch::WindowsTouch::install(window, cx),
             _subscriptions: subscriptions,
         };
+
+        // Sync restored playback progress into the slider right away.
+        cx.defer_in(window, |this, window, cx| {
+            this.sync_progress(window, cx);
+        });
+
+        // Dev shortcut: `MONO_DEV_ROUTE=settings` opens the standalone settings window.
+        if std::env::var("MONO_DEV_ROUTE").is_ok_and(|v| v == "settings") {
+            cx.defer_in(window, |this, _, cx| this.open_settings_window(cx));
+        }
+
+        // Dev shortcut: `MONO_DEV_SUGGEST=<keyword>` (or `=` for hot searches)
+        // opens the search-box dropdown on start.
+        if let Ok(kw) = std::env::var("MONO_DEV_SUGGEST") {
+            cx.defer_in(window, move |this, window, cx| {
+                this.search
+                    .update(cx, |s, cx| s.set_value(kw.clone(), window, cx));
+                this.search.update(cx, |s, cx| s.focus(window, cx));
+                this.search_focused(cx);
+            });
+        }
+
         // Dev shortcut: `MONO_DEV_LOGIN=1` opens the QR login dialog on start.
+
         if std::env::var("MONO_DEV_LOGIN").is_ok_and(|v| v == "1") {
             cx.defer_in(window, |this, window, cx| {
                 let primary = this.state.read(cx).primary();
@@ -208,6 +405,97 @@ impl MonoApp {
             });
         }
         this
+    }
+
+    fn reclaim_root_focus_if_unfocused(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |this, window, cx| {
+            if window.focused(cx).is_none() {
+                this.focus.focus(window, cx);
+            }
+        });
+    }
+
+    pub(super) fn show_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        show_window_from_tray(window, cx);
+        self.window_hidden.set(false);
+    }
+
+    fn hide_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, _| s.save_playback());
+        hide_window_to_tray(window, cx);
+        self.window_hidden.set(true);
+    }
+
+    fn toggle_window_visibility(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if is_window_hidden(window, self.window_hidden.get()) {
+            self.show_window(window, cx);
+        } else {
+            self.hide_window(window, cx);
+        }
+    }
+
+    pub(super) fn is_settings_open(&self) -> bool {
+        self.settings_window.get().is_some()
+    }
+
+    fn is_settings_active(&self, cx: &App) -> bool {
+        self.settings_window
+            .get()
+            .is_some_and(|handle| cx.active_window() == Some(handle))
+    }
+
+    pub(super) fn open_settings_window(&self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window.get() {
+            let brought = handle.update(cx, |_, window, cx| {
+                show_window_from_tray(window, cx);
+            });
+            if brought.is_ok() {
+                return;
+            }
+            self.settings_window.set(None);
+        }
+
+        let state = self.state.clone();
+        let image_cache = self.image_cache.clone();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(820.), px(700.)), cx)),
+            window_min_size: Some(size(px(640.), px(520.))),
+            titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        };
+
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| settings::SettingsWindow::new(state, image_cache, window, cx))
+        }) {
+            Ok((handle, view)) => {
+                self.settings_window.set(Some(handle));
+                cx.observe_release(&view, |this, _, cx| {
+                    this.settings_window.set(None);
+                    cx.notify();
+                })
+                .detach();
+                cx.notify();
+            }
+            Err(e) => log::error!("failed to open settings window: {e}"),
+        }
+    }
+
+    fn close_settings_window(&self, cx: &mut App) {
+        if let Some(handle) = self.settings_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, _| s.save_playback());
+        self.force_quit.set(true);
+        self.close_settings_window(cx);
+        // Drop tray & hotkeys cleanly before quitting.
+        self.hotkeys = None;
+        self.tray = None;
+        window.remove_window();
+        cx.quit();
     }
 
     fn sync_progress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -224,41 +512,110 @@ impl MonoApp {
             .update(cx, |p, cx| p.set_value(ratio, window, cx));
     }
 
-    fn pump_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::media::SeekDirection;
-        use souvlaki::MediaControlEvent as E;
-        let Some(media) = self.media.as_mut() else {
-            return;
+    fn sync_volume_and_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (vol, hotkeys_on) = {
+            let s = self.state.read(cx);
+            (s.settings.volume, s.settings.global_hotkeys)
         };
-        for event in media.drain() {
-            self.state.update(cx, |s, cx| match event {
-                E::Play => s.play(cx),
-                E::Pause | E::Stop => s.pause(cx),
-                E::Toggle => s.toggle_play(cx),
-                E::Next => s.next(cx),
-                E::Previous => s.previous(cx),
-                E::SetPosition(p) => s.seek(p.0, cx),
-                E::Seek(dir) | E::SeekBy(dir, _) => {
-                    let step = match event {
-                        E::SeekBy(_, d) => d,
-                        _ => std::time::Duration::from_secs(10),
-                    };
-                    let pos = s.status.position;
-                    let to = match dir {
-                        SeekDirection::Forward => pos + step,
-                        SeekDirection::Backward => pos.saturating_sub(step),
-                    };
-                    s.seek(to.min(s.status.duration), cx);
-                }
-                E::Raise => window.activate_window(),
-                _ => {}
-            });
+        let cur_slider = self.volume.read(cx).value().end();
+        if (cur_slider - vol).abs() > 0.005 {
+            self.volume.update(cx, |v, cx| v.set_value(vol, window, cx));
         }
-        let s = self.state.read(cx);
-        let track = s.current_track().cloned();
-        let status = s.status.clone();
+        if let Some(hk) = self.hotkeys.as_mut() {
+            hk.set_enabled(hotkeys_on);
+        }
+    }
+
+    fn refresh_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let search = t!("search.placeholder").to_string();
+        self.search
+            .update(cx, |s, cx| s.set_placeholder(search, window, cx));
+        let comment = t!("comments.input_placeholder").to_string();
+        self.comment_input
+            .update(cx, |s, cx| s.set_placeholder(comment, window, cx));
+    }
+
+    fn retranslate_tray(&mut self) {
+        if let Some(tray) = self.tray.as_mut() {
+            tray.retranslate();
+        }
+    }
+
+    fn pump_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::hotkeys::HotkeyAction as H;
+        use crate::media::SeekDirection;
+        use crate::tray::TrayAction as T;
+        use souvlaki::MediaControlEvent as E;
+
+        // 1. SMTC / OS media controls
+        if let Some(media) = self.media.as_mut() {
+            for event in media.drain() {
+                if matches!(event, E::Raise) {
+                    self.show_window(window, cx);
+                    continue;
+                }
+                self.state.update(cx, |s, cx| match event {
+                    E::Play => s.play(cx),
+                    E::Pause | E::Stop => s.pause(cx),
+                    E::Toggle => s.toggle_play(cx),
+                    E::Next => s.next(cx),
+                    E::Previous => s.previous(cx),
+                    E::SetPosition(p) => s.seek(p.0, cx),
+                    E::Seek(dir) | E::SeekBy(dir, _) => {
+                        let step = match event {
+                            E::SeekBy(_, d) => d,
+                            _ => std::time::Duration::from_secs(10),
+                        };
+                        let pos = s.status.position;
+                        let to = match dir {
+                            SeekDirection::Forward => pos + step,
+                            SeekDirection::Backward => pos.saturating_sub(step),
+                        };
+                        s.seek(to.min(s.status.duration), cx);
+                    }
+                    _ => {}
+                });
+            }
+        }
+
+        // 2. System tray icon & menu events
+        let tray_actions = self.tray.as_ref().map(|t| t.drain()).unwrap_or_default();
+        for action in tray_actions {
+            match action {
+                T::ShowWindow => self.show_window(window, cx),
+                T::TogglePlay => self.state.update(cx, |s, cx| s.toggle_play(cx)),
+                T::Prev => self.state.update(cx, |s, cx| s.previous(cx)),
+                T::Next => self.state.update(cx, |s, cx| s.next(cx)),
+                T::Quit => {
+                    self.quit_app(window, cx);
+                    return;
+                }
+            }
+        }
+
+        // 3. System-wide global hotkeys
+        let hk_actions = self.hotkeys.as_ref().map(|h| h.drain()).unwrap_or_default();
+        for action in hk_actions {
+            match action {
+                H::TogglePlay => self.state.update(cx, |s, cx| s.toggle_play(cx)),
+                H::PrevTrack => self.state.update(cx, |s, cx| s.previous(cx)),
+                H::NextTrack => self.state.update(cx, |s, cx| s.next(cx)),
+                H::VolumeUp => self.state.update(cx, |s, cx| s.adjust_volume(0.05, cx)),
+                H::VolumeDown => self.state.update(cx, |s, cx| s.adjust_volume(-0.05, cx)),
+                H::ToggleWindow => self.toggle_window_visibility(window, cx),
+            }
+        }
+
+        // 4. Publish current state to SMTC & tray
+        let (track, status, playing) = {
+            let s = self.state.read(cx);
+            (s.current_track().cloned(), s.status.clone(), s.is_playing())
+        };
         if let Some(media) = self.media.as_mut() {
             media.sync(track.as_ref(), &status);
+        }
+        if let Some(tray) = self.tray.as_mut() {
+            tray.sync(track.as_ref(), playing);
         }
     }
 
@@ -266,11 +623,11 @@ impl MonoApp {
         let route = self.state.read(cx).route.clone();
         match route {
             Route::Home => self.render_home(window, cx),
-            Route::Settings => self.render_settings(window, cx),
             Route::Search(keyword) => self.render_search(keyword, window, cx),
-            Route::SavedAlbums(p) | Route::FollowedArtists(p) => {
-                let albums = matches!(route_for_collection(&self.state, cx), Some(true));
-                self.render_collection(p, albums, window, cx)
+            Route::Playlists => self.render_library(collection::LibraryKind::Playlists, window, cx),
+            Route::SavedAlbums => self.render_library(collection::LibraryKind::Albums, window, cx),
+            Route::FollowedArtists => {
+                self.render_library(collection::LibraryKind::Artists, window, cx)
             }
             route => self.render_track_page(route, window, cx),
         }
@@ -320,6 +677,44 @@ impl Render for MonoApp {
         window.set_rem_size(sz(16.));
         widgets::set_device_scale(window.scale_factor());
 
+        // Pre-warm and crossfade the cover-derived ambient backdrop as soon as
+        // the current track's cover finishes decoding in the shared image cache.
+        let current_cover = self
+            .state
+            .read(cx)
+            .current_track()
+            .and_then(|t| t.album.cover_url.clone());
+        let image_cache = self.image_cache.clone();
+        // Decode the now-playing page's big cover (and the next track's
+        // covers) ahead of time: opening the page then shows the sharp image
+        // right away instead of the small one being swapped for it mid-flight.
+        {
+            let s = self.state.read(cx);
+            let next_cover = s
+                .queue
+                .peek_next(true)
+                .and_then(|t| t.album.cover_url.clone());
+            let k = widgets::scale();
+            let mut resources = Vec::new();
+            for url in current_cover.iter().chain(next_cover.iter()) {
+                resources.push(widgets::img_resource(url, widgets::BAR_COVER * k));
+                resources.push(widgets::img_resource(url, lyrics::BIG_COVER * k));
+            }
+            image_cache.update(cx, |c, cx| {
+                for r in &resources {
+                    c.prefetch(r, window, cx);
+                }
+            });
+        }
+        self.backdrop.sync(
+            current_cover.as_deref(),
+            lyrics::BIG_COVER,
+            &image_cache,
+            window,
+            cx,
+            |this| &mut this.backdrop,
+        );
+
         // Lyrics page transition: start one whenever visibility flips.
         if show_lyrics != self.lyrics_shown {
             self.lyrics_shown = show_lyrics;
@@ -343,13 +738,22 @@ impl Render for MonoApp {
             .as_ref()
             .and_then(|_| self.render_cover_flight(lyrics_progress, window, cx));
         self.lyrics_progress = lyrics_progress;
-
+        let search_dropdown = self.render_search_dropdown(cx);
         v_flex_full()
             .image_cache(self.image_cache.clone())
             .id("mono-app")
             .key_context("MonoApp")
             .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    // Ensure clicking non-input surfaces returns focus to MonoApp so
+                    // Spacebar play/pause works after leaving a text input.
+                    this.reclaim_root_focus_if_unfocused(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
+                this.close_search_dropdown(cx);
                 this.state.update(cx, |s, cx| s.close_overlay(cx))
             }))
             .on_action(cx.listener(|this, _: &TogglePlay, _, cx| {
@@ -372,6 +776,12 @@ impl Render for MonoApp {
             )
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.search.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
+                this.open_settings_window(cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
+                this.quit_app(window, cx);
             }))
             .relative()
             .bg(cx.theme().background)
@@ -402,15 +812,7 @@ impl Render for MonoApp {
                 this.child(self.render_queue(queue_progress, show_lyrics, cx))
             })
             .children(flight)
-    }
-}
-
-/// `Some(true)` on the saved-albums page, `Some(false)` on followed artists.
-fn route_for_collection(state: &Entity<AppState>, cx: &App) -> Option<bool> {
-    match state.read(cx).route {
-        Route::SavedAlbums(_) => Some(true),
-        Route::FollowedArtists(_) => Some(false),
-        _ => None,
+            .children(search_dropdown)
     }
 }
 

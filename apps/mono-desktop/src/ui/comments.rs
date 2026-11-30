@@ -8,6 +8,7 @@ use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{Comment, format_compact};
+use rust_i18n::t;
 
 use super::MonoApp;
 use super::widgets::{sz, thumb};
@@ -35,13 +36,13 @@ fn relative_time(ms: u64) -> String {
         .unwrap_or(0);
     let secs = now.saturating_sub(ms) / 1000;
     if secs < 60 {
-        return "刚刚".into();
+        return t!("comments.just_now").into_owned();
     }
     if secs < 3600 {
-        return format!("{}分钟前", secs / 60);
+        return t!("comments.minutes_ago", n = secs / 60).into_owned();
     }
     if secs < 86_400 {
-        return format!("{}小时前", secs / 3600);
+        return t!("comments.hours_ago", n = secs / 3600).into_owned();
     }
     let (y, m, d) = civil(ms as i64 / 1000 + 8 * 3600);
     let (ny, ..) = civil(now as i64 / 1000 + 8 * 3600);
@@ -122,9 +123,11 @@ fn comment_row(
                         .items_center()
                         .text_xs()
                         .text_color(white().opacity(0.4))
-                        .child(match &c.location {
-                            Some(loc) => format!("{} · {loc}", relative_time(c.time_ms)),
-                            None => relative_time(c.time_ms),
+                        .child(match (c.time_ms > 0, &c.location) {
+                            (true, Some(loc)) => format!("{} · {loc}", relative_time(c.time_ms)),
+                            (true, None) => relative_time(c.time_ms),
+                            (false, Some(loc)) => loc.clone(),
+                            (false, None) => String::new(),
                         })
                         .child(
                             h_flex()
@@ -240,9 +243,9 @@ impl MonoApp {
                                 .text_sm()
                                 .text_color(white().opacity(0.5))
                                 .child(if can_write {
-                                    "还没有评论，来写第一条吧"
+                                    t!("comments.empty_hint")
                                 } else {
-                                    "暂无评论"
+                                    t!("comments.empty")
                                 }),
                         )
                     })
@@ -261,7 +264,7 @@ impl MonoApp {
                 .py_10()
                 .text_sm()
                 .text_color(white().opacity(0.6))
-                .child(format!("评论加载失败：{e}"))
+                .child(t!("comments.load_failed", error = e).into_owned())
                 .into_any_element(),
             _ => div()
                 .py_16()
@@ -283,7 +286,7 @@ impl MonoApp {
                         let state = state.clone();
                         d.child(chip(
                             "view-hot",
-                            "精彩评论".into(),
+                            t!("comments.hot").into_owned(),
                             hot_view,
                             move |_, _, cx| {
                                 state.update(cx, |s, cx| s.set_comment_view(CommentView::Hot, cx))
@@ -294,7 +297,7 @@ impl MonoApp {
                         let state = state.clone();
                         chip(
                             "view-latest",
-                            format!("最新评论 {}", group_digits(total)),
+                            t!("comments.latest", count = group_digits(total)).into_owned(),
                             !hot_view,
                             move |_, _, cx| {
                                 state
@@ -349,7 +352,7 @@ impl MonoApp {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.submit_comment(input.clone(), window, cx)
                                 }))
-                                .child("发布"),
+                                .child(t!("comments.publish")),
                         ),
                 )
             })

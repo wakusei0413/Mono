@@ -6,33 +6,60 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use gpui_kit::*;
-use mono_audio::{LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Player, Status};
+use mono_audio::{
+    AudioCache, CacheStats, CachedAudioMeta, DEFAULT_CACHE_LIMIT_MB, DEFAULT_PREFETCH_BYTES,
+    LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Player, PrefetchRequest, Status,
+};
 use mono_core::{
-    AlbumSummary, ArtistSummary, BackendKind, Capability, CommentPage, HomeSection, Lyrics,
-    MusicProvider, PlayMode, PlayQueue, PlaybackRoute, PlaylistSummary, ProviderCapabilities,
-    ProviderId, Quality, SearchKind, SearchPage, SearchResults, StreamSource, Track, UserProfile,
-    is_unsupported, storage,
+    AlbumSummary, ArtistSummary, BackendKind, Capability, CommentPage, Database, DelegatedPlayback,
+    HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue, PlaybackRoute, PlaylistSummary,
+    ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage, SearchResults, StreamSource,
+    Track, TrackKey, UserProfile, is_unsupported, now_ms, storage,
 };
 use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID, LocalPlaylist, LocalProvider};
 use mono_provider_netease::NetEaseProvider;
 use mono_provider_qqmusic::QqMusicProvider;
+use mono_provider_spotify::SpotifyProvider;
+use mono_provider_ytmusic::YouTubeMusicProvider;
+use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime;
+use crate::spotify_player::SpotifyPlayer;
 
-const SETTINGS_FILE: &str = "settings.json";
-const RECENT_FILE: &str = "recent.json";
-const RECENT_MAX: usize = 300;
+const SETTINGS_KV_KEY: &str = "settings";
+/// Number of recent plays loaded into memory for the Recent page (SQLite keeps full history).
+const RECENT_DISPLAY_LIMIT: usize = 500;
+const PLAYBACK_SAVE_INTERVAL: Duration = Duration::from_secs(3);
+const PREFETCH_REMAINING: Duration = Duration::from_secs(20);
+/// Cached lyrics younger than this skip re-fetching from the provider.
+const LYRICS_CACHE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// What the UI calls "100%": the user found 90% of the raw layout the right
 /// size, so all zoom steps are relative to that.
 pub const UI_BASE: f32 = 0.9;
 
 fn session_file(id: ProviderId) -> String {
     format!("{}-session.json", id.key())
+}
+
+fn route_cache_key(route: &Route) -> Option<(ProviderId, String)> {
+    match route {
+        Route::Daily(p) => Some((*p, format!("daily:{}", p.key()))),
+        Route::Playlist(p, id) if *p != ProviderId::Local => {
+            Some((*p, format!("playlist:{}:{}", p.key(), id)))
+        }
+        Route::Album(p, id) if *p != ProviderId::Local => {
+            Some((*p, format!("album:{}:{}", p.key(), id)))
+        }
+        Route::Artist(p, id) if *p != ProviderId::Local => {
+            Some((*p, format!("artist:{}:{}", p.key(), id)))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -43,13 +70,13 @@ pub enum Route {
     Search(String),
     Album(ProviderId, String),
     Artist(ProviderId, String),
-    /// The user's saved albums / followed artists on a platform.
-    SavedAlbums(ProviderId),
-    FollowedArtists(ProviderId),
+    /// The user's playlists / saved albums / followed artists, merged across
+    /// every signed-in platform (filtered by `library_source`).
+    Playlists,
+    SavedAlbums,
+    FollowedArtists,
     /// Locally recorded play history.
     Recent,
-    /// Settings and music source (account) management.
-    Settings,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,13 +100,152 @@ impl<T> Load<T> {
 /// A page that shows a list of tracks (playlist, daily, search results).
 #[derive(Debug, Clone)]
 pub struct TrackPage {
-    pub title: String,
-    pub subtitle: String,
+    pub title: PageTitle,
+    pub subtitle: PageSubtitle,
     pub cover_url: Option<String>,
     pub is_liked_list: bool,
     /// Draw the cover as a circle (artist pages).
     pub round_cover: bool,
     pub tracks: Arc<Vec<Track>>,
+}
+
+/// Serializable snapshot of a [`TrackPage`] for SQLite `page_cache`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedTrackPage {
+    title: PageTitle,
+    subtitle: PageSubtitle,
+    cover_url: Option<String>,
+    is_liked_list: bool,
+    round_cover: bool,
+    tracks: Vec<Track>,
+}
+
+impl From<&TrackPage> for CachedTrackPage {
+    fn from(p: &TrackPage) -> Self {
+        Self {
+            title: p.title.clone(),
+            subtitle: p.subtitle.clone(),
+            cover_url: p.cover_url.clone(),
+            is_liked_list: p.is_liked_list,
+            round_cover: p.round_cover,
+            tracks: (*p.tracks).clone(),
+        }
+    }
+}
+
+impl From<CachedTrackPage> for TrackPage {
+    fn from(c: CachedTrackPage) -> Self {
+        Self {
+            title: c.title,
+            subtitle: c.subtitle,
+            cover_url: c.cover_url,
+            is_liked_list: c.is_liked_list,
+            round_cover: c.round_cover,
+            tracks: Arc::new(c.tracks),
+        }
+    }
+}
+
+/// Page heading that may be platform content or a Mono label.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PageTitle {
+    /// Platform-supplied title (playlist / album / artist name).
+    Text(String),
+    Daily,
+    Recent,
+    Liked,
+}
+
+impl PageTitle {
+    pub fn display(&self) -> String {
+        match self {
+            PageTitle::Text(text) => text.clone(),
+            PageTitle::Daily => t!("page.daily").into_owned(),
+            PageTitle::Recent => t!("page.recent").into_owned(),
+            PageTitle::Liked => t!("sidebar.liked").into_owned(),
+        }
+    }
+
+    /// The raw provider name, when this page has one.
+    pub fn raw(&self) -> Option<&str> {
+        match self {
+            PageTitle::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// Track-page subtitle assembled from provider data at render time, so a
+/// language switch does not require reloading the page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PageSubtitle {
+    Daily {
+        count: usize,
+    },
+    Playlist {
+        creator: Option<String>,
+        count: usize,
+        plays: u64,
+    },
+    Album {
+        artist: String,
+        count: usize,
+    },
+    Artist {
+        count: usize,
+        albums: u64,
+    },
+    Recent {
+        count: usize,
+    },
+}
+
+impl PageSubtitle {
+    pub fn display(&self) -> String {
+        match self {
+            PageSubtitle::Daily { count } => {
+                t!("page.daily_subtitle", count = track_count(*count)).into_owned()
+            }
+            PageSubtitle::Playlist {
+                creator,
+                count,
+                plays,
+            } => {
+                let mut text = track_count(*count);
+                if let Some(creator) = creator {
+                    text = format!("{creator} · {text}");
+                }
+                if *plays > 0 {
+                    text = format!(
+                        "{text} · {}",
+                        t!("page.plays", count = mono_core::format_count(*plays))
+                    );
+                }
+                text
+            }
+            PageSubtitle::Album { artist, count } => t!(
+                "page.album_subtitle",
+                artist = artist,
+                count = track_count(*count)
+            )
+            .into_owned(),
+            PageSubtitle::Artist { count, albums } => {
+                t!("page.artist_subtitle", count = count, albums = albums).into_owned()
+            }
+            PageSubtitle::Recent { count } => {
+                t!("page.recent_subtitle", count = track_count(*count)).into_owned()
+            }
+        }
+    }
+}
+
+/// "N 首" / "N songs" / "1 song".
+fn track_count(n: usize) -> String {
+    if n == 1 {
+        t!("common.track_count_one", count = n).into_owned()
+    } else {
+        t!("common.track_count", count = n).into_owned()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +261,14 @@ pub struct Settings {
     pub primary: ProviderId,
     /// Sidebar nodes whose open state differs from their default.
     pub sidebar_toggled: BTreeSet<String>,
+    /// Hide the window to the system tray when clicking close instead of exiting.
+    pub close_to_tray: bool,
+    /// Register system-wide global media hotkeys (`Ctrl+Alt+...`).
+    pub global_hotkeys: bool,
+    /// Disk budget for cached audio streams in MiB (0 disables caching).
+    pub audio_cache_mb: u64,
+    /// UI language; `Auto` follows the system language.
+    pub language: crate::i18n::Language,
 }
 
 impl Default for Settings {
@@ -106,8 +280,18 @@ impl Default for Settings {
             ui_scale: 1.0,
             primary: ProviderId::NetEase,
             sidebar_toggled: BTreeSet::new(),
+            close_to_tray: true,
+            global_hotkeys: true,
+            audio_cache_mb: DEFAULT_CACHE_LIMIT_MB,
+            language: crate::i18n::Language::Auto,
         }
     }
+}
+
+struct PrefetchedStream {
+    key: (TrackKey, Quality),
+    cache_key: String,
+    source: StreamSource,
 }
 
 /// Right-hand column of the now-playing page.
@@ -127,6 +311,22 @@ pub enum CommentView {
     Latest,
 }
 
+/// Sub-page of the merged 歌单 page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistTab {
+    /// Created by the user (excluding the liked list).
+    #[default]
+    Created,
+    /// Collected from other users.
+    Collected,
+}
+
+/// How long a loaded page counts as fresh before navigating to it again
+/// refetches it in the background.
+const PAGE_FRESH: Duration = Duration::from_secs(20);
+/// Minimum gap between background library syncs (playlists, likes, albums…).
+const LIBRARY_SYNC_GAP: Duration = Duration::from_secs(15);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArtistTab {
     #[default]
@@ -139,6 +339,8 @@ pub enum AppEvent {
     Error(String),
     /// The route changed; views reset scroll positions.
     Navigated,
+    /// The UI language changed; views refresh cached labels and placeholders.
+    LanguageChanged,
 }
 
 /// One connected music platform and the user's data on it.
@@ -205,6 +407,8 @@ impl Account {
 enum LoadKind {
     /// A new track: reset lyrics, qualities, comments.
     Fresh,
+    /// Resuming a session-restored track at its saved position (metadata already loaded).
+    Resume,
     /// Same track at another quality.
     QualitySwitch,
     /// Same track and quality with a fresh URL (the old one expired).
@@ -212,17 +416,31 @@ enum LoadKind {
 }
 
 pub struct AppState {
+    /// Local-First SQLite database shared across desktop and providers.
+    db: Arc<Database>,
     /// Implemented providers. Platforms in `ProviderId::ALL` that are
     /// missing here are shown as "coming soon" in settings.
     accounts: BTreeMap<ProviderId, Account>,
     local: Arc<LocalProvider>,
+    /// Disk LRU cache shared with the rodio engine.
+    audio_cache: Arc<AudioCache>,
     /// Playback engines; the player bar and SMTC only see `backend()`.
     backends: Vec<Arc<dyn PlaybackBackend>>,
+    /// Spotify's official embed player (also in `backends`), reset on sign-in / sign-out.
+    spotify_player: Arc<SpotifyPlayer>,
     active_backend: BackendKind,
     /// Stream behind the current generation (for expiry checks).
     current_stream: Option<StreamSource>,
     /// Whether the current track already got one fresh URL after expiring.
     stream_refreshed: bool,
+    /// Pre-resolved stream URL & pre-buffered audio for the upcoming track.
+    prefetched: Option<PrefetchedStream>,
+    /// Upcoming `(track, quality)` whose `stream()` call is currently in flight.
+    prefetching: Option<(TrackKey, Quality)>,
+    /// Last time playback position was written to SQLite (throttles periodic saves).
+    last_playback_save: Instant,
+    /// Queue structure/cursor/mode changed since last full `playback_queue` write.
+    queue_dirty: bool,
 
     pub home: Load<Vec<HomeSection>>,
     pages: HashMap<Route, Load<TrackPage>>,
@@ -231,6 +449,18 @@ pub struct AppState {
     pub search_kind: SearchKind,
     /// Active source on the search page (independent of `settings.primary`).
     pub search_provider: ProviderId,
+    /// Search-box dropdown: suggestions per keyword ("" = hot searches) from
+    /// the primary platform.
+    suggestions: HashMap<String, Load<Vec<String>>>,
+
+    /// Active sub-page of the merged 歌单 page.
+    pub playlist_tab: PlaylistTab,
+    /// Platform filter on the merged library pages (`None` = all).
+    pub library_source: Option<ProviderId>,
+    /// When each page in `pages` last finished loading.
+    page_loaded_at: HashMap<Route, Instant>,
+    /// Last background sync of the signed-in accounts' libraries.
+    library_synced_at: Option<Instant>,
 
     pub local_folders: Vec<PathBuf>,
     pub local_track_count: usize,
@@ -278,23 +508,53 @@ impl EventEmitter<AppEvent> for AppState {}
 
 impl AppState {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let db = Database::shared();
         let mut accounts = BTreeMap::new();
         let netease: Arc<dyn MusicProvider> = Arc::new(NetEaseProvider::new());
         let qqmusic: Arc<dyn MusicProvider> = Arc::new(QqMusicProvider::new());
-        let local = Arc::new(LocalProvider::new());
+        let ytmusic: Arc<dyn MusicProvider> = Arc::new(YouTubeMusicProvider::new());
+        let spotify = Arc::new(SpotifyProvider::new());
+        let spotify_dyn: Arc<dyn MusicProvider> = spotify.clone();
+        let local = Arc::new(LocalProvider::with_db(db.clone()));
         let local_provider: Arc<dyn MusicProvider> = local.clone();
         accounts.insert(ProviderId::NetEase, Account::new(netease));
         accounts.insert(ProviderId::QqMusic, Account::new(qqmusic));
+        accounts.insert(ProviderId::YouTubeMusic, Account::new(ytmusic));
+        accounts.insert(ProviderId::Spotify, Account::new(spotify_dyn));
         accounts.insert(ProviderId::Local, Account::new(local_provider));
-        for (id, account) in &accounts {
+        for (id, account) in &mut accounts {
             if account.provider.capabilities().requires_login
                 && let Some(session) = storage::load::<String>(&session_file(*id))
             {
                 account.provider.import_session(&session);
+                // Local-First hydration: populate cached profile & library immediately
+                // while `restore_account` verifies and refreshes in the background.
+                if let Some(user) = db.load_account_profile(*id) {
+                    account.user = Some(user);
+                    if let Some(playlists) =
+                        db.load_collection::<Vec<PlaylistSummary>>(*id, "playlists")
+                    {
+                        account.playlists = playlists;
+                    }
+                    if let Some(liked) = db.load_collection::<Vec<String>>(*id, "liked") {
+                        account.liked = liked.into_iter().collect();
+                    }
+                    if let Some(albums) =
+                        db.load_collection::<Vec<AlbumSummary>>(*id, "saved_albums")
+                    {
+                        account.saved_albums = albums;
+                    }
+                    if let Some(artists) =
+                        db.load_collection::<Vec<ArtistSummary>>(*id, "followed_artists")
+                    {
+                        account.followed_artists = artists;
+                    }
+                }
             }
         }
 
-        let mut settings: Settings = storage::load(SETTINGS_FILE).unwrap_or_default();
+        let mut settings: Settings = db.kv_get(SETTINGS_KV_KEY).unwrap_or_default();
+        settings.language.apply();
         if !accounts
             .get(&settings.primary)
             .is_some_and(|a| a.provider.capabilities().has(Capability::Home))
@@ -302,14 +562,56 @@ impl AppState {
             settings.primary = ProviderId::NetEase;
         }
         let search_provider = settings.primary;
+        let cached_home = db
+            .load_collection::<Vec<HomeSection>>(settings.primary, "home")
+            .map(Load::Ready)
+            .unwrap_or(Load::Idle);
         let local_folders = local.folders();
+        let local_track_count = local.track_count();
         let local_playlists = local.custom_playlists();
         crate::ui::widgets::set_scale(settings.ui_scale * UI_BASE);
         crate::theme::reapply(cx);
-        let engine: Arc<dyn PlaybackBackend> = Arc::new(Player::new());
+        let audio_cache = Arc::new(AudioCache::new(settings.audio_cache_mb));
+        let engine: Arc<dyn PlaybackBackend> = Arc::new(Player::with_cache(audio_cache.clone()));
         engine.set_volume(settings.volume);
-        let mut queue = PlayQueue::default();
-        queue.set_mode(settings.mode);
+        let spotify_player = Arc::new(SpotifyPlayer::new(Arc::new(move || spotify.web_cookies())));
+        spotify_player.set_volume(settings.volume);
+
+        // Restore saved playback queue and progress (paused at last position).
+        let dev_autoplay = std::env::var("MONO_DEV_PLAY").is_ok_and(|v| v == "1");
+        let (queue, status, restored_session, queue_dirty) =
+            if !dev_autoplay && let Some(mut snap) = db.load_playback() {
+                snap.queue.sanitize();
+                if let Some(track_dur_ms) = snap.queue.current().map(|t| t.duration_ms) {
+                    let mut dirty = false;
+                    if snap.queue.mode() != settings.mode {
+                        snap.queue.set_mode(settings.mode);
+                        dirty = true;
+                    }
+                    let dur_ms = snap.duration_ms.max(track_dur_ms);
+                    let pos_ms = if dur_ms > 0 {
+                        snap.position_ms.min(dur_ms)
+                    } else {
+                        snap.position_ms
+                    };
+                    let st = Status {
+                        state: PlaybackState::Paused,
+                        position: Duration::from_millis(pos_ms),
+                        duration: Duration::from_millis(dur_ms),
+                        buffered: 0.0,
+                        generation: 0,
+                    };
+                    (snap.queue, st, true, dirty)
+                } else {
+                    let mut q = PlayQueue::default();
+                    q.set_mode(settings.mode);
+                    (q, Status::default(), false, false)
+                }
+            } else {
+                let mut q = PlayQueue::default();
+                q.set_mode(settings.mode);
+                (q, Status::default(), false, false)
+            };
 
         let ticker = cx.spawn(async move |this, cx| {
             loop {
@@ -343,27 +645,40 @@ impl AppState {
             }
         });
 
+        let recent = db.list_play_history(RECENT_DISPLAY_LIMIT);
         let mut this = Self {
+            db,
             accounts,
             local,
-            backends: vec![engine],
+            audio_cache,
+            backends: vec![engine, spotify_player.clone()],
+            spotify_player,
             active_backend: BackendKind::Engine,
             current_stream: None,
             stream_refreshed: false,
-            home: Load::Idle,
+            prefetched: None,
+            prefetching: None,
+            last_playback_save: Instant::now(),
+            queue_dirty,
+            home: cached_home,
             pages: HashMap::new(),
             searches: HashMap::new(),
             search_kind: SearchKind::Tracks,
             search_provider,
+            suggestions: HashMap::new(),
+            playlist_tab: PlaylistTab::Created,
+            library_source: None,
+            page_loaded_at: HashMap::new(),
+            library_synced_at: None,
             local_folders,
-            local_track_count: 0,
+            local_track_count,
             local_playlists,
             local_scanning: false,
             local_enriching: false,
             route: Route::Home,
             back_stack: Vec::new(),
             queue,
-            status: Status::default(),
+            status,
             lyrics: Load::Idle,
             settings,
             stream_quality: None,
@@ -373,7 +688,7 @@ impl AppState {
             comments_loading_more: false,
             now_tab: NowTab::Lyrics,
             comment_view: CommentView::Hot,
-            recent: storage::load(RECENT_FILE).unwrap_or_default(),
+            recent,
             artist_tab: ArtistTab::Songs,
             artist_albums: HashMap::new(),
             show_lyrics: false,
@@ -386,18 +701,26 @@ impl AppState {
             _local_watcher: local_watcher,
         };
         this.bootstrap(cx);
+        if restored_session {
+            this.restore_track_metadata(cx);
+        }
         this.apply_dev_start(cx);
         this
     }
 
     /// Developer shortcut to land directly on a page after a rebuild:
     /// `MONO_DEV_ROUTE=playlist:<id> | daily | search:<keyword> | settings`,
-    /// `MONO_DEV_PLAY=1` starts playing it, `MONO_DEV_LYRICS=1` opens lyrics.
+    /// `MONO_DEV_PLAY=1` starts playing it, `MONO_DEV_LYRICS=1` opens lyrics,
+    /// `MONO_DEV_PROVIDER=<key>` targets another platform than the primary one.
     fn apply_dev_start(&mut self, cx: &mut Context<Self>) {
         let Ok(spec) = std::env::var("MONO_DEV_ROUTE") else {
             return;
         };
-        let primary = self.settings.primary;
+        let primary = std::env::var("MONO_DEV_PROVIDER")
+            .ok()
+            .and_then(|k| ProviderId::from_key(&k))
+            .unwrap_or(self.settings.primary);
+        self.search_provider = primary;
         let route = match spec.split_once(':') {
             Some(("playlist", id)) => Route::Playlist(primary, id.to_string()),
             Some(("search", rest)) => {
@@ -418,7 +741,9 @@ impl AppState {
                 return;
             }
             _ if spec == "daily" => Route::Daily(primary),
-            _ if spec == "settings" => Route::Settings,
+            _ if spec == "playlists" => Route::Playlists,
+            _ if spec == "albums" => Route::SavedAlbums,
+            _ if spec == "artists" => Route::FollowedArtists,
             _ => return,
         };
         self.navigate(route.clone(), cx);
@@ -466,7 +791,7 @@ impl AppState {
         if let Some(a) = self.accounts.get_mut(&ProviderId::Local) {
             a.user = Some(UserProfile {
                 id: "local".into(),
-                nickname: "本地音乐".into(),
+                nickname: ProviderId::Local.name().to_string(),
                 avatar_url: None,
             });
         }
@@ -544,11 +869,20 @@ impl AppState {
                 }
                 match res {
                     Ok(Some(user)) => this.on_user(id, user, cx),
-                    Ok(None) => {}
-                    Err(e) => cx.emit(AppEvent::Error(format!(
-                        "{} 登录状态校验失败: {e}",
-                        id.name()
-                    ))),
+                    Ok(None) => {
+                        if let Some(a) = this.accounts.get_mut(&id) {
+                            a.user = None;
+                            a.playlists.clear();
+                            a.liked.clear();
+                            a.saved_albums.clear();
+                            a.followed_artists.clear();
+                        }
+                        let _ = this.db.clear_provider_cache(id);
+                    }
+                    Err(e) => cx.emit(AppEvent::Error(
+                        t!("state.login_check_failed", provider = id.name(), error = e)
+                            .into_owned(),
+                    )),
                 }
             },
         );
@@ -557,21 +891,29 @@ impl AppState {
     /// Called by the login dialog once the QR code was confirmed.
     pub fn on_login_confirmed(&mut self, id: ProviderId, cx: &mut Context<Self>) {
         self.persist_session(id);
+        if id == ProviderId::Spotify {
+            self.spotify_player.reset();
+        }
         let Some(p) = self.provider(id) else { return };
         self.io(
             cx,
             async move { p.current_user().await },
             move |this, res, cx| match res {
                 Ok(Some(user)) => {
-                    cx.emit(AppEvent::Notify(format!(
-                        "{} 已登录：{}",
-                        id.name(),
-                        user.nickname
-                    )));
+                    cx.emit(AppEvent::Notify(
+                        t!(
+                            "state.logged_in",
+                            provider = id.name(),
+                            user = user.nickname
+                        )
+                        .into_owned(),
+                    ));
                     this.on_user(id, user, cx);
                 }
-                Ok(None) => cx.emit(AppEvent::Error("登录失败：未获取到账号信息".into())),
-                Err(e) => cx.emit(AppEvent::Error(format!("登录失败: {e}"))),
+                Ok(None) => cx.emit(AppEvent::Error(t!("state.login_no_account").into_owned())),
+                Err(e) => cx.emit(AppEvent::Error(
+                    t!("state.login_failed", error = e).into_owned(),
+                )),
             },
         );
     }
@@ -581,10 +923,19 @@ impl AppState {
             return;
         };
         let uid = user.id.clone();
+        if id != ProviderId::Local {
+            let _ = self.db.save_account_profile(id, &user);
+        }
         account.user = Some(user);
         let p = account.provider.clone();
         self.persist_session(id);
-        self.pages.clear();
+        self.pages.retain(|r, _| {
+            !matches!(
+                r,
+                Route::Daily(p) | Route::Playlist(p, _) | Route::Album(p, _) | Route::Artist(p, _)
+                    if *p == id
+            )
+        });
         if id == self.primary() {
             self.load_home(cx);
         }
@@ -596,11 +947,16 @@ impl AppState {
             async move { p2.user_playlists(&user_id).await },
             move |this, res, cx| match res {
                 Ok(list) => {
+                    if id != ProviderId::Local {
+                        let _ = this.db.save_collection(id, "playlists", &list);
+                    }
                     if let Some(a) = this.accounts.get_mut(&id) {
                         a.playlists = list;
                     }
                 }
-                Err(e) => cx.emit(AppEvent::Error(format!("歌单加载失败: {e}"))),
+                Err(e) => cx.emit(AppEvent::Error(
+                    t!("state.playlist_load_failed", error = e).into_owned(),
+                )),
             },
         );
         let p2 = p.clone();
@@ -609,6 +965,9 @@ impl AppState {
             async move { p2.liked_track_ids(&uid).await },
             move |this, res, _| {
                 if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    if id != ProviderId::Local {
+                        let _ = this.db.save_collection(id, "liked", &ids);
+                    }
                     a.liked = ids.into_iter().collect();
                 }
             },
@@ -629,6 +988,9 @@ impl AppState {
             async move { p2.saved_albums().await },
             move |this, res, _| {
                 if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    if id != ProviderId::Local {
+                        let _ = this.db.save_collection(id, "saved_albums", &list);
+                    }
                     a.saved_albums = list;
                 }
             },
@@ -638,6 +1000,9 @@ impl AppState {
             async move { p.followed_artists().await },
             move |this, res, _| {
                 if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    if id != ProviderId::Local {
+                        let _ = this.db.save_collection(id, "followed_artists", &list);
+                    }
                     a.followed_artists = list;
                 }
             },
@@ -659,6 +1024,9 @@ impl AppState {
             async move { p.user_playlists(&uid).await },
             move |this, res, _| {
                 if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    if id != ProviderId::Local {
+                        let _ = this.db.save_collection(id, "playlists", &list);
+                    }
                     a.playlists = list;
                 }
             },
@@ -675,7 +1043,9 @@ impl AppState {
             _ => return,
         };
         let Some(account) = self.accounts.get_mut(&pid).filter(|a| a.user.is_some()) else {
-            cx.emit(AppEvent::Error(format!("请先登录{}", pid.name())));
+            cx.emit(AppEvent::Error(
+                t!("state.login_required_provider", provider = pid.name()).into_owned(),
+            ));
             return;
         };
         let p = account.provider.clone();
@@ -686,7 +1056,7 @@ impl AppState {
                 if on {
                     account.playlists.push(PlaylistSummary {
                         id: id.clone(),
-                        name: page.title.clone(),
+                        name: page.title.raw().unwrap_or_default().to_string(),
                         cover_url: page.cover_url.clone(),
                         play_count: 0,
                         track_count: page.tracks.len() as u64,
@@ -696,7 +1066,7 @@ impl AppState {
                 } else {
                     account.playlists.retain(|x| x.id != id);
                 }
-                (on, "已收藏歌单", "已取消收藏")
+                (on, t!("state.playlist_saved"), t!("state.playlist_unsaved"))
             }
             Route::Album(..) => {
                 let on = !account.has_album(&id);
@@ -705,7 +1075,7 @@ impl AppState {
                         0,
                         AlbumSummary {
                             id: id.clone(),
-                            name: page.title.clone(),
+                            name: page.title.raw().unwrap_or_default().to_string(),
                             cover_url: page.cover_url.clone(),
                             artist_name: page
                                 .tracks
@@ -718,7 +1088,7 @@ impl AppState {
                 } else {
                     account.saved_albums.retain(|x| x.id != id);
                 }
-                (on, "已收藏专辑", "已取消收藏")
+                (on, t!("state.album_saved"), t!("state.unsaved"))
             }
             _ => {
                 let on = !account.follows(&id);
@@ -727,7 +1097,7 @@ impl AppState {
                         0,
                         ArtistSummary {
                             id: id.clone(),
-                            name: page.title.clone(),
+                            name: page.title.raw().unwrap_or_default().to_string(),
                             avatar_url: page.cover_url.clone(),
                             album_count: 0,
                             description: None,
@@ -736,7 +1106,11 @@ impl AppState {
                 } else {
                     account.followed_artists.retain(|x| x.id != id);
                 }
-                (on, "已关注", "已取消关注")
+                (
+                    on,
+                    t!("state.artist_followed"),
+                    t!("state.artist_unfollowed"),
+                )
             }
         };
         cx.notify();
@@ -769,7 +1143,9 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        cx.emit(AppEvent::Error(format!("操作失败: {e}")));
+                        cx.emit(AppEvent::Error(
+                            t!("state.action_failed", error = e).into_owned(),
+                        ));
                         match route {
                             Route::Playlist(..) => this.reload_playlists(pid, cx),
                             _ => {
@@ -790,15 +1166,28 @@ impl AppState {
         };
         account.provider.logout();
         account.user = None;
+        if id == ProviderId::Spotify {
+            self.spotify_player.reset();
+        }
         account.playlists.clear();
         account.liked.clear();
         account.saved_albums.clear();
         account.followed_artists.clear();
         storage::remove(&session_file(id));
+        let _ = self.db.clear_provider_cache(id);
         self.pages.clear();
         // Leave pages that belong to the signed-out account.
-        let stale = |r: &Route| matches!(r, Route::Daily(p) | Route::Playlist(p, _) | Route::SavedAlbums(p) | Route::FollowedArtists(p) if *p == id);
+        let stale = |r: &Route| {
+            matches!(
+                r,
+                Route::Daily(p) | Route::Playlist(p, _) if *p == id
+            )
+        };
         self.searches.clear();
+        self.suggestions.clear();
+        if self.library_source == Some(id) {
+            self.library_source = None;
+        }
         self.back_stack.retain(|r| !stale(r));
         if stale(&self.route) {
             self.route = Route::Home;
@@ -807,7 +1196,9 @@ impl AppState {
         if id == self.primary() {
             self.load_home(cx);
         }
-        cx.emit(AppEvent::Notify(format!("已退出 {}", id.name())));
+        cx.emit(AppEvent::Notify(
+            t!("state.logged_out", provider = id.name()).into_owned(),
+        ));
         cx.notify();
     }
 
@@ -822,7 +1213,310 @@ impl AppState {
     }
 
     fn save_settings(&self) {
-        let _ = storage::save(SETTINGS_FILE, &self.settings);
+        let _ = self.db.kv_set(SETTINGS_KV_KEY, &self.settings);
+    }
+
+    /// Persist both the full playback queue and progress (call when queue
+    /// contents, order, cursor, or mode change).
+    fn save_playback_queue(&mut self) {
+        self.last_playback_save = Instant::now();
+        self.queue_dirty = false;
+        if self.queue.is_empty() {
+            let _ = self.db.clear_playback();
+            return;
+        }
+        let pos_ms = self.status.position.as_millis() as u64;
+        let dur_ms = self.status.duration.as_millis() as u64;
+        let _ = self.db.save_playback_full(&self.queue, pos_ms, dur_ms);
+    }
+
+    /// Persist playback progress so restarting resumes right where the listener
+    /// left off. Uses a fast single-row SQLite update unless the queue changed.
+    pub fn save_playback(&mut self) {
+        self.last_playback_save = Instant::now();
+        if self.queue.is_empty() {
+            self.queue_dirty = false;
+            let _ = self.db.clear_playback();
+            return;
+        }
+        if self.queue_dirty {
+            self.save_playback_queue();
+            return;
+        }
+        let pos_ms = self.status.position.as_millis() as u64;
+        let dur_ms = self.status.duration.as_millis() as u64;
+        if !self
+            .db
+            .save_playback_position(pos_ms, dur_ms)
+            .unwrap_or(false)
+        {
+            self.save_playback_queue();
+        }
+    }
+
+    pub fn set_close_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.close_to_tray == enabled {
+            return;
+        }
+        self.settings.close_to_tray = enabled;
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_global_hotkeys(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.global_hotkeys == enabled {
+            return;
+        }
+        self.settings.global_hotkeys = enabled;
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn audio_cache_stats(&self) -> CacheStats {
+        self.audio_cache.stats()
+    }
+
+    pub fn set_audio_cache_mb(&mut self, mb: u64, cx: &mut Context<Self>) {
+        if self.settings.audio_cache_mb == mb {
+            return;
+        }
+        self.settings.audio_cache_mb = mb;
+        self.audio_cache
+            .set_max_bytes(mb.saturating_mul(1024 * 1024));
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn clear_audio_cache(&mut self, cx: &mut Context<Self>) {
+        match self.audio_cache.clear() {
+            Ok(()) => cx.emit(AppEvent::Notify(t!("state.cache_cleared").into_owned())),
+            Err(e) => cx.emit(AppEvent::Error(
+                t!("state.cache_clear_failed", error = e).into_owned(),
+            )),
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_volume(self.settings.volume + delta, cx);
+    }
+
+    /// User-owned, non-liked playlists for `pid` (for the "收藏到歌单" menu).
+    pub fn owned_playlists(&self, pid: ProviderId) -> Vec<PlaylistSummary> {
+        let Some(account) = self.accounts.get(&pid) else {
+            return Vec::new();
+        };
+        if pid == ProviderId::Local {
+            return account
+                .playlists
+                .iter()
+                .filter(|p| !p.is_liked)
+                .cloned()
+                .collect();
+        }
+        if account.user.is_none() {
+            return Vec::new();
+        }
+        let (mine, _) = account.split_playlists();
+        mine.into_iter().cloned().collect()
+    }
+
+    pub fn create_playlist(
+        &mut self,
+        pid: ProviderId,
+        name: String,
+        initial_track: Option<Track>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            cx.emit(AppEvent::Error(
+                t!("state.playlist_name_empty").into_owned(),
+            ));
+            return false;
+        }
+        if !self.provider_caps(pid).has(Capability::PlaylistWrite) {
+            cx.emit(AppEvent::Error(
+                t!("state.create_playlist_unsupported", provider = pid.name()).into_owned(),
+            ));
+            return false;
+        }
+        let requires_login = self.provider_caps(pid).requires_login;
+        if requires_login && self.account(pid).is_none_or(|a| a.user.is_none()) {
+            cx.emit(AppEvent::Error(
+                t!("state.login_required_provider", provider = pid.name()).into_owned(),
+            ));
+            return false;
+        }
+        if pid == ProviderId::Local {
+            match self.local.create_playlist(&name) {
+                Ok(pl) => {
+                    self.sync_local_account(cx);
+                    if let Some(track) = initial_track {
+                        self.add_track_to_playlist(pid, pl.id, track, cx);
+                    } else {
+                        cx.emit(AppEvent::Notify(
+                            t!("state.playlist_created", name = pl.name).into_owned(),
+                        ));
+                    }
+                    cx.notify();
+                    return true;
+                }
+                Err(e) => {
+                    cx.emit(AppEvent::Error(
+                        t!("state.create_failed", error = e).into_owned(),
+                    ));
+                    return false;
+                }
+            }
+        }
+
+        let Some(p) = self.provider(pid) else {
+            return false;
+        };
+        let display_name = name.clone();
+        self.io(
+            cx,
+            async move { p.create_playlist(&name).await },
+            move |this, res, cx| match res {
+                Ok(created) => {
+                    let pl_id = created.id.clone();
+                    if let Some(acc) = this.accounts.get_mut(&pid)
+                        && !pl_id.is_empty()
+                        && !acc.playlists.iter().any(|x| x.id == pl_id)
+                    {
+                        acc.playlists.push(created.clone());
+                    }
+                    this.reload_playlists(pid, cx);
+                    if let Some(track) = initial_track
+                        && !pl_id.is_empty()
+                    {
+                        this.add_track_to_playlist(pid, pl_id, track, cx);
+                    } else {
+                        cx.emit(AppEvent::Notify(
+                            t!("state.playlist_created", name = display_name).into_owned(),
+                        ));
+                    }
+                }
+                Err(e) => cx.emit(AppEvent::Error(
+                    t!("state.create_playlist_failed", error = e).into_owned(),
+                )),
+            },
+        );
+        true
+    }
+
+    pub fn add_track_to_playlist(
+        &mut self,
+        pid: ProviderId,
+        playlist_id: String,
+        track: Track,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.provider_caps(pid).has(Capability::PlaylistWrite) {
+            return;
+        }
+        let requires_login = self.provider_caps(pid).requires_login;
+        if requires_login && self.account(pid).is_none_or(|a| a.user.is_none()) {
+            cx.emit(AppEvent::Error(
+                t!("state.login_required_provider", provider = pid.name()).into_owned(),
+            ));
+            return;
+        }
+        if pid == ProviderId::Local {
+            self.add_track_to_local_playlist(&playlist_id, track.id(), cx);
+            return;
+        }
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        let pl_name = self
+            .accounts
+            .get(&pid)
+            .and_then(|a| a.playlists.iter().find(|pl| pl.id == playlist_id))
+            .map(|pl| pl.name.clone());
+        let tid = track.id().to_string();
+        let pl_id = playlist_id.clone();
+        self.io(
+            cx,
+            async move { p.add_to_playlist(&pl_id, &tid).await },
+            move |this, res, cx| match res {
+                Ok(()) => {
+                    let route = Route::Playlist(pid, playlist_id.clone());
+                    this.pages.remove(&route);
+                    if let Some((_, cache_key)) = route_cache_key(&route) {
+                        let _ = this.db.remove_page(&cache_key);
+                    }
+                    if this.route == route {
+                        this.ensure_loaded(&route, true, cx);
+                    }
+                    this.reload_playlists(pid, cx);
+                    let msg = match &pl_name {
+                        Some(name) => t!("state.added_to_playlist", name = name).into_owned(),
+                        None => t!("state.added_to_playlist_generic").into_owned(),
+                    };
+                    cx.emit(AppEvent::Notify(msg));
+                }
+                Err(e) => cx.emit(AppEvent::Error(
+                    t!("state.add_failed", error = e).into_owned(),
+                )),
+            },
+        );
+    }
+
+    pub fn remove_track_from_playlist(
+        &mut self,
+        pid: ProviderId,
+        playlist_id: String,
+        track_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.provider_caps(pid).has(Capability::PlaylistWrite) {
+            return;
+        }
+        if pid == ProviderId::Local {
+            self.remove_track_from_local_playlist(&playlist_id, &track_id, cx);
+            return;
+        }
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        let route = Route::Playlist(pid, playlist_id.clone());
+        // Optimistically remove from the open page.
+        if let Some(Load::Ready(page)) = self.pages.get_mut(&route) {
+            let mut tracks = (*page.tracks).clone();
+            tracks.retain(|t| t.id() != track_id);
+            page.tracks = Arc::new(tracks);
+        }
+        cx.notify();
+
+        let pl_id = playlist_id.clone();
+        let tid = track_id.clone();
+        self.io(
+            cx,
+            async move { p.remove_from_playlist(&pl_id, &tid).await },
+            move |this, res, cx| match res {
+                Ok(()) => {
+                    if let Some(Load::Ready(page)) = this.pages.get(&route)
+                        && let Some((p, cache_key)) = route_cache_key(&route)
+                    {
+                        let _ = this
+                            .db
+                            .save_page(&cache_key, p, &CachedTrackPage::from(page));
+                    }
+                    this.reload_playlists(pid, cx);
+                    cx.emit(AppEvent::Notify(
+                        t!("state.removed_from_playlist").into_owned(),
+                    ));
+                }
+                Err(e) => {
+                    this.ensure_loaded(&route, true, cx);
+                    cx.emit(AppEvent::Error(
+                        t!("state.remove_failed", error = e).into_owned(),
+                    ));
+                }
+            },
+        );
     }
 
     // ------------------------------------------------------------- navigation
@@ -839,13 +1533,198 @@ impl AppState {
         if matches!(route, Route::Artist(..)) {
             self.artist_tab = ArtistTab::Songs;
         }
+        if matches!(
+            route,
+            Route::Playlists | Route::SavedAlbums | Route::FollowedArtists
+        ) {
+            self.library_source = None;
+        }
         let prev = std::mem::replace(&mut self.route, route.clone());
         self.back_stack.push(prev);
         if self.back_stack.len() > 50 {
             self.back_stack.remove(0);
         }
-        self.ensure_loaded(&route, false, cx);
+        self.open_route(&route, cx);
         self.prefetch_artist_albums(cx);
+        cx.emit(AppEvent::Navigated);
+        cx.notify();
+    }
+
+    /// Load a route being shown, refreshing stale data in the background so
+    /// changes made on other devices / clients appear without a restart.
+    fn open_route(&mut self, route: &Route, cx: &mut Context<Self>) {
+        match route {
+            Route::Playlists | Route::SavedAlbums | Route::FollowedArtists => {
+                self.sync_library(false, cx);
+            }
+            Route::Playlist(..) | Route::Album(..) | Route::Artist(..) | Route::Daily(_) => {
+                let stale = matches!(self.pages.get(route), Some(Load::Ready(_)))
+                    && self
+                        .page_loaded_at
+                        .get(route)
+                        .is_none_or(|t| t.elapsed() > PAGE_FRESH);
+                // The liked list and the user's own playlists also refresh the
+                // library (likes, track counts, covers).
+                if let Route::Playlist(pid, id) = route
+                    && self.account(*pid).is_some_and(|a| a.has_playlist(id))
+                {
+                    self.sync_library(false, cx);
+                }
+                self.ensure_loaded(route, stale, cx);
+            }
+            _ => self.ensure_loaded(route, false, cx),
+        }
+    }
+
+    /// Re-fetch playlists, liked tracks, saved albums and followed artists for
+    /// every signed-in account. Throttled unless `force`.
+    pub fn sync_library(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !force
+            && self
+                .library_synced_at
+                .is_some_and(|t| t.elapsed() < LIBRARY_SYNC_GAP)
+        {
+            return;
+        }
+        self.library_synced_at = Some(Instant::now());
+        let ids: Vec<ProviderId> = self.signed_in().into_iter().map(|(id, _)| id).collect();
+        for id in ids {
+            self.reload_playlists(id, cx);
+            self.reload_liked(id, cx);
+            if let Some(p) = self.provider(id) {
+                self.reload_collections(id, p, cx);
+            }
+        }
+        if force {
+            self.sync_local_account(cx);
+        }
+    }
+
+    /// Called when the window regains focus: catch up with changes made in
+    /// other clients while Mono was in the background.
+    pub fn on_window_activated(&mut self, cx: &mut Context<Self>) {
+        self.sync_library(false, cx);
+        let route = self.route.clone();
+        if matches!(route, Route::Playlist(..)) {
+            self.open_route(&route, cx);
+        }
+    }
+
+    fn reload_liked(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        let Some(account) = self.accounts.get(&id) else {
+            return;
+        };
+        let Some(uid) = account.user.as_ref().map(|u| u.id.clone()) else {
+            return;
+        };
+        if !account.provider.capabilities().has(Capability::LikedTracks) {
+            return;
+        }
+        let p = account.provider.clone();
+        self.io(
+            cx,
+            async move { p.liked_track_ids(&uid).await },
+            move |this, res, _| {
+                if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                    if id != ProviderId::Local {
+                        let _ = this.db.save_collection(id, "liked", &ids);
+                    }
+                    a.liked = ids.into_iter().collect();
+                }
+            },
+        );
+    }
+
+    // ---------------------------------------------------------------- library
+
+    /// Platforms shown on the merged library pages: signed-in accounts
+    /// (primary first) and the local library, filtered by `cap`.
+    pub fn library_providers(&self, cap: Capability) -> Vec<ProviderId> {
+        let primary = self.primary();
+        let mut out: Vec<ProviderId> = self
+            .signed_in()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| self.provider_caps(*id).has(cap))
+            .collect();
+        out.sort_by_key(|id| *id != primary);
+        if self.provider_caps(ProviderId::Local).has(cap) {
+            out.push(ProviderId::Local);
+        }
+        out
+    }
+
+    /// Playlists on the merged 歌单 page for `tab`, across every platform.
+    pub fn library_playlists(&self, tab: PlaylistTab) -> Vec<(ProviderId, PlaylistSummary)> {
+        let mut out = Vec::new();
+        for pid in self.library_providers(Capability::UserPlaylists) {
+            let Some(a) = self.account(pid) else { continue };
+            if pid == ProviderId::Local {
+                if tab == PlaylistTab::Created {
+                    let mut list: Vec<PlaylistSummary> = a
+                        .playlists
+                        .iter()
+                        .filter(|p| !p.is_liked)
+                        .cloned()
+                        .collect();
+                    if list.is_empty() {
+                        list = self
+                            .local_playlists
+                            .iter()
+                            .map(|p| PlaylistSummary {
+                                id: p.id.clone(),
+                                name: p.name.clone(),
+                                cover_url: None,
+                                play_count: 0,
+                                track_count: p.track_ids.len() as u64,
+                                creator: None,
+                                is_liked: false,
+                            })
+                            .collect();
+                    }
+                    out.extend(list.into_iter().map(|p| (pid, p)));
+                }
+                continue;
+            }
+            let (mine, theirs) = a.split_playlists();
+            let list = match tab {
+                PlaylistTab::Created => mine,
+                PlaylistTab::Collected => theirs,
+            };
+            out.extend(list.into_iter().cloned().map(|p| (pid, p)));
+        }
+        out
+    }
+
+    pub fn library_albums(&self) -> Vec<(ProviderId, AlbumSummary)> {
+        self.library_providers(Capability::SavedAlbums)
+            .into_iter()
+            .filter_map(|pid| self.account(pid).map(|a| (pid, a)))
+            .flat_map(|(pid, a)| a.saved_albums.iter().cloned().map(move |x| (pid, x)))
+            .collect()
+    }
+
+    pub fn library_artists(&self) -> Vec<(ProviderId, ArtistSummary)> {
+        self.library_providers(Capability::FollowedArtists)
+            .into_iter()
+            .filter_map(|pid| self.account(pid).map(|a| (pid, a)))
+            .flat_map(|(pid, a)| a.followed_artists.iter().cloned().map(move |x| (pid, x)))
+            .collect()
+    }
+
+    /// Platforms the user can create a playlist on right now.
+    pub fn playlist_creators(&self) -> Vec<ProviderId> {
+        self.library_providers(Capability::PlaylistWrite)
+    }
+
+    pub fn set_playlist_tab(&mut self, tab: PlaylistTab, cx: &mut Context<Self>) {
+        self.playlist_tab = tab;
+        cx.emit(AppEvent::Navigated);
+        cx.notify();
+    }
+
+    pub fn set_library_source(&mut self, source: Option<ProviderId>, cx: &mut Context<Self>) {
+        self.library_source = source;
         cx.emit(AppEvent::Navigated);
         cx.notify();
     }
@@ -858,7 +1737,7 @@ impl AppState {
         if let Some(r) = self.back_stack.pop() {
             self.route = r.clone();
             self.show_lyrics = false;
-            self.ensure_loaded(&r, false, cx);
+            self.open_route(&r, cx);
             cx.emit(AppEvent::Navigated);
             cx.notify();
         }
@@ -868,6 +1747,9 @@ impl AppState {
         let route = self.route.clone();
         match route {
             Route::Home => self.load_home(cx),
+            Route::Playlists | Route::SavedAlbums | Route::FollowedArtists => {
+                self.sync_library(true, cx);
+            }
             r => self.ensure_loaded(&r, true, cx),
         }
     }
@@ -875,8 +1757,10 @@ impl AppState {
     pub fn page(&self, route: &Route) -> Load<TrackPage> {
         if route == &Route::Recent {
             return Load::Ready(TrackPage {
-                title: "最近播放".into(),
-                subtitle: format!("本机记录 · {} 首", self.recent.len()),
+                title: PageTitle::Recent,
+                subtitle: PageSubtitle::Recent {
+                    count: self.recent.len(),
+                },
                 cover_url: self.recent.first().and_then(|t| t.album.cover_url.clone()),
                 is_liked_list: false,
                 round_cover: false,
@@ -888,15 +1772,15 @@ impl AppState {
 
     pub fn clear_recent(&mut self, cx: &mut Context<Self>) {
         self.recent.clear();
-        storage::remove(RECENT_FILE);
+        let _ = self.db.clear_play_history();
         cx.notify();
     }
 
     fn record_recent(&mut self, track: &Track) {
         self.recent.retain(|t| t.key != track.key);
         self.recent.insert(0, track.clone());
-        self.recent.truncate(RECENT_MAX);
-        let _ = storage::save(RECENT_FILE, &self.recent);
+        self.recent.truncate(RECENT_DISPLAY_LIMIT);
+        let _ = self.db.record_play(track);
     }
 
     // ----------------------------------------------------------- artist tabs
@@ -1051,10 +1935,19 @@ impl AppState {
                 }
                 match (res, &mut this.comments) {
                     (Ok(more), Load::Ready(page)) => {
-                        page.comments.extend(more.comments);
+                        let mut seen: HashSet<String> =
+                            page.comments.iter().map(|c| c.id.clone()).collect();
+                        for c in more.comments {
+                            if seen.insert(c.id.clone()) {
+                                page.comments.push(c);
+                            }
+                        }
+                        page.total = page.total.max(page.comments.len() as u64);
                         page.has_more = more.has_more;
                     }
-                    (Err(e), _) => cx.emit(AppEvent::Error(format!("评论加载失败: {e}"))),
+                    (Err(e), _) => cx.emit(AppEvent::Error(
+                        t!("state.comments_load_failed", error = e).into_owned(),
+                    )),
                     _ => {}
                 }
             },
@@ -1075,7 +1968,7 @@ impl AppState {
             .account(track.key.provider)
             .is_none_or(|a| a.user.is_none())
         {
-            cx.emit(AppEvent::Error("请先登录".into()));
+            cx.emit(AppEvent::Error(t!("state.login_required").into_owned()));
             return;
         }
         let Load::Ready(page) = &mut self.comments else {
@@ -1117,7 +2010,9 @@ impl AppState {
                             }
                         }
                     }
-                    cx.emit(AppEvent::Error(format!("点赞失败: {e}")));
+                    cx.emit(AppEvent::Error(
+                        t!("state.comment_like_failed", error = e).into_owned(),
+                    ));
                 }
             },
         );
@@ -1142,7 +2037,7 @@ impl AppState {
             .account(track.key.provider)
             .is_none_or(|a| a.user.is_none())
         {
-            cx.emit(AppEvent::Error("请先登录".into()));
+            cx.emit(AppEvent::Error(t!("state.login_required").into_owned()));
             return false;
         }
         let Some(p) = self.provider(track.key.provider) else {
@@ -1161,26 +2056,43 @@ impl AppState {
                         page.comments.insert(0, comment);
                         page.total += 1;
                     }
-                    cx.emit(AppEvent::Notify("评论已发布".into()));
+                    cx.emit(AppEvent::Notify(t!("state.comment_posted").into_owned()));
                 }
-                Err(e) => cx.emit(AppEvent::Error(format!("评论发布失败: {e}"))),
+                Err(e) => cx.emit(AppEvent::Error(
+                    t!("state.comment_post_failed", error = e).into_owned(),
+                )),
             },
         );
         true
     }
 
     fn load_home(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.provider(self.primary()) else {
+        let primary = self.primary();
+        let Some(p) = self.provider(primary) else {
             return;
         };
         if !matches!(self.home, Load::Ready(_)) {
-            self.home = Load::Loading;
+            if let Some(cached) = self.db.load_collection::<Vec<HomeSection>>(primary, "home") {
+                self.home = Load::Ready(cached);
+            } else {
+                self.home = Load::Loading;
+            }
         }
-        self.io(cx, async move { p.home().await }, |this, res, _| {
-            this.home = match res {
-                Ok(s) => Load::Ready(s),
-                Err(e) => Load::Failed(e.to_string()),
-            };
+        let had_home = matches!(self.home, Load::Ready(_));
+        self.io(cx, async move { p.home().await }, move |this, res, _| {
+            if this.primary() != primary {
+                return;
+            }
+            match res {
+                Ok(s) => {
+                    let _ = this.db.save_collection(primary, "home", &s);
+                    this.home = Load::Ready(s);
+                }
+                Err(_) if had_home && matches!(this.home, Load::Ready(_)) => {}
+                Err(e) => {
+                    this.home = Load::Failed(e.to_string());
+                }
+            }
         });
     }
 
@@ -1192,7 +2104,7 @@ impl AppState {
                 }
                 return;
             }
-            Route::Settings | Route::SavedAlbums(_) | Route::FollowedArtists(_) | Route::Recent => {
+            Route::Playlists | Route::SavedAlbums | Route::FollowedArtists | Route::Recent => {
                 return;
             }
             _ => {}
@@ -1200,6 +2112,17 @@ impl AppState {
         if !force && matches!(self.pages.get(route), Some(Load::Ready(_) | Load::Loading)) {
             return;
         }
+        // Hydrate from SQLite page cache so navigating to a previously visited
+        // playlist/album/artist shows instantly while refreshing in the background.
+        if !self.pages.contains_key(route)
+            && let Some((_, cache_key)) = route_cache_key(route)
+            && let Some((cached, _)) = self.db.load_page::<CachedTrackPage>(&cache_key)
+        {
+            self.pages.insert(route.clone(), Load::Ready(cached.into()));
+        }
+        // A forced reload of a shown page keeps the old content on screen
+        // (stale-while-revalidate) instead of flashing a spinner.
+        let revalidating = matches!(self.pages.get(route), Some(Load::Ready(_)));
         let provider_id = match route {
             Route::Daily(p) | Route::Playlist(p, _) | Route::Album(p, _) | Route::Artist(p, _) => {
                 *p
@@ -1209,11 +2132,15 @@ impl AppState {
         let Some(p) = self.provider(provider_id) else {
             self.pages.insert(
                 route.clone(),
-                Load::Failed(format!("{} 暂未支持", provider_id.name())),
+                Load::Failed(
+                    t!("state.provider_unsupported", provider = provider_id.name()).into_owned(),
+                ),
             );
             return;
         };
-        self.pages.insert(route.clone(), Load::Loading);
+        if !revalidating {
+            self.pages.insert(route.clone(), Load::Loading);
+        }
         let key = route.clone();
         let done = move |this: &mut Self, res: Result<TrackPage>, cx: &mut Context<Self>| {
             let autoplay = res.is_ok() && this.autoplay_route.as_ref() == Some(&key);
@@ -1222,12 +2149,20 @@ impl AppState {
             }
             match res {
                 Ok(page) => {
+                    if let Some((pid, cache_key)) = route_cache_key(&key) {
+                        let _ = this
+                            .db
+                            .save_page(&cache_key, pid, &CachedTrackPage::from(&page));
+                    }
                     let tracks = page.tracks.clone();
+                    this.page_loaded_at.insert(key.clone(), Instant::now());
                     this.pages.insert(key, Load::Ready(page));
                     if autoplay {
                         this.play_list(&tracks, 0, cx);
                     }
                 }
+                // A failed background refresh keeps what is already shown.
+                Err(_) if revalidating && matches!(this.pages.get(&key), Some(Load::Ready(_))) => {}
                 Err(e) => {
                     this.pages.insert(key, Load::Failed(e.to_string()));
                 }
@@ -1235,17 +2170,19 @@ impl AppState {
         };
         match route.clone() {
             Route::Home
-            | Route::Settings
-            | Route::SavedAlbums(_)
-            | Route::FollowedArtists(_)
+            | Route::Playlists
+            | Route::SavedAlbums
+            | Route::FollowedArtists
             | Route::Recent => {}
             Route::Daily(_) => self.io(
                 cx,
                 async move {
                     let tracks = p.daily_tracks().await?;
                     Ok(TrackPage {
-                        title: "每日推荐".into(),
-                        subtitle: format!("根据你的音乐口味生成 · {} 首", tracks.len()),
+                        title: PageTitle::Daily,
+                        subtitle: PageSubtitle::Daily {
+                            count: tracks.len(),
+                        },
                         cover_url: tracks.first().and_then(|t| t.album.cover_url.clone()),
                         is_liked_list: false,
                         round_cover: false,
@@ -1254,24 +2191,23 @@ impl AppState {
                 },
                 done,
             ),
-            Route::Playlist(_, id) => self.io(
+            Route::Playlist(pid, id) => self.io(
                 cx,
                 async move {
                     let pl = p.playlist(&id).await?;
                     let creator = pl.summary.creator.as_ref().map(|c| c.nickname.clone());
-                    let mut subtitle = format!("{} 首", pl.tracks.len());
-                    if let Some(c) = creator {
-                        subtitle = format!("{c} · {subtitle}");
-                    }
-                    if pl.summary.play_count > 0 {
-                        subtitle.push_str(&format!(
-                            " · 播放 {}",
-                            mono_core::format_count(pl.summary.play_count)
-                        ));
-                    }
+                    let title = if pl.summary.is_liked && pid != ProviderId::Local {
+                        PageTitle::Liked
+                    } else {
+                        PageTitle::Text(pl.summary.name)
+                    };
                     Ok(TrackPage {
-                        title: pl.summary.name,
-                        subtitle,
+                        title,
+                        subtitle: PageSubtitle::Playlist {
+                            creator,
+                            count: pl.tracks.len(),
+                            plays: pl.summary.play_count,
+                        },
                         cover_url: pl.summary.cover_url,
                         is_liked_list: pl.summary.is_liked,
                         round_cover: false,
@@ -1291,8 +2227,11 @@ impl AppState {
                 async move {
                     let (album, tracks) = p.album(&id).await?;
                     Ok(TrackPage {
-                        title: album.name,
-                        subtitle: format!("专辑 · {} · {} 首", album.artist_name, tracks.len()),
+                        title: PageTitle::Text(album.name),
+                        subtitle: PageSubtitle::Album {
+                            artist: album.artist_name,
+                            count: tracks.len(),
+                        },
                         cover_url: album.cover_url,
                         is_liked_list: false,
                         round_cover: false,
@@ -1306,12 +2245,11 @@ impl AppState {
                 async move {
                     let (artist, tracks) = p.artist(&id).await?;
                     Ok(TrackPage {
-                        title: artist.name,
-                        subtitle: format!(
-                            "歌手 · 热门 {} 首 · {} 张专辑",
-                            tracks.len(),
-                            artist.album_count
-                        ),
+                        title: PageTitle::Text(artist.name),
+                        subtitle: PageSubtitle::Artist {
+                            count: tracks.len(),
+                            albums: artist.album_count,
+                        },
                         cover_url: artist.avatar_url,
                         is_liked_list: false,
                         round_cover: true,
@@ -1330,6 +2268,53 @@ impl AppState {
             .get(&(self.search_provider, keyword.to_string(), kind))
             .cloned()
             .unwrap_or(Load::Idle)
+    }
+
+    /// Search-box dropdown entries for `keyword` (hot searches when empty),
+    /// always from the primary platform.
+    pub fn suggestions(&self, keyword: &str) -> Load<Vec<String>> {
+        self.suggestions
+            .get(keyword.trim())
+            .cloned()
+            .unwrap_or(Load::Idle)
+    }
+
+    pub fn request_suggestions(&mut self, keyword: &str, cx: &mut Context<Self>) {
+        let keyword = keyword.trim().to_string();
+        if let Some(Load::Ready(_) | Load::Loading) = self.suggestions.get(&keyword) {
+            return;
+        }
+        let Some(p) = self.provider(self.primary()) else {
+            return;
+        };
+        // Typed keywords are many and short-lived; hot searches are kept.
+        if self.suggestions.len() > 200 {
+            self.suggestions.retain(|k, _| k.is_empty());
+        }
+        self.suggestions.insert(keyword.clone(), Load::Loading);
+        let kw = keyword.clone();
+        self.io(
+            cx,
+            async move {
+                if kw.is_empty() {
+                    p.hot_searches().await
+                } else {
+                    p.search_suggestions(&kw).await
+                }
+            },
+            move |this, res, _| {
+                let value = match res {
+                    Ok(list) => Load::Ready(list),
+                    // A platform without the endpoint just shows nothing.
+                    Err(e) if is_unsupported(&e) => Load::Ready(Vec::new()),
+                    Err(e) => {
+                        log::debug!("search suggestions for {keyword:?} failed: {e}");
+                        Load::Failed(e.to_string())
+                    }
+                };
+                this.suggestions.insert(keyword, value);
+            },
+        );
     }
 
     pub fn set_search_kind(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
@@ -1415,10 +2400,13 @@ impl AppState {
         }
         self.settings.primary = id;
         self.search_provider = id;
+        self.suggestions.clear();
         self.save_settings();
         self.home = Load::Idle;
         self.load_home(cx);
-        cx.emit(AppEvent::Notify(format!("首页来源改用 {}", id.name())));
+        cx.emit(AppEvent::Notify(
+            t!("state.home_source_changed", provider = id.name()).into_owned(),
+        ));
         cx.notify();
     }
 
@@ -1430,6 +2418,22 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
+        if self.settings.language == language {
+            return;
+        }
+        self.settings.language = language;
+        language.apply();
+        // Home sections are generated by providers and carry their own text.
+        self.home = Load::Idle;
+        if self.route == Route::Home {
+            self.load_home(cx);
+        }
+        self.save_settings();
+        cx.emit(AppEvent::LanguageChanged);
+        cx.notify();
+    }
+
     /// Change quality and re-load the current song at the same position.
     pub fn set_quality(&mut self, q: Quality, cx: &mut Context<Self>) {
         if self.settings.quality == q {
@@ -1437,16 +2441,20 @@ impl AppState {
         }
         self.settings.quality = q;
         self.save_settings();
-        let resume = !matches!(
-            self.status.state,
-            PlaybackState::Idle | PlaybackState::Error(_)
-        );
+        self.clear_prefetch();
+        let resume = self.loaded_generation.is_some()
+            && !matches!(
+                self.status.state,
+                PlaybackState::Idle | PlaybackState::Error(_)
+            );
         if resume && self.queue.current().is_some() {
             let at = self.status.position;
             let autoplay = self.is_playing();
             self.load_current(at, autoplay, LoadKind::QualitySwitch, cx);
         } else {
-            cx.emit(AppEvent::Notify(format!("音质：{}", q.label())));
+            cx.emit(AppEvent::Notify(
+                t!("state.quality_changed", quality = q.label()).into_owned(),
+            ));
         }
         cx.notify();
     }
@@ -1533,22 +2541,42 @@ impl AppState {
         }
     }
 
+    /// Insert `track` right after the current song (or start playing it if the
+    /// queue is empty or belongs to another platform).
+    pub fn play_next(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.queue.is_empty() || !self.queue.accepts(&track) {
+            self.play_list(&[track], 0, cx);
+            return;
+        }
+        self.queue.enqueue_next(track);
+        self.clear_prefetch();
+        self.save_playback_queue();
+        cx.emit(AppEvent::Notify(t!("state.play_next_added").into_owned()));
+        cx.notify();
+    }
+
     pub fn remove_from_queue(&mut self, index: usize, cx: &mut Context<Self>) {
         let was_current = self.queue.current_index() == Some(index);
         self.queue.remove(index);
+        self.clear_prefetch();
         if was_current {
             if self.queue.current().is_some() {
                 self.start_current(cx);
             } else {
                 self.stop_playback();
+                self.save_playback_queue();
             }
+        } else {
+            self.save_playback_queue();
         }
         cx.notify();
     }
 
     pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
+        self.clear_prefetch();
         self.stop_playback();
+        self.save_playback_queue();
         cx.notify();
     }
 
@@ -1559,6 +2587,12 @@ impl AppState {
             .find(|b| b.kind() == self.active_backend)
             .unwrap_or(&self.backends[0])
             .as_ref()
+    }
+
+    /// The current track plays in an official player (Spotify), not Mono's engine.
+    pub fn on_official_player(&self) -> bool {
+        self.current_track()
+            .is_some_and(|t| t.key.provider.official_player())
     }
 
     fn backend_for(&self, kind: BackendKind) -> Option<Arc<dyn PlaybackBackend>> {
@@ -1608,16 +2642,21 @@ impl AppState {
             PlaybackState::Playing | PlaybackState::Loading => {
                 self.backend().pause();
                 self.status.state = PlaybackState::Paused;
+                self.save_playback();
             }
             PlaybackState::Paused => {
-                // After a long pause the signed URL may be dead before the
-                // download finished: fetch a fresh one and resume in place.
-                if self.status.buffered < 0.999
+                // Restored session (not yet loaded into the audio engine): load at saved position.
+                if self.loaded_generation.is_none() && self.queue.current().is_some() {
+                    let at = self.status.position;
+                    self.load_current(at, true, LoadKind::Resume, cx);
+                } else if self.status.buffered < 0.999
                     && self
                         .current_stream
                         .as_ref()
                         .is_some_and(|st| st.expires_within(60_000))
                 {
+                    // After a long pause the signed URL may be dead before the
+                    // download finished: fetch a fresh one and resume in place.
                     let at = self.status.position;
                     self.load_current(at, true, LoadKind::Refresh, cx);
                 } else {
@@ -1637,8 +2676,11 @@ impl AppState {
     }
 
     pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
-        self.backend().seek(to);
+        if self.loaded_generation.is_some() {
+            self.backend().seek(to);
+        }
         self.status.position = to;
+        self.save_playback();
         cx.notify();
     }
 
@@ -1654,7 +2696,9 @@ impl AppState {
     pub fn set_mode(&mut self, mode: PlayMode, cx: &mut Context<Self>) {
         self.settings.mode = mode;
         self.queue.set_mode(mode);
+        self.clear_prefetch();
         self.save_settings();
+        self.save_playback_queue();
         cx.notify();
     }
 
@@ -1664,12 +2708,348 @@ impl AppState {
         cx.emit(AppEvent::Notify(next.label().into()));
     }
 
+    fn clear_prefetch(&mut self) {
+        self.prefetched = None;
+        self.prefetching = None;
+        for b in &self.backends {
+            b.cancel_prefetch();
+        }
+    }
+
+    /// Fetch lyrics, qualities and comments for a restored track without
+    /// starting audio playback.
+    fn restore_track_metadata(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.queue.current().cloned() else {
+            return;
+        };
+        let token = self.play_token;
+        self.lyrics = Load::Loading;
+        self.load_track_social(token, &track, cx);
+        self.load_track_aux(token, &track, cx);
+    }
+
+    fn load_track_aux(&mut self, token: u64, track: &Track, cx: &mut Context<Self>) {
+        let Some(p) = self.provider(track.key.provider) else {
+            return;
+        };
+        let caps = p.capabilities();
+        if caps.has(Capability::Qualities) {
+            let id = track.id().to_string();
+            let p_q = p.clone();
+            self.io(
+                cx,
+                async move { p_q.track_qualities(&id).await },
+                move |this, res, _| {
+                    if this.play_token == token {
+                        this.track_qualities = res.ok();
+                    }
+                },
+            );
+        }
+        if track.key.provider != ProviderId::Local
+            && let Some(cached) = self.db.load_lyrics(track.key.provider, track.id())
+            && !cached.lyrics.is_empty()
+        {
+            self.lyrics = Load::Ready(cached.lyrics.clone());
+            let fresh = now_ms().saturating_sub(cached.updated_at_ms) < LYRICS_CACHE_TTL_MS;
+            if cached.has_word_timing || fresh {
+                return;
+            }
+        }
+        if !caps.has(Capability::Lyrics) {
+            self.load_fallback_lyrics(token, track.clone(), cx);
+            return;
+        }
+        let id = track.id().to_string();
+        let track_for_upgrade = track.clone();
+        self.io(
+            cx,
+            async move { p.lyrics(&id).await },
+            move |this, res, cx| {
+                if this.play_token != token {
+                    return;
+                }
+                match res {
+                    Ok(l) => {
+                        if !l.is_empty() && track_for_upgrade.key.provider != ProviderId::Local {
+                            let _ = this.db.save_lyrics(
+                                track_for_upgrade.key.provider,
+                                track_for_upgrade.id(),
+                                &l,
+                            );
+                        }
+                        let should_upgrade = !l.has_word_timing() && l.lines.len() >= 3;
+                        this.lyrics = Load::Ready(l.clone());
+                        if should_upgrade {
+                            this.maybe_upgrade_word_lyrics(token, track_for_upgrade, l, cx);
+                        }
+                    }
+                    Err(e) if is_unsupported(&e) => {
+                        this.lyrics = Load::Ready(Lyrics::default());
+                    }
+                    Err(e) => {
+                        if !matches!(this.lyrics, Load::Ready(_)) {
+                            this.lyrics = Load::Failed(e.to_string());
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// For platforms without lyrics (Spotify), look the song up on a platform
+    /// that has them and only accept a confident match (same title, and the
+    /// same artist or a duration within two seconds).
+    fn load_fallback_lyrics(&mut self, token: u64, track: Track, cx: &mut Context<Self>) {
+        let candidates: Vec<Arc<dyn MusicProvider>> = [ProviderId::QqMusic, ProviderId::NetEase]
+            .into_iter()
+            .filter(|pid| *pid != track.key.provider)
+            .filter_map(|pid| self.provider(pid))
+            .filter(|p| p.capabilities().has(Capability::Lyrics))
+            .collect();
+        if candidates.is_empty() {
+            self.lyrics = Load::Ready(Lyrics::default());
+            return;
+        }
+        let query = match track.artists.first() {
+            Some(a) => format!("{} {}", track.name, a.name),
+            None => track.name.clone(),
+        };
+        let track_provider = track.key.provider;
+        let track_id = track.key.id.clone();
+        self.io(
+            cx,
+            async move {
+                for provider in candidates {
+                    let Ok(page) = provider.search(&query, SearchKind::Tracks, 0, 8).await else {
+                        continue;
+                    };
+                    let SearchResults::Tracks(found) = page.results else {
+                        continue;
+                    };
+                    let Some(best) = pick_lyric_fallback(&track, &found) else {
+                        continue;
+                    };
+                    if let Ok(l) = provider.lyrics(best.id()).await
+                        && !l.lines.is_empty()
+                    {
+                        return Ok(l);
+                    }
+                }
+                Ok(Lyrics::default())
+            },
+            move |this, res, cx| {
+                if this.play_token != token {
+                    return;
+                }
+                let lyrics = res.unwrap_or_default();
+                if !lyrics.is_empty() && track_provider != ProviderId::Local {
+                    let _ = this.db.save_lyrics(track_provider, &track_id, &lyrics);
+                }
+                this.lyrics = Load::Ready(lyrics);
+                cx.notify();
+            },
+        );
+    }
+
+    /// When the track's own provider only returned line-level LRC, silently look
+    /// up word-by-word lyrics (QRC / YRC) on another available provider so songs
+    /// still get smooth Apple Music-style syllable sweeps.
+    fn maybe_upgrade_word_lyrics(
+        &mut self,
+        token: u64,
+        track: Track,
+        original: Lyrics,
+        cx: &mut Context<Self>,
+    ) {
+        let mut candidates: Vec<Arc<dyn MusicProvider>> = Vec::new();
+        for pid in [ProviderId::QqMusic, ProviderId::NetEase] {
+            if pid == track.key.provider {
+                continue;
+            }
+            if let Some(p) = self.provider(pid)
+                && p.capabilities().has(Capability::Lyrics)
+            {
+                candidates.push(p);
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let artist = track.artist_names();
+        let query = if artist.is_empty() || artist == "未知歌手" {
+            track.name.clone()
+        } else {
+            format!("{} {}", track.name, artist)
+        };
+        let track_provider = track.key.provider;
+        let track_id = track.key.id.clone();
+        let fallback_lyrics = original;
+        self.io(
+            cx,
+            async move {
+                for provider in candidates {
+                    let Ok(page) = provider.search(&query, SearchKind::Tracks, 0, 6).await else {
+                        continue;
+                    };
+                    let SearchResults::Tracks(found) = page.results else {
+                        continue;
+                    };
+                    let Some(best) = pick_strict_lyric_match(&track, &found) else {
+                        continue;
+                    };
+                    let Ok(mut upgraded) = provider.lyrics(best.id()).await else {
+                        continue;
+                    };
+                    if !upgraded.has_word_timing() {
+                        continue;
+                    }
+                    // Sanity check: line count should be in the same ballpark as the original.
+                    if upgraded.lines.len() * 3 < fallback_lyrics.lines.len() {
+                        continue;
+                    }
+                    upgraded.fill_missing_translations(&fallback_lyrics);
+                    return Ok(Some(upgraded));
+                }
+                Ok(None)
+            },
+            move |this, res, cx| {
+                if this.play_token != token {
+                    return;
+                }
+                if let Ok(Some(upgraded)) = res {
+                    log::debug!(
+                        "upgraded lyrics to word-by-word ({} lines)",
+                        upgraded.lines.len()
+                    );
+                    if track_provider != ProviderId::Local {
+                        let _ = this.db.save_lyrics(track_provider, &track_id, &upgraded);
+                    }
+                    this.lyrics = Load::Ready(upgraded);
+                    cx.notify();
+                }
+            },
+        );
+    }
+
     fn start_current(&mut self, cx: &mut Context<Self>) {
         self.load_current(Duration::ZERO, true, LoadKind::Fresh, cx);
     }
 
-    /// Resolve and load the current track. `QualitySwitch` and `Refresh`
-    /// keep lyrics / comments and continue from `start_at`.
+    #[allow(clippy::too_many_arguments)]
+    fn load_into_engine(
+        &mut self,
+        track: &Track,
+        info: StreamSource,
+        start_at: Duration,
+        autoplay: bool,
+        kind: LoadKind,
+        cache_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if info.trial && !matches!(kind, LoadKind::Refresh | LoadKind::Resume) {
+            cx.emit(AppEvent::Notify(t!("state.trial_only").into_owned()));
+        }
+        let wanted = self.settings.quality;
+        self.stream_quality = info.quality;
+        if kind == LoadKind::QualitySwitch {
+            match info.quality {
+                Some(got) if got != wanted => cx.emit(AppEvent::Notify(
+                    t!(
+                        "state.quality_unavailable",
+                        quality = wanted.label(),
+                        used = got.label()
+                    )
+                    .into_owned(),
+                )),
+                _ => cx.emit(AppEvent::Notify(
+                    t!("state.quality_switched", quality = wanted.label()).into_owned(),
+                )),
+            }
+        }
+        let Some(backend) = self.backend_for(BackendKind::Engine) else {
+            return;
+        };
+        if self.active_backend != BackendKind::Engine {
+            self.backend().stop();
+            self.active_backend = BackendKind::Engine;
+        }
+        let dur_ms = if track.duration_ms > 0 {
+            track.duration_ms
+        } else {
+            info.duration_ms.unwrap_or(0)
+        };
+        let duration = Duration::from_millis(dur_ms);
+        if self.status.duration.is_zero() && !duration.is_zero() {
+            self.status.duration = duration;
+        }
+        let cache_meta = cache_key.as_ref().map(|_| CachedAudioMeta {
+            format: info.format.clone(),
+            quality: info.quality,
+            bitrate: info.bitrate,
+            size: info.size,
+            duration_ms: (dur_ms > 0).then_some(dur_ms),
+        });
+        let generation = backend.load(LoadRequest {
+            url: info.url.clone(),
+            size: (info.size > 0).then_some(info.size),
+            format: Some(info.format.clone()),
+            duration,
+            autoplay,
+            start_at,
+            headers: info.headers.clone(),
+            range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
+            range_end: info.range_end_ms.map(Duration::from_millis),
+            cache_key,
+            cache_meta,
+        });
+        self.current_stream = Some(info);
+        self.loaded_generation = Some(generation);
+        self.failures = 0;
+    }
+
+    /// Hand the track to an official player (Spotify's embed player).
+    fn load_delegated(
+        &mut self,
+        track: &Track,
+        d: DelegatedPlayback,
+        start_at: Duration,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend_for(d.backend) else {
+            let msg = t!("state.playback_unsupported", provider = d.backend.name()).into_owned();
+            self.status.state = PlaybackState::Error(msg.clone());
+            cx.emit(AppEvent::Error(
+                t!("state.track_play_failed", name = track.name, error = msg).into_owned(),
+            ));
+            return;
+        };
+        if self.active_backend != d.backend {
+            self.backend().stop();
+            self.active_backend = d.backend;
+        }
+        self.stream_quality = None;
+        let generation = backend.load(LoadRequest {
+            url: d.uri,
+            size: None,
+            format: None,
+            duration: Duration::from_millis(track.duration_ms),
+            autoplay,
+            start_at,
+            headers: Vec::new(),
+            range_start: Duration::ZERO,
+            range_end: None,
+            cache_key: None,
+            cache_meta: None,
+        });
+        self.current_stream = None;
+        self.loaded_generation = Some(generation);
+        self.failures = 0;
+    }
+
+    /// Resolve and load the current track. `QualitySwitch`, `Refresh`, and
+    /// `Resume` keep lyrics / comments and continue from `start_at`.
     fn load_current(
         &mut self,
         start_at: Duration,
@@ -1683,6 +3063,7 @@ impl AppState {
         self.play_token += 1;
         let token = self.play_token;
         self.loaded_generation = None;
+        self.prefetching = None;
         // Optimistic: show the new track immediately.
         self.status = Status {
             state: PlaybackState::Loading,
@@ -1698,20 +3079,79 @@ impl AppState {
             self.record_recent(&track);
             self.comment_view = CommentView::Hot;
             self.load_track_social(token, &track, cx);
+            self.save_playback_queue();
+        } else {
+            self.save_playback();
         }
         cx.notify();
 
+        let quality = self.settings.quality;
+        let cache_key = (track.key.provider != ProviderId::Local)
+            .then(|| mono_audio::cache_key(track.key.provider, track.id(), quality));
+
+        // Fast path 1: completed audio file already on disk (instant replay).
+        if kind != LoadKind::Refresh
+            && let Some(key) = &cache_key
+            && let Some(hit) = self.audio_cache.lookup(key)
+        {
+            log::debug!("playing from disk cache: {}", track.name);
+            let info = StreamSource {
+                url: hit.path.to_string_lossy().into_owned(),
+                headers: Vec::new(),
+                expires_at: None,
+                bitrate: hit.meta.bitrate,
+                size: hit.meta.size,
+                format: hit.meta.format,
+                trial: false,
+                quality: hit.meta.quality,
+                range_start_ms: None,
+                range_end_ms: None,
+                duration_ms: hit.meta.duration_ms,
+            };
+            self.load_into_engine(&track, info, start_at, autoplay, kind, None, cx);
+            if kind == LoadKind::Fresh {
+                self.load_track_aux(token, &track, cx);
+            }
+            return;
+        }
+
+        // Fast path 2: next-track prefetch already resolved URL & buffered opening bytes.
+        let matching_prefetch = (kind != LoadKind::Refresh)
+            .then(|| {
+                if self.prefetched.as_ref().is_some_and(|p| {
+                    p.key == (track.key.clone(), quality) && !p.source.expires_within(30_000)
+                }) {
+                    self.prefetched.take()
+                } else {
+                    None
+                }
+            })
+            .flatten();
+        if let Some(pre) = matching_prefetch {
+            log::debug!("promoting prefetched track: {}", track.name);
+            let ck = (!pre.source.trial).then_some(pre.cache_key);
+            self.load_into_engine(&track, pre.source, start_at, autoplay, kind, ck, cx);
+            if kind == LoadKind::Fresh {
+                self.load_track_aux(token, &track, cx);
+            }
+            return;
+        }
+
+        // Any other prefetch is now stale.
+        self.clear_prefetch();
+
         let Some(p) = self.provider(track.key.provider) else {
-            self.status.state = PlaybackState::Error("音源不可用".into());
-            cx.emit(AppEvent::Error(format!(
-                "{} 暂未支持播放",
-                track.key.provider.name()
-            )));
+            self.status.state = PlaybackState::Error(t!("state.source_unavailable").into_owned());
+            cx.emit(AppEvent::Error(
+                t!(
+                    "state.play_unsupported",
+                    provider = track.key.provider.name()
+                )
+                .into_owned(),
+            ));
             return;
         };
-        let caps = p.capabilities();
         let id = track.id().to_string();
-        let quality = self.settings.quality;
         let track_meta = track.clone();
         let p2 = p.clone();
         self.io(
@@ -1725,18 +3165,15 @@ impl AppState {
                 let info = match res {
                     Ok(PlaybackRoute::Stream(info)) => info,
                     Ok(PlaybackRoute::Delegated(d)) => {
-                        // Official-SDK playback isn't wired up yet.
-                        let msg = format!("{} 播放暂未支持", d.backend.name());
-                        this.status.state = PlaybackState::Error(msg.clone());
-                        cx.emit(AppEvent::Error(format!(
-                            "《{}》无法播放：{msg}",
-                            track.name
-                        )));
+                        this.load_delegated(&track, d, start_at, autoplay, cx);
                         return;
                     }
                     Err(e) => {
                         this.status.state = PlaybackState::Error(e.to_string());
-                        cx.emit(AppEvent::Error(format!("《{}》无法播放：{e}", track.name)));
+                        cx.emit(AppEvent::Error(
+                            t!("state.track_play_failed", name = track.name, error = e)
+                                .into_owned(),
+                        ));
                         this.failures += 1;
                         if kind == LoadKind::Fresh && this.failures < 3 && this.queue.len() > 1 {
                             this.next(cx);
@@ -1744,78 +3181,103 @@ impl AppState {
                         return;
                     }
                 };
-                if info.trial && kind != LoadKind::Refresh {
-                    cx.emit(AppEvent::Notify("该歌曲仅可试听片段".into()));
-                }
-                let wanted = this.settings.quality;
-                this.stream_quality = info.quality;
-                if kind == LoadKind::QualitySwitch {
-                    match info.quality {
-                        Some(got) if got != wanted => cx.emit(AppEvent::Notify(format!(
-                            "这首歌暂无{}音质，已使用{}",
-                            wanted.label(),
-                            got.label()
-                        ))),
-                        _ => cx.emit(AppEvent::Notify(format!("已切换到{}音质", wanted.label()))),
-                    }
-                }
-                let Some(backend) = this.backend_for(BackendKind::Engine) else {
-                    return;
-                };
-                if this.active_backend != BackendKind::Engine {
-                    this.backend().stop();
-                    this.active_backend = BackendKind::Engine;
-                }
-                let generation = backend.load(LoadRequest {
-                    url: info.url.clone(),
-                    size: (info.size > 0).then_some(info.size),
-                    format: Some(info.format.clone()),
-                    duration: Duration::from_millis(track.duration_ms),
-                    autoplay,
-                    start_at,
-                    headers: info.headers.clone(),
-                    range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
-                    range_end: info.range_end_ms.map(Duration::from_millis),
-                });
-                this.current_stream = Some(info);
-                this.loaded_generation = Some(generation);
-                this.failures = 0;
+                let ck = if info.trial { None } else { cache_key };
+                this.load_into_engine(&track, info, start_at, autoplay, kind, ck, cx);
             },
         );
 
-        if kind != LoadKind::Fresh {
+        if kind == LoadKind::Fresh {
+            self.load_track_aux(token, &track, cx);
+        }
+    }
+
+    fn maybe_prefetch_next(&mut self, cx: &mut Context<Self>) {
+        if self.status.state != PlaybackState::Playing {
             return;
         }
-        if caps.has(Capability::Qualities) {
-            let id = track.id().to_string();
-            let p_q = p.clone();
-            self.io(
-                cx,
-                async move { p_q.track_qualities(&id).await },
-                move |this, res, _| {
-                    if this.play_token == token {
-                        this.track_qualities = res.ok();
-                    }
-                },
-            );
-        }
-        if !caps.has(Capability::Lyrics) {
-            self.lyrics = Load::Ready(Lyrics::default());
+        let dur = self.status.duration;
+        if dur < Duration::from_secs(12) {
             return;
         }
-        let id = track.id().to_string();
+        let rem = dur.saturating_sub(self.status.position);
+        let past_three_quarters = self.status.position >= dur.mul_f32(0.75);
+        if rem > PREFETCH_REMAINING && !past_three_quarters {
+            return;
+        }
+        let Some(next) = self.queue.peek_next(true).cloned() else {
+            return;
+        };
+        if next.key.provider == ProviderId::Local {
+            return;
+        }
+        if self.current_track().is_some_and(|c| c.key == next.key) {
+            return;
+        }
+        let quality = self.settings.quality;
+        let key = (next.key.clone(), quality);
+        let ck = mono_audio::cache_key(next.key.provider, next.id(), quality);
+        if self.audio_cache.lookup(&ck).is_some() {
+            return;
+        }
+        if self
+            .prefetched
+            .as_ref()
+            .is_some_and(|p| p.key == key && !p.source.expires_within(60_000))
+        {
+            return;
+        }
+        if self.prefetching.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(p) = self.provider(next.key.provider) else {
+            return;
+        };
+
+        self.prefetching = Some(key.clone());
+        let id = next.id().to_string();
+        let next_dur = next.duration_ms;
         self.io(
             cx,
-            async move { p.lyrics(&id).await },
+            async move { p.stream(&id, quality).await },
             move |this, res, _| {
-                if this.play_token != token {
+                if this.prefetching.as_ref() != Some(&key) {
                     return;
                 }
-                this.lyrics = match res {
-                    Ok(l) => Load::Ready(l),
-                    Err(e) if is_unsupported(&e) => Load::Ready(Lyrics::default()),
-                    Err(e) => Load::Failed(e.to_string()),
+                this.prefetching = None;
+                let Ok(PlaybackRoute::Stream(info)) = res else {
+                    return;
                 };
+                if info.trial {
+                    return;
+                }
+                let dur_ms = if next_dur > 0 {
+                    next_dur
+                } else {
+                    info.duration_ms.unwrap_or(0)
+                };
+                let cache_meta = Some(CachedAudioMeta {
+                    format: info.format.clone(),
+                    quality: info.quality,
+                    bitrate: info.bitrate,
+                    size: info.size,
+                    duration_ms: (dur_ms > 0).then_some(dur_ms),
+                });
+                if let Some(backend) = this.backend_for(BackendKind::Engine) {
+                    backend.prefetch(PrefetchRequest {
+                        cache_key: ck.clone(),
+                        url: info.url.clone(),
+                        size: (info.size > 0).then_some(info.size),
+                        headers: info.headers.clone(),
+                        cache_meta,
+                        limit_bytes: DEFAULT_PREFETCH_BYTES,
+                    });
+                }
+                this.prefetched = Some(PrefetchedStream {
+                    key,
+                    cache_key: ck,
+                    source: info,
+                });
+                log::debug!("prefetched next track stream: {}", next.name);
             },
         );
     }
@@ -1862,6 +3324,7 @@ impl AppState {
                 self.start_current(cx);
             } else {
                 self.status.state = PlaybackState::Ended;
+                self.save_playback();
             }
             cx.notify();
             return;
@@ -1883,6 +3346,12 @@ impl AppState {
         if self.status.duration.is_zero() {
             self.status.duration = duration;
         }
+        if self.status.state == PlaybackState::Playing {
+            self.maybe_prefetch_next(cx);
+            if self.last_playback_save.elapsed() >= PLAYBACK_SAVE_INTERVAL {
+                self.save_playback();
+            }
+        }
         cx.notify();
     }
 
@@ -1902,7 +3371,9 @@ impl AppState {
             .get_mut(&pid)
             .filter(|a| !requires_login || a.user.is_some())
         else {
-            cx.emit(AppEvent::Error(format!("请先登录{}", pid.name())));
+            cx.emit(AppEvent::Error(
+                t!("state.login_required_provider", provider = pid.name()).into_owned(),
+            ));
             return;
         };
         let id = track.id().to_string();
@@ -1934,8 +3405,26 @@ impl AppState {
         self.io(
             cx,
             async move { p.set_liked(&id, like).await },
-            move |this, res, cx| {
-                if let Err(e) = res {
+            move |this, res, cx| match res {
+                Ok(()) => {
+                    if pid != ProviderId::Local
+                        && let Some(a) = this.accounts.get(&pid)
+                    {
+                        let liked: Vec<String> = a.liked.iter().cloned().collect();
+                        let _ = this.db.save_collection(pid, "liked", &liked);
+                        if let Some(liked_route) = a
+                            .liked_playlist()
+                            .map(|p| Route::Playlist(pid, p.id.clone()))
+                            && let Some(Load::Ready(page)) = this.pages.get(&liked_route)
+                            && let Some((p, cache_key)) = route_cache_key(&liked_route)
+                        {
+                            let _ = this
+                                .db
+                                .save_page(&cache_key, p, &CachedTrackPage::from(page));
+                        }
+                    }
+                }
+                Err(e) => {
                     if let Some(a) = this.accounts.get_mut(&pid) {
                         if like {
                             a.liked.remove(&rollback_id);
@@ -1943,7 +3432,9 @@ impl AppState {
                             a.liked.insert(rollback_id);
                         }
                     }
-                    cx.emit(AppEvent::Error(format!("操作失败: {e}")));
+                    cx.emit(AppEvent::Error(
+                        t!("state.action_failed", error = e).into_owned(),
+                    ));
                 }
             },
         );
@@ -1956,14 +3447,18 @@ impl AppState {
             return;
         }
         self.local_folders = self.local.add_folders(folders);
-        cx.emit(AppEvent::Notify("已添加本地音乐文件夹，正在扫描…".into()));
+        cx.emit(AppEvent::Notify(
+            t!("state.local_folder_added").into_owned(),
+        ));
         self.rescan_local(cx);
         cx.notify();
     }
 
     pub fn remove_local_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
         self.local_folders = self.local.remove_folder(&folder);
-        cx.emit(AppEvent::Notify("已移除文件夹，正在刷新本地曲库…".into()));
+        cx.emit(AppEvent::Notify(
+            t!("state.local_folder_removed").into_owned(),
+        ));
         self.rescan_local(cx);
         cx.notify();
     }
@@ -1987,9 +3482,18 @@ impl AppState {
                         this.local_track_count = count;
                         this.invalidate_local_pages(cx);
                         this.sync_local_account(cx);
+                        if this.loaded_generation.is_none()
+                            && this
+                                .current_track()
+                                .is_some_and(|t| t.key.provider == ProviderId::Local)
+                        {
+                            this.restore_track_metadata(cx);
+                        }
                         this.start_local_enrichment(cx);
                     }
-                    Err(e) => cx.emit(AppEvent::Error(format!("本地扫描失败: {e}"))),
+                    Err(e) => cx.emit(AppEvent::Error(
+                        t!("state.local_scan_failed", error = e).into_owned(),
+                    )),
                 }
             },
         );
@@ -2136,20 +3640,12 @@ impl AppState {
                 {
                     this.invalidate_local_pages(cx);
                     this.sync_local_account(cx);
-                    cx.emit(AppEvent::Notify(format!(
-                        "已为 {n} 首本地歌曲补全封面或歌词"
-                    )));
+                    cx.emit(AppEvent::Notify(
+                        t!("state.local_enriched", count = n).into_owned(),
+                    ));
                 }
             },
         );
-    }
-
-    pub fn create_local_playlist(&mut self, name: String, cx: &mut Context<Self>) -> Result<()> {
-        let pl = self.local.create_playlist(&name)?;
-        self.sync_local_account(cx);
-        cx.emit(AppEvent::Notify(format!("已创建本地歌单「{}」", pl.name)));
-        cx.notify();
-        Ok(())
     }
 
     pub fn rename_local_playlist(
@@ -2161,17 +3657,18 @@ impl AppState {
         self.local.rename_playlist(&id, &new_name)?;
         self.invalidate_local_pages(cx);
         self.sync_local_account(cx);
-        cx.emit(AppEvent::Notify(format!(
-            "歌单已重命名为「{}」",
-            new_name.trim()
-        )));
+        cx.emit(AppEvent::Notify(
+            t!("state.playlist_renamed", name = new_name.trim()).into_owned(),
+        ));
         cx.notify();
         Ok(())
     }
 
     pub fn delete_local_playlist(&mut self, id: String, cx: &mut Context<Self>) {
         if let Err(e) = self.local.delete_playlist(&id) {
-            cx.emit(AppEvent::Error(format!("删除失败: {e}")));
+            cx.emit(AppEvent::Error(
+                t!("state.delete_failed", error = e).into_owned(),
+            ));
             return;
         }
         if self.route == Route::Playlist(ProviderId::Local, id.clone()) {
@@ -2181,7 +3678,9 @@ impl AppState {
         }
         self.invalidate_local_pages(cx);
         self.sync_local_account(cx);
-        cx.emit(AppEvent::Notify("已删除本地歌单".into()));
+        cx.emit(AppEvent::Notify(
+            t!("state.local_playlist_deleted").into_owned(),
+        ));
         cx.notify();
     }
 
@@ -2191,16 +3690,29 @@ impl AppState {
         track_id: &str,
         cx: &mut Context<Self>,
     ) {
+        let pl_name = self
+            .local_playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .map(|p| p.name.clone());
         match self.local.add_track_to_playlist(playlist_id, track_id) {
             Ok(true) => {
                 self.invalidate_local_pages(cx);
                 self.sync_local_account(cx);
-                cx.emit(AppEvent::Notify("已添加到本地歌单".into()));
+                let msg = match pl_name {
+                    Some(name) => t!("state.added_to_playlist", name = name).into_owned(),
+                    None => t!("state.added_to_local_playlist").into_owned(),
+                };
+                cx.emit(AppEvent::Notify(msg));
             }
             Ok(false) => {
-                cx.emit(AppEvent::Notify("歌曲已在歌单中".into()));
+                cx.emit(AppEvent::Notify(
+                    t!("state.already_in_playlist").into_owned(),
+                ));
             }
-            Err(e) => cx.emit(AppEvent::Error(format!("添加失败: {e}"))),
+            Err(e) => cx.emit(AppEvent::Error(
+                t!("state.add_failed", error = e).into_owned(),
+            )),
         }
         cx.notify();
     }
@@ -2215,9 +3727,13 @@ impl AppState {
             Ok(()) => {
                 self.invalidate_local_pages(cx);
                 self.sync_local_account(cx);
-                cx.emit(AppEvent::Notify("已从本地歌单移除".into()));
+                cx.emit(AppEvent::Notify(
+                    t!("state.removed_from_local_playlist").into_owned(),
+                ));
             }
-            Err(e) => cx.emit(AppEvent::Error(format!("移除失败: {e}"))),
+            Err(e) => cx.emit(AppEvent::Error(
+                t!("state.remove_failed", error = e).into_owned(),
+            )),
         }
         cx.notify();
     }
@@ -2271,6 +3787,110 @@ fn pick_best_online_match<'a>(local: &Track, candidates: &'a [Track]) -> Option<
         })
 }
 
+/// Stricter cross-platform matcher used to upgrade line-level LRC lyrics to
+/// word-by-word QRC/YRC: requires matching title, artist (when known), version
+/// flags (live/instrumental/remix), and close duration (<= 5s) so syllable
+/// timestamps stay accurately synced with the playing audio.
+/// A lyrics source for `target` on another platform: a strict match, or the
+/// exact same title with a duration within two seconds (catches artist names
+/// written differently, e.g. 周杰倫 / 周杰伦 / Jay Chou).
+fn pick_lyric_fallback<'a>(target: &Track, candidates: &'a [Track]) -> Option<&'a Track> {
+    if let Some(t) = pick_strict_lyric_match(target, candidates) {
+        return Some(t);
+    }
+    if target.duration_ms == 0 {
+        return None;
+    }
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect::<String>()
+    };
+    let name = norm(&target.name);
+    candidates.iter().find(|c| {
+        norm(&c.name) == name
+            && c.duration_ms > 0
+            && c.duration_ms.abs_diff(target.duration_ms) <= 2_000
+    })
+}
+
+fn pick_strict_lyric_match<'a>(target: &Track, candidates: &'a [Track]) -> Option<&'a Track> {
+    let norm = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect::<String>()
+    };
+    let version_flags = |s: &str| -> u8 {
+        let low = s.to_lowercase();
+        let mut bits = 0u8;
+        if low.contains("live") || low.contains("现场") {
+            bits |= 1;
+        }
+        if low.contains("伴奏") || low.contains("instrumental") || low.contains("off vocal") {
+            bits |= 2;
+        }
+        if low.contains("remix")
+            || low.contains("dj")
+            || low.contains("翻唱")
+            || low.contains("cover")
+        {
+            bits |= 4;
+        }
+        bits
+    };
+    let target_name = norm(&target.name);
+    let target_artist = norm(&target.artist_names());
+    let target_flags = version_flags(&target.name);
+
+    candidates
+        .iter()
+        .filter(|c| {
+            let cname = norm(&c.name);
+            if !(cname == target_name
+                || cname.starts_with(&target_name)
+                || target_name.starts_with(&cname))
+            {
+                return false;
+            }
+            if version_flags(&c.name) != target_flags {
+                return false;
+            }
+            if target.duration_ms > 0
+                && c.duration_ms > 0
+                && target.duration_ms.abs_diff(c.duration_ms) > 5_000
+            {
+                return false;
+            }
+            if !target_artist.is_empty() && target_artist != "未知歌手" {
+                let cand_artist = norm(&c.artist_names());
+                let any_artist_match = target.artists.iter().any(|ta| {
+                    let tn = norm(&ta.name);
+                    !tn.is_empty() && (cand_artist.contains(&tn) || tn.contains(&cand_artist))
+                });
+                if !any_artist_match {
+                    return false;
+                }
+            }
+            true
+        })
+        .max_by_key(|c| {
+            let mut score = 0i32;
+            let cname = norm(&c.name);
+            if cname == target_name {
+                score += 60;
+            } else {
+                score += 20;
+            }
+            if target.duration_ms > 0 && c.duration_ms > 0 {
+                let diff = target.duration_ms.abs_diff(c.duration_ms);
+                score += 20 - (diff / 250) as i32;
+            }
+            score
+        })
+}
+
 fn serialize_lyrics_lrc(lyrics: &Lyrics) -> (String, Option<String>) {
     let fmt_stamp = |ms: u64| {
         let mins = ms / 60_000;
@@ -2293,4 +3913,23 @@ fn serialize_lyrics_lrc(lyrics: &Lyrics) -> (String, Option<String>) {
     }
     let tr_opt = (!tr.is_empty()).then_some(tr);
     (lrc, tr_opt)
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::Settings;
+
+    #[test]
+    fn missing_language_defaults_to_auto() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.language, crate::i18n::Language::Auto);
+    }
+
+    #[test]
+    fn language_round_trips_through_settings() {
+        let settings: Settings = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
+        assert_eq!(settings.language, crate::i18n::Language::En);
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains(r#""language":"en""#));
+    }
 }

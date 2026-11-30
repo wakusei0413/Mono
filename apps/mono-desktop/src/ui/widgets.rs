@@ -53,21 +53,48 @@ pub fn thumb(url: &str, display_px: f32) -> SharedString {
         };
         return url.replace("R300x300", bucket).into();
     }
+    // Spotify covers: the size is part of the image id.
+    if url.starts_with("https://i.scdn.co/image/ab67616d0000") {
+        let size = if n <= 64 {
+            "4851"
+        } else if n <= 300 {
+            "1e02"
+        } else {
+            "b273"
+        };
+        let prefix = "https://i.scdn.co/image/ab67616d0000";
+        if let Some(rest) = url[prefix.len()..].get(4..) {
+            return format!("{prefix}{size}{rest}").into();
+        }
+    }
+    if (url.contains("lh3.googleusercontent.com") || url.contains("yt3.ggpht.com"))
+        && let Some(eq) = url.rfind('=')
+    {
+        let suffix = &url[eq + 1..];
+        if suffix.starts_with('w') || suffix.starts_with('s') {
+            return format!("{}=w{n}-h{n}-l90-rj", &url[..eq]).into();
+        }
+    }
     url.to_string().into()
+}
+
+/// Build a GPUI `Resource` for either a remote URL or a local file path.
+pub fn img_resource(url: &str, display_px: f32) -> Resource {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        return Resource::Uri(thumb(url, display_px).into());
+    }
+    if let Some(rest) = url.strip_prefix("file:///") {
+        #[cfg(target_os = "windows")]
+        return std::path::PathBuf::from(rest.replace('/', "\\")).into();
+        #[cfg(not(target_os = "windows"))]
+        return std::path::PathBuf::from(format!("/{rest}")).into();
+    }
+    std::path::PathBuf::from(url).into()
 }
 
 /// Build a GPUI `ImageSource` for either a remote URL or a local file path.
 pub fn img_source(url: &str, display_px: f32) -> ImageSource {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        return ImageSource::from(thumb(url, display_px));
-    }
-    if let Some(rest) = url.strip_prefix("file:///") {
-        #[cfg(target_os = "windows")]
-        return ImageSource::from(std::path::PathBuf::from(rest.replace('/', "\\")));
-        #[cfg(not(target_os = "windows"))]
-        return ImageSource::from(std::path::PathBuf::from(format!("/{rest}")));
-    }
-    ImageSource::from(std::path::PathBuf::from(url))
+    ImageSource::Resource(img_resource(url, display_px))
 }
 
 pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
@@ -109,6 +136,42 @@ pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
             .child(placeholder())
             .into_any_element(),
     }
+}
+
+/// Player-bar artwork size; this thumbnail is always decoded for the current
+/// track, so larger views layer over it while their own size loads.
+pub const BAR_COVER: f32 = 52.;
+
+/// A large cover that never flashes empty: the (already cached) player-bar
+/// thumbnail is drawn underneath, and the full-size image covers it as soon
+/// as it is decoded.
+pub fn layered_cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
+    let Some(url) = url else {
+        return cover(None, size, cx);
+    };
+    let radius = sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0));
+    div()
+        .relative()
+        .size(sz(size))
+        .flex_none()
+        .rounded(radius)
+        .overflow_hidden()
+        .bg(cx.theme().muted)
+        .child(
+            img(img_source(url, BAR_COVER * scale()))
+                .absolute()
+                .size_full()
+                .rounded(radius)
+                .object_fit(ObjectFit::Cover),
+        )
+        .child(
+            img(img_source(url, size * scale()))
+                .absolute()
+                .size_full()
+                .rounded(radius)
+                .object_fit(ObjectFit::Cover),
+        )
+        .into_any_element()
 }
 
 /// Circular artwork (artists).
@@ -250,6 +313,7 @@ pub fn provider_icon(id: mono_core::ProviderId) -> Icon {
     match id {
         ProviderId::NetEase => Icon::empty().path("brands/neteasecloudmusic.svg"),
         ProviderId::QqMusic => Icon::empty().path("brands/qqmusic.svg"),
+        ProviderId::YouTubeMusic => Icon::empty().path("brands/youtubemusic.svg"),
         ProviderId::Spotify => Icon::empty().path("brands/spotify.svg"),
         ProviderId::AppleMusic => Icon::empty().path("brands/applemusic.svg"),
         ProviderId::Bilibili => Icon::empty().path("brands/bilibili.svg"),

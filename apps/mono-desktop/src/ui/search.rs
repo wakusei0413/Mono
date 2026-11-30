@@ -10,6 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{AlbumSummary, ArtistSummary, ProviderId, SearchKind, SearchPage, SearchResults};
+use rust_i18n::t;
 
 use super::MonoApp;
 use super::home::{GAP, grid_metrics, page_error, playlist_card};
@@ -57,6 +58,7 @@ impl MonoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.state.clone();
+        let app = cx.entity().clone();
         let s = self.state.read(cx);
         let kind = s.search_kind;
         let provider = s.search_provider;
@@ -93,7 +95,7 @@ impl MonoApp {
                 Load::Ready(page) => match &page.results {
                     SearchResults::Tracks(_) => match &tracks {
                         Some(tracks) => {
-                            track_row(&state, tracks, ix - 1, None, cx).into_any_element()
+                            track_row(&app, &state, tracks, ix - 1, None, cx).into_any_element()
                         }
                         None => div().into_any_element(),
                     },
@@ -229,7 +231,7 @@ fn header(
                         .gap_2()
                         .text_2xl()
                         .font_bold()
-                        .child("搜索")
+                        .child(t!("search.title"))
                         .child(div().text_color(theme.primary).child(keyword.to_string())),
                 )
                 .child(source_bar),
@@ -244,8 +246,9 @@ fn header(
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(match total {
-                            Some(n) => format!("在 {} 中找到 {n} 个结果", provider.name()),
-                            None => format!("正在 {} 中搜索…", provider.name()),
+                            Some(n) => t!("search.results", provider = provider.name(), count = n)
+                                .into_owned(),
+                            None => t!("search.searching", provider = provider.name()).into_owned(),
                         }),
                 )
                 .when_some(tracks.clone(), |h, tracks| {
@@ -255,7 +258,7 @@ fn header(
                         Button::new("search-play-all")
                             .primary()
                             .icon(own_icon(own::PLAY))
-                            .label("播放全部")
+                            .label(t!("search.play_all"))
                             .disabled(empty)
                             .on_click(move |_, _, cx| {
                                 state.update(cx, |s, cx| s.play_list(&tracks, 0, cx))
@@ -271,7 +274,7 @@ fn header(
                     .text_center()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("没有找到相关内容"),
+                    .child(t!("search.empty")),
             )
         })
 }
@@ -342,10 +345,13 @@ pub(super) fn artist_card(
                 .group_hover("card", |s| s.text_color(cx.theme().primary))
                 .child(a.name.clone()),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("{} 张专辑", a.album_count)),
-        )
+        // Some platforms (Spotify library lists) don't report a count.
+        .when(a.album_count > 0, |d| {
+            d.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("search.album_count", count = a.album_count).into_owned()),
+            )
+        })
 }

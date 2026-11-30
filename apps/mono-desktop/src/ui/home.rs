@@ -6,6 +6,7 @@ use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{HomeSection, PlaylistSummary, format_count};
+use rust_i18n::t;
 
 use super::MonoApp;
 use super::widgets::{cover, own_icon, sz};
@@ -246,7 +247,7 @@ pub(super) fn page_error(state: &Entity<AppState>, err: String, cx: &App) -> imp
         .child(div().text_sm().child(err))
         .child(
             Button::new("retry")
-                .label("重试")
+                .label(t!("home.retry"))
                 .outline()
                 .small()
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.refresh(cx))),

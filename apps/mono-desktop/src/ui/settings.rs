@@ -1,19 +1,26 @@
-//! Settings and music-source (account + local folder) management page.
+//! Standalone settings window and music-source (account + local folder) management.
 
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
-    h_flex, v_flex,
+    ActiveTheme, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{ProviderId, Quality};
+use rust_i18n::t;
 
-use super::MonoApp;
-use super::widgets::{lucide, sz, thumb};
+use crate::assets::own;
+use crate::i18n::Language;
+use crate::state::{AppEvent, AppState};
+
+use super::login::open_login_dialog;
+use super::widgets::{lucide, own_icon, sz, thumb};
+use super::{CloseSettings, MonoApp};
 
 const SCALES: [(f32, &str); 5] = [
     (0.9, "90%"),
@@ -66,54 +73,94 @@ fn badge(id: ProviderId) -> impl IntoElement {
         .child(icon.size(sz(24.)))
 }
 
+fn pick_local_folders_for(state: Entity<AppState>, cx: &mut App) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: true,
+        prompt: Some(t!("settings.pick_folder_prompt").into()),
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = rx.await {
+            state.update(cx, |s, cx| s.add_local_folders(paths, cx));
+        }
+    })
+    .detach();
+}
+
 impl MonoApp {
     /// Open the native OS directory picker to add local music folders.
     pub(super) fn pick_local_folders(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: true,
-            prompt: Some("选择本地音乐文件夹".into()),
-        });
-        let state = self.state.clone();
-        cx.spawn(async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                state.update(cx, |s, cx| s.add_local_folders(paths, cx));
-            }
-        })
-        .detach();
+        pick_local_folders_for(self.state.clone(), cx);
     }
 
-    pub(super) fn open_create_local_playlist(
+    pub(super) fn open_create_playlist(
         &mut self,
+        provider: ProviderId,
+        initial_track: Option<mono_core::Track>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let state = self.state.clone();
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入本地歌单名称"));
+        let title = if provider == ProviderId::Local {
+            t!("settings.new_local_playlist").into_owned()
+        } else {
+            t!("settings.new_provider_playlist", provider = provider.name()).into_owned()
+        };
+        let placeholder = if initial_track.is_some() {
+            t!("settings.playlist_name_placeholder_add")
+        } else {
+            t!("settings.playlist_name_placeholder")
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        input.update(cx, |st, cx| st.focus(window, cx));
+        let sub_state = state.clone();
+        let sub_track = initial_track.clone();
+        let enter_sub = cx.subscribe_in(
+            &input,
+            window,
+            move |_, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let name = input.read(cx).value().to_string();
+                    let track = sub_track.clone();
+                    let ok =
+                        sub_state.update(cx, |s, cx| s.create_playlist(provider, name, track, cx));
+                    if ok {
+                        window.close_dialog(cx);
+                    }
+                }
+            },
+        );
+        enter_sub.detach();
         let input_ok = input.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let state = state.clone();
             let input_ok = input_ok.clone();
-            dialog.title("新建本地歌单").w(sz(380.)).child(
+            let track = initial_track.clone();
+            dialog.title(title.clone()).w(sz(400.)).child(
                 v_flex().gap_4().pt_2().child(Input::new(&input)).child(
                     h_flex()
                         .justify_end()
                         .gap_2()
                         .child(
                             Button::new("create-pl-cancel")
-                                .label("取消")
+                                .label(t!("common.cancel"))
                                 .outline()
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         )
                         .child(
                             Button::new("create-pl-ok")
-                                .label("创建")
+                                .label(if track.is_some() {
+                                    t!("common.create_and_add")
+                                } else {
+                                    t!("common.create")
+                                })
                                 .primary()
                                 .on_click(move |_, window, cx| {
                                     let name = input_ok.read(cx).value().to_string();
+                                    let track = track.clone();
                                     let ok = state.update(cx, |s, cx| {
-                                        s.create_local_playlist(name, cx).is_ok()
+                                        s.create_playlist(provider, name, track, cx)
                                     });
                                     if ok {
                                         window.close_dialog(cx);
@@ -134,7 +181,8 @@ impl MonoApp {
     ) {
         let state = self.state.clone();
         let input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("输入新歌单名称");
+            let mut st =
+                InputState::new(window, cx).placeholder(t!("settings.new_name_placeholder"));
             st.set_value(current_name, window, cx);
             st
         });
@@ -143,44 +191,116 @@ impl MonoApp {
             let state = state.clone();
             let input_ok = input_ok.clone();
             let id = id.clone();
-            dialog.title("重命名本地歌单").w(sz(380.)).child(
-                v_flex().gap_4().pt_2().child(Input::new(&input)).child(
-                    h_flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("rename-pl-cancel")
-                                .label("取消")
-                                .outline()
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("rename-pl-ok")
-                                .label("保存")
-                                .primary()
-                                .on_click(move |_, window, cx| {
-                                    let name = input_ok.read(cx).value().to_string();
-                                    let id = id.clone();
-                                    let ok = state.update(cx, |s, cx| {
-                                        s.rename_local_playlist(id, name, cx).is_ok()
-                                    });
-                                    if ok {
-                                        window.close_dialog(cx);
-                                    }
-                                }),
-                        ),
-                ),
-            )
+            dialog
+                .title(t!("settings.rename_local_playlist"))
+                .w(sz(380.))
+                .child(
+                    v_flex().gap_4().pt_2().child(Input::new(&input)).child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("rename-pl-cancel")
+                                    .label(t!("common.cancel"))
+                                    .outline()
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("rename-pl-ok")
+                                    .label(t!("common.save"))
+                                    .primary()
+                                    .on_click(move |_, window, cx| {
+                                        let name = input_ok.read(cx).value().to_string();
+                                        let id = id.clone();
+                                        let ok = state.update(cx, |s, cx| {
+                                            s.rename_local_playlist(id, name, cx).is_ok()
+                                        });
+                                        if ok {
+                                            window.close_dialog(cx);
+                                        }
+                                    }),
+                            ),
+                    ),
+                )
         });
     }
+}
 
-    pub(super) fn render_settings(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+/// Standalone settings window sharing `AppState` and `LruImageCache` with the main window.
+pub(super) struct SettingsWindow {
+    state: Entity<AppState>,
+    image_cache: Entity<crate::image_cache::LruImageCache>,
+    focus: FocusHandle,
+    smooth_scroll: crate::smooth_scroll::SmoothScroll,
+    _touch: Option<crate::touch::WindowsTouch>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SettingsWindow {
+    pub(super) fn new(
+        state: Entity<AppState>,
+        image_cache: Entity<crate::image_cache::LruImageCache>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        window.set_window_title(&format!("{} - Mono", t!("settings.title")));
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+
+        let subscriptions = vec![
+            cx.observe_in(&state, window, |_, _, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &state,
+                window,
+                |_, _, event: &AppEvent, window, cx| match event {
+                    AppEvent::Notify(msg) if window.is_window_active() => {
+                        window.push_notification(Notification::new().message(msg.clone()), cx);
+                    }
+                    AppEvent::Error(msg) if window.is_window_active() => {
+                        window.push_notification(Notification::error(msg.clone()), cx);
+                    }
+                    AppEvent::LanguageChanged => {
+                        window.set_window_title(&format!("{} - Mono", t!("settings.title")));
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
+        ];
+
+        Self {
+            state,
+            image_cache,
+            focus,
+            smooth_scroll: Default::default(),
+            _touch: crate::touch::WindowsTouch::install(window, cx),
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
+impl Focusable for SettingsWindow {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(sz(16.));
+        super::widgets::set_device_scale(window.scale_factor());
+
         let state = self.state.clone();
         let s = self.state.read(cx);
         let primary = s.primary();
         let available = s.available_providers();
         let quality = s.settings.quality;
         let ui_scale = s.settings.ui_scale;
+        let language = s.settings.language;
+        let close_to_tray = s.settings.close_to_tray;
+        let global_hotkeys = s.settings.global_hotkeys;
+        let audio_cache_mb = s.settings.audio_cache_mb;
+        let cache_stats = s.audio_cache_stats();
         let local_folders = s.local_folders.clone();
         let local_count = s.local_track_count;
         let local_scanning = s.local_scanning;
@@ -198,13 +318,18 @@ impl MonoApp {
             // Local music gets a dedicated folder-management card.
             if id == ProviderId::Local && implemented {
                 let status_text = if local_scanning {
-                    "正在扫描文件夹…".to_string()
+                    t!("settings.scanning_folders").into_owned()
                 } else if local_enriching {
-                    format!("{local_count} 首歌曲 · 正在联网补全封面与歌词…")
+                    t!("settings.local_scanning", count = local_count).into_owned()
                 } else if local_folders.is_empty() {
-                    "尚未添加文件夹".to_string()
+                    t!("settings.no_folders").into_owned()
                 } else {
-                    format!("{} 个文件夹 · 共 {local_count} 首歌曲", local_folders.len())
+                    t!(
+                        "settings.folder_summary",
+                        folders = local_folders.len(),
+                        songs = local_count
+                    )
+                    .into_owned()
                 };
 
                 let folder_rows = v_flex().gap_2().children(local_folders.iter().map(|path| {
@@ -226,7 +351,7 @@ impl MonoApp {
                                 .icon(lucide("trash"))
                                 .ghost()
                                 .xsmall()
-                                .tooltip("移除文件夹")
+                                .tooltip(t!("settings.remove_folder"))
                                 .on_click(move |_, _, cx| {
                                     let p = p_remove.clone();
                                     state.update(cx, |s, cx| s.remove_local_folder(p, cx));
@@ -272,22 +397,23 @@ impl MonoApp {
                                         .child(
                                             Button::new("local-rescan")
                                                 .icon(lucide("refresh-cw"))
-                                                .label("重新扫描")
+                                                .label(t!("tracks.rescan"))
                                                 .outline()
-                                                .disabled(local_scanning || local_folders.is_empty())
+                                                .disabled(
+                                                    local_scanning || local_folders.is_empty(),
+                                                )
                                                 .on_click(move |_, _, cx| {
-                                                    state_scan.update(cx, |s, cx| {
-                                                        s.rescan_local(cx)
-                                                    });
+                                                    state_scan
+                                                        .update(cx, |s, cx| s.rescan_local(cx));
                                                 }),
                                         )
                                         .child(
                                             Button::new("local-add-folder")
                                                 .icon(lucide("folder-plus"))
-                                                .label("添加文件夹")
+                                                .label(t!("tracks.add_folder"))
                                                 .primary()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.pick_local_folders(window, cx)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    pick_local_folders_for(this.state.clone(), cx)
                                                 })),
                                         ),
                                 ),
@@ -298,7 +424,7 @@ impl MonoApp {
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("支持 MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC / OPUS 及 CUE 分轨；缺失封面或歌词时自动联网匹配并缓存在本机，不改动原文件。"),
+                                    .child(t!("settings.local_formats")),
                             )
                         }),
                 );
@@ -310,7 +436,9 @@ impl MonoApp {
             let restoring = account.is_some_and(|a| a.restoring);
 
             let status: AnyElement = if !implemented {
-                Tag::secondary().child("即将支持").into_any_element()
+                Tag::secondary()
+                    .child(t!("settings.coming_soon"))
+                    .into_any_element()
             } else if let Some(u) = &user {
                 h_flex()
                     .gap_2()
@@ -322,19 +450,19 @@ impl MonoApp {
                             .when_some(u.avatar_url.clone(), |a, url| a.src(thumb(&url, 28.))),
                     )
                     .child(div().text_sm().child(u.nickname.clone()))
-                    .child(Tag::success().small().child("已连接"))
+                    .child(Tag::success().small().child(t!("settings.connected")))
                     .into_any_element()
             } else if restoring {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("正在恢复登录…")
+                    .child(t!("settings.restoring"))
                     .into_any_element()
             } else {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("未登录")
+                    .child(t!("settings.not_signed_in"))
                     .into_any_element()
             };
 
@@ -342,12 +470,17 @@ impl MonoApp {
             if implemented {
                 if caps.has(mono_core::Capability::Home) {
                     if id == primary {
-                        actions = actions.child(Tag::primary().outline().small().child("首页来源"));
+                        actions = actions.child(
+                            Tag::primary()
+                                .outline()
+                                .small()
+                                .child(t!("settings.home_source")),
+                        );
                     } else {
                         let state = state.clone();
                         actions = actions.child(
                             Button::new(SharedString::from(format!("primary-{}", id.key())))
-                                .label("设为首页来源")
+                                .label(t!("settings.set_home_source"))
                                 .outline()
                                 .on_click(move |_, _, cx| {
                                     state.update(cx, |s, cx| s.set_primary(id, cx))
@@ -359,19 +492,17 @@ impl MonoApp {
                     let state = state.clone();
                     actions = actions.child(
                         Button::new(SharedString::from(format!("logout-{}", id.key())))
-                            .label("退出登录")
+                            .label(t!("settings.logout"))
                             .outline()
                             .on_click(move |_, window, cx| {
                                 let state = state.clone();
                                 window.open_alert_dialog(cx, move |alert, _, _| {
                                     let state = state.clone();
                                     alert
-                                        .title(format!("退出{}？", id.name()))
-                                        .description(
-                                            "将清除本机保存的登录状态，歌单与红心不会受影响。",
-                                        )
+                                        .title(t!("settings.logout_title", provider = id.name()))
+                                        .description(t!("settings.logout_desc"))
                                         .confirm()
-                                        .ok_text("退出登录")
+                                        .ok_text(t!("settings.logout"))
                                         .ok_variant(ButtonVariant::Danger)
                                         .on_ok(move |_, _, cx| {
                                             state.update(cx, |s, cx| s.logout(id, cx));
@@ -381,12 +512,17 @@ impl MonoApp {
                             }),
                     );
                 } else if !restoring {
+                    let login_label = match caps.login_methods.first() {
+                        Some(mono_core::LoginMethod::Qr(_)) => t!("settings.qr_login"),
+                        Some(mono_core::LoginMethod::OAuthPkce) => t!("settings.browser_login"),
+                        _ => t!("settings.login_account"),
+                    };
                     actions = actions.child(
                         Button::new(SharedString::from(format!("login-{}", id.key())))
                             .primary()
-                            .label("扫码登录")
+                            .label(login_label)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_login(id, window, cx)
+                                open_login_dialog(this.state.clone(), id, window, cx)
                             })),
                     );
                 }
@@ -426,6 +562,118 @@ impl MonoApp {
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_quality(q, cx)))
         }));
 
+        let cache_limits: [(u64, String); 5] = [
+            (0, t!("settings.cache_off").into_owned()),
+            (256, "256 MB".into()),
+            (512, "512 MB".into()),
+            (1024, "1 GB".into()),
+            (2048, "2 GB".into()),
+        ];
+        let cache_used_mb = cache_stats.bytes as f64 / (1024.0 * 1024.0);
+        let cache_hint = if cache_stats.files == 0 {
+            t!("settings.cache_empty_hint").into_owned()
+        } else {
+            t!(
+                "settings.cache_used_hint",
+                files = cache_stats.files,
+                mb = format!("{cache_used_mb:.1}")
+            )
+            .into_owned()
+        };
+        let cache_controls = h_flex()
+            .gap_2()
+            .items_center()
+            .children(cache_limits.iter().map(|(mb, label)| {
+                let state = state.clone();
+                let mb = *mb;
+                let selected = audio_cache_mb == mb;
+                Button::new(SharedString::from(format!("cache-{mb}")))
+                    .label(label.clone())
+                    .small()
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_audio_cache_mb(mb, cx))
+                    })
+            }))
+            .child({
+                let state = state.clone();
+                Button::new("clear-audio-cache")
+                    .label(t!("common.clear"))
+                    .small()
+                    .outline()
+                    .disabled(cache_stats.files == 0)
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_audio_cache(cx)))
+            });
+
+        // ---- Desktop & hotkeys
+        let close_behavior_row = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("close-tray")
+                    .label(t!("settings.minimize_to_tray"))
+                    .selected(close_to_tray)
+                    .when(close_to_tray, |b| b.primary())
+                    .when(!close_to_tray, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_close_to_tray(true, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("close-quit")
+                    .label(t!("settings.quit_directly"))
+                    .selected(!close_to_tray)
+                    .when(!close_to_tray, |b| b.primary())
+                    .when(close_to_tray, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_close_to_tray(false, cx))
+                    })
+            });
+
+        let hotkeys_toggle = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("hotkeys-on")
+                    .label(t!("common.on"))
+                    .selected(global_hotkeys)
+                    .when(global_hotkeys, |b| b.primary())
+                    .when(!global_hotkeys, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_global_hotkeys(true, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("hotkeys-off")
+                    .label(t!("common.off"))
+                    .selected(!global_hotkeys)
+                    .when(!global_hotkeys, |b| b.primary())
+                    .when(global_hotkeys, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_global_hotkeys(false, cx))
+                    })
+            });
+
+        let hotkeys_cheat_sheet = h_flex().flex_wrap().gap_2().children(
+            crate::hotkeys::shortcut_labels()
+                .into_iter()
+                .map(|(keys, desc)| {
+                    h_flex()
+                        .gap_1p5()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(cx.theme().radius)
+                        .bg(cx.theme().secondary)
+                        .text_xs()
+                        .child(div().font_semibold().child(keys))
+                        .child(div().text_color(muted).child(desc))
+                }),
+        );
+
         // ---- Interface
         let scale_row = h_flex().gap_2().children(SCALES.iter().map(|&(v, label)| {
             let state = state.clone();
@@ -436,6 +684,16 @@ impl MonoApp {
                 .when(selected, |b| b.primary())
                 .when(!selected, |b| b.outline())
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_ui_scale(v, cx)))
+        }));
+        let language_row = h_flex().gap_2().children(Language::ALL.iter().map(|&lang| {
+            let state = state.clone();
+            let selected = language == lang;
+            Button::new(SharedString::from(format!("lang-{}", lang.key())))
+                .label(lang.label())
+                .selected(selected)
+                .when(selected, |b| b.primary())
+                .when(!selected, |b| b.outline())
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
         }));
         let theme_path = crate::theme::theme_path();
         let data_dir = mono_core::storage::data_dir();
@@ -454,55 +712,162 @@ impl MonoApp {
 
         let body = v_flex()
             .w_full()
-            .max_w(sz(880.))
-            .child(div().text_3xl().font_bold().child("设置与音源"))
-            .child(section(
-                "音乐平台",
-                Some("Mono 把多个平台的音乐聚合在一处。登录后即可在侧边栏浏览该平台的歌单与推荐，也可以直接添加本地音乐文件夹。"),
-                cx,
-            ))
+            .max_w(sz(780.))
+            .mx_auto()
+            .child(
+                section(
+                    t!("settings.sources_title").as_ref(),
+                    Some(t!("settings.sources_hint").as_ref()),
+                    cx,
+                )
+                .mt_2(),
+            )
             .child(sources)
-            .child(section("播放", None, cx))
-            .child(row(
-                "音质",
-                "切换后立即生效；无损 / Hi-Res 需要对应平台的会员",
-                quality_row.into_any_element(),
-            ))
-            .child(section("界面", None, cx))
+            .child(section(t!("settings.playback").as_ref(), None, cx))
             .child(
                 v_flex()
                     .gap_3()
                     .child(row(
-                        "界面大小",
-                        "放大或缩小整个界面",
+                        t!("settings.quality").as_ref(),
+                        t!("settings.quality_hint").as_ref(),
+                        quality_row.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.audio_cache").as_ref(),
+                        &cache_hint,
+                        cache_controls.into_any_element(),
+                    )),
+            )
+            .child(section(t!("settings.desktop").as_ref(), None, cx))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(row(
+                        t!("settings.close_behavior").as_ref(),
+                        t!("settings.close_behavior_hint").as_ref(),
+                        close_behavior_row.into_any_element(),
+                    ))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .px_5()
+                            .py_4()
+                            .gap_3()
+                            .rounded(cx.theme().radius_lg)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().background)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_4()
+                                    .items_center()
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .font_semibold()
+                                                    .child(t!("settings.global_hotkeys")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(muted)
+                                                    .child(t!("settings.global_hotkeys_hint")),
+                                            ),
+                                    )
+                                    .child(hotkeys_toggle),
+                            )
+                            .when(global_hotkeys, |d| d.child(hotkeys_cheat_sheet)),
+                    ),
+            )
+            .child(section(t!("settings.interface").as_ref(), None, cx))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(row(
+                        t!("settings.language").as_ref(),
+                        t!("settings.language_hint").as_ref(),
+                        language_row.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.scale").as_ref(),
+                        t!("settings.scale_hint").as_ref(),
                         scale_row.into_any_element(),
                     ))
                     .child(row(
-                        "配色与动效",
-                        &format!("编辑 theme.toml，保存后立即生效：{}", theme_path.display()),
+                        t!("settings.theme").as_ref(),
+                        &t!("settings.theme_hint", path = theme_path.display()),
                         Button::new("open-theme")
-                            .label("打开 theme.toml")
+                            .label(t!("settings.open_theme"))
                             .outline()
                             .on_click(move |_, _, cx| cx.open_with_system(&theme_path))
                             .into_any_element(),
                     )),
             )
-            .child(section("关于", None, cx))
+            .child(section(t!("settings.about").as_ref(), None, cx))
             .child(row(
                 &format!("Mono {}", env!("CARGO_PKG_VERSION")),
-                &format!("本地数据：{}", data_dir.display()),
+                &t!("settings.data_dir", path = data_dir.display()),
                 Button::new("open-data")
-                    .label("打开数据目录")
+                    .label(t!("settings.open_data"))
                     .outline()
                     .on_click(move |_, _, cx| cx.open_with_system(&data_dir))
                     .into_any_element(),
             ));
 
-        div()
-            .id("settings-scroll")
+        let theme = cx.theme();
+        let title_bar = TitleBar::new()
+            .h(sz(44.))
+            .bg(theme.sidebar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(sz(24.))
+                            .rounded(sz(7.))
+                            .bg(theme.primary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.primary_foreground)
+                            .child(own_icon(own::LOGO).size(sz(15.))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("settings.title")),
+                    ),
+            );
+
+        v_flex()
+            .image_cache(self.image_cache.clone())
+            .id("mono-settings-window")
+            .key_context("SettingsWindow")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &CloseSettings, window, _| {
+                window.remove_window();
+            }))
             .size_full()
-            .overflow_y_scroll()
-            .child(div().px_8().pt_6().pb_16().child(body))
-            .into_any_element()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .child(self.smooth_scroll.interceptor())
+            .child(title_bar)
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(div().px_7().pt_5().pb_12().child(body)),
+            )
     }
 }

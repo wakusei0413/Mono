@@ -1,35 +1,69 @@
-//! Login dialog: QR codes (NetEase text QR, QQ / WeChat PNGs). Browser
-//! (OAuth PKCE) sign-in is listed but greyed out until a platform needs it.
+//! Login dialog: account + password and phone + SMS code forms, QR codes
+//! (NetEase text QR, QQ / WeChat PNGs) and browser login (ephemeral WebView2
+//! window with automatic cookie capture, plus a collapsible manual Cookie /
+//! cURL / JSON paste fallback).
 
 use std::sync::Arc;
 use std::time::Duration;
 
-#[allow(unused_imports)]
-use super::widgets::sz;
+use super::widgets::{lucide, sz};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Sizable as _, StyledExt as _, WindowExt as _};
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{LoginChallenge, LoginMethod, LoginStatus, ProviderId, QrImage, QrVariant};
+use mono_core::{
+    Credentials, LoginChallenge, LoginMethod, LoginStatus, ProviderId, QrImage, QrVariant,
+};
 use qrcode::{Color, QrCode};
+use rust_i18n::t;
 
 use super::MonoApp;
 use crate::runtime;
 use crate::state::AppState;
+use crate::webview_login;
 
 enum QrVisual {
     Matrix { modules: Vec<bool>, width: usize },
-    Png(Arc<Image>),
+    Image(Arc<Image>),
+}
+
+/// The form of [`LoginMethod::Password`] / [`LoginMethod::SmsCode`].
+struct CredForm {
+    /// Calling code, `86` by default.
+    country: Entity<InputState>,
+    /// Phone number (or email, for a password).
+    account: Entity<InputState>,
+    /// Password or SMS code.
+    secret: Entity<InputState>,
+    /// Seconds before another SMS code may be requested.
+    resend_in: u32,
+    sending: bool,
+    submitting: bool,
+    notice: Option<String>,
+    error: Option<String>,
+    _subs: Vec<Subscription>,
 }
 
 enum Phase {
     Loading,
-    Show {
+    Form(CredForm),
+    ShowQr {
         visual: QrVisual,
         scanned: Option<String>,
+    },
+    ShowCookie {
+        challenge: LoginChallenge,
+        open_url: String,
+        instructions: String,
+        input: Entity<InputState>,
+        show_manual: bool,
+        webview_open: bool,
+        submitting: bool,
+        error: Option<String>,
     },
     Expired,
     Failed(String),
@@ -42,6 +76,8 @@ pub struct LoginView {
     method: LoginMethod,
     phase: Phase,
     _poll: Option<Task<()>>,
+    /// SMS send + resend countdown, apart from `_poll` so submitting keeps it.
+    _countdown: Option<Task<()>>,
 }
 
 impl LoginView {
@@ -55,7 +91,7 @@ impl LoginView {
         let method = methods
             .iter()
             .copied()
-            .find(|m| matches!(m, LoginMethod::Qr(_)))
+            .find(|m| !matches!(m, LoginMethod::OAuthPkce))
             .unwrap_or(LoginMethod::Qr(QrVariant::App));
         let mut this = Self {
             state,
@@ -64,6 +100,7 @@ impl LoginView {
             method,
             phase: Phase::Loading,
             _poll: None,
+            _countdown: None,
         };
         this.start(window, cx);
         this
@@ -78,16 +115,223 @@ impl LoginView {
         cx.notify();
     }
 
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.phase = Phase::Loading;
+    fn launch_webview_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (challenge, open_url) = match &mut self.phase {
+            Phase::ShowCookie {
+                challenge,
+                open_url,
+                webview_open,
+                submitting,
+                error,
+                ..
+            } => {
+                if *webview_open || *submitting {
+                    return;
+                }
+                *webview_open = true;
+                *error = None;
+                (challenge.clone(), open_url.clone())
+            }
+            _ => return,
+        };
+        cx.notify();
+
         let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
-            self.phase = Phase::Failed(format!("{} 暂未支持登录", self.provider_id.name()));
+            return;
+        };
+        let provider_id = self.provider_id;
+        let title = t!("login.title", provider = provider_id.name()).into_owned();
+        let Some(spec) = webview_login::web_login(provider_id) else {
+            return;
+        };
+
+        self._poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let captured = runtime::handle()
+                .spawn(async move {
+                    webview_login::login_for_cookies(
+                        title,
+                        open_url,
+                        spec.target_host.into(),
+                        spec.cookie_uri.into(),
+                        spec.required,
+                    )
+                    .await
+                })
+                .await;
+
+            let cookie = match captured {
+                Ok(Ok(cookie)) => cookie,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |v, cx| {
+                        if let Phase::ShowCookie {
+                            webview_open,
+                            error,
+                            ..
+                        } = &mut v.phase
+                        {
+                            *webview_open = false;
+                            *error = Some(e.to_string());
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |v, cx| {
+                        if let Phase::ShowCookie {
+                            webview_open,
+                            error,
+                            ..
+                        } = &mut v.phase
+                        {
+                            *webview_open = false;
+                            *error = Some(e.to_string());
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let _ = this.update(cx, |v, cx| {
+                if let Phase::ShowCookie {
+                    webview_open,
+                    submitting,
+                    ..
+                } = &mut v.phase
+                {
+                    *webview_open = false;
+                    *submitting = true;
+                }
+                cx.notify();
+            });
+
+            let p = provider.clone();
+            let res = runtime::handle()
+                .spawn(async move { p.login_complete(&challenge, &cookie).await })
+                .await;
+
+            let _ = this.update_in(cx, |v, window, cx| match res {
+                Ok(Ok(())) => {
+                    v.state
+                        .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                    window.close_dialog(cx);
+                }
+                Ok(Err(e)) => {
+                    if let Phase::ShowCookie {
+                        submitting, error, ..
+                    } = &mut v.phase
+                    {
+                        *submitting = false;
+                        *error = Some(e.to_string());
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    if let Phase::ShowCookie {
+                        submitting, error, ..
+                    } = &mut v.phase
+                    {
+                        *submitting = false;
+                        *error = Some(e.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn toggle_manual_cookie(&mut self, cx: &mut Context<Self>) {
+        if let Phase::ShowCookie { show_manual, .. } = &mut self.phase {
+            *show_manual = !*show_manual;
+            cx.notify();
+        }
+    }
+
+    fn submit_cookie(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (challenge, raw) = match &mut self.phase {
+            Phase::ShowCookie {
+                challenge,
+                input,
+                submitting,
+                webview_open,
+                error,
+                ..
+            } => {
+                if *submitting || *webview_open {
+                    return;
+                }
+                let raw = input.read(cx).value().to_string();
+                if raw.trim().is_empty() {
+                    *error = Some(t!("login.cookie_first").into_owned());
+                    cx.notify();
+                    return;
+                }
+                *submitting = true;
+                *error = None;
+                (challenge.clone(), raw)
+            }
+            _ => return,
+        };
+        cx.notify();
+
+        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
+            return;
+        };
+        let provider_id = self.provider_id;
+        self._poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let p = provider.clone();
+            let res = runtime::handle()
+                .spawn(async move { p.login_complete(&challenge, &raw).await })
+                .await;
+            let _ = this.update_in(cx, |v, window, cx| match res {
+                Ok(Ok(())) => {
+                    v.state
+                        .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                    window.close_dialog(cx);
+                }
+                Ok(Err(e)) => {
+                    if let Phase::ShowCookie {
+                        submitting, error, ..
+                    } = &mut v.phase
+                    {
+                        *submitting = false;
+                        *error = Some(e.to_string());
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    if let Phase::ShowCookie {
+                        submitting, error, ..
+                    } = &mut v.phase
+                    {
+                        *submitting = false;
+                        *error = Some(e.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev = std::mem::replace(&mut self.phase, Phase::Loading);
+        self._countdown = None;
+        if matches!(self.method, LoginMethod::Password | LoginMethod::SmsCode) {
+            self._poll = None;
+            self.phase = Phase::Form(self.new_form(prev, window, cx));
+            return;
+        }
+        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
+            self.phase = Phase::Failed(
+                t!("login.unsupported", provider = self.provider_id.name()).into_owned(),
+            );
             return;
         };
         let provider_id = self.provider_id;
         let method = self.method;
         if method == LoginMethod::OAuthPkce {
-            self.phase = Phase::Failed("浏览器登录即将支持".into());
+            self.phase = Phase::Failed(t!("login.oauth_coming").into_owned());
             return;
         }
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
@@ -97,9 +341,37 @@ impl LoginView {
                 .await;
             let challenge = match created {
                 Ok(Ok(c @ LoginChallenge::Qr { .. })) => c,
+                Ok(Ok(
+                    ref c @ LoginChallenge::Cookie {
+                        ref open_url,
+                        ref instructions,
+                        ref placeholder,
+                    },
+                )) => {
+                    let c = c.clone();
+                    let open_url = open_url.clone();
+                    let instructions = instructions.clone();
+                    let placeholder = placeholder.clone();
+                    let _ = this.update_in(cx, |v, window, cx| {
+                        let input = cx
+                            .new(|cx| InputState::new(window, cx).placeholder(placeholder.clone()));
+                        v.phase = Phase::ShowCookie {
+                            challenge: c,
+                            open_url,
+                            instructions,
+                            input,
+                            show_manual: false,
+                            webview_open: false,
+                            submitting: false,
+                            error: None,
+                        };
+                        cx.notify();
+                    });
+                    return;
+                }
                 Ok(Ok(LoginChallenge::OAuth { .. })) => {
                     let _ = this.update(cx, |v, cx| {
-                        v.phase = Phase::Failed("浏览器登录即将支持".into());
+                        v.phase = Phase::Failed(t!("login.oauth_coming").into_owned());
                         cx.notify();
                     });
                     return;
@@ -136,12 +408,18 @@ impl LoginView {
                         .collect();
                     QrVisual::Matrix { modules, width }
                 }
-                QrImage::Png(bytes) => {
-                    QrVisual::Png(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+                QrImage::Image(bytes) => {
+                    // WeChat serves JPEG, QQ serves PNG.
+                    let format = if bytes.starts_with(&[0xFF, 0xD8]) {
+                        ImageFormat::Jpeg
+                    } else {
+                        ImageFormat::Png
+                    };
+                    QrVisual::Image(Arc::new(Image::from_bytes(format, bytes)))
                 }
             };
             let _ = this.update(cx, |v, cx| {
-                v.phase = Phase::Show {
+                v.phase = Phase::ShowQr {
                     visual,
                     scanned: None,
                 };
@@ -164,8 +442,10 @@ impl LoginView {
                     match status {
                         LoginStatus::Waiting => {}
                         LoginStatus::Scanned { nickname } => {
-                            if let Phase::Show { scanned, .. } = &mut v.phase {
-                                *scanned = Some(nickname.unwrap_or_else(|| "已扫码".into()));
+                            if let Phase::ShowQr { scanned, .. } = &mut v.phase {
+                                *scanned = Some(
+                                    nickname.unwrap_or_else(|| t!("login.scanned").into_owned()),
+                                );
                             }
                         }
                         LoginStatus::Confirmed => {
@@ -193,6 +473,269 @@ impl LoginView {
                 }
             }
         }));
+    }
+}
+
+/// `+86` / ` 86 ` -> `86`; empty means mainland China.
+fn calling_code(raw: &str) -> String {
+    let code: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if code.is_empty() { "86".into() } else { code }
+}
+
+impl LoginView {
+    fn new_form(&self, prev: Phase, window: &mut Window, cx: &mut Context<Self>) -> CredForm {
+        // Keep what was typed when switching between password and SMS.
+        let (country, account) = match &prev {
+            Phase::Form(f) => (
+                f.country.read(cx).value().to_string(),
+                f.account.read(cx).value().to_string(),
+            ),
+            _ => ("86".to_string(), String::new()),
+        };
+        let password = self.method == LoginMethod::Password;
+        let account_hint = if password {
+            t!("login.account_placeholder")
+        } else {
+            t!("login.phone_placeholder")
+        };
+        let secret_hint = if password {
+            t!("login.password_placeholder")
+        } else {
+            t!("login.code_placeholder")
+        };
+        let country = cx.new(|cx| InputState::new(window, cx).default_value(country));
+        let account = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(account_hint)
+                .default_value(account)
+        });
+        let secret = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(secret_hint)
+                .masked(password)
+        });
+        let subs = vec![cx.subscribe_in(
+            &secret,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit_form(window, cx);
+                }
+            },
+        )];
+        CredForm {
+            country,
+            account,
+            secret,
+            resend_in: 0,
+            sending: false,
+            submitting: false,
+            notice: None,
+            error: None,
+            _subs: subs,
+        }
+    }
+
+    fn send_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
+            return;
+        };
+        let Phase::Form(f) = &mut self.phase else {
+            return;
+        };
+        if f.sending || f.resend_in > 0 {
+            return;
+        }
+        let phone = f.account.read(cx).value().trim().to_string();
+        let code = calling_code(&f.country.read(cx).value());
+        if phone.is_empty() {
+            f.error = Some(t!("login.phone_first").into_owned());
+            cx.notify();
+            return;
+        }
+        f.sending = true;
+        f.error = None;
+        f.notice = None;
+        cx.notify();
+        self._countdown = Some(cx.spawn_in(window, async move |this, cx| {
+            let res = runtime::handle()
+                .spawn(async move { provider.login_send_code(&phone, &code).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let sent = this
+                .update(cx, |v, cx| {
+                    let Phase::Form(f) = &mut v.phase else {
+                        return false;
+                    };
+                    f.sending = false;
+                    cx.notify();
+                    match res {
+                        Ok(()) => {
+                            f.resend_in = 60;
+                            f.notice = Some(t!("login.code_sent").into_owned());
+                            true
+                        }
+                        Err(e) => {
+                            f.error = Some(e.to_string());
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if !sent {
+                return;
+            }
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let more = this
+                    .update(cx, |v, cx| {
+                        let Phase::Form(f) = &mut v.phase else {
+                            return false;
+                        };
+                        f.resend_in = f.resend_in.saturating_sub(1);
+                        cx.notify();
+                        f.resend_in > 0
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
+            return;
+        };
+        let method = self.method;
+        let provider_id = self.provider_id;
+        let Phase::Form(f) = &mut self.phase else {
+            return;
+        };
+        if f.submitting {
+            return;
+        }
+        let account = f.account.read(cx).value().trim().to_string();
+        let secret = f.secret.read(cx).value().to_string();
+        let country_code = calling_code(&f.country.read(cx).value());
+        if account.is_empty() || secret.trim().is_empty() {
+            f.error = Some(t!("login.fill_all").into_owned());
+            cx.notify();
+            return;
+        }
+        let credentials = if method == LoginMethod::Password {
+            Credentials::Password {
+                account,
+                password: secret,
+                country_code,
+            }
+        } else {
+            Credentials::SmsCode {
+                phone: account,
+                code: secret.trim().to_string(),
+                country_code,
+            }
+        };
+        f.submitting = true;
+        f.error = None;
+        cx.notify();
+        self._poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let res = runtime::handle()
+                .spawn(async move { provider.login_with(&credentials).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = this.update_in(cx, |v, window, cx| match res {
+                Ok(()) => {
+                    v.state
+                        .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                    window.close_dialog(cx);
+                }
+                Err(e) => {
+                    if let Phase::Form(f) = &mut v.phase {
+                        f.submitting = false;
+                        f.error = Some(e.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn render_form(&self, f: &CredForm, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let sms = self.method == LoginMethod::SmsCode;
+        let send_label = if f.sending {
+            t!("login.sending_code").into_owned()
+        } else if f.resend_in > 0 {
+            t!("login.resend_in", seconds = f.resend_in).into_owned()
+        } else {
+            t!("login.send_code").into_owned()
+        };
+        let secret = if sms {
+            Input::new(&f.secret)
+        } else {
+            Input::new(&f.secret).mask_toggle()
+        };
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(self.method.scan_hint(&self.provider_id.name())),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(
+                        div().w(sz(84.)).flex_none().child(
+                            Input::new(&f.country)
+                                .prefix(div().text_color(theme.muted_foreground).child("+")),
+                        ),
+                    )
+                    .child(div().flex_1().child(Input::new(&f.account))),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(div().flex_1().child(secret))
+                    .when(sms, |d| {
+                        d.child(
+                            Button::new("login-send-code")
+                                .outline()
+                                .label(send_label)
+                                .disabled(f.sending || f.resend_in > 0)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.send_code(window, cx)),
+                                ),
+                        )
+                    }),
+            )
+            .when_some(f.notice.clone(), |d, n| {
+                d.child(div().text_xs().text_color(theme.muted_foreground).child(n))
+            })
+            .when_some(f.error.clone(), |d, e| {
+                d.child(div().text_xs().text_color(theme.danger).child(e))
+            })
+            .child(
+                Button::new("login-submit")
+                    .primary()
+                    .w_full()
+                    .label(if f.submitting {
+                        t!("login.verifying_short")
+                    } else {
+                        t!("login.submit")
+                    })
+                    .disabled(f.submitting)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx))),
+            )
+            .into_any_element()
     }
 }
 
@@ -233,14 +776,15 @@ impl Render for LoginView {
                             }))
                         })
                         .child(if soon {
-                            format!("{}（即将支持）", m.label())
+                            t!("login.coming_soon_label", label = m.label())
                         } else {
-                            m.label().to_string()
+                            m.label()
                         })
                 }))
         });
 
         let body: AnyElement = match &self.phase {
+            Phase::Form(f) => self.render_form(f, cx),
             Phase::Loading => div()
                 .size(sz(220.))
                 .flex()
@@ -248,7 +792,7 @@ impl Render for LoginView {
                 .justify_center()
                 .child(Spinner::new().large())
                 .into_any_element(),
-            Phase::Show { visual, scanned } => {
+            Phase::ShowQr { visual, scanned } => {
                 let qr: AnyElement = match visual {
                     QrVisual::Matrix { modules, width } => {
                         let cell = (200.0 / *width as f32).floor().max(3.0);
@@ -263,7 +807,7 @@ impl Render for LoginView {
                             }))
                             .into_any_element()
                     }
-                    QrVisual::Png(image) => div()
+                    QrVisual::Image(image) => div()
                         .p_3()
                         .bg(white())
                         .rounded_lg()
@@ -280,14 +824,107 @@ impl Render for LoginView {
                     .child(qr)
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
                         match scanned {
-                            Some(name) => format!("{name}，请在手机上确认登录"),
-                            None => self.method.scan_hint(self.provider_id.name()),
+                            Some(name) => t!("login.confirm_on_phone", name = name).into_owned(),
+                            None => self.method.scan_hint(&self.provider_id.name()),
                         },
                     ))
                     .into_any_element()
             }
-            Phase::Expired => self.retry("二维码已过期", cx),
-            Phase::Failed(e) => self.retry(&format!("登录失败：{e}"), cx),
+            Phase::ShowCookie {
+                instructions,
+                input,
+                show_manual,
+                webview_open,
+                submitting,
+                error,
+                ..
+            } => {
+                let show_manual = *show_manual;
+                let webview_open = *webview_open;
+                let submitting = *submitting;
+                let busy = webview_open || submitting;
+                let instructions_lines: Vec<String> =
+                    instructions.lines().map(str::to_string).collect();
+                v_flex()
+                    .w_full()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_1()
+                            .rounded(theme.radius)
+                            .bg(theme.secondary)
+                            .children(instructions_lines.into_iter().map(|line| {
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(line)
+                            })),
+                    )
+                    .child(
+                        h_flex().w_full().gap_2().child(
+                            Button::new("webview-login-launch")
+                                .icon(lucide("external-link"))
+                                .label(if webview_open {
+                                    t!("login.waiting_window").into_owned()
+                                } else if submitting {
+                                    t!("login.verifying").into_owned()
+                                } else {
+                                    webview_login::web_login(self.provider_id)
+                                        .map_or(t!("login.open_web").into_owned(), |w| w.button)
+                                })
+                                .primary()
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.launch_webview_login(window, cx)
+                                })),
+                        ),
+                    )
+                    .when_some(error.clone(), |d, err| {
+                        d.child(div().text_xs().text_color(theme.danger).child(err))
+                    })
+                    .child(
+                        div()
+                            .id("toggle-manual-cookie")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .hover(|d| d.text_color(theme.foreground))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_manual_cookie(cx)))
+                            .child(if show_manual {
+                                t!("login.collapse_cookie")
+                            } else {
+                                t!("login.expand_cookie")
+                            }),
+                    )
+                    .when(show_manual, |d| {
+                        d.child(
+                            v_flex().w_full().gap_3().child(Input::new(input)).child(
+                                h_flex().w_full().justify_end().gap_2().child(
+                                    Button::new("cookie-login-submit")
+                                        .label(if submitting {
+                                            t!("login.verifying_short")
+                                        } else {
+                                            t!("login.use_pasted_cookie")
+                                        })
+                                        .outline()
+                                        .small()
+                                        .disabled(busy)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_cookie(window, cx)
+                                        })),
+                                ),
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            }
+            Phase::Expired => self.retry(&t!("login.qr_expired"), cx),
+            Phase::Failed(e) => {
+                let msg = t!("login.failed", error = e).into_owned();
+                self.retry(&msg, cx)
+            }
         };
         v_flex()
             .w_full()
@@ -314,11 +951,39 @@ impl LoginView {
                 Button::new("qr-retry")
                     .primary()
                     .small()
-                    .label("刷新二维码")
+                    .label(t!("common.retry"))
                     .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
             )
             .into_any_element()
     }
+}
+
+pub(crate) fn open_login_dialog(
+    state: Entity<AppState>,
+    provider_id: ProviderId,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let first = state
+        .read(cx)
+        .provider_caps(provider_id)
+        .login_methods
+        .first()
+        .copied();
+    let title = if matches!(first, Some(LoginMethod::Qr(_))) {
+        t!("login.qr_title", provider = provider_id.name()).into_owned()
+    } else {
+        t!("login.title", provider = provider_id.name()).into_owned()
+    };
+    let width = match first {
+        Some(LoginMethod::BrowserCookie) => sz(460.),
+        Some(LoginMethod::Password | LoginMethod::SmsCode) => sz(400.),
+        _ => sz(360.),
+    };
+    let view = cx.new(|cx| LoginView::new(state, provider_id, window, cx));
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog.title(title.clone()).w(width).child(view.clone())
+    });
 }
 
 impl MonoApp {
@@ -328,13 +993,6 @@ impl MonoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let state = self.state.clone();
-        let view = cx.new(|cx| LoginView::new(state, provider_id, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .title(format!("扫码登录{}", provider_id.name()))
-                .w(sz(360.))
-                .child(view.clone())
-        });
+        open_login_dialog(self.state.clone(), provider_id, window, cx);
     }
 }

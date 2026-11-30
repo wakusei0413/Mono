@@ -6,11 +6,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use rust_i18n::t;
 
 use super::MonoApp;
 use super::widgets::{own_icon, sz, thumb};
 use crate::assets::own;
-use crate::state::Route;
 use crate::ui::sidebar::sidebar_width;
 
 pub fn title_bar_height() -> Pixels {
@@ -37,7 +37,7 @@ impl MonoApp {
         let user = s.primary_user().cloned();
         let restoring = s.account(primary).is_some_and(|a| a.restoring);
         let can_back = s.can_go_back();
-        let in_settings = s.route == Route::Settings;
+        let in_settings = self.is_settings_open();
         let theme = cx.theme();
 
         TitleBar::new()
@@ -73,20 +73,30 @@ impl MonoApp {
                             .icon(IconName::ChevronLeft)
                             .outline()
                             .disabled(!can_back)
-                            .tooltip("后退 (Alt+←)")
+                            .tooltip(t!("title_bar.back"))
                             .on_click({
                                 let state = state.clone();
                                 move |_, _, cx| state.update(cx, |s, cx| s.go_back(cx))
                             }),
                     ))
-                    .child(
+                    .child({
+                        // Measured so the suggestion dropdown can sit under it.
+                        let cell = self.search_box.bounds.clone();
                         control(
                             Input::new(&self.search)
                                 .cleanable(true)
                                 .prefix(Icon::new(IconName::Search)),
                         )
-                        .w(sz(340.)),
-                    ),
+                        .relative()
+                        .w(sz(340.))
+                        .child(
+                            canvas(move |b, _, _| cell.set(Some(b)), |_, _, _, _| {})
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -97,7 +107,6 @@ impl MonoApp {
                         Some(u) => {
                             let name = u.nickname.clone();
                             let avatar = u.avatar_url.clone();
-                            let state = state.clone();
                             this.child(control(
                                 h_flex()
                                     .id("user")
@@ -115,18 +124,18 @@ impl MonoApp {
                                             .when_some(avatar, |a, url| a.src(thumb(&url, 32.))),
                                     )
                                     .child(div().text_sm().child(name))
-                                    .on_click(move |_, _, cx| {
-                                        state.update(cx, |s, cx| s.navigate(Route::Settings, cx))
-                                    }),
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_settings_window(cx);
+                                    })),
                             ))
                         }
                         None => this.child(control(
                             Button::new("login")
                                 .icon(IconName::CircleUser)
                                 .label(if restoring {
-                                    "正在恢复登录…".to_string()
+                                    t!("title_bar.restoring").to_string()
                                 } else {
-                                    format!("登录{}", primary.name())
+                                    t!("title_bar.login", provider = primary.name()).into_owned()
                                 })
                                 .ghost()
                                 .loading(restoring)
@@ -140,10 +149,10 @@ impl MonoApp {
                             .icon(IconName::Settings)
                             .ghost()
                             .selected(in_settings)
-                            .tooltip("设置与音源")
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |s, cx| s.navigate(Route::Settings, cx))
-                            }),
+                            .tooltip(t!("title_bar.settings"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_settings_window(cx);
+                            })),
                     )),
             )
     }

@@ -9,6 +9,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{Track, format_duration};
+use rust_i18n::t;
 
 use super::MonoApp;
 use super::player_bar::player_bar_height;
@@ -197,12 +198,12 @@ impl MonoApp {
                                 h_flex()
                                     .gap_2()
                                     .items_baseline()
-                                    .child(div().text_lg().font_bold().child("播放队列"))
+                                    .child(div().text_lg().font_bold().child(t!("queue.title")))
                                     .child(
                                         div()
                                             .text_sm()
                                             .text_color(p.muted)
-                                            .child(format!("{count} 首")),
+                                            .child(t!("common.track_count", count = count)),
                                     ),
                             )
                             .child(
@@ -224,7 +225,7 @@ impl MonoApp {
                                                 .on_click(move |_, _, cx| {
                                                     state.update(cx, |s, cx| s.clear_queue(cx))
                                                 })
-                                                .child("清空"),
+                                                .child(t!("common.clear")),
                                         )
                                     })
                                     .child(
@@ -263,7 +264,7 @@ impl MonoApp {
                                         .gap_2()
                                         .text_color(p.muted)
                                         .child(lucide("list-music").size(sz(32.)))
-                                        .child(div().text_sm().child("队列是空的，去挑几首歌吧")),
+                                        .child(div().text_sm().child(t!("queue.empty"))),
                                 )
                             })
                             .children(tracks.iter().enumerate().map(|(i, t)| {

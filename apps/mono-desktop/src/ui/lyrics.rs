@@ -5,21 +5,22 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, IconName, StyledExt as _, TitleBar};
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
-use gpui_kit::component::{IconName, StyledExt as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use rust_i18n::t;
 
 use super::MonoApp;
 use super::player_bar::player_bar_height;
-use super::widgets::{album_link, artist_links, cover, img_source, sz};
+use super::widgets::{album_link, artist_links, img_source, layered_cover, sz};
 use crate::state::{AppState, Load, NowTab};
 use crate::theme::MonoTheme;
 
 const OPEN_DURATION: Duration = Duration::from_millis(420);
 const CLOSE_DURATION: Duration = Duration::from_millis(320);
-const BIG_COVER: f32 = 340.;
+pub(super) const BIG_COVER: f32 = 340.;
 
 /// Shared slot an element writes its window-space bounds into while painting.
 pub type BoundsCell = Rc<Cell<Option<Bounds<Pixels>>>>;
@@ -91,6 +92,13 @@ pub struct LyricsScroll {
     last_set: Option<Pixels>,
     user_scrolled_at: Option<Instant>,
     track_id: Option<String>,
+    /// Last polled playback timestamp + wall-clock instant for smooth 60/120fps
+    /// word-by-word interpolation between 100ms audio status ticks.
+    clock_pos_ms: u64,
+    clock_at: Instant,
+    /// Monotonic smoothed position so tiny audio-poll jitter never pulls a
+    /// sweeping syllable backward.
+    last_smooth_ms: u64,
 }
 
 impl Default for LyricsScroll {
@@ -100,11 +108,36 @@ impl Default for LyricsScroll {
             last_set: None,
             user_scrolled_at: None,
             track_id: None,
+            clock_pos_ms: 0,
+            clock_at: Instant::now(),
+            last_smooth_ms: 0,
         }
     }
 }
 
 impl LyricsScroll {
+    fn smooth_position_ms(&mut self, status_pos_ms: u64, playing: bool) -> u64 {
+        if !playing {
+            self.clock_pos_ms = status_pos_ms;
+            self.clock_at = Instant::now();
+            self.last_smooth_ms = status_pos_ms;
+            return status_pos_ms;
+        }
+        if status_pos_ms != self.clock_pos_ms {
+            self.clock_pos_ms = status_pos_ms;
+            self.clock_at = Instant::now();
+        }
+        let extra = (self.clock_at.elapsed().as_millis() as u64).min(240);
+        let raw = self.clock_pos_ms + extra;
+        // Snap immediately on seek/restart (>350ms jump); otherwise stay monotonic.
+        let smooth = if raw.abs_diff(self.last_smooth_ms) > 350 {
+            raw
+        } else {
+            raw.max(self.last_smooth_ms)
+        };
+        self.last_smooth_ms = smooth;
+        smooth
+    }
     /// Spring the scroll offset towards centering line `active`.
     fn follow(&mut self, active: Option<usize>, stiffness: f32, window: &mut Window) {
         let current = self.handle.offset().y;
@@ -180,10 +213,13 @@ impl MonoApp {
                 // Small thumbnail is already cached (player bar); the large one
                 // fades in on top as soon as it is available.
                 .child(
-                    img(img_source(&url, 52. * super::widgets::scale()))
-                        .absolute()
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
+                    img(img_source(
+                        &url,
+                        super::widgets::BAR_COVER * super::widgets::scale(),
+                    ))
+                    .absolute()
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
                 )
                 .child(
                     img(img_source(&url, BIG_COVER * super::widgets::scale()))
@@ -206,7 +242,8 @@ impl MonoApp {
         let Some(track) = s.current_track().cloned() else {
             return div().into_any_element();
         };
-        let position_ms = s.status.position.as_millis() as u64 + 150; // feel ahead slightly
+        let status_pos_ms = s.status.position.as_millis() as u64;
+        let playing = s.status.state == mono_audio::PlaybackState::Playing;
         let lyrics = s.lyrics.clone();
         let state = self.state.clone();
         let tab = s.now_tab;
@@ -224,72 +261,155 @@ impl MonoApp {
             self.lyrics.track_id = Some(track.id().to_string());
             self.lyrics.user_scrolled_at = None;
             self.lyrics.last_set = None;
+            self.lyrics.clock_pos_ms = status_pos_ms;
+            self.lyrics.clock_at = Instant::now();
+            self.lyrics.last_smooth_ms = status_pos_ms;
             self.lyrics.handle.set_offset(point(sz(0.), sz(0.)));
         }
+
+        let smooth_ms = self.lyrics.smooth_position_ms(status_pos_ms, playing);
+        let has_words = lyrics.ready().is_some_and(|l| l.has_word_timing());
+        // Line-level LRC feels snappier ~150ms ahead; word-by-word YRC/QRC is
+        // already syllable-accurate so keep a tiny 40ms audio-buffer compensation.
+        let position_ms = smooth_ms + if has_words { 40 } else { 150 };
 
         let active = lyrics.ready().and_then(|l| l.line_at(position_ms));
         if active_tab == NowTab::Lyrics && lyrics.ready().is_some_and(|l| !l.is_empty()) {
             self.lyrics
                 .follow(active, mono.lyric_scroll_stiffness, window);
+            if has_words && playing {
+                window.request_animation_frame();
+            }
         }
 
         let viewport_h = window.viewport_size().height - player_bar_height() - sz(200.);
         let fs = sz(mono.lyric_font_size);
+        let active_fs = fs * 1.12;
+        let active_lh = active_fs * 1.36;
+        let inactive_fs = fs * 0.96;
+        let inactive_lh = inactive_fs * 1.35;
+        let mut active_font = window.text_style().font();
+        let theme_font = &cx.theme().font_family;
+        if !theme_font.is_empty() {
+            active_font.family = theme_font.clone();
+        }
+        active_font.weight = FontWeight::BOLD;
 
         let lines: AnyElement = match &lyrics {
-            Load::Ready(l) if !l.is_empty() => div()
-                .id("lyrics-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.lyrics.handle)
-                .child(div().h(viewport_h * 0.4))
-                .children(l.lines.iter().enumerate().map(|(i, line)| {
+            Load::Ready(l) if !l.is_empty() => {
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(l.lines.len());
+                for (i, line) in l.lines.iter().enumerate() {
                     let is_active = Some(i) == active;
                     let state = state.clone();
                     let at = line.time_ms;
-                    v_flex()
-                        .id(("lyric", i))
-                        .py_3()
-                        .px_3()
-                        .gap_1()
-                        .rounded_lg()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(white().opacity(0.06)))
-                        .on_click(move |_, _, cx| {
-                            state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
-                        })
-                        .text_color(white().opacity(if is_active { 1.0 } else { 0.38 }))
-                        .child(
-                            div()
-                                .text_size(fs)
-                                .line_height(fs * 1.35)
-                                .font_bold()
-                                .child(line.text.clone()),
-                        )
-                        .when_some(line.translation.clone(), |d, tr| {
-                            d.child(div().text_size(fs * 0.62).child(tr))
-                        })
-                }))
-                .child(div().h(viewport_h * 0.6))
-                .into_any_element(),
+                    let dim_opacity = match active {
+                        Some(act) => match i.abs_diff(act) {
+                            0 => 1.0,
+                            1 => 0.42,
+                            2 => 0.28,
+                            3 => 0.20,
+                            _ => 0.15,
+                        },
+                        None => {
+                            if i <= 1 {
+                                0.36
+                            } else {
+                                0.22
+                            }
+                        }
+                    };
+                    let text_el: AnyElement = if is_active && !line.words.is_empty() {
+                        let mut word_els: Vec<AnyElement> = Vec::with_capacity(line.words.len());
+                        for w in &line.words {
+                            let p = if position_ms <= w.time_ms {
+                                0.0
+                            } else if w.duration_ms == 0
+                                || position_ms >= w.time_ms.saturating_add(w.duration_ms)
+                            {
+                                1.0
+                            } else {
+                                (position_ms - w.time_ms) as f32 / w.duration_ms as f32
+                            };
+                            word_els.push(render_word_sweep(
+                                &w.text,
+                                p,
+                                &active_font,
+                                active_fs,
+                                active_lh,
+                                window,
+                            ));
+                        }
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_end()
+                            .children(word_els)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(if is_active { active_fs } else { inactive_fs })
+                            .line_height(if is_active { active_lh } else { inactive_lh })
+                            .font_bold()
+                            .text_color(white().opacity(dim_opacity))
+                            .child(line.text.clone())
+                            .into_any_element()
+                    };
+                    rows.push(
+                        v_flex()
+                            .id(("lyric", i))
+                            .py_3()
+                            .px_3()
+                            .gap_1()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(white().opacity(0.06)))
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
+                            })
+                            .child(text_el)
+                            .when_some(line.translation.clone(), |d, tr| {
+                                d.child(
+                                    div()
+                                        .text_size(fs * 0.62)
+                                        .text_color(white().opacity(if is_active {
+                                            0.78
+                                        } else {
+                                            (dim_opacity * 0.72).max(0.14)
+                                        }))
+                                        .child(tr),
+                                )
+                            })
+                            .into_any_element(),
+                    );
+                }
+                div()
+                    .id("lyrics-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.lyrics.handle)
+                    .child(div().h(viewport_h * 0.4))
+                    .children(rows)
+                    .child(div().h(viewport_h * 0.6))
+                    .into_any_element()
+            }
             Load::Loading | Load::Idle => div()
                 .text_color(white().opacity(0.5))
-                .child("歌词加载中…")
+                .child(t!("lyrics.loading"))
                 .into_any_element(),
             _ => div()
                 .text_color(white().opacity(0.5))
                 .text_size(fs)
-                .child("纯音乐，请欣赏")
+                .child(t!("lyrics.instrumental"))
                 .into_any_element(),
         };
 
-        let backdrop = track.album.cover_url.clone();
         // Slides up from the bottom edge.
         // Full window: the player bar turns transparent on top of it.
         let page_h = window.viewport_size().height;
         let offset = page_h * (1.0 - progress);
         let in_flight = self.lyrics_anim.is_some();
         let cover_cell = self.lyrics_cover_bounds.clone();
+        let backdrop_layer = self.backdrop.render(window);
         let page = div()
             .id("lyrics-page")
             .absolute()
@@ -298,28 +418,11 @@ impl MonoApp {
             .right_0()
             .h(page_h)
             .overflow_hidden()
-            .bg(rgb(0x1f2326))
+            .bg(rgb(0x161a21))
             .occlude()
-            // Ambient backdrop: a tiny thumbnail upscaled is naturally blurred,
-            // so we get the "flowing color" look without any blur pass.
-            .when_some(backdrop.clone(), |d, url| {
-                d.child(
-                    img(img_source(&url, 8.))
-                        .absolute()
-                        .top(sz(-80.))
-                        .left(sz(-80.))
-                        .size_full()
-                        .w(window.viewport_size().width + sz(160.))
-                        .h(window.viewport_size().height + sz(160.))
-                        .object_fit(ObjectFit::Cover)
-                        .opacity(0.9),
-                )
-            })
-            .child(div().absolute().size_full().bg(linear_gradient(
-                180.,
-                linear_color_stop(black().opacity(0.35), 0.),
-                linear_color_stop(black().opacity(0.6), 1.),
-            )))
+            // Cover-derived color-blended Oklab mesh backdrop (precomputed once
+            // per cover on a background thread, zero per-frame CPU overhead).
+            .child(backdrop_layer)
             .child(
                 h_flex()
                     .relative()
@@ -340,7 +443,11 @@ impl MonoApp {
                                     .rounded(sz(16.))
                                     .shadow_2xl()
                                     .when(in_flight, |d| d.opacity(0.))
-                                    .child(cover(track.album.cover_url.as_deref(), BIG_COVER, cx))
+                                    .child(layered_cover(
+                                        track.album.cover_url.as_deref(),
+                                        BIG_COVER,
+                                        cx,
+                                    ))
                                     // Record the resting position (minus the slide offset).
                                     .child(
                                         canvas(
@@ -425,7 +532,7 @@ impl MonoApp {
                                     .ghost()
                                     .icon(IconName::ChevronDown)
                                     .text_color(white())
-                                    .tooltip("收起 (Ctrl+L)")
+                                    .tooltip(t!("lyrics.hide"))
                                     .on_click({
                                         let state = self.state.clone();
                                         move |_, _, cx| {
@@ -483,13 +590,167 @@ fn now_tabs(state: &Entity<AppState>, current: NowTab, comments: Option<u64>) ->
         .self_start()
         .rounded_full()
         .bg(white().opacity(0.08))
-        .child(tab("tab-lyrics", NowTab::Lyrics, "歌词".into()))
+        .child(tab(
+            "tab-lyrics",
+            NowTab::Lyrics,
+            t!("lyrics.tab").into_owned(),
+        ))
         .child(tab(
             "tab-comments",
             NowTab::Comments,
             match comments {
-                Some(n) => format!("评论 {}", super::comments::group_digits(n)),
-                None => "评论".into(),
+                Some(n) => t!(
+                    "comments.tab_count",
+                    count = super::comments::group_digits(n)
+                )
+                .into_owned(),
+                None => t!("comments.tab").into_owned(),
             },
         ))
+}
+
+/// Render a single word/syllable of the active lyric line using GPUI's native
+/// text shaping (`ShapedLine`) and `with_content_mask` pixel clipping.
+///
+/// Produces a smooth, jitter-free left-to-right feathered glow sweep and a
+/// subtle upward float as each syllable is sung (Apple Music style).
+fn render_word_sweep(
+    raw_text: &str,
+    progress: f32,
+    font: &Font,
+    font_size: Pixels,
+    line_height: Pixels,
+    window: &mut Window,
+) -> AnyElement {
+    let clean: SharedString = if raw_text.contains(['\r', '\n']) {
+        raw_text.replace(['\r', '\n'], " ").into()
+    } else {
+        raw_text.to_string().into()
+    };
+    let len = clean.len();
+    let make_run = |color: Hsla| TextRun {
+        len,
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+
+    let p = progress.clamp(0.0, 1.0);
+    let base_line = window.text_system().shape_line(
+        clean.clone(),
+        font_size,
+        &[make_run(white().opacity(0.28))],
+        None,
+    );
+    let width = base_line.width();
+    let top_pad = sz(4.);
+    let total_h = line_height + top_pad;
+    // Ease-out gentle upward float as the syllable is sung.
+    let lift_y = sz(2.5) * (1.0 - (1.0 - p).powi(3));
+
+    if p <= 0.0 {
+        return canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let origin = point(bounds.origin.x, bounds.origin.y + top_pad);
+                let _ = base_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+            },
+        )
+        .w(width)
+        .h(total_h)
+        .flex_none()
+        .into_any_element();
+    }
+
+    let lit_line =
+        window
+            .text_system()
+            .shape_line(clean.clone(), font_size, &[make_run(white())], None);
+
+    if p >= 1.0 {
+        return canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let origin = point(bounds.origin.x, bounds.origin.y + top_pad - lift_y);
+                let _ = lit_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+            },
+        )
+        .w(width)
+        .h(total_h)
+        .flex_none()
+        .into_any_element();
+    }
+
+    let mid1_line = window.text_system().shape_line(
+        clean.clone(),
+        font_size,
+        &[make_run(white().opacity(0.76))],
+        None,
+    );
+    let mid2_line =
+        window
+            .text_system()
+            .shape_line(clean, font_size, &[make_run(white().opacity(0.48))], None);
+
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let origin = point(bounds.origin.x, bounds.origin.y + top_pad - lift_y);
+            // 1. Unsung dim base across the full word width.
+            let _ = base_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            let sweep_x = w * p;
+            let feather = (font_size * 0.45).min(w * 0.45);
+            let step = feather * 0.5;
+
+            // 2. Pure white sung portion: [0 .. sweep_x]
+            if sweep_x > px(0.) {
+                let mask = ContentMask {
+                    bounds: Bounds {
+                        origin: bounds.origin,
+                        size: size(sweep_x, h),
+                    },
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    let _ = lit_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                });
+            }
+
+            // 3. Soft feathered front edge band 1: [sweep_x .. sweep_x + step]
+            let b1_end = (sweep_x + step).min(w);
+            if b1_end > sweep_x {
+                let mask = ContentMask {
+                    bounds: Bounds {
+                        origin: point(bounds.origin.x + sweep_x, bounds.origin.y),
+                        size: size(b1_end - sweep_x, h),
+                    },
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    let _ = mid1_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                });
+            }
+
+            // 4. Soft feathered front edge band 2: [sweep_x + step .. sweep_x + feather]
+            let b2_end = (sweep_x + feather).min(w);
+            if b2_end > b1_end {
+                let mask = ContentMask {
+                    bounds: Bounds {
+                        origin: point(bounds.origin.x + b1_end, bounds.origin.y),
+                        size: size(b2_end - b1_end, h),
+                    },
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    let _ = mid2_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                });
+            }
+        },
+    )
+    .w(width)
+    .h(total_h)
+    .flex_none()
+    .into_any_element()
 }
