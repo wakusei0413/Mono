@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows (x86_64 MSI)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          $version = $tag.TrimStart("v")
+          $msiVersion = ($version -split "-")[0]
+          $isPrerelease = if ($version -match "-") { "true" } else { "false" }
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($version -ne $cargoVersion) {
+            Write-Warning "Tag version ($version) differs from Cargo.toml ($cargoVersion); MSI will use $msiVersion"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "msi_version=$msiVersion" >> $env:GITHUB_OUTPUT
+          "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+
+      - name: Ensure Rust toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests (release)
+        env:
+          CARGO_BUILD_JOBS: 4
+        run: cargo test --workspace --release
+
+      - name: Build release binary
+        env:
+          CARGO_BUILD_JOBS: 4
+        run: cargo build --release -p mono-desktop
+
+      - name: Setup .NET 8 for WiX v5
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install WiX v5
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g WixToolset.UI.wixext/5.0.2
+
+      - name: Build MSI installer
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $msiVersion = "${{ steps.meta.outputs.msi_version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $msi = "dist/Mono-$version-x86_64.msi"
+          wix build apps/mono-desktop/wix/main.wxs `
+            -ext WixToolset.UI.wixext `
+            -arch x64 `
+            -culture zh-CN `
+            -d "Version=$msiVersion" `
+            -d "ExePath=target/release/mono.exe" `
+            -d "IconPath=apps/mono-desktop/assets/mono.ico" `
+            -o $msi
+          $hash = (Get-FileHash -Algorithm SHA256 $msi).Hash.ToLowerInvariant()
+          "$hash  Mono-$version-x86_64.msi" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Mono ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            dist/*.msi
+            dist/SHA256SUMS.txt

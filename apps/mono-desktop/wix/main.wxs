@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+      Name="Mono"
+      Manufacturer="Mono"
+      Version="$(var.Version)"
+      UpgradeCode="8D4F6A2E-9C3B-4E71-B5A2-3F8E1D6C9A4B"
+      Scope="perUser"
+      InstallerVersion="500"
+      Compressed="yes">
+
+    <SummaryInformation
+        Description="Mono 音乐客户端安装程序"
+        Manufacturer="Mono" />
+
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="已安装更新版本的 Mono，安装程序将退出。" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Application icon shown in Windows Settings -> Apps & shortcuts -->
+    <Icon Id="MonoIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="MonoIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/wakusei0413/Mono" />
+    <Property Id="ARPNOREPAIR" Value="yes" />
+
+    <!-- Launch Mono checkbox on the Finish screen -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="启动 Mono" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <CustomAction
+        Id="LaunchApplication"
+        Directory="INSTALLFOLDER"
+        ExeCommand="&quot;[INSTALLFOLDER]mono.exe&quot;"
+        Execute="immediate"
+        Return="asyncNoWait" />
+
+    <!-- InstallDir wizard without a forced EULA step -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+      <Publish
+          Dialog="ExitDialog"
+          Control="Finish"
+          Event="DoAction"
+          Value="LaunchApplication"
+          Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <!-- Per-user install location: %LOCALAPPDATA%\Programs\Mono -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Mono" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Main executable -->
+    <Component Id="MainExecutable" Directory="INSTALLFOLDER" Guid="B7E1C4A9-2F68-4D13-9A5E-6C8F0E3B7D21">
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\Mono"
+          Name="InstallDir"
+          Type="string"
+          Value="[INSTALLFOLDER]"
+          KeyPath="yes" />
+      <File Id="MonoExe" Source="$(var.ExePath)" Name="mono.exe" />
+      <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+    </Component>
+
+    <!-- Start Menu shortcut (carries AppUserModelID for SMTC & taskbar pinning) -->
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="E4C9A1D2-7B35-4F80-8E24-1D6A9C3F5B88">
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\Mono"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      <Shortcut
+          Id="MonoStartMenuShortcut"
+          Name="Mono"
+          Description="Mono 音乐客户端"
+          Target="[INSTALLFOLDER]mono.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="MonoIcon.ico">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="Mono.Desktop" />
+      </Shortcut>
+    </Component>
+
+    <!-- Desktop shortcut -->
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="C2A7F8E1-5D49-4B63-A1C8-9E4D2F7B3A10">
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\Mono"
+          Name="DesktopShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      <Shortcut
+          Id="MonoDesktopShortcut"
+          Name="Mono"
+          Description="Mono 音乐客户端"
+          Target="[INSTALLFOLDER]mono.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="MonoIcon.ico">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="Mono.Desktop" />
+      </Shortcut>
+    </Component>
+
+    <Feature Id="MainFeature" Title="Mono" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Package>
+</Wix>
