@@ -9,16 +9,20 @@ pub mod cue;
 mod scanner;
 mod store;
 mod watcher;
+rust_i18n::i18n!("locales", fallback = "en");
+
+use rust_i18n::t;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Capabilities, Capability, Lyrics, MusicProvider, PlaybackRoute,
-    Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
-    SearchResults, StreamSource, Track, UserProfile,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Database, Lyrics, MusicProvider,
+    PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, Quality,
+    SearchKind, SearchPage, SearchResults, StreamSource, Track, UserProfile,
 };
 
 /// The local library: its albums and artists stand in for "saved albums" and
@@ -34,6 +38,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::ArtistAlbums,
     Capability::Lyrics,
     Capability::Qualities,
+    Capability::PlaylistWrite,
 ]);
 use parking_lot::RwLock;
 
@@ -53,6 +58,7 @@ struct Inner {
 }
 
 pub struct LocalProvider {
+    db: Arc<Database>,
     inner: RwLock<Inner>,
 }
 
@@ -64,14 +70,28 @@ impl Default for LocalProvider {
 
 impl LocalProvider {
     pub fn new() -> Self {
-        let store = LibraryStore::load();
+        Self::with_db(Database::shared())
+    }
+
+    pub fn with_db(db: Arc<Database>) -> Self {
+        let store = LibraryStore::load(&db);
+        let tracks: Vec<ScannedTrack> = db
+            .local_load_tracks()
+            .into_iter()
+            .map(ScannedTrack::from)
+            .collect();
+        let mut by_id = HashMap::with_capacity(tracks.len());
+        for (i, t) in tracks.iter().enumerate() {
+            by_id.insert(t.track.id().to_string(), i);
+        }
         let mut watcher = FolderWatcher::new();
         watcher.sync_folders(&store.folders);
         Self {
+            db,
             inner: RwLock::new(Inner {
                 store,
-                tracks: Vec::new(),
-                by_id: HashMap::new(),
+                tracks,
+                by_id,
                 watcher,
             }),
         }
@@ -87,37 +107,51 @@ impl LocalProvider {
 
     pub fn add_folders(&self, new_folders: Vec<PathBuf>) -> Vec<PathBuf> {
         let mut inner = self.inner.write();
-        for f in new_folders {
-            if f.is_dir() && !inner.store.folders.contains(&f) {
-                inner.store.folders.push(f);
-            }
+        if let Err(e) = inner.store.add_folders(&self.db, &new_folders) {
+            log::warn!("save local folders failed: {e}");
         }
         let folders = inner.store.folders.clone();
         inner.watcher.sync_folders(&folders);
-        let _ = inner.store.save();
         folders
     }
 
-    pub fn remove_folder(&self, folder: &PathBuf) -> Vec<PathBuf> {
+    pub fn remove_folder(&self, folder: &Path) -> Vec<PathBuf> {
         let mut inner = self.inner.write();
-        inner.store.folders.retain(|f| f != folder);
+        if let Err(e) = inner.store.remove_folder(&self.db, folder) {
+            log::warn!("remove local folder failed: {e}");
+        }
         let folders = inner.store.folders.clone();
         inner.watcher.sync_folders(&folders);
-        let _ = inner.store.save();
         folders
     }
 
-    /// Scan all configured folders (blocking I/O; run on a background thread).
+    /// Incrementally scan all configured folders (blocking I/O; run on a background thread).
+    /// Unchanged files reuse their cached SQLite index without re-opening audio tags.
     pub fn rescan_blocking(&self) -> usize {
-        let folders = self.folders();
-        let scanned = scanner::scan_folders(&folders);
-        let count = scanned.len();
+        let (folders, cached) = {
+            let inner = self.inner.read();
+            (inner.store.folders.clone(), inner.tracks.clone())
+        };
+        let outcome = scanner::scan_folders_incremental(&folders, &cached);
+        let count = outcome.tracks.len();
+        log::info!(
+            "local scan: {count} tracks (reused {}, reparsed {}, changed={})",
+            outcome.reused,
+            outcome.reparsed,
+            outcome.changed
+        );
+        if outcome.changed {
+            let records: Vec<_> = outcome.tracks.iter().map(ScannedTrack::to_record).collect();
+            if let Err(e) = self.db.local_replace_tracks(&records) {
+                log::warn!("persist local track index failed: {e}");
+            }
+        }
         let mut by_id = HashMap::with_capacity(count);
-        for (i, t) in scanned.iter().enumerate() {
+        for (i, t) in outcome.tracks.iter().enumerate() {
             by_id.insert(t.track.id().to_string(), i);
         }
         let mut inner = self.inner.write();
-        inner.tracks = scanned;
+        inner.tracks = outcome.tracks;
         inner.by_id = by_id;
         count
     }
@@ -162,22 +196,12 @@ impl LocalProvider {
         tlyric: Option<String>,
     ) {
         let mut inner = self.inner.write();
-        let entry = inner
+        if let Err(e) = inner
             .store
-            .enrichment
-            .entry(track_id.to_string())
-            .or_default();
-        if cover_url.is_some() {
-            entry.cover_url = cover_url;
+            .upsert_enrichment(&self.db, track_id, cover_url, lrc, tlyric)
+        {
+            log::warn!("save local enrichment failed: {e}");
         }
-        if lrc.is_some() {
-            entry.lrc = lrc;
-        }
-        if tlyric.is_some() {
-            entry.tlyric = tlyric;
-        }
-        entry.attempted = true;
-        let _ = inner.store.save();
     }
 
     // -------------------------------------------------------- custom playlists
@@ -189,7 +213,7 @@ impl LocalProvider {
     pub fn create_playlist(&self, name: &str) -> Result<LocalPlaylist> {
         let name = name.trim();
         if name.is_empty() {
-            bail!("歌单名称不能为空");
+            bail!(t!("error.playlist_name_empty").into_owned());
         }
         let mut inner = self.inner.write();
         let ts = std::time::SystemTime::now()
@@ -201,59 +225,44 @@ impl LocalProvider {
             name: name.to_string(),
             track_ids: Vec::new(),
         };
-        inner.store.playlists.push(pl.clone());
-        inner.store.save()?;
+        inner.store.create_playlist(&self.db, pl.clone())?;
         Ok(pl)
     }
 
     pub fn rename_playlist(&self, id: &str, new_name: &str) -> Result<()> {
         let new_name = new_name.trim();
         if new_name.is_empty() {
-            bail!("歌单名称不能为空");
+            bail!(t!("error.playlist_name_empty").into_owned());
         }
         let mut inner = self.inner.write();
-        let pl = inner
-            .store
-            .playlists
-            .iter_mut()
-            .find(|p| p.id == id)
-            .ok_or_else(|| anyhow!("本地歌单不存在"))?;
-        pl.name = new_name.to_string();
-        inner.store.save()
+        if !inner.store.rename_playlist(&self.db, id, new_name)? {
+            bail!(t!("error.playlist_missing").into_owned());
+        }
+        Ok(())
     }
 
     pub fn delete_playlist(&self, id: &str) -> Result<()> {
         let mut inner = self.inner.write();
-        inner.store.playlists.retain(|p| p.id != id);
-        inner.store.save()
+        inner.store.delete_playlist(&self.db, id)
     }
 
     pub fn add_track_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<bool> {
         let mut inner = self.inner.write();
-        let pl = inner
+        inner
             .store
-            .playlists
-            .iter_mut()
-            .find(|p| p.id == playlist_id)
-            .ok_or_else(|| anyhow!("本地歌单不存在"))?;
-        if pl.track_ids.iter().any(|id| id == track_id) {
-            return Ok(false);
-        }
-        pl.track_ids.push(track_id.to_string());
-        inner.store.save()?;
-        Ok(true)
+            .add_track_to_playlist(&self.db, playlist_id, track_id)?
+            .ok_or_else(|| anyhow!(t!("error.playlist_missing").into_owned()))
     }
 
     pub fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
         let mut inner = self.inner.write();
-        let pl = inner
+        if !inner
             .store
-            .playlists
-            .iter_mut()
-            .find(|p| p.id == playlist_id)
-            .ok_or_else(|| anyhow!("本地歌单不存在"))?;
-        pl.track_ids.retain(|id| id != track_id);
-        inner.store.save()
+            .remove_track_from_playlist(&self.db, playlist_id, track_id)?
+        {
+            bail!(t!("error.playlist_missing").into_owned());
+        }
+        Ok(())
     }
 
     // ----------------------------------------------------------- view helpers
@@ -345,7 +354,7 @@ impl LocalProvider {
     fn build_playlists(inner: &Inner) -> Vec<PlaylistSummary> {
         let local_user = UserProfile {
             id: "local".into(),
-            nickname: "本地音乐".into(),
+            nickname: t!("fallback.local_user").into_owned(),
             avatar_url: None,
         };
         let mut out = Vec::new();
@@ -368,7 +377,7 @@ impl LocalProvider {
             });
         out.push(PlaylistSummary {
             id: LOCAL_LIKED_ID.into(),
-            name: "我喜欢的本地音乐".into(),
+            name: t!("fallback.liked_playlist").into_owned(),
             cover_url: liked_cover,
             play_count: 0,
             track_count: liked_count,
@@ -435,7 +444,7 @@ impl MusicProvider for LocalProvider {
     async fn current_user(&self) -> Result<Option<UserProfile>> {
         Ok(Some(UserProfile {
             id: "local".into(),
-            nickname: "本地音乐".into(),
+            nickname: t!("fallback.local_user").into_owned(),
             avatar_url: None,
         }))
     }
@@ -449,7 +458,7 @@ impl MusicProvider for LocalProvider {
         let inner = self.inner.read();
         let local_user = UserProfile {
             id: "local".into(),
-            nickname: "本地音乐".into(),
+            nickname: t!("fallback.local_user").into_owned(),
             avatar_url: None,
         };
         if id == LOCAL_ALL_ID {
@@ -462,7 +471,7 @@ impl MusicProvider for LocalProvider {
             return Ok(Playlist {
                 summary: PlaylistSummary {
                     id: LOCAL_ALL_ID.into(),
-                    name: "本地音乐".into(),
+                    name: t!("fallback.all_music").into_owned(),
                     cover_url,
                     play_count: 0,
                     track_count: tracks.len() as u64,
@@ -485,7 +494,7 @@ impl MusicProvider for LocalProvider {
             return Ok(Playlist {
                 summary: PlaylistSummary {
                     id: LOCAL_LIKED_ID.into(),
-                    name: "我喜欢的本地音乐".into(),
+                    name: t!("fallback.liked_playlist").into_owned(),
                     cover_url,
                     play_count: 0,
                     track_count: tracks.len() as u64,
@@ -501,7 +510,7 @@ impl MusicProvider for LocalProvider {
             .playlists
             .iter()
             .find(|p| p.id == id)
-            .ok_or_else(|| anyhow!("本地歌单不存在"))?;
+            .ok_or_else(|| anyhow!(t!("error.playlist_missing").into_owned()))?;
         let tracks: Vec<Track> = pl
             .track_ids
             .iter()
@@ -609,7 +618,9 @@ impl MusicProvider for LocalProvider {
             .filter(|st| st.track.album.id == id)
             .map(|st| Self::resolved_track(&inner, st))
             .collect();
-        let first = tracks.first().ok_or_else(|| anyhow!("本地专辑不存在"))?;
+        let first = tracks
+            .first()
+            .ok_or_else(|| anyhow!(t!("error.album_missing").into_owned()))?;
         let summary = AlbumSummary {
             id: first.album.id.clone(),
             name: first.album.name.clone(),
@@ -633,7 +644,7 @@ impl MusicProvider for LocalProvider {
             .flat_map(|t| t.artists.iter())
             .find(|a| a.id == id)
             .map(|a| a.name.clone())
-            .ok_or_else(|| anyhow!("本地歌手不存在"))?;
+            .ok_or_else(|| anyhow!(t!("error.artist_missing").into_owned()))?;
         let albums: HashSet<&str> = tracks.iter().map(|t| t.album.id.as_str()).collect();
         let summary = ArtistSummary {
             id: id.to_string(),
@@ -687,10 +698,10 @@ impl MusicProvider for LocalProvider {
         let &ix = inner
             .by_id
             .get(track_id)
-            .ok_or_else(|| anyhow!("本地文件已不存在，请重新扫描"))?;
+            .ok_or_else(|| anyhow!(t!("error.track_missing").into_owned()))?;
         let st = &inner.tracks[ix];
         if !st.path.is_file() {
-            bail!("文件不存在：{}", st.path.display());
+            bail!(t!("error.file_missing", path = st.path.display()).into_owned());
         }
         Ok(PlaybackRoute::Stream(StreamSource {
             url: st.path.to_string_lossy().into_owned(),
@@ -703,6 +714,7 @@ impl MusicProvider for LocalProvider {
             headers: Vec::new(),
             range_start_ms: st.range_start_ms,
             range_end_ms: st.range_end_ms,
+            duration_ms: None,
         }))
     }
 
@@ -752,14 +764,7 @@ impl MusicProvider for LocalProvider {
 
     async fn set_liked(&self, track_id: &str, liked: bool) -> Result<()> {
         let mut inner = self.inner.write();
-        if liked {
-            if !inner.store.liked_ids.iter().any(|id| id == track_id) {
-                inner.store.liked_ids.insert(0, track_id.to_string());
-            }
-        } else {
-            inner.store.liked_ids.retain(|id| id != track_id);
-        }
-        inner.store.save()
+        inner.store.set_liked(&self.db, track_id, liked)
     }
 
     async fn saved_albums(&self) -> Result<Vec<AlbumSummary>> {
@@ -778,5 +783,105 @@ impl MusicProvider for LocalProvider {
 
     async fn set_artist_followed(&self, _artist_id: &str, _followed: bool) -> Result<()> {
         Ok(())
+    }
+
+    async fn create_playlist(&self, name: &str) -> Result<PlaylistSummary> {
+        let pl = LocalProvider::create_playlist(self, name)?;
+        Ok(PlaylistSummary {
+            id: pl.id,
+            name: pl.name,
+            cover_url: None,
+            play_count: 0,
+            track_count: 0,
+            creator: Some(UserProfile {
+                id: "local".into(),
+                nickname: t!("fallback.local_user").into_owned(),
+                avatar_url: None,
+            }),
+            is_liked: false,
+        })
+    }
+
+    async fn add_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        if !LocalProvider::add_track_to_playlist(self, playlist_id, track_id)? {
+            bail!(t!("error.track_already_in_playlist").into_owned());
+        }
+        Ok(())
+    }
+
+    async fn remove_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        LocalProvider::remove_track_from_playlist(self, playlist_id, track_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_persists_tracks_playlists_and_incremental_scan() {
+        let root = std::env::temp_dir().join(format!(
+            "mono-local-sqlite-test-{}-{}",
+            std::process::id(),
+            mono_core::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let song_a = root.join("Artist A - Song One.mp3");
+        std::fs::write(&song_a, b"not-a-real-mp3-but-valid-filename").unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let provider = LocalProvider::with_db(db.clone());
+        provider.add_folders(vec![root.clone()]);
+        assert_eq!(provider.rescan_blocking(), 1);
+
+        let tracks = provider.all_tracks();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].name, "Song One");
+        let track_id = tracks[0].id().to_string();
+
+        // Incremental scan with no filesystem changes should reuse cached entry.
+        let cached = provider.inner.read().tracks.clone();
+        let outcome = scanner::scan_folders_incremental(&[root.clone()], &cached);
+        assert_eq!(outcome.tracks.len(), 1);
+        assert_eq!(outcome.reused, 1);
+        assert_eq!(outcome.reparsed, 0);
+        assert!(!outcome.changed);
+
+        // Create playlist & save enrichment.
+        let pl = provider.create_playlist("Local Favs").unwrap();
+        assert!(provider.add_track_to_playlist(&pl.id, &track_id).unwrap());
+        provider.save_enrichment(
+            &track_id,
+            Some("https://example.com/cover.jpg".into()),
+            Some("[00:01.00]Line".into()),
+            None,
+        );
+
+        // Fresh provider instance backed by the same DB loads tracks immediately without rescanning!
+        let reloaded = LocalProvider::with_db(db.clone());
+        assert_eq!(reloaded.track_count(), 1);
+        let reloaded_tracks = reloaded.all_tracks();
+        assert_eq!(
+            reloaded_tracks[0].album.cover_url.as_deref(),
+            Some("https://example.com/cover.jpg")
+        );
+        let pls = reloaded.custom_playlists();
+        assert_eq!(pls.len(), 1);
+        assert_eq!(pls[0].name, "Local Favs");
+        assert_eq!(pls[0].track_ids, vec![track_id]);
+
+        // Adding a second file triggers reparsing only the new file.
+        let song_b = root.join("Artist B - Song Two.flac");
+        std::fs::write(&song_b, b"dummy").unwrap();
+        let cached = reloaded.inner.read().tracks.clone();
+        let outcome2 = scanner::scan_folders_incremental(&[root.clone()], &cached);
+        assert_eq!(outcome2.tracks.len(), 2);
+        assert_eq!(outcome2.reused, 1);
+        assert_eq!(outcome2.reparsed, 1);
+        assert!(outcome2.changed);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

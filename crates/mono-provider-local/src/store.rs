@@ -1,36 +1,16 @@
-//! Local library persistence (`%APPDATA%\Mono\local-library.json`).
+//! Local library persistence backed by Mono's SQLite [`Database`].
 //! Never modifies files inside the user's music directories.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use mono_core::storage;
-use serde::{Deserialize, Serialize};
+use mono_core::Database;
+pub use mono_core::db::{
+    LocalEnrichmentRecord as EnrichedMeta, LocalPlaylistRecord as LocalPlaylist,
+};
 
-const STORE_FILE: &str = "local-library.json";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocalPlaylist {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub track_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct EnrichedMeta {
-    pub cover_url: Option<String>,
-    pub lrc: Option<String>,
-    pub tlyric: Option<String>,
-    /// Marked true once online matching has been attempted so we don't spam
-    /// online search on every startup for unmatched tracks.
-    #[serde(default)]
-    pub attempted: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default)]
 pub struct LibraryStore {
     pub folders: Vec<PathBuf>,
     pub liked_ids: Vec<String>,
@@ -39,11 +19,113 @@ pub struct LibraryStore {
 }
 
 impl LibraryStore {
-    pub fn load() -> Self {
-        storage::load(STORE_FILE).unwrap_or_default()
+    pub fn load(db: &Database) -> Self {
+        Self {
+            folders: db.local_folders(),
+            liked_ids: db.local_liked_ids(),
+            playlists: db.local_playlists(),
+            enrichment: db.local_load_enrichments(),
+        }
     }
 
-    pub fn save(&self) -> Result<()> {
-        storage::save(STORE_FILE, self)
+    pub fn add_folders(&mut self, db: &Database, folders: &[PathBuf]) -> Result<()> {
+        let mut added = Vec::new();
+        for f in folders {
+            if f.is_dir() && !self.folders.contains(f) {
+                self.folders.push(f.clone());
+                added.push(f.clone());
+            }
+        }
+        db.local_add_folders(&added)
+    }
+
+    pub fn remove_folder(&mut self, db: &Database, folder: &Path) -> Result<()> {
+        self.folders.retain(|f| f != folder);
+        db.local_remove_folder(folder)
+    }
+
+    pub fn set_liked(&mut self, db: &Database, track_id: &str, liked: bool) -> Result<()> {
+        if liked {
+            if !self.liked_ids.iter().any(|id| id == track_id) {
+                self.liked_ids.insert(0, track_id.to_string());
+            }
+        } else {
+            self.liked_ids.retain(|id| id != track_id);
+        }
+        db.local_set_liked(track_id, liked)
+    }
+
+    pub fn upsert_enrichment(
+        &mut self,
+        db: &Database,
+        track_id: &str,
+        cover_url: Option<String>,
+        lrc: Option<String>,
+        tlyric: Option<String>,
+    ) -> Result<()> {
+        let entry = self.enrichment.entry(track_id.to_string()).or_default();
+        if cover_url.is_some() {
+            entry.cover_url = cover_url;
+        }
+        if lrc.is_some() {
+            entry.lrc = lrc;
+        }
+        if tlyric.is_some() {
+            entry.tlyric = tlyric;
+        }
+        entry.attempted = true;
+        let record = entry.clone();
+        db.local_upsert_enrichment(track_id, &record)
+    }
+
+    pub fn create_playlist(&mut self, db: &Database, pl: LocalPlaylist) -> Result<()> {
+        db.local_create_playlist(&pl.id, &pl.name)?;
+        self.playlists.push(pl);
+        Ok(())
+    }
+
+    pub fn rename_playlist(&mut self, db: &Database, id: &str, new_name: &str) -> Result<bool> {
+        let Some(pl) = self.playlists.iter_mut().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        db.local_rename_playlist(id, new_name)?;
+        pl.name = new_name.to_string();
+        Ok(true)
+    }
+
+    pub fn delete_playlist(&mut self, db: &Database, id: &str) -> Result<()> {
+        self.playlists.retain(|p| p.id != id);
+        db.local_delete_playlist(id)
+    }
+
+    pub fn add_track_to_playlist(
+        &mut self,
+        db: &Database,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> Result<Option<bool>> {
+        let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) else {
+            return Ok(None);
+        };
+        if pl.track_ids.iter().any(|id| id == track_id) {
+            return Ok(Some(false));
+        }
+        db.local_add_track_to_playlist(playlist_id, track_id)?;
+        pl.track_ids.push(track_id.to_string());
+        Ok(Some(true))
+    }
+
+    pub fn remove_track_from_playlist(
+        &mut self,
+        db: &Database,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> Result<bool> {
+        let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) else {
+            return Ok(false);
+        };
+        db.local_remove_track_from_playlist(playlist_id, track_id)?;
+        pl.track_ids.retain(|id| id != track_id);
+        Ok(true)
     }
 }

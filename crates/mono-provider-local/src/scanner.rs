@@ -3,11 +3,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
+use mono_core::db::LocalTrackRecord;
 use mono_core::{Album, Artist, ProviderId, Quality, Track, TrackKey, storage};
 use sha2::{Digest, Sha256};
 
@@ -24,6 +26,10 @@ const COVER_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
 pub struct ScannedTrack {
     pub track: Track,
     pub path: PathBuf,
+    pub file_mtime_ms: u64,
+    pub file_size: u64,
+    pub cue_path: Option<PathBuf>,
+    pub cue_mtime_ms: Option<u64>,
     pub format: String,
     pub bitrate: u64,
     pub size: u64,
@@ -32,13 +38,69 @@ pub struct ScannedTrack {
     pub range_end_ms: Option<u64>,
     pub embedded_lyrics: Option<String>,
     pub sidecar_lrc: Option<PathBuf>,
+    pub sidecar_lrc_mtime_ms: Option<u64>,
     pub has_local_cover: bool,
     pub has_local_lyrics: bool,
 }
 
-type BackingInfo = (u64, u64, u64, String, Quality, Option<String>);
+impl From<LocalTrackRecord> for ScannedTrack {
+    fn from(r: LocalTrackRecord) -> Self {
+        Self {
+            track: r.track,
+            path: r.path,
+            file_mtime_ms: r.file_mtime_ms,
+            file_size: r.file_size,
+            cue_path: r.cue_path,
+            cue_mtime_ms: r.cue_mtime_ms,
+            format: r.format,
+            bitrate: r.bitrate,
+            size: r.size,
+            quality: r.quality,
+            range_start_ms: r.range_start_ms,
+            range_end_ms: r.range_end_ms,
+            embedded_lyrics: r.embedded_lyrics,
+            sidecar_lrc: r.sidecar_lrc,
+            sidecar_lrc_mtime_ms: r.sidecar_lrc_mtime_ms,
+            has_local_cover: r.has_local_cover,
+            has_local_lyrics: r.has_local_lyrics,
+        }
+    }
+}
 
-pub fn scan_folders(folders: &[PathBuf]) -> Vec<ScannedTrack> {
+impl ScannedTrack {
+    pub fn to_record(&self) -> LocalTrackRecord {
+        LocalTrackRecord {
+            track: self.track.clone(),
+            path: self.path.clone(),
+            file_mtime_ms: self.file_mtime_ms,
+            file_size: self.file_size,
+            cue_path: self.cue_path.clone(),
+            cue_mtime_ms: self.cue_mtime_ms,
+            format: self.format.clone(),
+            bitrate: self.bitrate,
+            size: self.size,
+            quality: self.quality,
+            range_start_ms: self.range_start_ms,
+            range_end_ms: self.range_end_ms,
+            embedded_lyrics: self.embedded_lyrics.clone(),
+            sidecar_lrc: self.sidecar_lrc.clone(),
+            sidecar_lrc_mtime_ms: self.sidecar_lrc_mtime_ms,
+            has_local_cover: self.has_local_cover,
+            has_local_lyrics: self.has_local_lyrics,
+        }
+    }
+}
+
+pub struct ScanOutcome {
+    pub tracks: Vec<ScannedTrack>,
+    pub changed: bool,
+    pub reused: usize,
+    pub reparsed: usize,
+}
+
+type BackingInfo = (u64, u64, u64, u64, String, Quality, Option<String>);
+
+pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) -> ScanOutcome {
     let cover_dir = storage::data_dir().join("local-covers");
     let _ = std::fs::create_dir_all(&cover_dir);
 
@@ -52,12 +114,43 @@ pub fn scan_folders(folders: &[PathBuf]) -> Vec<ScannedTrack> {
         }
     }
 
+    // Index cached entries for O(1) lookup during incremental scan.
+    let mut cached_standalone: HashMap<PathBuf, &ScannedTrack> = HashMap::new();
+    let mut cached_cues: HashMap<PathBuf, Vec<&ScannedTrack>> = HashMap::new();
+    for st in cached {
+        if let Some(cue_path) = &st.cue_path {
+            cached_cues
+                .entry(canonical_key(cue_path))
+                .or_default()
+                .push(st);
+        } else {
+            cached_standalone.insert(canonical_key(&st.path), st);
+        }
+    }
+
     let mut folder_covers: HashMap<PathBuf, Option<String>> = HashMap::new();
     let mut cue_claimed: HashSet<PathBuf> = HashSet::new();
     let mut results = Vec::new();
+    let mut reused = 0usize;
+    let mut reparsed = 0usize;
 
     // 1. Process CUE sheets first and record which backing audio images they own.
     for cue_path in &cue_files {
+        let cue_key = canonical_key(cue_path);
+        let cue_mtime = file_mtime_and_size(cue_path).map(|(m, _)| m).unwrap_or(0);
+
+        if let Some(group) = cached_cues.get(&cue_key)
+            && !group.is_empty()
+            && cue_group_unchanged(group, cue_mtime, &mut folder_covers)
+        {
+            for st in group {
+                cue_claimed.insert(canonical_key(&st.path));
+                results.push((*st).clone());
+                reused += 1;
+            }
+            continue;
+        }
+
         let Some(cue_tracks) = cue::parse_cue_file(cue_path) else {
             continue;
         };
@@ -68,10 +161,13 @@ pub fn scan_folders(folders: &[PathBuf]) -> Vec<ScannedTrack> {
             let canonical = canonical_key(&ct.audio_path);
             cue_claimed.insert(canonical);
 
-            let (total_ms, bitrate, size, format, quality, cover_url) = backing_cache
-                .entry(ct.audio_path.clone())
-                .or_insert_with(|| probe_backing(&ct.audio_path, &cover_dir, &mut folder_covers))
-                .clone();
+            let (total_ms, bitrate, size, file_mtime_ms, format, quality, cover_url) =
+                backing_cache
+                    .entry(ct.audio_path.clone())
+                    .or_insert_with(|| {
+                        probe_backing(&ct.audio_path, &cover_dir, &mut folder_covers)
+                    })
+                    .clone();
 
             let end_ms = ct
                 .end_ms
@@ -100,6 +196,10 @@ pub fn scan_folders(folders: &[PathBuf]) -> Vec<ScannedTrack> {
                     vip: false,
                 },
                 path: ct.audio_path,
+                file_mtime_ms,
+                file_size: size,
+                cue_path: Some(cue_path.clone()),
+                cue_mtime_ms: Some(cue_mtime),
                 format,
                 bitrate,
                 size,
@@ -108,19 +208,30 @@ pub fn scan_folders(folders: &[PathBuf]) -> Vec<ScannedTrack> {
                 range_end_ms: end_ms,
                 embedded_lyrics: None,
                 sidecar_lrc: None,
+                sidecar_lrc_mtime_ms: None,
                 has_local_cover,
                 has_local_lyrics: false,
             });
+            reparsed += 1;
         }
     }
 
     // 2. Process standalone audio files not claimed by a CUE sheet.
     for audio_path in audio_files {
-        if cue_claimed.contains(&canonical_key(&audio_path)) {
+        let key = canonical_key(&audio_path);
+        if cue_claimed.contains(&key) {
+            continue;
+        }
+        if let Some(prev) = cached_standalone.get(&key)
+            && standalone_unchanged(&audio_path, prev, &mut folder_covers)
+        {
+            results.push((*prev).clone());
+            reused += 1;
             continue;
         }
         if let Some(scanned) = scan_single_file(&audio_path, &cover_dir, &mut folder_covers) {
             results.push(scanned);
+            reparsed += 1;
         }
     }
 
@@ -133,7 +244,71 @@ pub fn scan_folders(folders: &[PathBuf]) -> Vec<ScannedTrack> {
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.range_start_ms.cmp(&b.range_start_ms))
     });
-    results
+
+    let changed = reparsed > 0 || results.len() != cached.len();
+    ScanOutcome {
+        tracks: results,
+        changed,
+        reused,
+        reparsed,
+    }
+}
+
+fn file_mtime_and_size(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
+fn cover_still_valid(
+    st: &ScannedTrack,
+    audio_path: &Path,
+    folder_covers: &mut HashMap<PathBuf, Option<String>>,
+) -> bool {
+    if st.has_local_cover {
+        st.track
+            .album
+            .cover_url
+            .as_deref()
+            .is_some_and(|p| Path::new(p).is_file())
+    } else {
+        find_folder_cover(audio_path.parent(), folder_covers).is_none()
+    }
+}
+
+fn cue_group_unchanged(
+    group: &[&ScannedTrack],
+    cue_mtime: u64,
+    folder_covers: &mut HashMap<PathBuf, Option<String>>,
+) -> bool {
+    group.iter().all(|st| {
+        st.cue_mtime_ms == Some(cue_mtime)
+            && file_mtime_and_size(&st.path) == Some((st.file_mtime_ms, st.file_size))
+            && cover_still_valid(st, &st.path, folder_covers)
+    })
+}
+
+fn standalone_unchanged(
+    audio_path: &Path,
+    prev: &ScannedTrack,
+    folder_covers: &mut HashMap<PathBuf, Option<String>>,
+) -> bool {
+    if file_mtime_and_size(audio_path) != Some((prev.file_mtime_ms, prev.file_size)) {
+        return false;
+    }
+    let lrc = find_sidecar_lrc(audio_path);
+    let lrc_mtime = lrc
+        .as_deref()
+        .and_then(|p| file_mtime_and_size(p).map(|(m, _)| m));
+    if lrc != prev.sidecar_lrc || lrc_mtime != prev.sidecar_lrc_mtime_ms {
+        return false;
+    }
+    cover_still_valid(prev, audio_path, folder_covers)
 }
 
 fn walk_dir(
@@ -175,8 +350,8 @@ fn probe_backing(
     path: &Path,
     cover_dir: &Path,
     folder_covers: &mut HashMap<PathBuf, Option<String>>,
-) -> (u64, u64, u64, String, Quality, Option<String>) {
-    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+) -> BackingInfo {
+    let (file_mtime_ms, size) = file_mtime_and_size(path).unwrap_or((0, 0));
     let format = ext_format(path);
     let mut duration_ms = 0u64;
     let mut bitrate = 0u64;
@@ -202,7 +377,15 @@ fn probe_backing(
         cover = find_folder_cover(path.parent(), folder_covers);
     }
     let quality = infer_quality(&format, bitrate, bit_depth, sample_rate);
-    (duration_ms, bitrate, size, format, quality, cover)
+    (
+        duration_ms,
+        bitrate,
+        size,
+        file_mtime_ms,
+        format,
+        quality,
+        cover,
+    )
 }
 
 fn scan_single_file(
@@ -210,7 +393,7 @@ fn scan_single_file(
     cover_dir: &Path,
     folder_covers: &mut HashMap<PathBuf, Option<String>>,
 ) -> Option<ScannedTrack> {
-    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (file_mtime_ms, size) = file_mtime_and_size(path).unwrap_or((0, 0));
     let format = ext_format(path);
     let mut title: Option<String> = None;
     let mut artist_raw: Option<String> = None;
@@ -291,6 +474,9 @@ fn scan_single_file(
         cover = find_folder_cover(path.parent(), folder_covers);
     }
     let sidecar_lrc = find_sidecar_lrc(path);
+    let sidecar_lrc_mtime_ms = sidecar_lrc
+        .as_deref()
+        .and_then(|p| file_mtime_and_size(p).map(|(m, _)| m));
     let has_local_cover = cover.is_some();
     let has_local_lyrics = embedded_lyrics.is_some() || sidecar_lrc.is_some();
     let primary_artist = artists
@@ -318,6 +504,10 @@ fn scan_single_file(
             vip: false,
         },
         path: path.to_path_buf(),
+        file_mtime_ms,
+        file_size: size,
+        cue_path: None,
+        cue_mtime_ms: None,
         format,
         bitrate,
         size,
@@ -326,6 +516,7 @@ fn scan_single_file(
         range_end_ms: None,
         embedded_lyrics,
         sidecar_lrc,
+        sidecar_lrc_mtime_ms,
         has_local_cover,
         has_local_lyrics,
     })

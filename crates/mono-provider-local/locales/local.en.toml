@@ -1,0 +1,16 @@
+_version = 1
+
+[error]
+playlist_name_empty = "Playlist name cannot be empty"
+playlist_missing = "Local playlist not found"
+track_already_in_playlist = "Track is already in the playlist"
+album_empty = "No tracks in this album"
+album_missing = "Local album not found"
+artist_missing = "Local artist not found"
+track_missing = "The local file no longer exists. Rescan the library."
+file_missing = "File does not exist: %{path}"
+
+[fallback]
+local_user = "Local Music"
+liked_playlist = "Liked Local Songs"
+all_music = "All Local Music"
