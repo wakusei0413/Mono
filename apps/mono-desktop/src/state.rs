@@ -300,6 +300,24 @@ struct PrefetchedStream {
     source: StreamSource,
 }
 
+/// A sidebar entry backed by one page per platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Feed {
+    /// 我喜欢的音乐.
+    Liked,
+    /// 每日推荐.
+    Daily,
+}
+
+impl Feed {
+    fn capability(self) -> Capability {
+        match self {
+            Feed::Liked => Capability::LikedTracks,
+            Feed::Daily => Capability::Daily,
+        }
+    }
+}
+
 /// Right-hand column of the now-playing page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NowTab {
@@ -465,6 +483,8 @@ pub struct AppState {
     pub playlist_tab: PlaylistTab,
     /// Platform filter on the merged library pages (`None` = all).
     pub library_source: Option<ProviderId>,
+    /// Platform last shown for each per-platform entry (我喜欢的音乐 / 每日推荐).
+    feed_pick: HashMap<Feed, ProviderId>,
     /// When each page in `pages` last finished loading.
     page_loaded_at: HashMap<Route, Instant>,
     /// Last background sync of the signed-in accounts' libraries.
@@ -711,6 +731,7 @@ impl AppState {
             suggestions: HashMap::new(),
             playlist_tab: PlaylistTab::Created,
             library_source: None,
+            feed_pick: HashMap::new(),
             page_loaded_at: HashMap::new(),
             library_synced_at: None,
             local_folders,
@@ -882,17 +903,79 @@ impl AppState {
         self.settings.primary
     }
 
-    /// Whether a sidebar category / platform node is expanded.
-    pub fn sidebar_node_open(&self, key: &str, default: bool) -> bool {
-        default != self.settings.sidebar_toggled.contains(key)
+    /// Platforms with data in the sidebar's per-platform entries: signed-in
+    /// online accounts (primary first), then the local library.
+    fn feed_platforms(&self) -> Vec<(ProviderId, &Account)> {
+        let primary = self.primary();
+        let mut platforms = self.signed_in();
+        platforms.sort_by_key(|(pid, _)| *pid != primary);
+        if let Some(local) = self.account(ProviderId::Local) {
+            platforms.push((ProviderId::Local, local));
+        }
+        platforms
     }
 
-    pub fn toggle_sidebar_node(&mut self, key: &str, cx: &mut Context<Self>) {
-        if !self.settings.sidebar_toggled.remove(key) {
-            self.settings.sidebar_toggled.insert(key.to_string());
+    /// One route per platform for a per-platform entry (我喜欢的音乐 /
+    /// 每日推荐), in display order. The page switches between them with
+    /// platform pills; there is deliberately no merged "all" view.
+    pub fn feed_routes(&self, feed: Feed) -> Vec<(ProviderId, Route)> {
+        self.feed_platforms()
+            .into_iter()
+            .filter(|(pid, _)| self.provider_caps(*pid).has(feed.capability()))
+            .filter_map(|(pid, a)| {
+                let route = match feed {
+                    Feed::Liked if pid == ProviderId::Local => (!a.liked.is_empty())
+                        .then(|| Route::Playlist(pid, mono_provider_local::LOCAL_LIKED_ID.into())),
+                    Feed::Liked => a
+                        .liked_playlist()
+                        .map(|p| Route::Playlist(pid, p.id.clone())),
+                    Feed::Daily => Some(Route::Daily(pid)),
+                };
+                route.map(|r| (pid, r))
+            })
+            .collect()
+    }
+
+    /// Which per-platform entry a route belongs to, if any.
+    pub fn feed_of(&self, route: &Route) -> Option<Feed> {
+        [Feed::Liked, Feed::Daily]
+            .into_iter()
+            .find(|&f| self.feed_routes(f).iter().any(|(_, r)| r == route))
+    }
+
+    /// Where the sidebar entry leads: the platform last shown for it, else
+    /// the first one.
+    pub fn feed_entry(&self, feed: Feed) -> Option<Route> {
+        let routes = self.feed_routes(feed);
+        let last = self.feed_pick.get(&feed).copied();
+        routes
+            .iter()
+            .find(|(pid, _)| Some(*pid) == last)
+            .or(routes.first())
+            .map(|(_, r)| r.clone())
+    }
+
+    /// Switch a per-platform page to another platform in place, like a tab:
+    /// the back stack is left alone.
+    pub fn switch_feed(&mut self, route: Route, cx: &mut Context<Self>) {
+        if route == self.route {
+            return;
         }
-        self.save_settings();
+        self.route = route.clone();
+        self.remember_feed(&route);
+        self.open_route(&route, cx);
+        cx.emit(AppEvent::Navigated);
         cx.notify();
+    }
+
+    fn remember_feed(&mut self, route: &Route) {
+        let pid = match route {
+            Route::Playlist(pid, _) | Route::Daily(pid) => *pid,
+            _ => return,
+        };
+        if let Some(feed) = self.feed_of(route) {
+            self.feed_pick.insert(feed, pid);
+        }
     }
 
     pub fn primary_user(&self) -> Option<&UserProfile> {
@@ -1812,6 +1895,7 @@ impl AppState {
         ) {
             self.library_source = None;
         }
+        self.remember_feed(&route);
         let prev = std::mem::replace(&mut self.route, route.clone());
         self.back_stack.push(prev);
         if self.back_stack.len() > 50 {

@@ -15,7 +15,7 @@ use rust_i18n::t;
 use super::MonoApp;
 use super::home::{GAP, grid_metrics};
 use super::search::{album_card, artist_card};
-use super::widgets::{cover, provider_icon, sz};
+use super::widgets::{cover, provider_icon, source_label, source_pill, sz};
 use crate::state::{AppState, PlaylistTab, Route};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,14 +41,6 @@ enum Item {
     Playlist(PlaylistSummary, bool),
     Album(AlbumSummary),
     Artist(ArtistSummary),
-}
-
-fn source_label(pid: ProviderId) -> String {
-    if pid == ProviderId::Local {
-        t!("library.local").into_owned()
-    } else {
-        pid.name().to_string()
-    }
 }
 
 /// Platform logo in a small disc, overlaid on a card when the grid mixes
@@ -221,32 +213,15 @@ impl MonoApp {
 
         // Source filter pills: only when the page mixes platforms.
         let pill = |id: String, label: String, icon: Option<ProviderId>, to: Option<ProviderId>| {
-            let active = filter == to;
             let state = state.clone();
-            h_flex()
-                .id(SharedString::from(format!("lib-src-{id}")))
-                .gap_1()
-                .items_center()
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .text_sm()
-                .cursor_pointer()
-                .border_1()
-                .when(active, |d| {
-                    d.bg(theme.primary)
-                        .border_color(theme.primary)
-                        .text_color(theme.primary_foreground)
-                        .font_semibold()
-                })
-                .when(!active, |d| {
-                    d.border_color(theme.border)
-                        .text_color(theme.muted_foreground)
-                        .hover(|d| d.bg(theme.secondary).text_color(theme.foreground))
-                })
-                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_library_source(to, cx)))
-                .when_some(icon, |d, pid| d.child(provider_icon(pid).size(sz(14.))))
-                .child(label)
+            source_pill(
+                format!("lib-src-{id}"),
+                label,
+                icon,
+                filter == to,
+                cx,
+                move |_, _, cx| state.update(cx, |s, cx| s.set_library_source(to, cx)),
+            )
         };
         let source_bar = (sources.len() > 1).then(|| {
             h_flex()

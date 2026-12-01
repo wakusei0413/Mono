@@ -19,7 +19,7 @@ use mono_provider_local::LOCAL_ALL_ID;
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::widgets::{cover, cover_round, own_icon, sz};
+use super::widgets::{cover, cover_round, own_icon, source_label, source_pill, sz};
 use crate::assets::own;
 use crate::state::{AppState, ArtistTab, Load, Route, TrackPage};
 
@@ -261,6 +261,36 @@ fn header(
         );
     }
 
+    // 我喜欢的音乐 / 每日推荐 on several platforms: switch with pills (no
+    // merged "all" view, so each platform's list stays its own).
+    let feed_bar = {
+        let s = state.read(cx);
+        let routes = s
+            .feed_of(route)
+            .map(|f| s.feed_routes(f))
+            .unwrap_or_default();
+        (routes.len() > 1).then(|| {
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .children(routes.into_iter().map(|(pid, to)| {
+                    let state = state.clone();
+                    let active = &to == route;
+                    source_pill(
+                        format!("feed-src-{}", pid.key()),
+                        source_label(pid),
+                        Some(pid),
+                        active,
+                        cx,
+                        move |_, _, cx| {
+                            let to = to.clone();
+                            state.update(cx, |s, cx| s.switch_feed(to, cx));
+                        },
+                    )
+                }))
+        })
+    };
+
     let tracks = page.tracks.clone();
     let tracks2 = page.tracks.clone();
     let state_play = state.clone();
@@ -273,6 +303,7 @@ fn header(
         .px_8()
         .pt_4()
         .gap_6()
+        .children(feed_bar)
         .child(
             h_flex()
                 .gap_8()

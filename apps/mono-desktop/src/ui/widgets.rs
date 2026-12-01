@@ -320,3 +320,51 @@ pub fn provider_icon(id: mono_core::ProviderId) -> Icon {
         ProviderId::Local => lucide("hard-drive"),
     }
 }
+
+/// A platform's display name on source filters ("本地音乐" for local files).
+pub fn source_label(pid: mono_core::ProviderId) -> String {
+    if pid == mono_core::ProviderId::Local {
+        rust_i18n::t!("library.local").into_owned()
+    } else {
+        pid.name().to_string()
+    }
+}
+
+/// A rounded source pill (logo + label), filled with the accent when active.
+/// Used for the library source filter and the per-platform page switcher.
+pub fn source_pill(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    icon: Option<mono_core::ProviderId>,
+    active: bool,
+    cx: &App,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    div()
+        .id(id.into())
+        .flex()
+        .flex_row()
+        .gap_1()
+        .items_center()
+        .px_3()
+        .py_1()
+        .rounded_full()
+        .text_sm()
+        .cursor_pointer()
+        .border_1()
+        .when(active, |d| {
+            d.bg(theme.primary)
+                .border_color(theme.primary)
+                .text_color(theme.primary_foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .when(!active, |d| {
+            d.border_color(theme.border)
+                .text_color(theme.muted_foreground)
+                .hover(|d| d.bg(theme.secondary).text_color(theme.foreground))
+        })
+        .on_click(on_click)
+        .when_some(icon, |d, pid| d.child(provider_icon(pid).size(sz(14.))))
+        .child(label.into())
+}
