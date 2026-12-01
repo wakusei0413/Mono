@@ -407,3 +407,15 @@ ready_toast = "v%{version} 下载完成，点击右上角「重启更新」立�
 check_failed = "检查更新失败：%{error}"
 download_failed = "下载更新失败：%{error}"
 apply_failed = "启动更新程序失败：%{error}"
+
+[sleep]
+title = "睡眠定时"
+off = "关闭"
+minutes = "%{minutes} 分钟"
+after_track = "播完当前歌曲"
+cancelled = "已关闭睡眠定时"
+set_minutes = "%{minutes} 分钟后停止播放"
+set_after_track = "播完当前歌曲后停止播放"
+done = "睡眠定时到了，已停止播放"
+normalize = "音量均衡"
+menu = "睡眠定时与音量均衡"

@@ -76,6 +76,9 @@ impl MonoApp {
         let shown_quality = s.stream_quality.unwrap_or(quality);
         // Official players (Spotify) pick the quality themselves.
         let official = s.on_official_player();
+        let sleep = s.sleep;
+        let sleep_left = s.sleep_remaining();
+        let normalize = s.settings.normalize;
         // Qualities this song can't be played at are greyed out up front.
         let playable = s.track_qualities.clone();
         let volume = s.settings.volume;
@@ -528,6 +531,73 @@ impl MonoApp {
                                             },
                                         ),
                                 )
+                            })
+                            // Sleep timer and volume normalization.
+                            .child({
+                                use crate::state::SleepTimer;
+                                let state = state.clone();
+                                let active = sleep != SleepTimer::Off;
+                                Button::new("sleep")
+                                    .ghost()
+                                    .xsmall()
+                                    .text_color(if active { theme.primary } else { fg })
+                                    .icon(lucide(if active { "moon" } else { "timer" }))
+                                    .when_some(sleep_left, |b, left| {
+                                        b.label(format_duration(left.as_millis() as u64))
+                                    })
+                                    .tooltip(t!("sleep.menu"))
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomRight,
+                                        move |menu, _, _| {
+                                            // `None` minutes: after this track; `Some(0)`: off.
+                                            let item = |label: String, checked: bool, minutes: Option<u64>| {
+                                                let state = state.clone();
+                                                PopupMenuItem::new(label).checked(checked).on_click(
+                                                    move |_, _, cx| {
+                                                        let timer = match minutes {
+                                                            Some(0) => SleepTimer::Off,
+                                                            Some(m) => SleepTimer::At(
+                                                                std::time::Instant::now()
+                                                                    + std::time::Duration::from_secs(m * 60),
+                                                            ),
+                                                            None => SleepTimer::AfterTrack,
+                                                        };
+                                                        state.update(cx, |s, cx| {
+                                                            s.set_sleep_timer(timer, cx)
+                                                        })
+                                                    },
+                                                )
+                                            };
+                                            let mut menu = menu.label(t!("sleep.title")).item(item(
+                                                t!("sleep.off").into_owned(),
+                                                sleep == SleepTimer::Off,
+                                                Some(0),
+                                            ));
+                                            for m in [15u64, 30, 45, 60, 90] {
+                                                menu = menu.item(item(
+                                                    t!("sleep.minutes", minutes = m).into_owned(),
+                                                    false,
+                                                    Some(m),
+                                                ));
+                                            }
+                                            let normalize_state = state.clone();
+                                            menu.item(item(
+                                                t!("sleep.after_track").into_owned(),
+                                                sleep == SleepTimer::AfterTrack,
+                                                None,
+                                            ))
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new(t!("sleep.normalize"))
+                                                    .checked(normalize)
+                                                    .on_click(move |_, _, cx| {
+                                                        normalize_state.update(cx, |s, cx| {
+                                                            s.set_normalize(!normalize, cx)
+                                                        })
+                                                    }),
+                                            )
+                                        },
+                                    )
                             })
                             .child(
                                 Button::new("mute")

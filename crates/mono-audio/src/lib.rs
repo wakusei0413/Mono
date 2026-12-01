@@ -87,6 +87,9 @@ pub trait PlaybackBackend: Send + Sync {
     fn seek(&self, to: Duration);
     /// 0.0 ..= 1.0
     fn set_volume(&self, v: f32);
+    /// Loudness normalization factor for the loaded track (1.0 = off).
+    /// Backends that can't change it ignore this.
+    fn set_gain(&self, _gain: f32) {}
     fn stop(&self);
     fn status(&self) -> Status;
     /// Events since the last call, oldest first.
@@ -115,6 +118,9 @@ pub struct LoadRequest {
     pub cache_key: Option<String>,
     /// Metadata saved alongside the cached audio bytes when download completes.
     pub cache_meta: Option<CachedAudioMeta>,
+    /// Loudness normalization factor for this track (1.0 = unchanged),
+    /// applied on top of the volume.
+    pub gain: f32,
 }
 
 pub struct PrefetchRequest {
@@ -169,6 +175,7 @@ enum Command {
     Pause,
     Seek(Duration),
     Volume(f32),
+    Gain(f32),
     Stop,
 }
 
@@ -260,6 +267,10 @@ impl Player {
     }
 
     /// 0.0 ..= 1.0
+    pub fn set_gain(&self, gain: f32) {
+        let _ = self.tx.send(Command::Gain(gain.clamp(0.0, 4.0)));
+    }
+
     pub fn set_volume(&self, v: f32) {
         let _ = self.tx.send(Command::Volume(v.clamp(0.0, 1.0)));
     }
@@ -299,6 +310,9 @@ impl PlaybackBackend for Player {
     }
     fn set_volume(&self, v: f32) {
         Player::set_volume(self, v)
+    }
+    fn set_gain(&self, gain: f32) {
+        Player::set_gain(self, gain)
     }
     fn stop(&self) {
         Player::stop(self)
@@ -402,6 +416,8 @@ fn audio_thread(
     let mut active_gen = 0u64;
     let mut source_loaded = false;
     let mut want_playing = false;
+    let mut volume: f32 = 1.0;
+    let mut track_gain: f32 = 1.0;
     let mut range_start = Duration::ZERO;
     let mut range_end: Option<Duration> = None;
     // Whether the active generation already reported Ended / Failed.
@@ -448,6 +464,8 @@ fn audio_thread(
                         old.cancel();
                     }
                     sink.clear();
+                    track_gain = req.gain;
+                    sink.set_volume(volume * volume * track_gain);
                     active_gen = generation;
                     source_loaded = false;
                     reported = false;
@@ -611,7 +629,14 @@ fn audio_thread(
                         }
                     }
                 }
-                Command::Volume(v) => sink.set_volume(v * v), // perceptual curve
+                Command::Volume(v) => {
+                    volume = v;
+                    sink.set_volume(volume * volume * track_gain); // perceptual curve
+                }
+                Command::Gain(g) => {
+                    track_gain = g;
+                    sink.set_volume(volume * volume * track_gain);
+                }
                 Command::Stop => {
                     if let Some(old) = current.take() {
                         old.cancel();

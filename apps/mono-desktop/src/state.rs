@@ -263,6 +263,8 @@ fn track_count(n: usize) -> String {
 pub struct Settings {
     /// When the queue runs out, keep playing similar songs.
     pub autoplay: bool,
+    /// Loudness normalization from the platforms' gain data.
+    pub normalize: bool,
     pub volume: f32,
     pub quality: Quality,
     pub mode: PlayMode,
@@ -291,6 +293,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             autoplay: true,
+            normalize: true,
             volume: 0.8,
             quality: Quality::Higher,
             mode: PlayMode::RepeatAll,
@@ -364,6 +367,19 @@ pub enum PlaylistTab {
 /// How long a loaded page counts as fresh before navigating to it again
 /// refetches it in the background.
 const PAGE_FRESH: Duration = Duration::from_secs(20);
+/// A sleep timer fades the volume out over this long before pausing.
+const SLEEP_FADE: Duration = Duration::from_secs(15);
+
+/// When playback should stop by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SleepTimer {
+    #[default]
+    Off,
+    At(Instant),
+    /// When the current track ends.
+    AfterTrack,
+}
+
 /// Wait before asking a station again after an empty or failed batch.
 const RADIO_RETRY: Duration = Duration::from_secs(30);
 
@@ -574,6 +590,9 @@ pub struct AppState {
     pub radio: Option<RadioSession>,
     radio_fetching: bool,
     radio_retry_at: Option<Instant>,
+    pub sleep: SleepTimer,
+    sleep_fading: bool,
+    sleep_shown_sec: u64,
 }
 
 impl EventEmitter<AppEvent> for AppState {}
@@ -831,6 +850,9 @@ impl AppState {
             radio: None,
             radio_fetching: false,
             radio_retry_at: None,
+            sleep: SleepTimer::Off,
+            sleep_fading: false,
+            sleep_shown_sec: 0,
         };
         this.bootstrap(cx);
         if restored_session {
@@ -3359,6 +3381,87 @@ impl AppState {
         cx.notify();
     }
 
+    /// Amplitude factor for a stream's loudness gain (1.0 when off).
+    fn track_gain(&self, gain_mb: Option<i32>) -> f32 {
+        if self.settings.normalize {
+            mono_core::gain_factor(gain_mb)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn set_normalize(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.normalize = on;
+        self.save_settings();
+        // Apply to the playing track right away.
+        let gain = self.track_gain(self.current_stream.as_ref().and_then(|s| s.gain_mb));
+        self.backend().set_gain(gain);
+        cx.notify();
+    }
+
+    /// Stop playback after `minutes`, or at the end of the current track
+    /// (`None` minutes with `after_track`), or cancel (`SleepTimer::Off`).
+    pub fn set_sleep_timer(&mut self, timer: SleepTimer, cx: &mut Context<Self>) {
+        self.restore_sleep_fade();
+        self.sleep = timer;
+        let msg = match timer {
+            SleepTimer::Off => t!("sleep.cancelled"),
+            SleepTimer::At(at) => {
+                let mins = at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .div_ceil(60);
+                t!("sleep.set_minutes", minutes = mins)
+            }
+            SleepTimer::AfterTrack => t!("sleep.set_after_track"),
+        };
+        cx.emit(AppEvent::Notify(msg.into_owned()));
+        cx.notify();
+    }
+
+    /// Time left on a timed sleep timer.
+    pub fn sleep_remaining(&self) -> Option<Duration> {
+        match self.sleep {
+            SleepTimer::At(at) => Some(at.saturating_duration_since(Instant::now())),
+            _ => None,
+        }
+    }
+
+    /// Fade out over the last seconds of a sleep timer, then pause.
+    fn check_sleep_timer(&mut self, cx: &mut Context<Self>) {
+        let SleepTimer::At(at) = self.sleep else {
+            return;
+        };
+        let left = at.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.sleep = SleepTimer::Off;
+            self.pause(cx);
+            self.restore_sleep_fade();
+            cx.emit(AppEvent::Notify(t!("sleep.done").into_owned()));
+            cx.notify();
+        } else {
+            if left < SLEEP_FADE && self.is_playing() {
+                let f = left.as_secs_f32() / SLEEP_FADE.as_secs_f32();
+                self.backend().set_volume(self.settings.volume * f);
+                self.sleep_fading = true;
+            }
+            let sec = left.as_secs();
+            if sec != self.sleep_shown_sec {
+                self.sleep_shown_sec = sec;
+                cx.notify();
+            }
+        }
+    }
+
+    fn restore_sleep_fade(&mut self) {
+        if self.sleep_fading {
+            self.sleep_fading = false;
+            for b in &self.backends {
+                b.set_volume(self.settings.volume);
+            }
+        }
+    }
+
     pub fn set_volume(&mut self, v: f32, cx: &mut Context<Self>) {
         self.settings.volume = v.clamp(0.0, 1.0);
         for b in &self.backends {
@@ -3664,7 +3767,14 @@ impl AppState {
             bitrate: info.bitrate,
             size: info.size,
             duration_ms: (dur_ms > 0).then_some(dur_ms),
+            gain_mb: info.gain_mb,
         });
+        let gain = self.track_gain(info.gain_mb);
+        log::debug!(
+            "{}: loudness gain {:?} mB -> x{gain:.2}",
+            track.name,
+            info.gain_mb
+        );
         let generation = backend.load(LoadRequest {
             url: info.url.clone(),
             size: (info.size > 0).then_some(info.size),
@@ -3677,6 +3787,7 @@ impl AppState {
             range_end: info.range_end_ms.map(Duration::from_millis),
             cache_key,
             cache_meta,
+            gain,
         });
         self.current_stream = Some(info);
         self.loaded_generation = Some(generation);
@@ -3717,6 +3828,7 @@ impl AppState {
             range_end: None,
             cache_key: None,
             cache_meta: None,
+            gain: 1.0,
         });
         self.current_stream = None;
         self.loaded_generation = Some(generation);
@@ -3782,6 +3894,7 @@ impl AppState {
                 range_start_ms: None,
                 range_end_ms: None,
                 duration_ms: hit.meta.duration_ms,
+                gain_mb: hit.meta.gain_mb,
             };
             self.load_into_engine(&track, info, start_at, autoplay, kind, None, cx);
             if kind == LoadKind::Fresh {
@@ -4050,6 +4163,7 @@ impl AppState {
                     bitrate: info.bitrate,
                     size: info.size,
                     duration_ms: (dur_ms > 0).then_some(dur_ms),
+                    gain_mb: info.gain_mb,
                 });
                 if let Some(backend) = this.backend_for(BackendKind::Engine) {
                     backend.prefetch(PrefetchRequest {
@@ -4072,6 +4186,7 @@ impl AppState {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        self.check_sleep_timer(cx);
         let Some(generation) = self.loaded_generation else {
             return;
         };
@@ -4107,6 +4222,15 @@ impl AppState {
                 }
                 _ => {}
             }
+        }
+        if ended && self.sleep == SleepTimer::AfterTrack {
+            // Sleep timer "after this track": stop instead of advancing.
+            self.sleep = SleepTimer::Off;
+            self.status.state = PlaybackState::Ended;
+            self.save_playback();
+            cx.emit(AppEvent::Notify(t!("sleep.done").into_owned()));
+            cx.notify();
+            return;
         }
         if ended {
             if self.queue.advance(true).is_some() {

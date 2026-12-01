@@ -24,6 +24,9 @@ pub struct CachedAudioMeta {
     pub bitrate: u64,
     pub size: u64,
     pub duration_ms: Option<u64>,
+    /// Loudness gain of the stream (see `StreamSource::gain_mb`).
+    #[serde(default)]
+    pub gain_mb: Option<i32>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +250,7 @@ mod tests {
             bitrate: 320_000,
             size: 0,
             duration_ms: Some(180_000),
+            gain_mb: None,
         };
         let k1 = cache_key(ProviderId::NetEase, "1", Quality::Higher);
         let k2 = cache_key(ProviderId::NetEase, "2", Quality::Higher);

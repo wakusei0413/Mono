@@ -715,6 +715,7 @@ impl MusicProvider for LocalProvider {
             range_start_ms: st.range_start_ms,
             range_end_ms: st.range_end_ms,
             duration_ms: None,
+            gain_mb: replay_gain_tag(&st.path),
         }))
     }
 
@@ -884,4 +885,22 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// `REPLAYGAIN_TRACK_GAIN` / `_PEAK` of a file, as [`StreamSource::gain_mb`].
+fn replay_gain_tag(path: &std::path::Path) -> Option<i32> {
+    use lofty::file::TaggedFileExt as _;
+    use lofty::tag::ItemKey;
+    let file = lofty::read_from_path(path).ok()?;
+    let tag = file.primary_tag().or_else(|| file.first_tag())?;
+    let num = |key: &ItemKey| -> Option<f32> {
+        let raw = tag.get_string(key)?;
+        raw.trim()
+            .trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace())
+            .trim()
+            .parse::<f32>()
+            .ok()
+    };
+    let gain = num(&ItemKey::ReplayGainTrackGain)?;
+    mono_core::replay_gain_mb(gain, num(&ItemKey::ReplayGainTrackPeak))
 }

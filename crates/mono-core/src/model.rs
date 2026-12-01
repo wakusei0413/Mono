@@ -394,6 +394,43 @@ pub struct StreamSource {
     /// Track duration reported by the stream endpoint when metadata lacked it.
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    /// Loudness normalization: the gain that brings this track to Mono's
+    /// reference loudness, in hundredths of a dB (see [`replay_gain_mb`]).
+    #[serde(default)]
+    pub gain_mb: Option<i32>,
+}
+
+/// Mono's reference loudness is about -14 LUFS (what streaming services
+/// normalize to). ReplayGain values (NetEase, QQ Music, file tags) target
+/// about -18 LUFS, so they are raised by this much.
+const REPLAY_GAIN_TO_REFERENCE_DB: f32 = 4.0;
+
+/// [`StreamSource::gain_mb`] from a ReplayGain-style track gain (dB) and
+/// optional sample peak (1.0 = full scale), limited so the peak won't clip.
+pub fn replay_gain_mb(gain_db: f32, peak: Option<f32>) -> Option<i32> {
+    gain_to_mb(gain_db + REPLAY_GAIN_TO_REFERENCE_DB, peak)
+}
+
+/// [`StreamSource::gain_mb`] from how many dB a track is louder than the
+/// -14 LUFS reference (YouTube's `loudnessDb`).
+pub fn loudness_db_gain_mb(loudness_db: f32) -> Option<i32> {
+    gain_to_mb(-loudness_db, None)
+}
+
+fn gain_to_mb(gain_db: f32, peak: Option<f32>) -> Option<i32> {
+    if !gain_db.is_finite() {
+        return None;
+    }
+    let mut g = gain_db;
+    if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.0) {
+        g = g.min(-20.0 * p.log10());
+    }
+    Some((g.clamp(-20.0, 10.0) * 100.0).round() as i32)
+}
+
+/// Linear amplitude factor for [`StreamSource::gain_mb`].
+pub fn gain_factor(gain_mb: Option<i32>) -> f32 {
+    gain_mb.map_or(1.0, |mb| 10f32.powf(mb as f32 / 2000.0))
 }
 
 impl StreamSource {
@@ -463,5 +500,16 @@ mod tests {
     #[test]
     fn durations() {
         assert_eq!(format_duration(250_000), "04:10");
+    }
+
+    #[test]
+    fn replay_gain_is_shifted_and_peak_limited() {
+        // -10.5 dB to -18 LUFS is -6.5 dB to -14 LUFS.
+        assert_eq!(replay_gain_mb(-10.5, Some(1.0)), Some(-650));
+        // A quiet track would be boosted 6 dB, but its peak allows only ~3 dB.
+        assert_eq!(replay_gain_mb(2.0, Some(0.7)), Some(310));
+        assert_eq!(loudness_db_gain_mb(5.2), Some(-520));
+        assert!((gain_factor(Some(-600)) - 0.501).abs() < 0.001);
+        assert_eq!(gain_factor(None), 1.0);
     }
 }

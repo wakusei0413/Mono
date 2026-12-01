@@ -757,6 +757,12 @@ impl MusicProvider for NetEaseProvider {
             range_start_ms: None,
             range_end_ms: None,
             duration_ms: None,
+            gain_mb: d["gain"]
+                .as_f64()
+                .filter(|g| *g != 0.0 || !d["peak"].is_null())
+                .and_then(|g| {
+                    mono_core::replay_gain_mb(g as f32, d["peak"].as_f64().map(|p| p as f32))
+                }),
         }))
     }
 

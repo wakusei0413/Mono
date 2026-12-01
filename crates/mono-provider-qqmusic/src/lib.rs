@@ -71,6 +71,8 @@ fn comment_write_code(v: &Value) -> i64 {
 struct TrackCacheEntry {
     song_id: Option<u64>,
     media_mid: Option<String>,
+    /// ReplayGain-style (gain dB, peak) from the song's `volume`.
+    gain: Option<(f32, Option<f32>)>,
 }
 
 pub struct QqMusicProvider {
@@ -130,6 +132,9 @@ impl QqMusicProvider {
                 }
                 if media_mid.is_some() {
                     entry.media_mid = media_mid;
+                }
+                if let Some(g) = parse::volume_gain(item) {
+                    entry.gain = Some(g);
                 }
                 out.push(track);
             }
@@ -318,6 +323,26 @@ impl QqMusicProvider {
             bail!(t!("error.song_id", mid = song_mid).into_owned());
         }
         Ok(id)
+    }
+
+    /// Loudness gain for [`StreamSource::gain_mb`], from the track cache or
+    /// the song detail.
+    async fn song_gain_mb(&self, song_mid: &str) -> Option<i32> {
+        let cached = self.track_cache.lock().get(song_mid).and_then(|e| e.gain);
+        let (gain, peak) = match cached {
+            Some(g) => g,
+            None => {
+                let info = self.resolve_song_detail(song_mid).await.ok()?;
+                let g = parse::volume_gain(&info)?;
+                self.track_cache
+                    .lock()
+                    .entry(song_mid.to_string())
+                    .or_default()
+                    .gain = Some(g);
+                g
+            }
+        };
+        mono_core::replay_gain_mb(gain, peak)
     }
 
     async fn song_media_mid(&self, song_mid: &str) -> String {
@@ -1205,6 +1230,7 @@ impl MusicProvider for QqMusicProvider {
 
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<PlaybackRoute> {
         let media_mid = self.song_media_mid(track_id).await;
+        let gain_mb = self.song_gain_mb(track_id).await;
 
         // Walk down from requested quality until the account returns a playable URL.
         for &(q, prefix, ext, bitrate) in quality_candidates(quality) {
@@ -1228,6 +1254,7 @@ impl MusicProvider for QqMusicProvider {
                     range_start_ms: None,
                     range_end_ms: None,
                     duration_ms: None,
+                    gain_mb,
                 }));
             }
         }
@@ -1260,6 +1287,7 @@ impl MusicProvider for QqMusicProvider {
                     range_start_ms: None,
                     range_end_ms: None,
                     duration_ms: None,
+                    gain_mb,
                 }));
             }
         }

@@ -71,6 +71,21 @@ pub fn num_u64(v: &Value) -> u64 {
 
 /// Parse a track object (handles both new `musicu` shape and legacy `songinfo` shape).
 /// Returns `(Track, Option<numeric_song_id>, Option<media_mid>)`.
+/// `volume.gain` / `volume.peak` of a song object (ReplayGain-style).
+pub fn volume_gain(v: &Value) -> Option<(f32, Option<f32>)> {
+    let inner = if v["songInfo"].is_object() {
+        &v["songInfo"]
+    } else if v["song_info"].is_object() {
+        &v["song_info"]
+    } else {
+        v
+    };
+    let vol = &inner["volume"];
+    let gain = vol["gain"].as_f64()?;
+    let peak = vol["peak"].as_f64().filter(|p| *p > 0.0);
+    (gain != 0.0 || peak.is_some()).then_some((gain as f32, peak.map(|p| p as f32)))
+}
+
 pub fn track_with_meta(v: &Value) -> Option<(Track, Option<u64>, Option<String>)> {
     let inner = if v["songInfo"].is_object() {
         &v["songInfo"]
