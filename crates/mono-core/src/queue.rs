@@ -4,7 +4,7 @@ use rand::seq::SliceRandom;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 
-use crate::{ProviderId, Track};
+use crate::Track;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PlayMode {
@@ -36,9 +36,8 @@ impl PlayMode {
 /// Play queue state machine. `order` is the playback order over `tracks`
 /// (identity, or a shuffled permutation).
 ///
-/// A queue only ever holds one platform's tracks: platforms may need
-/// different playback engines, and switching engines mid-queue is not
-/// something we want to do silently.
+/// A queue may mix platforms: the app picks the playback engine per track
+/// (Mono's engine, or an official player for DRM platforms).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayQueue {
     tracks: Vec<Track>,
@@ -98,66 +97,40 @@ impl PlayQueue {
         self.tracks.is_empty()
     }
 
-    /// The platform every track in the queue comes from.
-    pub fn provider(&self) -> Option<ProviderId> {
-        self.tracks.first().map(|t| t.key.provider)
-    }
-
-    /// Replace the queue and start at `start` (index into `tracks`). Tracks
-    /// from other platforms than the starting one are dropped (a mixed list,
-    /// e.g. play history, queues only the clicked track's platform).
+    /// Replace the queue and start at `start` (index into `tracks`).
     pub fn replace(&mut self, tracks: Vec<Track>, start: usize) {
-        let Some(provider) = tracks.get(start).or(tracks.first()).map(|t| t.key.provider) else {
+        if tracks.is_empty() {
             self.clear();
             return;
-        };
+        }
         let start = start.min(tracks.len() - 1);
-        let start = tracks[..start]
-            .iter()
-            .filter(|t| t.key.provider == provider)
-            .count();
-        self.tracks = tracks
-            .into_iter()
-            .filter(|t| t.key.provider == provider)
-            .collect();
+        self.tracks = tracks;
         self.rebuild_order(Some(start));
     }
 
-    /// Whether `track` can join the queue without replacing it.
-    pub fn accepts(&self, track: &Track) -> bool {
-        self.provider().is_none_or(|p| p == track.key.provider)
-    }
-
     /// Insert after the current track (or append when idle), make it current
-    /// and return its index. `None` (queue untouched) when the track is from
-    /// another platform: the caller decides whether to replace the queue.
-    pub fn play_next(&mut self, track: Track) -> Option<usize> {
-        if !self.accepts(&track) {
-            return None;
-        }
+    /// and return its index.
+    pub fn play_next(&mut self, track: Track) -> usize {
         if let Some(existing) = self.tracks.iter().position(|t| t.key == track.key) {
             self.jump_to(existing);
-            return Some(existing);
+            return existing;
         }
         let at = self.current_index().map_or(self.tracks.len(), |i| i + 1);
         self.tracks.insert(at, track);
         self.rebuild_order(Some(at));
-        Some(at)
+        at
     }
 
     /// Insert `track` right after the current track without interrupting
-    /// playback. Returns `false` if `track` belongs to another platform.
-    pub fn enqueue_next(&mut self, track: Track) -> bool {
-        if !self.accepts(&track) {
-            return false;
-        }
+    /// playback.
+    pub fn enqueue_next(&mut self, track: Track) {
         let Some(cur_pos) = self.cursor else {
             self.replace(vec![track], 0);
-            return true;
+            return;
         };
         let cur_idx = self.order[cur_pos];
         if self.tracks[cur_idx].key == track.key {
-            return true;
+            return;
         }
         // If already in the queue, move its order slot right after `cur_pos`.
         if let Some(existing_idx) = self.tracks.iter().position(|t| t.key == track.key) {
@@ -172,13 +145,12 @@ impl PlayQueue {
                 self.order
                     .insert((new_cur + 1).min(self.order.len()), existing_idx);
             }
-            return true;
+            return;
         }
         let new_idx = self.tracks.len();
         self.tracks.push(track);
         self.order
             .insert((cur_pos + 1).min(self.order.len()), new_idx);
-        true
     }
 
     pub fn set_mode(&mut self, mode: PlayMode) {
@@ -406,25 +378,23 @@ mod tests {
     }
 
     #[test]
-    fn one_platform_per_queue() {
+    fn queue_mixes_platforms() {
         let mut q = PlayQueue::default();
-        // Mixed history: clicking the QQ track queues only QQ tracks.
         q.replace(
             vec![
                 t("a"),
                 on(ProviderId::QqMusic, "q1"),
                 t("b"),
-                on(ProviderId::QqMusic, "q2"),
+                on(ProviderId::Spotify, "s1"),
             ],
-            3,
+            1,
         );
-        assert_eq!(q.provider(), Some(ProviderId::QqMusic));
-        assert_eq!(q.len(), 2);
-        assert_eq!(q.current().unwrap().id(), "q2");
-        // Another platform's track is refused, the queue is untouched.
-        assert_eq!(q.play_next(t("x")), None);
-        assert_eq!(q.len(), 2);
-        assert_eq!(q.play_next(on(ProviderId::QqMusic, "q3")), Some(2));
+        assert_eq!(q.len(), 4);
+        assert_eq!(q.current().unwrap().id(), "q1");
+        assert_eq!(q.advance(false).unwrap().id(), "b");
+        assert_eq!(q.play_next(on(ProviderId::YouTubeMusic, "y1")), 3);
+        assert_eq!(q.current().unwrap().id(), "y1");
+        assert_eq!(q.peek_next(false).unwrap().id(), "s1");
     }
 
     #[test]

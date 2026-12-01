@@ -307,6 +307,7 @@ quit = "Quit Mono"
 tooltip = "Mono"
 
 [state]
+substituted = "Not fully playable on its own platform, playing it from %{provider}"
 session_expired = "%{provider} sign-in expired. Sign in again (other platforms are unaffected)."
 relogin = "Sign in again"
 login_check_failed = "%{provider} sign-in check failed: %{error}"

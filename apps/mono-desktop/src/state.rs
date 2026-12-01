@@ -821,6 +821,7 @@ impl AppState {
         self.search_provider = primary;
         let route = match spec.split_once(':') {
             Some(("playlist", id)) => Route::Playlist(primary, id.to_string()),
+            Some(("album", id)) => Route::Album(primary, id.to_string()),
             Some(("search", rest)) => {
                 // `search:<keyword>[:tracks|playlists|albums|artists]`
                 let (kw, kind) = match rest.rsplit_once(':') {
@@ -2963,14 +2964,9 @@ impl AppState {
             return;
         }
         // Clicking the track that is already playing just resumes it.
-        // (The queue keeps only the clicked track's platform, so compare that.)
         if let Some(cur) = self.current_track()
             && tracks.get(start).is_some_and(|t| t.key == cur.key)
-            && self.queue.len()
-                == tracks
-                    .iter()
-                    .filter(|t| t.key.provider == cur.key.provider)
-                    .count()
+            && self.queue.len() == tracks.len()
         {
             if !self.is_playing() {
                 self.toggle_play(cx);
@@ -3006,9 +3002,9 @@ impl AppState {
     }
 
     /// Insert `track` right after the current song (or start playing it if the
-    /// queue is empty or belongs to another platform).
+    /// queue is empty).
     pub fn play_next(&mut self, track: Track, cx: &mut Context<Self>) {
-        if self.queue.is_empty() || !self.queue.accepts(&track) {
+        if self.queue.is_empty() {
             self.play_list(&[track], 0, cx);
             return;
         }
@@ -3638,21 +3634,30 @@ impl AppState {
                     return;
                 }
                 let info = match res {
+                    // A preview clip or no copyright here: look for the same
+                    // recording on another platform before settling.
+                    Ok(PlaybackRoute::Stream(info)) if info.trial && kind == LoadKind::Fresh => {
+                        this.play_substitute(token, track, Ok(info), start_at, autoplay, cx);
+                        return;
+                    }
                     Ok(PlaybackRoute::Stream(info)) => info,
                     Ok(PlaybackRoute::Delegated(d)) => {
                         this.load_delegated(&track, d, start_at, autoplay, cx);
                         return;
                     }
+                    Err(e) if kind == LoadKind::Fresh && !mono_core::is_session_expired(&e) => {
+                        this.play_substitute(
+                            token,
+                            track,
+                            Err(e.to_string()),
+                            start_at,
+                            autoplay,
+                            cx,
+                        );
+                        return;
+                    }
                     Err(e) => {
-                        this.status.state = PlaybackState::Error(e.to_string());
-                        cx.emit(AppEvent::Error(
-                            t!("state.track_play_failed", name = track.name, error = e)
-                                .into_owned(),
-                        ));
-                        this.failures += 1;
-                        if kind == LoadKind::Fresh && this.failures < 3 && this.queue.len() > 1 {
-                            this.next(cx);
-                        }
+                        this.on_stream_failed(&track, e.to_string(), kind, cx);
                         return;
                     }
                 };
@@ -3663,6 +3668,111 @@ impl AppState {
 
         if kind == LoadKind::Fresh {
             self.load_track_aux(token, &track, cx);
+        }
+    }
+
+    fn on_stream_failed(
+        &mut self,
+        track: &Track,
+        error: String,
+        kind: LoadKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.status.state = PlaybackState::Error(error.clone());
+        cx.emit(AppEvent::Error(
+            t!("state.track_play_failed", name = track.name, error = error).into_owned(),
+        ));
+        self.failures += 1;
+        if kind == LoadKind::Fresh && self.failures < 3 && self.queue.len() > 1 {
+            self.next(cx);
+        }
+    }
+
+    /// The track can't be played in full on its own platform (no copyright,
+    /// or only a VIP preview): play the same recording from another signed-in
+    /// platform instead. `fallback` is the preview stream, or the error, to
+    /// use when no platform has it.
+    fn play_substitute(
+        &mut self,
+        token: u64,
+        track: Track,
+        fallback: Result<StreamSource, String>,
+        start_at: Duration,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let candidates: Vec<(ProviderId, Arc<dyn MusicProvider>)> = SUBSTITUTE_ORDER
+            .into_iter()
+            .filter(|pid| *pid != track.key.provider)
+            .filter_map(|pid| {
+                let a = self.accounts.get(&pid)?;
+                (a.user.is_some() && !a.expired).then(|| (pid, a.provider.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            self.settle_without_substitute(track, fallback, start_at, autoplay, cx);
+            return;
+        }
+        let quality = self.settings.quality;
+        let target = track.clone();
+        self.io(
+            cx,
+            async move { anyhow::Ok(find_substitute(&target, candidates, quality).await) },
+            move |this, found, cx| {
+                if this.play_token != token {
+                    return;
+                }
+                let Some((alt, route)) = found.ok().flatten() else {
+                    this.settle_without_substitute(track, fallback, start_at, autoplay, cx);
+                    return;
+                };
+                log::info!(
+                    "playing {} from {} instead of {}",
+                    track.name,
+                    alt.key.provider.name(),
+                    track.key.provider.name()
+                );
+                cx.emit(AppEvent::Notify(
+                    t!("state.substituted", provider = alt.key.provider.name()).into_owned(),
+                ));
+                match route {
+                    // No disk cache: the cache key names the original platform.
+                    PlaybackRoute::Stream(info) => this.load_into_engine(
+                        &track,
+                        info,
+                        start_at,
+                        autoplay,
+                        LoadKind::Fresh,
+                        None,
+                        cx,
+                    ),
+                    PlaybackRoute::Delegated(d) => {
+                        this.load_delegated(&track, d, start_at, autoplay, cx)
+                    }
+                }
+            },
+        );
+    }
+
+    fn settle_without_substitute(
+        &mut self,
+        track: Track,
+        fallback: Result<StreamSource, String>,
+        start_at: Duration,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match fallback {
+            Ok(preview) => self.load_into_engine(
+                &track,
+                preview,
+                start_at,
+                autoplay,
+                LoadKind::Fresh,
+                None,
+                cx,
+            ),
+            Err(e) => self.on_stream_failed(&track, e, LoadKind::Fresh, cx),
         }
     }
 
@@ -4288,6 +4398,57 @@ fn pick_lyric_fallback<'a>(target: &Track, candidates: &'a [Track]) -> Option<&'
             && c.duration_ms > 0
             && c.duration_ms.abs_diff(target.duration_ms) <= 2_000
     })
+}
+
+/// Platforms tried, in order, for a track its own platform can't play.
+/// Mono's own engine first; Spotify (official embed player) last.
+const SUBSTITUTE_ORDER: [ProviderId; 4] = [
+    ProviderId::NetEase,
+    ProviderId::QqMusic,
+    ProviderId::YouTubeMusic,
+    ProviderId::Spotify,
+];
+
+/// The same recording of `target` on one of `providers`, with a full-length
+/// stream: same title, artist, version and duration (within 5 s).
+async fn find_substitute(
+    target: &Track,
+    providers: Vec<(ProviderId, Arc<dyn MusicProvider>)>,
+    quality: Quality,
+) -> Option<(Track, PlaybackRoute)> {
+    if target.duration_ms == 0 {
+        return None;
+    }
+    let query = match target.artists.first() {
+        Some(a) => format!("{} {}", target.name, a.name),
+        None => target.name.clone(),
+    };
+    for (pid, provider) in providers {
+        let Ok(page) = provider.search(&query, SearchKind::Tracks, 0, 10).await else {
+            continue;
+        };
+        let SearchResults::Tracks(found) = page.results else {
+            continue;
+        };
+        let mut matches: Vec<&Track> = found
+            .iter()
+            .filter(|c| c.duration_ms > 0)
+            .filter(|c| pick_strict_lyric_match(target, std::slice::from_ref(*c)).is_some())
+            .collect();
+        // Tracks that don't need a VIP account first.
+        matches.sort_by_key(|c| c.vip);
+        for cand in matches.into_iter().take(3) {
+            match provider.stream(cand.id(), quality).await {
+                Ok(PlaybackRoute::Stream(info)) if !info.trial => {
+                    return Some((cand.clone(), PlaybackRoute::Stream(info)));
+                }
+                Ok(route @ PlaybackRoute::Delegated(_)) => return Some((cand.clone(), route)),
+                Ok(_) => log::debug!("substitute on {}: preview only", pid.name()),
+                Err(e) => log::debug!("substitute on {}: {e}", pid.name()),
+            }
+        }
+    }
+    None
 }
 
 fn pick_strict_lyric_match<'a>(target: &Track, candidates: &'a [Track]) -> Option<&'a Track> {
