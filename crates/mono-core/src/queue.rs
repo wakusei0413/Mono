@@ -281,6 +281,39 @@ impl PlayQueue {
         self.rebuild_order(keep);
     }
 
+    /// Move the track at `from` to position `to` (indices into `tracks`,
+    /// i.e. the list as shown). Playback order and the current track are
+    /// kept: in shuffle mode the shuffled order is remapped, not reshuffled.
+    pub fn move_track(&mut self, from: usize, to: usize) {
+        let n = self.tracks.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        let track = self.tracks.remove(from);
+        self.tracks.insert(to, track);
+        // Where each old index ended up.
+        let remap = |i: usize| -> usize {
+            if i == from {
+                to
+            } else if from < to && i > from && i <= to {
+                i - 1
+            } else if to < from && i >= to && i < from {
+                i + 1
+            } else {
+                i
+            }
+        };
+        if self.mode == PlayMode::Shuffle {
+            for i in &mut self.order {
+                *i = remap(*i);
+            }
+        } else {
+            let current = self.current_index().map(remap);
+            self.order = (0..n).collect();
+            self.cursor = current;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.tracks.clear();
         self.order.clear();
@@ -408,5 +441,43 @@ mod tests {
         q.sanitize();
         assert_eq!(q.order.len(), 3);
         assert!(q.current().is_some());
+    }
+
+    fn names(q: &PlayQueue) -> Vec<String> {
+        q.tracks().iter().map(|t| t.name.clone()).collect()
+    }
+
+    #[test]
+    fn move_track_keeps_current_and_order() {
+        let mut q = PlayQueue::default();
+        q.replace(vec![t("a"), t("b"), t("c"), t("d")], 1); // current b
+        q.move_track(0, 3); // a to the end
+        assert_eq!(names(&q), ["b", "c", "d", "a"]);
+        assert_eq!(q.current().unwrap().name, "b");
+        assert_eq!(q.advance(false).unwrap().name, "c");
+        q.move_track(3, 0); // a back to the front; current c
+        assert_eq!(names(&q), ["a", "b", "c", "d"]);
+        assert_eq!(q.current().unwrap().name, "c");
+        assert_eq!(q.peek_next(false).unwrap().name, "d");
+    }
+
+    #[test]
+    fn move_track_in_shuffle_remaps_order() {
+        let mut q = PlayQueue::default();
+        q.set_mode(PlayMode::Shuffle);
+        q.replace(vec![t("a"), t("b"), t("c"), t("d")], 2);
+        let before: Vec<String> = q
+            .order()
+            .iter()
+            .map(|&i| q.tracks()[i].name.clone())
+            .collect();
+        q.move_track(2, 0);
+        let after: Vec<String> = q
+            .order()
+            .iter()
+            .map(|&i| q.tracks()[i].name.clone())
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(q.current().unwrap().name, "c");
     }
 }

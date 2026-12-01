@@ -26,6 +26,33 @@ struct Palette {
     hover: Hsla,
     active: Hsla,
     border: Hsla,
+    /// Background of the dragged-row preview.
+    drag_bg: Hsla,
+}
+
+/// A queue row being dragged to a new position.
+#[derive(Clone)]
+struct QueueDrag {
+    from: usize,
+    name: SharedString,
+    bg: Hsla,
+    fg: Hsla,
+}
+
+impl Render for QueueDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1p5()
+            .max_w(sz(260.))
+            .truncate()
+            .rounded_lg()
+            .shadow_lg()
+            .text_sm()
+            .bg(self.bg)
+            .text_color(self.fg)
+            .child(self.name.clone())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -41,6 +68,7 @@ fn row(
 ) -> impl IntoElement {
     let play_state = state.clone();
     let remove_state = state.clone();
+    let drop_state = state.clone();
     let (fg, muted) = (p.fg, p.muted);
     h_flex()
         .id(SharedString::from(format!("q-{i}-{}", t.id())))
@@ -55,6 +83,27 @@ fn row(
         .when(is_current, |r| r.bg(p.active))
         .hover(|r| r.bg(p.hover))
         .on_click(move |_, _, cx| play_state.update(cx, |s, cx| s.play_queue_index(i, cx)))
+        // Drag to reorder: the highlighted row is where it will land.
+        .on_drag(
+            QueueDrag {
+                from: i,
+                name: t.name.clone().into(),
+                bg: p.drag_bg,
+                fg: p.fg,
+            },
+            |d, _, _, cx| cx.new(|_| d.clone()),
+        )
+        .drag_over::<QueueDrag>(move |style, d, _, _| {
+            if d.from == i {
+                style
+            } else {
+                style.bg(accent.opacity(0.18))
+            }
+        })
+        .on_drop(move |d: &QueueDrag, _, cx| {
+            let from = d.from;
+            drop_state.update(cx, |s, cx| s.move_in_queue(from, i, cx))
+        })
         .child(cover(t.album.cover_url.as_deref(), 40., cx))
         .child(
             v_flex()
@@ -135,6 +184,7 @@ impl MonoApp {
                 hover: white().opacity(0.07),
                 active: white().opacity(0.10),
                 border: white().opacity(0.10),
+                drag_bg: Hsla::from(rgb(0x2a2b30)),
             }
         } else {
             Palette {
@@ -144,6 +194,7 @@ impl MonoApp {
                 hover: theme.list_hover,
                 active: theme.list_active,
                 border: theme.border,
+                drag_bg: theme.popover,
             }
         };
         // Slide fully off-screen (card + margin) when closed.

@@ -3036,6 +3036,17 @@ impl AppState {
         cx.notify();
     }
 
+    /// Drag-and-drop reordering in the queue card.
+    pub fn move_in_queue(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        self.queue.move_track(from, to);
+        self.clear_prefetch();
+        self.save_playback_queue();
+        cx.notify();
+    }
+
     pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
         self.clear_prefetch();
