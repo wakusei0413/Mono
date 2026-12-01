@@ -20,6 +20,8 @@ track_count_one = "%{count} song"
 track_count = "%{count} songs"
 
 [page]
+radio = "Radio"
+radio_subtitle = "Picked for you, keeps going while you listen · %{count}"
 daily = "Daily Mixes"
 recent = "Recently Played"
 daily_subtitle = "Made for you · %{count}"
@@ -29,6 +31,7 @@ album_subtitle = "Album · %{artist} · %{count}"
 artist_subtitle = "Artist · Top %{count} · Albums: %{albums}"
 
 [sidebar]
+radio = "Radio"
 liked = "Liked Songs"
 daily = "Daily Mixes"
 recent = "Recently Played"
@@ -101,11 +104,13 @@ queue = "Play Queue"
 quality = "Audio Quality"
 
 [queue]
+autoplay = "Autoplay similar songs when the queue ends"
 title = "Play Queue"
 count = "%{count} songs"
 empty = "The queue is empty. Pick some songs!"
 
 [tracks]
+similar_radio = "Similar songs radio"
 clear_recent = "Clear History"
 add_folder = "Add Folder"
 scanning = "Scanning…"
@@ -307,6 +312,8 @@ quit = "Quit Mono"
 tooltip = "Mono"
 
 [state]
+radio_started = "Started a radio of songs like “%{name}”"
+radio_empty = "No similar songs found"
 substituted = "Not fully playable on its own platform, playing it from %{provider}"
 session_expired = "%{provider} sign-in expired. Sign in again (other platforms are unaffected)."
 relogin = "Sign in again"

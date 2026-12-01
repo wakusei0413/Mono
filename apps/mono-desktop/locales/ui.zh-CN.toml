@@ -20,6 +20,8 @@ track_count_one = "%{count} 首"
 track_count = "%{count} 首"
 
 [page]
+radio = "私人 FM"
+radio_subtitle = "为你挑选，边听边续 · %{count}"
 daily = "每日推荐"
 recent = "最近播放"
 daily_subtitle = "根据你的音乐口味生成 · %{count}"
@@ -29,6 +31,7 @@ album_subtitle = "专辑 · %{artist} · %{count}"
 artist_subtitle = "歌手 · 热门 %{count} 首 · %{albums} 张专辑"
 
 [sidebar]
+radio = "私人 FM"
 liked = "我喜欢的音乐"
 daily = "每日推荐"
 recent = "最近播放"
@@ -101,11 +104,13 @@ queue = "播放队列"
 quality = "音质"
 
 [queue]
+autoplay = "播完自动续播相似歌曲"
 title = "播放队列"
 count = "%{count} 首"
 empty = "队列是空的，去挑几首歌吧"
 
 [tracks]
+similar_radio = "相似歌曲电台"
 clear_recent = "清空记录"
 add_folder = "添加文件夹"
 scanning = "扫描中…"
@@ -307,6 +312,8 @@ quit = "退出 Mono"
 tooltip = "Mono · 单声道"
 
 [state]
+radio_started = "已开始「%{name}」的相似歌曲电台"
+radio_empty = "没有找到相似歌曲"
 substituted = "这首歌在原平台无法完整播放，已改从 %{provider} 播放"
 session_expired = "%{provider} 登录已过期，请重新登录（其他平台不受影响）"
 relogin = "重新登录"

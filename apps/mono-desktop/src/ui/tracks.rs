@@ -565,6 +565,7 @@ fn build_track_menu(
     can_like: bool,
     liked: bool,
     can_playlist_write: bool,
+    can_radio: bool,
     cur_editable_pl: Option<String>,
 ) -> gpui_kit::component::menu::PopupMenu {
     let pid = track.key.provider;
@@ -583,6 +584,18 @@ fn build_track_menu(
                 .on_click(move |_, _, cx| {
                     let t = t.clone();
                     state.update(cx, |s, cx| s.play_next(t, cx));
+                }),
+        );
+    }
+    if can_radio {
+        let state = state.clone();
+        let t = track.clone();
+        menu = menu.item(
+            PopupMenuItem::new(t!("tracks.similar_radio"))
+                .icon(lucide("radio"))
+                .on_click(move |_, _, cx| {
+                    let t = t.clone();
+                    state.update(cx, |s, cx| s.start_similar_radio(t, cx));
                 }),
         );
     }
@@ -679,6 +692,7 @@ pub(super) fn track_row(
     let liked = s.is_liked(track);
     let can_like = caps.has(Capability::Like);
     let can_playlist_write = caps.has(Capability::PlaylistWrite);
+    let can_radio = caps.has(Capability::Radio);
     let cur_editable_pl: Option<String> = editable_playlist
         .filter(|(p, _)| *p == pid)
         .map(|(_, id)| id.to_string());
@@ -908,6 +922,7 @@ pub(super) fn track_row(
                                         can_like,
                                         liked,
                                         can_playlist_write,
+                                        can_radio,
                                         btn_cur_pl.clone(),
                                     )
                                 },
@@ -925,6 +940,7 @@ pub(super) fn track_row(
                         can_like,
                         liked,
                         can_playlist_write,
+                        can_radio,
                         ctx_cur_pl.clone(),
                     )
                 }),

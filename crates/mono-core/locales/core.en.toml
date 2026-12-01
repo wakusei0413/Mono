@@ -64,6 +64,7 @@ browser_cookie = "Sign in to %{provider} in your browser, then paste the request
 oauth = "Sign in to %{provider} in your browser"
 
 [unsupported]
+radio = "radio"
 login = "Sign in"
 oauth = "Browser sign-in"
 login_method = "this sign-in method"

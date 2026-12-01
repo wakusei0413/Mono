@@ -121,6 +121,22 @@ impl PlayQueue {
         at
     }
 
+    /// Append tracks not already queued (radio / autoplay continuation) and
+    /// return how many were added. They play after everything queued so far,
+    /// also in shuffle mode.
+    pub fn append(&mut self, tracks: Vec<Track>) -> usize {
+        let mut added = 0;
+        for t in tracks {
+            if self.tracks.iter().any(|q| q.key == t.key) {
+                continue;
+            }
+            self.order.push(self.tracks.len());
+            self.tracks.push(t);
+            added += 1;
+        }
+        added
+    }
+
     /// Insert `track` right after the current track without interrupting
     /// playback.
     pub fn enqueue_next(&mut self, track: Track) {

@@ -147,6 +147,8 @@ pub enum Capability {
     LikeCount,
     /// Creating playlists and adding/removing tracks in user-owned playlists.
     PlaylistWrite,
+    /// Endless radio: a personal station (私人 FM) and similar-song radio.
+    Radio,
 }
 
 /// A set of [`Capability`] values.
@@ -412,6 +414,13 @@ pub trait MusicProvider: Send + Sync {
     /// [`Capability::Daily`]
     async fn daily_tracks(&self) -> Result<Vec<Track>> {
         unsupported("unsupported.daily")
+    }
+    /// The next batch of a radio station. `seed` is `None` for the user's
+    /// personal station (私人 FM), or a track id for songs similar to it.
+    /// Called repeatedly; each call may return different tracks.
+    /// [`Capability::Radio`]
+    async fn radio(&self, _seed: Option<&str>) -> Result<Vec<Track>> {
+        unsupported("unsupported.radio")
     }
     /// [`Capability::UserPlaylists`]
     async fn user_playlists(&self, _user_id: &str) -> Result<Vec<PlaylistSummary>> {

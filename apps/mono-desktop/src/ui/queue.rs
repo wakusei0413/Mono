@@ -3,6 +3,7 @@
 //! elevated card elsewhere. No dimming backdrop (it left a visible seam
 //! under the title bar), so the card reads as a popover, not a page.
 
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -173,6 +174,7 @@ impl MonoApp {
         let tracks = s.queue.tracks().to_vec();
         let current = s.queue.current_index();
         let playing = s.is_playing();
+        let autoplay = s.settings.autoplay;
         let state = self.state.clone();
         let accent = theme.primary;
 
@@ -321,6 +323,35 @@ impl MonoApp {
                             .children(tracks.iter().enumerate().map(|(i, t)| {
                                 row(&state, i, t, current == Some(i), playing, accent, &p, cx)
                             })),
+                    )
+                    // Footer: continue with similar songs when the queue ends.
+                    .child(div().h(px(1.)).mx_5().bg(p.border))
+                    .child(
+                        h_flex()
+                            .px_5()
+                            .py_3()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(p.muted)
+                                    .child(lucide("radio").small())
+                                    .child(div().truncate().child(t!("queue.autoplay"))),
+                            )
+                            .child({
+                                let state = state.clone();
+                                Switch::new("queue-autoplay").checked(autoplay).on_click(
+                                    move |on, _, cx| {
+                                        let on = *on;
+                                        state.update(cx, |s, cx| s.set_autoplay(on, cx))
+                                    },
+                                )
+                            }),
                     ),
             )
     }

@@ -39,6 +39,10 @@ gpui_kit::assets::icon_assets!(
         ListPlus,
         ExternalLink,
         Download,
+        Radio,
+        Moon,
+        Timer,
+        PictureInPicture2,
     ]
 );
 

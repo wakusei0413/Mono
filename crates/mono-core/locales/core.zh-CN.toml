@@ -64,6 +64,7 @@ browser_cookie = "在浏览器登录%{provider}后粘贴请求头或 Cookie"
 oauth = "在浏览器中登录%{provider}"
 
 [unsupported]
+radio = "电台"
 login = "登录"
 oauth = "浏览器登录"
 login_method = "该登录方式"

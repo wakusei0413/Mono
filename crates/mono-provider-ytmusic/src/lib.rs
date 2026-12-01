@@ -49,6 +49,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Artists,
     Capability::ArtistAlbums,
     Capability::Lyrics,
+    Capability::Radio,
     Capability::Qualities,
     Capability::Comments,
     Capability::CommentWrite,
@@ -323,6 +324,45 @@ impl MusicProvider for YouTubeMusicProvider {
 
         self.remember_tracks(&quick_picks);
         Ok(sections)
+    }
+
+    async fn radio(&self, seed: Option<&str>) -> Result<Vec<Track>> {
+        let seed = match seed {
+            Some(id) => id.to_string(),
+            // Personal station: the radio of a random quick pick.
+            None => {
+                let v = self
+                    .it
+                    .web_remix("browse", json!({ "browseId": "FEmusic_home" }))
+                    .await?;
+                let (_, picks) = parse::parse_home_shelves(&v);
+                if picks.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let i = mono_core::now_ms() as usize % picks.len().min(20);
+                picks[i].id().to_string()
+            }
+        };
+        let next = self
+            .it
+            .web_remix(
+                "next",
+                json!({
+                    "videoId": seed,
+                    "playlistId": format!("RDAMVM{seed}"),
+                    "isAudioOnly": true,
+                }),
+            )
+            .await?;
+        let mut items = Vec::new();
+        parse::collect_by_key(&next, "playlistPanelVideoRenderer", &mut items);
+        let tracks: Vec<Track> = items
+            .into_iter()
+            .filter_map(parse_panel_video)
+            .filter(|t| t.id() != seed)
+            .collect();
+        self.remember_tracks(&tracks);
+        Ok(tracks)
     }
 
     async fn daily_tracks(&self) -> Result<Vec<Track>> {

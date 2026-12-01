@@ -55,6 +55,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Comments,
     Capability::CommentWrite,
     Capability::PlaylistWrite,
+    Capability::Radio,
 ]);
 
 /// `data.code` of a comment write, which can fail even when `req_0.code` is 0.
@@ -741,6 +742,38 @@ impl MusicProvider for QqMusicProvider {
             items,
         });
         Ok(sections)
+    }
+
+    async fn radio(&self, seed: Option<&str>) -> Result<Vec<Track>> {
+        match seed {
+            // 猜你喜欢 (radio 99): personal, needs login.
+            None => {
+                self.require_login()?;
+                let v = self
+                    .musicu_raw(
+                        "music.radioProxy.MbTrackRadioSvr",
+                        "get_radio_track",
+                        json!({ "id": 99, "num": 10, "from": 0, "scene": 0, "song_ids": [] }),
+                    )
+                    .await?;
+                Ok(self.cache_tracks(&v["data"]["tracks"]))
+            }
+            Some(mid) => {
+                let song_id = self.song_numeric_id(mid).await?;
+                let v = self
+                    .musicu_raw(
+                        "music.recommend.TrackRelationServer",
+                        "GetSimilarSongs",
+                        json!({ "songid": song_id }),
+                    )
+                    .await?;
+                let items: Vec<Value> = v["data"]["vecSong"]
+                    .as_array()
+                    .map(|a| a.iter().map(|x| x["track"].clone()).collect())
+                    .unwrap_or_default();
+                Ok(self.cache_tracks(&Value::Array(items)))
+            }
+        }
     }
 
     async fn daily_tracks(&self) -> Result<Vec<Track>> {

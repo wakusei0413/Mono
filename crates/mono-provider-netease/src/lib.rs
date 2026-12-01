@@ -52,6 +52,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Comments,
     Capability::CommentWrite,
     Capability::LikeCount,
+    Capability::Radio,
     Capability::PlaylistWrite,
 ]);
 
@@ -558,6 +559,25 @@ impl MusicProvider for NetEaseProvider {
             items,
         });
         Ok(sections)
+    }
+
+    async fn radio(&self, seed: Option<&str>) -> Result<Vec<Track>> {
+        match seed {
+            // 私人 FM: a few tracks per call.
+            None => {
+                let v = self.weapi("/v1/radio/get", json!({})).await?;
+                Ok(parse::tracks(&v["data"]))
+            }
+            Some(id) => {
+                let v = self
+                    .weapi(
+                        "/v1/discovery/simiSong",
+                        json!({ "songid": id, "limit": 20, "offset": 0 }),
+                    )
+                    .await?;
+                Ok(parse::tracks(&v["songs"]))
+            }
+        }
     }
 
     async fn daily_tracks(&self) -> Result<Vec<Track>> {

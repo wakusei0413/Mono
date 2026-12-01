@@ -66,6 +66,8 @@ fn route_cache_key(route: &Route) -> Option<(ProviderId, String)> {
 pub enum Route {
     Home,
     Daily(ProviderId),
+    /// A platform's personal radio (私人 FM).
+    Radio(ProviderId),
     Playlist(ProviderId, String),
     Search(String),
     Album(ProviderId, String),
@@ -152,6 +154,7 @@ pub enum PageTitle {
     /// Platform-supplied title (playlist / album / artist name).
     Text(String),
     Daily,
+    Radio,
     Recent,
     Liked,
 }
@@ -161,6 +164,7 @@ impl PageTitle {
         match self {
             PageTitle::Text(text) => text.clone(),
             PageTitle::Daily => t!("page.daily").into_owned(),
+            PageTitle::Radio => t!("page.radio").into_owned(),
             PageTitle::Recent => t!("page.recent").into_owned(),
             PageTitle::Liked => t!("sidebar.liked").into_owned(),
         }
@@ -180,6 +184,9 @@ impl PageTitle {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PageSubtitle {
     Daily {
+        count: usize,
+    },
+    Radio {
         count: usize,
     },
     Playlist {
@@ -205,6 +212,9 @@ impl PageSubtitle {
         match self {
             PageSubtitle::Daily { count } => {
                 t!("page.daily_subtitle", count = track_count(*count)).into_owned()
+            }
+            PageSubtitle::Radio { count } => {
+                t!("page.radio_subtitle", count = track_count(*count)).into_owned()
             }
             PageSubtitle::Playlist {
                 creator,
@@ -251,6 +261,8 @@ fn track_count(n: usize) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// When the queue runs out, keep playing similar songs.
+    pub autoplay: bool,
     pub volume: f32,
     pub quality: Quality,
     pub mode: PlayMode,
@@ -278,6 +290,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            autoplay: true,
             volume: 0.8,
             quality: Quality::Higher,
             mode: PlayMode::RepeatAll,
@@ -307,6 +320,8 @@ pub enum Feed {
     Liked,
     /// 每日推荐.
     Daily,
+    /// 私人 FM.
+    Radio,
 }
 
 impl Feed {
@@ -314,6 +329,7 @@ impl Feed {
         match self {
             Feed::Liked => Capability::LikedTracks,
             Feed::Daily => Capability::Daily,
+            Feed::Radio => Capability::Radio,
         }
     }
 }
@@ -348,6 +364,17 @@ pub enum PlaylistTab {
 /// How long a loaded page counts as fresh before navigating to it again
 /// refetches it in the background.
 const PAGE_FRESH: Duration = Duration::from_secs(20);
+/// Wait before asking a station again after an empty or failed batch.
+const RADIO_RETRY: Duration = Duration::from_secs(30);
+
+/// A station that keeps the queue going (私人 FM, similar songs, autoplay).
+#[derive(Debug, Clone)]
+pub struct RadioSession {
+    pub provider: ProviderId,
+    /// `None` for the personal station, else the track it started from.
+    pub seed: Option<String>,
+}
+
 /// How often provider session flags are checked.
 const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 /// Session renewal cadence, in [`SESSION_CHECK_INTERVAL`] ticks (30 min).
@@ -543,6 +570,10 @@ pub struct AppState {
     _local_watcher: Task<()>,
     _update_checker: Task<()>,
     _session_watch: Task<()>,
+    /// The station feeding the queue, if any.
+    pub radio: Option<RadioSession>,
+    radio_fetching: bool,
+    radio_retry_at: Option<Instant>,
 }
 
 impl EventEmitter<AppEvent> for AppState {}
@@ -797,6 +828,9 @@ impl AppState {
             _local_watcher: local_watcher,
             _update_checker: update_checker,
             _session_watch: session_watch,
+            radio: None,
+            radio_fetching: false,
+            radio_retry_at: None,
         };
         this.bootstrap(cx);
         if restored_session {
@@ -840,6 +874,7 @@ impl AppState {
                 return;
             }
             _ if spec == "daily" => Route::Daily(primary),
+            _ if spec == "radio" => Route::Radio(primary),
             _ if spec == "playlists" => Route::Playlists,
             _ if spec == "albums" => Route::SavedAlbums,
             _ if spec == "artists" => Route::FollowedArtists,
@@ -963,6 +998,8 @@ impl AppState {
                         .liked_playlist()
                         .map(|p| Route::Playlist(pid, p.id.clone())),
                     Feed::Daily => Some(Route::Daily(pid)),
+                    Feed::Radio if pid == ProviderId::Local => None,
+                    Feed::Radio => Some(Route::Radio(pid)),
                 };
                 route.map(|r| (pid, r))
             })
@@ -971,7 +1008,7 @@ impl AppState {
 
     /// Which per-platform entry a route belongs to, if any.
     pub fn feed_of(&self, route: &Route) -> Option<Feed> {
-        [Feed::Liked, Feed::Daily]
+        [Feed::Liked, Feed::Daily, Feed::Radio]
             .into_iter()
             .find(|&f| self.feed_routes(f).iter().any(|(_, r)| r == route))
     }
@@ -1003,7 +1040,7 @@ impl AppState {
 
     fn remember_feed(&mut self, route: &Route) {
         let pid = match route {
-            Route::Playlist(pid, _) | Route::Daily(pid) => *pid,
+            Route::Playlist(pid, _) | Route::Daily(pid) | Route::Radio(pid) => *pid,
             _ => return,
         };
         if let Some(feed) = self.feed_of(route) {
@@ -1164,7 +1201,11 @@ impl AppState {
         self.pages.retain(|r, _| {
             !matches!(
                 r,
-                Route::Daily(p) | Route::Playlist(p, _) | Route::Album(p, _) | Route::Artist(p, _)
+                Route::Daily(p)
+                    | Route::Radio(p)
+                    | Route::Playlist(p, _)
+                    | Route::Album(p, _)
+                    | Route::Artist(p, _)
                     if *p == id
             )
         });
@@ -1416,7 +1457,7 @@ impl AppState {
         let stale = |r: &Route| {
             matches!(
                 r,
-                Route::Daily(p) | Route::Playlist(p, _) if *p == id
+                Route::Daily(p) | Route::Radio(p) | Route::Playlist(p, _) if *p == id
             )
         };
         self.searches.clear();
@@ -2022,7 +2063,11 @@ impl AppState {
             Route::Playlists | Route::SavedAlbums | Route::FollowedArtists => {
                 self.sync_library(false, cx);
             }
-            Route::Playlist(..) | Route::Album(..) | Route::Artist(..) | Route::Daily(_) => {
+            Route::Playlist(..)
+            | Route::Album(..)
+            | Route::Artist(..)
+            | Route::Daily(_)
+            | Route::Radio(_) => {
                 let stale = matches!(self.pages.get(route), Some(Load::Ready(_)))
                     && self
                         .page_loaded_at
@@ -2589,9 +2634,11 @@ impl AppState {
         // (stale-while-revalidate) instead of flashing a spinner.
         let revalidating = matches!(self.pages.get(route), Some(Load::Ready(_)));
         let provider_id = match route {
-            Route::Daily(p) | Route::Playlist(p, _) | Route::Album(p, _) | Route::Artist(p, _) => {
-                *p
-            }
+            Route::Daily(p)
+            | Route::Radio(p)
+            | Route::Playlist(p, _)
+            | Route::Album(p, _)
+            | Route::Artist(p, _) => *p,
             _ => self.primary(),
         };
         let Some(p) = self.provider(provider_id) else {
@@ -2646,6 +2693,34 @@ impl AppState {
                     Ok(TrackPage {
                         title: PageTitle::Daily,
                         subtitle: PageSubtitle::Daily {
+                            count: tracks.len(),
+                        },
+                        cover_url: tracks.first().and_then(|t| t.album.cover_url.clone()),
+                        is_liked_list: false,
+                        round_cover: false,
+                        tracks: Arc::new(tracks),
+                    })
+                },
+                done,
+            ),
+            Route::Radio(_) => self.io(
+                cx,
+                async move {
+                    // Stations hand out a few tracks per call: fill a screen.
+                    let mut tracks: Vec<Track> = Vec::new();
+                    for _ in 0..4 {
+                        for t in p.radio(None).await? {
+                            if !tracks.iter().any(|q| q.key == t.key) {
+                                tracks.push(t);
+                            }
+                        }
+                        if tracks.len() >= 9 {
+                            break;
+                        }
+                    }
+                    Ok(TrackPage {
+                        title: PageTitle::Radio,
+                        subtitle: PageSubtitle::Radio {
                             count: tracks.len(),
                         },
                         cover_url: tracks.first().and_then(|t| t.album.cover_url.clone()),
@@ -2975,8 +3050,135 @@ impl AppState {
         }
         self.queue
             .replace(tracks.to_vec(), start.min(tracks.len() - 1));
+        self.radio = self.radio_for_list(tracks);
         self.failures = 0;
         self.start_current(cx);
+    }
+
+    /// Playing a radio page's tracks keeps the station going.
+    fn radio_for_list(&self, tracks: &[Track]) -> Option<RadioSession> {
+        let Route::Radio(pid) = self.route else {
+            return None;
+        };
+        let page = self.pages.get(&self.route)?.ready()?;
+        (page.tracks.first().map(|t| &t.key) == tracks.first().map(|t| &t.key)).then_some(
+            RadioSession {
+                provider: pid,
+                seed: None,
+            },
+        )
+    }
+
+    /// Start a station of songs similar to `track` (its own platform).
+    pub fn start_similar_radio(&mut self, track: Track, cx: &mut Context<Self>) {
+        let pid = track.key.provider;
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        let id = track.id().to_string();
+        self.io(
+            cx,
+            async move { p.radio(Some(&id)).await },
+            move |this, res, cx| match res {
+                Ok(similar) if !similar.is_empty() => {
+                    let mut list = vec![track.clone()];
+                    list.extend(similar.into_iter().filter(|t| t.key != track.key));
+                    this.play_list(&list, 0, cx);
+                    this.radio = Some(RadioSession {
+                        provider: pid,
+                        seed: Some(track.id().to_string()),
+                    });
+                    cx.emit(AppEvent::Notify(
+                        t!("state.radio_started", name = track.name).into_owned(),
+                    ));
+                }
+                Ok(_) => cx.emit(AppEvent::Notify(t!("state.radio_empty").into_owned())),
+                Err(e) => cx.emit(AppEvent::Error(e.to_string())),
+            },
+        );
+    }
+
+    pub fn set_autoplay(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.autoplay = on;
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Keep a station going, or continue a finished queue with similar songs
+    /// (when autoplay is on): fetch the next batch shortly before the end.
+    fn maybe_extend_queue(&mut self, cx: &mut Context<Self>) {
+        if self.radio_fetching
+            || self.radio_retry_at.is_some_and(|t| t > Instant::now())
+            || self.queue.mode() == PlayMode::RepeatOne
+        {
+            return;
+        }
+        let (Some(pos), Some(current)) = (self.queue.cursor(), self.queue.current().cloned())
+        else {
+            return;
+        };
+        let remaining = self.queue.order().len().saturating_sub(pos + 1);
+        let (pid, seed) = match &self.radio {
+            Some(r) if remaining <= 1 => {
+                // Similar-song stations re-seed from the newest track of
+                // their platform so they drift instead of repeating.
+                let seed = r.seed.as_ref().map(|s| {
+                    self.queue
+                        .tracks()
+                        .iter()
+                        .rev()
+                        .find(|t| t.key.provider == r.provider)
+                        .map(|t| t.id().to_string())
+                        .unwrap_or_else(|| s.clone())
+                });
+                (r.provider, seed)
+            }
+            None if self.settings.autoplay
+                && remaining == 0
+                && self
+                    .provider_caps(current.key.provider)
+                    .has(Capability::Radio) =>
+            {
+                (current.key.provider, Some(current.id().to_string()))
+            }
+            _ => return,
+        };
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        self.radio_fetching = true;
+        let continuing = self.radio.is_none();
+        self.io(
+            cx,
+            async move { p.radio(seed.as_deref()).await.map(|t| (t, seed)) },
+            move |this, res, cx| {
+                this.radio_fetching = false;
+                let added = match res {
+                    Ok((tracks, seed)) => {
+                        let added = this.queue.append(tracks);
+                        if added > 0 && continuing {
+                            this.radio = Some(RadioSession {
+                                provider: pid,
+                                seed,
+                            });
+                        }
+                        added
+                    }
+                    Err(e) => {
+                        log::warn!("radio batch from {} failed: {e}", pid.name());
+                        0
+                    }
+                };
+                if added == 0 {
+                    this.radio_retry_at = Some(Instant::now() + RADIO_RETRY);
+                } else {
+                    this.radio_retry_at = None;
+                    this.clear_prefetch();
+                    this.save_playback_queue();
+                    cx.notify();
+                }
+            },
+        );
     }
 
     pub fn play_shuffled(&mut self, tracks: &[Track], cx: &mut Context<Self>) {
@@ -2990,6 +3192,7 @@ impl AppState {
             .unwrap_or(0))
             % tracks.len();
         self.queue.replace(tracks.to_vec(), start);
+        self.radio = self.radio_for_list(tracks);
         self.failures = 0;
         self.start_current(cx);
     }
@@ -3045,6 +3248,7 @@ impl AppState {
 
     pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
         self.queue.clear();
+        self.radio = None;
         self.clear_prefetch();
         self.stop_playback();
         self.save_playback_queue();
@@ -3932,6 +4136,7 @@ impl AppState {
             self.status.duration = duration;
         }
         if self.status.state == PlaybackState::Playing {
+            self.maybe_extend_queue(cx);
             self.maybe_prefetch_next(cx);
             if self.last_playback_save.elapsed() >= PLAYBACK_SAVE_INTERVAL {
                 self.save_playback();

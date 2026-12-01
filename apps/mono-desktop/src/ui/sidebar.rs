@@ -98,6 +98,12 @@ impl MonoApp {
             t!("sidebar.daily").into(),
             Icon::new(IconName::Calendar),
         );
+        let mine = feed(
+            mine,
+            Feed::Radio,
+            t!("sidebar.radio").into(),
+            lucide("radio"),
+        );
         let mine = mine.child(nav(
             state,
             &route,
