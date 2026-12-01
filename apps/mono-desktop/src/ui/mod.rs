@@ -86,45 +86,58 @@ fn win32_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
 /// `WS_OVERLAPPED` popup windows.
 #[cfg(target_os = "windows")]
 pub(super) fn configure_floating_window(window: &Window) {
-    if let Some(hwnd) = win32_hwnd(window) {
-        use windows::Win32::Graphics::Dwm::{
-            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION, WS_POPUP,
-            WS_THICKFRAME,
-        };
-        unsafe {
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let next = (style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0)) | WS_POPUP.0;
-            SetWindowLongPtrW(hwnd, GWL_STYLE, next as isize);
-            let policy = DWMNCRP_DISABLED;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY,
-                &policy as *const _ as *const _,
-                std::mem::size_of_val(&policy) as u32,
-            );
-            let corner = DWMWCP_DONOTROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &corner as *const _ as *const _,
-                std::mem::size_of_val(&corner) as u32,
-            );
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-    }
+    let Some(hwnd) = win32_hwnd(window) else {
+        return;
+    };
+    // Applied from another thread: these calls send WM_NCCALCSIZE / WM_SIZE /
+    // WM_MOVE to the window, and sending them while GPUI is inside
+    // `open_window` re-enters its window procedure with the app borrowed
+    // ("RefCell already borrowed"). Cross-thread, they are handled when the
+    // UI thread next pumps messages.
+    let hwnd = hwnd.0 as isize;
+    let _ = std::thread::Builder::new()
+        .name("mono-float-style".into())
+        .spawn(move || {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::Graphics::Dwm::{
+                DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+                DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION,
+                WS_POPUP, WS_THICKFRAME,
+            };
+            let hwnd = HWND(hwnd as *mut _);
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                let next = (style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0)) | WS_POPUP.0;
+                SetWindowLongPtrW(hwnd, GWL_STYLE, next as isize);
+                let policy = DWMNCRP_DISABLED;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    &policy as *const _ as *const _,
+                    std::mem::size_of_val(&policy) as u32,
+                );
+                let corner = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner as *const _ as *const _,
+                    std::mem::size_of_val(&corner) as u32,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        });
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -22,70 +22,152 @@ use crate::state::AppState;
 pub const LYRICS_BAR_WIDTH: f32 = 760.;
 pub const LYRICS_BAR_HEIGHT: f32 = 136.;
 
-/// Apply or remove Windows click-through (`WS_EX_TRANSPARENT | WS_EX_LAYERED`)
-/// on a DirectComposition floating window.
+/// Mouse pass-through for the transparent parts of the window.
+///
+/// The window is much larger than the lyrics it shows. Only the lyrics panel
+/// (text plus the hover toolbar) should take the mouse; everywhere else a
+/// click must reach the window underneath, whatever app it belongs to. A
+/// cross-process pass-through needs `WS_EX_LAYERED | WS_EX_TRANSPARENT`, and
+/// a transparent window gets no mouse messages to notice the cursor coming
+/// back, so a small watcher thread polls the cursor and toggles
+/// `WS_EX_TRANSPARENT` as it enters / leaves the panel (always on when the
+/// lyrics are locked).
+///
+/// The style is changed from that thread on purpose: `SetWindowLongPtrW`
+/// sends messages to the window, and sending them from inside a GPUI update
+/// re-enters GPUI's window procedure while the app is borrowed ("RefCell
+/// already borrowed" while hit-testing). From another thread they are
+/// delivered when the UI thread next pumps messages instead.
+pub(super) struct PassThrough {
+    /// Interactive panel in client pixels (physical): left, top, right, bottom.
+    panel: parking_lot::Mutex<[i32; 4]>,
+    locked: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "windows")]
+    hwnd: isize,
+}
+
+/// Extra pixels around the panel that still count as "on the lyrics".
 #[cfg(target_os = "windows")]
-pub(super) fn set_click_through(window: &Window, click_through: bool) {
-    if let Some(hwnd) = super::win32_hwnd(window) {
+const PANEL_MARGIN: i32 = 6;
+
+impl PassThrough {
+    #[cfg(target_os = "windows")]
+    fn start(window: &Window, locked: bool) -> std::sync::Arc<Self> {
+        let hwnd = super::win32_hwnd(window).map_or(0, |h| h.0 as isize);
+        let this = std::sync::Arc::new(Self {
+            panel: parking_lot::Mutex::new([0; 4]),
+            locked: std::sync::atomic::AtomicBool::new(locked),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            hwnd,
+        });
+        if hwnd != 0 {
+            let watcher = this.clone();
+            let _ = std::thread::Builder::new()
+                .name("mono-lyrics-hit".into())
+                .spawn(move || watcher.run());
+        }
+        this
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn start(_window: &Window, locked: bool) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            panel: parking_lot::Mutex::new([0; 4]),
+            locked: std::sync::atomic::AtomicBool::new(locked),
+            stop: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn set_locked(&self, locked: bool) {
+        self.locked
+            .store(locked, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record the panel bounds from layout (logical px, window client space).
+    fn set_panel(&self, bounds: Bounds<Pixels>, scale: f32) {
+        let r = [
+            (bounds.left().as_f32() * scale).floor() as i32,
+            (bounds.top().as_f32() * scale).floor() as i32,
+            (bounds.right().as_f32() * scale).ceil() as i32,
+            (bounds.bottom().as_f32() * scale).ceil() as i32,
+        ];
+        let mut panel = self.panel.lock();
+        if *panel != r {
+            log::debug!("desktop lyrics panel (client px): {r:?}");
+            *panel = r;
+        }
+    }
+
+    /// Whether the OS cursor is over the interactive panel. Never sends
+    /// window messages, so it is safe to call while rendering.
+    #[cfg(target_os = "windows")]
+    fn cursor_on_panel(&self) -> bool {
+        use windows::Win32::Foundation::{HWND, POINT};
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let [l, t, r, b] = *self.panel.lock();
+        if r <= l || b <= t {
+            return false;
+        }
+        unsafe {
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor).is_err() {
+                return false;
+            }
+            let mut origin = POINT::default();
+            if !ClientToScreen(HWND(self.hwnd as *mut _), &mut origin).as_bool() {
+                return false;
+            }
+            let (x, y) = (cursor.x - origin.x, cursor.y - origin.y);
+            x >= l - PANEL_MARGIN
+                && x < r + PANEL_MARGIN
+                && y >= t - PANEL_MARGIN
+                && y < b + PANEL_MARGIN
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn cursor_on_panel(&self) -> bool {
+        true
+    }
+
+    #[cfg(target_os = "windows")]
+    fn run(&self) {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-            SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
+            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, WS_EX_LAYERED,
             WS_EX_TRANSPARENT,
         };
-        unsafe {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let next = if click_through {
-                ex | WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0
-            } else {
-                ex & !(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0)
-            };
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+        let hwnd = HWND(self.hwnd as *mut _);
+        while !self.stop.load(Ordering::Relaxed) {
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                break;
+            }
+            let through = self.locked.load(Ordering::Relaxed) || !self.cursor_on_panel();
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                let want = if through {
+                    ex | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0
+                } else {
+                    (ex | WS_EX_LAYERED.0) & !WS_EX_TRANSPARENT.0
+                };
+                if want != ex {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want as isize);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub(super) fn set_click_through(_window: &Window, _click_through: bool) {}
-
-/// True when the OS cursor is currently inside `window` and `window` is the
-/// topmost window under it (so client↔non-client crossings don't flicker,
-/// while leaving the window or being covered retracts hover immediately).
-#[cfg(target_os = "windows")]
-fn cursor_inside_window(window: &Window) -> bool {
-    let Some(hwnd) = super::win32_hwnd(window) else {
-        return false;
-    };
-    use windows::Win32::Foundation::{POINT, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, WindowFromPoint};
-    unsafe {
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_err() {
-            return false;
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return false;
-        }
-        pt.x >= rect.left
-            && pt.x < rect.right
-            && pt.y >= rect.top
-            && pt.y < rect.bottom
-            && WindowFromPoint(pt) == hwnd
+impl Drop for DesktopLyricsWindow {
+    fn drop(&mut self) {
+        self.pass
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn cursor_inside_window(window: &Window) -> bool {
-    window.is_window_hovered()
 }
 
 pub struct DesktopLyricsWindow {
@@ -93,6 +175,7 @@ pub struct DesktopLyricsWindow {
     main: WeakEntity<MonoApp>,
     main_window: AnyWindowHandle,
     locked: Rc<Cell<bool>>,
+    pass: std::sync::Arc<PassThrough>,
     hovered: bool,
     hover_watch: Option<Task<()>>,
     track_id: Option<String>,
@@ -114,11 +197,13 @@ impl DesktopLyricsWindow {
         super::configure_floating_window(window);
         window.set_window_title("Mono Lyrics");
         let sub = cx.observe_in(&state, window, |_, _, _, cx| cx.notify());
+        let pass = PassThrough::start(window, locked.get());
         Self {
             state,
             main,
             main_window,
             locked,
+            pass,
             hovered: false,
             hover_watch: None,
             track_id: None,
@@ -135,7 +220,7 @@ impl DesktopLyricsWindow {
     }
 
     fn set_hovered(&mut self, hovered: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if hovered && cursor_inside_window(window) {
+        if hovered && self.pass.cursor_on_panel() {
             let changed = !self.hovered;
             self.hovered = true;
             if self.hover_watch.is_none() {
@@ -144,8 +229,8 @@ impl DesktopLyricsWindow {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(50))
                             .await;
-                        let keep = this.update_in(cx, |this, window, cx| {
-                            if !this.hovered || this.locked.get() || !cursor_inside_window(window) {
+                        let keep = this.update(cx, |this, cx| {
+                            if !this.hovered || this.locked.get() || !this.pass.cursor_on_panel() {
                                 this.clear_hover();
                                 cx.notify();
                                 false
@@ -168,12 +253,13 @@ impl DesktopLyricsWindow {
         }
     }
 
-    pub fn set_locked(&mut self, locked: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_locked(&mut self, locked: bool, _window: &mut Window, cx: &mut Context<Self>) {
         self.locked.set(locked);
         if locked {
             self.clear_hover();
         }
-        set_click_through(window, locked);
+        // The watcher thread applies the click-through style.
+        self.pass.set_locked(locked);
         cx.notify();
     }
 
@@ -581,7 +667,7 @@ impl Render for DesktopLyricsWindow {
         // `WM_MOUSELEAVE` / `WM_NCMOUSELEAVE` refreshes the window without
         // firing element-level `on_hover(false)`, so clear hover immediately
         // whenever the OS cursor is no longer over this window.
-        if self.hovered && (locked || !cursor_inside_window(window)) {
+        if self.hovered && (locked || !self.pass.cursor_on_panel()) {
             self.clear_hover();
         }
         let show_controls = !locked && self.hovered;
@@ -596,8 +682,21 @@ impl Render for DesktopLyricsWindow {
             .child(
                 v_flex()
                     .id("desktop-lyrics-panel")
+                    .relative()
                     .max_w_full()
                     .items_center()
+                    // Measure the panel: only this area takes the mouse.
+                    .child({
+                        let pass = self.pass.clone();
+                        canvas(
+                            move |bounds, window, _| pass.set_panel(bounds, window.scale_factor()),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                    })
                     .when(!locked, |d| {
                         d.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                             this.set_hovered(*hovered, window, cx);
