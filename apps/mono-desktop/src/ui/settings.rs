@@ -809,7 +809,7 @@ impl Render for SettingsWindow {
             )
             .child(section(t!("settings.about").as_ref(), None, cx))
             .child(row(
-                &format!("Mono {}", env!("CARGO_PKG_VERSION")),
+                &format!("Mono {}", crate::APP_VERSION),
                 &t!("settings.data_dir", path = data_dir.display()),
                 Button::new("open-data")
                     .label(t!("settings.open_data"))

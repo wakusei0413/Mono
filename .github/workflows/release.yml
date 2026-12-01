@@ -3,13 +3,28 @@ name: Release
 on:
   push:
     tags:
+      - "beta-*"
+      - "nightly-*"
       - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag (e.g. v0.0.1)"
+      channel:
+        description: "Release channel (beta / nightly auto-use today's date YYYY.MM.DD)"
         required: true
+        default: "beta"
+        type: choice
+        options:
+          - beta
+          - nightly
+          - stable
+      tag:
+        description: "Optional custom tag (leave blank for beta-YYYY.MM.DD / nightly-YYYY.MM.DD; required for stable e.g. v1.0.0)"
+        required: false
         type: string
+  # Optional: uncomment to publish a date-stamped Nightly build automatically every day at 03:00 UTC+8.
+  # Note: Windows runners consume 2x Actions minutes on private repositories.
+  # schedule:
+  #   - cron: "0 19 * * *"
 
 permissions:
   contents: write
@@ -22,26 +37,94 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve release tag and version
+      - name: Resolve release metadata
         id: meta
         shell: pwsh
         run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "${{ inputs.tag }}"
+          $shortSha = "${{ github.sha }}".Substring(0, 7)
+          $nowCn = (Get-Date).ToUniversalTime().AddHours(8)
+          $today = $nowCn.ToString("yyyy.MM.dd")
+          $buildDate = $nowCn.ToString("yyyy-MM-dd HH:mm 'UTC+8'")
+
+          $syncTag = $false
+          if ("${{ github.event_name }}" -eq "schedule") {
+            $tag = "nightly-$today"
+            $syncTag = $true
+          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $customTag = "${{ inputs.tag }}".Trim()
+            $channel = "${{ inputs.channel }}"
+            if ($customTag) {
+              $tag = $customTag
+            } elseif ($channel -eq "beta" -or $channel -eq "nightly") {
+              $tag = "$channel-$today"
+            } else {
+              throw "channel=stable requires a tag input (e.g. v1.0.0)"
+            }
+            $syncTag = $true
           } else {
-            "${{ github.ref_name }}"
+            $tag = "${{ github.ref_name }}"
           }
-          $version = $tag.TrimStart("v")
-          $msiVersion = ($version -split "-")[0]
-          $isPrerelease = if ($version -match "-") { "true" } else { "false" }
-          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          if ($version -ne $cargoVersion) {
-            Write-Warning "Tag version ($version) differs from Cargo.toml ($cargoVersion); MSI will use $msiVersion"
+
+          if ($tag -match '^(?i)(?:(beta|nightly)-|v)?(20\d{2})\.(\d{1,2})\.(\d{1,2})(.*)$') {
+            $prefix = if ($Matches[1]) { $Matches[1].ToLowerInvariant() } else { "" }
+            $year = [int]$Matches[2]
+            $month = [int]$Matches[3]
+            $day = [int]$Matches[4]
+            $suffix = $Matches[5]
+
+            $dateStr = "{0:D4}.{1:D2}.{2:D2}" -f $year, $month, $day
+            # Windows MSI ProductVersion requires Major<=255, Minor<=255, Build<=65535.
+            # Encode YYYY.MM.DD as 0.<YY>.<MMDD> (e.g. 2026.12.01 -> 0.26.1201):
+            # strictly monotonic by date and always < 1.0.0 for seamless future upgrade to stable v1.0.0.
+            $msiVersion = "0.$($year % 100).$($month * 100 + $day)"
+
+            if ($prefix) {
+              $appVersion = "$dateStr-$prefix$suffix"
+              $label = if ($prefix -eq "nightly") { "Nightly" } else { "Beta" }
+              $releaseName = "Mono $dateStr$suffix ($label)"
+            } else {
+              $appVersion = if ($suffix) { "$dateStr$suffix" } else { "$dateStr-beta" }
+              $releaseName = "Mono $appVersion"
+            }
+            $artifactVersion = $appVersion
+            $isPrerelease = "true"
+            $body = @(
+              "> ⚠️ **测试版（Beta / Nightly）**：按日期构建的预览版本，功能与数据格式仍在快速迭代中。"
+              ""
+              "- **版本**：``$appVersion``（MSI 版本 ``$msiVersion``）"
+              "- **Commit**：``$shortSha``"
+              "- **构建时间**：$buildDate"
+            ) -join "`n"
+          } elseif ($tag -match '^v?(\d+\.\d+\.\d+)(.*)$') {
+            $msiVersion = $Matches[1]
+            $suffix = $Matches[2]
+            $appVersion = "$msiVersion$suffix"
+            $artifactVersion = $appVersion
+            $isPrerelease = if (($suffix -match "-") -or ($msiVersion -match '^0\.0\.')) { "true" } else { "false" }
+            $releaseName = if ($isPrerelease -eq "true" -and -not ($suffix -match "-")) {
+              "Mono $tag (Beta)"
+            } else {
+              "Mono $tag"
+            }
+            $body = if ($isPrerelease -eq "true") {
+              "> ⚠️ **测试版（Pre-release）**：当前处于测试与快速迭代阶段，欢迎反馈问题。"
+            } else {
+              ""
+            }
+          } else {
+            throw "Unsupported tag format '$tag'. Expected beta-YYYY.MM.DD, nightly-YYYY.MM.DD, vYYYY.MM.DD-beta, or vX.Y.Z."
           }
+
+          "sync_tag=$(if ($syncTag) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
-          "version=$version" >> $env:GITHUB_OUTPUT
+          "app_version=$appVersion" >> $env:GITHUB_OUTPUT
+          "artifact_version=$artifactVersion" >> $env:GITHUB_OUTPUT
           "msi_version=$msiVersion" >> $env:GITHUB_OUTPUT
           "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          "release_name=$releaseName" >> $env:GITHUB_OUTPUT
+          "body<<EOF" >> $env:GITHUB_OUTPUT
+          $body >> $env:GITHUB_OUTPUT
+          "EOF" >> $env:GITHUB_OUTPUT
 
       - name: Ensure Rust toolchain from rust-toolchain.toml
         shell: pwsh
@@ -56,11 +139,13 @@ jobs:
       - name: Run workspace tests (release)
         env:
           CARGO_BUILD_JOBS: 4
+          MONO_VERSION: ${{ steps.meta.outputs.app_version }}
         run: cargo test --workspace --release
 
       - name: Build release binary
         env:
           CARGO_BUILD_JOBS: 4
+          MONO_VERSION: ${{ steps.meta.outputs.app_version }}
         run: cargo build --release -p mono-desktop
 
       - name: Setup .NET 8 for WiX v5
@@ -78,10 +163,10 @@ jobs:
       - name: Build MSI installer
         shell: pwsh
         run: |
-          $version = "${{ steps.meta.outputs.version }}"
+          $artifactVersion = "${{ steps.meta.outputs.artifact_version }}"
           $msiVersion = "${{ steps.meta.outputs.msi_version }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $msi = "dist/Mono-$version-x86_64.msi"
+          $msi = "dist/Mono-$artifactVersion-x86_64.msi"
           wix build apps/mono-desktop/wix/main.wxs `
             -ext WixToolset.UI.wixext `
             -arch x64 `
@@ -91,14 +176,26 @@ jobs:
             -d "IconPath=apps/mono-desktop/assets/mono.ico" `
             -o $msi
           $hash = (Get-FileHash -Algorithm SHA256 $msi).Hash.ToLowerInvariant()
-          "$hash  Mono-$version-x86_64.msi" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+          "$hash  Mono-$artifactVersion-x86_64.msi" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+
+      - name: Sync tag for manual or scheduled release
+        if: steps.meta.outputs.sync_tag == 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$tag" "${{ github.sha }}"
+          git push -f origin "refs/tags/$tag"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: Mono ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.release_name }}
+          body: ${{ steps.meta.outputs.body }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: true
           files: |
             dist/*.msi

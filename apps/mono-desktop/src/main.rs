@@ -25,6 +25,11 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 
+pub const APP_VERSION: &str = match option_env!("MONO_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 fn main() {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,naga=warn,wgpu=warn"),
@@ -46,10 +51,7 @@ fn main() {
             ui::bind_keys(cx);
 
             // Used by `img()` to fetch cover art.
-            match reqwest_client::ReqwestClient::user_agent(concat!(
-                "Mono/",
-                env!("CARGO_PKG_VERSION")
-            )) {
+            match reqwest_client::ReqwestClient::user_agent(&format!("Mono/{APP_VERSION}")) {
                 Ok(client) => cx.set_http_client(Arc::new(client)),
                 Err(e) => log::error!("http client: {e}"),
             }
