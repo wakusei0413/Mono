@@ -1,11 +1,12 @@
-//! Search page: `搜索 <keyword>` with provider switcher + 单曲 / 歌单 / 专辑 / 歌手 tabs.
+//! Search page: `搜索 <keyword>` with 单曲 / 歌单 / 专辑 / 歌手 tabs, either one
+//! section per platform (全部平台) or a single platform's full results.
 
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,13 +16,16 @@ use rust_i18n::t;
 use super::MonoApp;
 use super::home::{GAP, grid_metrics, page_error, playlist_card};
 use super::tracks::{column_header, track_row};
-use super::widgets::{cover, cover_round, own_icon, sz};
+use super::widgets::{cover, cover_round, own_icon, provider_icon, source_pill, sz};
 use crate::assets::own;
 use crate::state::{AppState, Load, Route};
 
 pub struct SearchListState {
     list: ListState,
-    key: Option<(ProviderId, String, SearchKind, usize, usize)>,
+    /// (source, keyword, tab, grid columns); source `None` = all platforms.
+    key: Option<(Option<ProviderId>, String, SearchKind, usize)>,
+    /// Item count of each segment: the header, then one per section.
+    segments: Vec<usize>,
 }
 
 impl Default for SearchListState {
@@ -29,25 +33,63 @@ impl Default for SearchListState {
         Self {
             list: ListState::new(0, ListAlignment::Top, sz(600.)),
             key: None,
+            segments: Vec::new(),
         }
     }
 }
 
 impl SearchListState {
-    fn sync(
-        &mut self,
-        provider: ProviderId,
-        keyword: &str,
-        kind: SearchKind,
-        items: usize,
-        cols: usize,
-    ) {
-        let key = (provider, keyword.to_string(), kind, items, cols);
-        if self.key.as_ref() != Some(&key) {
-            self.list.reset(items);
-            self.key = Some(key);
+    /// Reset the list for a new search; when only a section's size changed
+    /// (a lazily loaded platform finished), splice it so the scroll position
+    /// stays put.
+    fn sync(&mut self, key: (Option<ProviderId>, String, SearchKind, usize), segments: Vec<usize>) {
+        if self.key.as_ref() != Some(&key) || self.segments.len() != segments.len() {
+            self.list.reset(segments.iter().sum());
+        } else {
+            let starts: Vec<usize> = self
+                .segments
+                .iter()
+                .scan(0, |acc, n| {
+                    let start = *acc;
+                    *acc += n;
+                    Some(start)
+                })
+                .collect();
+            // Back to front, so earlier offsets stay valid.
+            for i in (0..segments.len()).rev() {
+                let old = self.segments[i];
+                if segments[i] != old {
+                    self.list.splice(starts[i]..starts[i] + old, segments[i]);
+                }
+            }
         }
+        self.key = Some(key);
+        self.segments = segments;
     }
+}
+
+/// Tracks shown per platform in the all-platforms view.
+const SECTION_TRACKS: usize = 5;
+
+/// One platform's results on the page.
+struct Section {
+    provider: ProviderId,
+    result: Load<SearchPage>,
+    /// The platform's full track list, so clicking a row queues only that
+    /// platform's results.
+    tracks: Option<Arc<Vec<mono_core::Track>>>,
+    /// All-platforms view: a titled, truncated section.
+    grouped: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Row {
+    Header,
+    Head(usize),
+    Track(usize, usize),
+    Grid(usize, usize),
+    /// Spinner, error or "no results" of a section.
+    Status(usize),
 }
 
 impl MonoApp {
@@ -61,63 +103,125 @@ impl MonoApp {
         let app = cx.entity().clone();
         let s = self.state.read(cx);
         let kind = s.search_kind;
+        let all = s.searching_all();
         let provider = s.search_provider;
         let providers = s.available_providers();
-        let result = s.search_result(&keyword, kind);
+        let platforms = s.search_platforms();
         let (cols, card) = grid_metrics(window);
 
-        // Item 0 is the header; then one item per track, or per grid row.
-        let body_items = match &result {
-            Load::Ready(page) => match &page.results {
-                SearchResults::Tracks(t) => t.len(),
-                _ => page.len().div_ceil(cols),
-            },
-            _ => 1,
+        let sources = if all {
+            platforms.clone()
+        } else {
+            vec![provider]
         };
-        self.search_list
-            .sync(provider, &keyword, kind, 1 + body_items, cols);
+        let sections: Vec<Section> = sources
+            .into_iter()
+            .map(|pid| {
+                let result = s.search_result_for(pid, &keyword, kind);
+                let tracks = match &result {
+                    Load::Ready(SearchPage {
+                        results: SearchResults::Tracks(t),
+                        ..
+                    }) => Some(Arc::new(t.clone())),
+                    _ => None,
+                };
+                Section {
+                    provider: pid,
+                    result,
+                    tracks,
+                    grouped: all,
+                }
+            })
+            .collect();
 
-        let result = Arc::new(result);
-        // Shared once so a row click can queue the whole result list.
-        let tracks: Option<Arc<Vec<mono_core::Track>>> = match &*result {
-            Load::Ready(SearchPage {
-                results: SearchResults::Tracks(t),
-                ..
-            }) => Some(Arc::new(t.clone())),
-            _ => None,
-        };
-        list(self.search_list.list.clone(), move |ix, _, cx| {
-            if ix == 0 {
-                return header(&state, &keyword, provider, &providers, kind, &result, cx)
-                    .into_any_element();
+        let mut rows = vec![Row::Header];
+        let mut segments = vec![1];
+        for (si, sec) in sections.iter().enumerate() {
+            let before = rows.len();
+            if sec.grouped {
+                rows.push(Row::Head(si));
             }
-            match &*result {
-                Load::Ready(page) => match &page.results {
-                    SearchResults::Tracks(_) => match &tracks {
-                        Some(tracks) => {
-                            track_row(&app, &state, tracks, ix - 1, None, cx).into_any_element()
-                        }
-                        None => div().into_any_element(),
-                    },
-                    SearchResults::Playlists(items) => grid_row(row(items, ix, cols).map(|p| {
-                        playlist_card(&state, provider, p.clone(), card, cx).into_any_element()
-                    })),
-                    SearchResults::Albums(items) => grid_row(
-                        row(items, ix, cols)
-                            .map(|a| album_card(&state, provider, a, card, cx).into_any_element()),
-                    ),
-                    SearchResults::Artists(items) => grid_row(
-                        row(items, ix, cols)
-                            .map(|a| artist_card(&state, provider, a, card, cx).into_any_element()),
-                    ),
+            match &sec.result {
+                Load::Ready(page) if !page.is_empty() => match &page.results {
+                    SearchResults::Tracks(t) => {
+                        let n = if sec.grouped {
+                            t.len().min(SECTION_TRACKS)
+                        } else {
+                            t.len()
+                        };
+                        rows.extend((0..n).map(|i| Row::Track(si, i)));
+                    }
+                    _ => {
+                        let n = if sec.grouped {
+                            1
+                        } else {
+                            page.len().div_ceil(cols)
+                        };
+                        rows.extend((0..n).map(|r| Row::Grid(si, r)));
+                    }
                 },
-                Load::Failed(err) => page_error(&state, err.clone(), cx).into_any_element(),
-                Load::Idle | Load::Loading => div()
-                    .py_20()
-                    .flex()
-                    .justify_center()
-                    .child(Spinner::new().large())
-                    .into_any_element(),
+                // The single-source header already says "no results".
+                Load::Ready(_) if !sec.grouped => {}
+                _ => rows.push(Row::Status(si)),
+            }
+            segments.push(rows.len() - before);
+        }
+        self.search_list.sync(
+            ((!all).then_some(provider), keyword.clone(), kind, cols),
+            segments,
+        );
+
+        let single = (!all).then(|| sections[0].result.clone());
+        let show_all_pill = platforms.len() > 1;
+        let platform_count = platforms.len();
+        let sections = Arc::new(sections);
+        let rows = Arc::new(rows);
+        list(self.search_list.list.clone(), move |ix, _, cx| {
+            let Some(&item) = rows.get(ix) else {
+                return div().into_any_element();
+            };
+            match item {
+                Row::Header => header(
+                    &state,
+                    &keyword,
+                    (!all).then_some(provider),
+                    &providers,
+                    show_all_pill,
+                    platform_count,
+                    kind,
+                    single.as_ref(),
+                    cx,
+                )
+                .into_any_element(),
+                Row::Head(si) => section_head(&state, &sections[si], cx).into_any_element(),
+                Row::Track(si, i) => match &sections[si].tracks {
+                    Some(tracks) => track_row(&app, &state, tracks, i, None, cx).into_any_element(),
+                    None => div().into_any_element(),
+                },
+                Row::Grid(si, r) => {
+                    let sec = &sections[si];
+                    let pid = sec.provider;
+                    let Load::Ready(page) = &sec.result else {
+                        return div().into_any_element();
+                    };
+                    match &page.results {
+                        SearchResults::Tracks(_) => div().into_any_element(),
+                        SearchResults::Playlists(items) => {
+                            grid_row(row(items, r + 1, cols).map(|p| {
+                                playlist_card(&state, pid, p.clone(), card, cx).into_any_element()
+                            }))
+                        }
+                        SearchResults::Albums(items) => grid_row(
+                            row(items, r + 1, cols)
+                                .map(|a| album_card(&state, pid, a, card, cx).into_any_element()),
+                        ),
+                        SearchResults::Artists(items) => grid_row(
+                            row(items, r + 1, cols)
+                                .map(|a| artist_card(&state, pid, a, card, cx).into_any_element()),
+                        ),
+                    }
+                }
+                Row::Status(si) => section_status(&state, &sections[si], &keyword, kind, cx),
             }
         })
         .size_full()
@@ -139,56 +243,61 @@ pub(super) fn grid_row(cards: impl Iterator<Item = AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
+/// `source` is `None` in the all-platforms view; `result` is the single
+/// source's result.
+#[allow(clippy::too_many_arguments)]
 fn header(
     state: &Entity<AppState>,
     keyword: &str,
-    provider: ProviderId,
+    source: Option<ProviderId>,
     providers: &[ProviderId],
+    show_all_pill: bool,
+    platform_count: usize,
     kind: SearchKind,
-    result: &Arc<Load<SearchPage>>,
+    result: Option<&Load<SearchPage>>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let total = match &**result {
-        Load::Ready(page) => Some(page.total),
+    let total = match result {
+        Some(Load::Ready(page)) => Some(page.total),
         _ => None,
     };
-    let tracks = match &**result {
-        Load::Ready(SearchPage {
+    let tracks = match result {
+        Some(Load::Ready(SearchPage {
             results: SearchResults::Tracks(t),
             ..
-        }) => Some(Arc::new(t.clone())),
+        })) => Some(Arc::new(t.clone())),
         _ => None,
     };
 
-    // Provider switcher pills (NetEase / QQ Music / Local)
-    let source_bar = h_flex()
-        .gap_2()
-        .children(providers.iter().copied().map(|pid| {
-            let active = pid == provider;
-            let state = state.clone();
-            div()
-                .id(SharedString::from(format!("search-src-{}", pid.key())))
-                .px_3()
-                .py_1()
-                .rounded_full()
-                .text_sm()
-                .cursor_pointer()
-                .border_1()
-                .when(active, |d| {
-                    d.bg(theme.primary)
-                        .border_color(theme.primary)
-                        .text_color(theme.primary_foreground)
-                        .font_semibold()
-                })
-                .when(!active, |d| {
-                    d.border_color(theme.border)
-                        .text_color(theme.muted_foreground)
-                        .hover(|d| d.bg(theme.secondary).text_color(theme.foreground))
-                })
-                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_search_provider(pid, cx)))
-                .child(pid.name())
-        }));
+    // Source pills: 全部平台, then each platform.
+    let all_pill = show_all_pill.then(|| {
+        let state = state.clone();
+        source_pill(
+            "search-src-all",
+            t!("search.all_platforms"),
+            None,
+            source.is_none(),
+            cx,
+            move |_, _, cx| state.update(cx, |s, cx| s.set_search_all(cx)),
+        )
+    });
+    let source_bar =
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .children(all_pill)
+            .children(providers.iter().copied().map(|pid| {
+                let state = state.clone();
+                source_pill(
+                    format!("search-src-{}", pid.key()),
+                    pid.name(),
+                    None,
+                    source == Some(pid),
+                    cx,
+                    move |_, _, cx| state.update(cx, |s, cx| s.set_search_provider(pid, cx)),
+                )
+            }));
 
     let tabs = h_flex()
         .gap(sz(36.))
@@ -217,6 +326,12 @@ fn header(
                 )
         }));
 
+    let summary = match (source, total) {
+        (None, _) => t!("search.grouped", count = platform_count).into_owned(),
+        (Some(pid), Some(n)) => t!("search.results", provider = pid.name(), count = n).into_owned(),
+        (Some(pid), None) => t!("search.searching", provider = pid.name()).into_owned(),
+    };
+
     v_flex()
         .w_full()
         .px_8()
@@ -228,6 +343,7 @@ fn header(
                 .gap_4()
                 .child(
                     h_flex()
+                        .flex_none()
                         .gap_2()
                         .text_2xl()
                         .font_bold()
@@ -245,13 +361,9 @@ fn header(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(match total {
-                            Some(n) => t!("search.results", provider = provider.name(), count = n)
-                                .into_owned(),
-                            None => t!("search.searching", provider = provider.name()).into_owned(),
-                        }),
+                        .child(summary),
                 )
-                .when_some(tracks.clone(), |h, tracks| {
+                .when_some(tracks, |h, tracks| {
                     let state = state.clone();
                     let empty = tracks.is_empty();
                     h.child(
@@ -266,7 +378,9 @@ fn header(
                     )
                 }),
         )
-        .when(kind == SearchKind::Tracks, |d| d.child(column_header(cx)))
+        .when(source.is_some() && kind == SearchKind::Tracks, |d| {
+            d.child(column_header(cx))
+        })
         .when(total == Some(0), |d| {
             d.child(
                 div()
@@ -277,6 +391,127 @@ fn header(
                     .child(t!("search.empty")),
             )
         })
+}
+
+/// A platform's title row in the all-platforms view; "查看全部" opens that
+/// platform's full results.
+fn section_head(state: &Entity<AppState>, sec: &Section, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let pid = sec.provider;
+    let count = match &sec.result {
+        Load::Ready(page) if !page.is_empty() => Some(page.total.max(page.len() as u64)),
+        _ => None,
+    };
+    let state = state.clone();
+    h_flex()
+        .w_full()
+        .px_8()
+        .pt_8()
+        .pb_2()
+        .items_center()
+        .justify_between()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(provider_icon(pid).size(sz(18.)))
+                .child(div().text_lg().font_bold().child(pid.name()))
+                .when_some(count, |d, n| {
+                    d.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(t!("search.section_count", count = n).into_owned()),
+                    )
+                }),
+        )
+        .when(count.is_some(), |d| {
+            d.child(
+                h_flex()
+                    .id(SharedString::from(format!("search-more-{}", pid.key())))
+                    .gap_1()
+                    .items_center()
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(theme.muted_foreground)
+                    .hover(|d| d.text_color(theme.primary))
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_search_provider(pid, cx))
+                    })
+                    .child(t!("search.view_all"))
+                    .child(Icon::new(IconName::ChevronRight).small()),
+            )
+        })
+}
+
+/// Spinner, error or "no results" for a section. A section that is still
+/// idle when it first renders (scrolled into view) starts its search here.
+fn section_status(
+    state: &Entity<AppState>,
+    sec: &Section,
+    keyword: &str,
+    kind: SearchKind,
+    cx: &mut App,
+) -> AnyElement {
+    let pid = sec.provider;
+    let grouped = sec.grouped;
+    let spinner = || {
+        div()
+            .when(grouped, |d| d.py_6())
+            .when(!grouped, |d| d.py_20())
+            .flex()
+            .justify_center()
+            .child(Spinner::new().when(!grouped, |s| s.large()))
+            .into_any_element()
+    };
+    match &sec.result {
+        Load::Idle => {
+            let state = state.clone();
+            let keyword = keyword.to_string();
+            cx.defer(move |cx| {
+                state.update(cx, |s, cx| {
+                    s.load_search_from(pid, keyword, kind, false, cx)
+                })
+            });
+            spinner()
+        }
+        Load::Loading => spinner(),
+        Load::Failed(err) if !grouped => page_error(state, err.clone(), cx).into_any_element(),
+        Load::Failed(err) => {
+            let state = state.clone();
+            let keyword = keyword.to_string();
+            let muted = cx.theme().muted_foreground;
+            h_flex()
+                .px_8()
+                .py_3()
+                .gap_3()
+                .items_center()
+                .text_sm()
+                .text_color(muted)
+                .child(Icon::new(IconName::CircleAlert).small())
+                .child(div().min_w_0().truncate().child(err.clone()))
+                .child(
+                    Button::new(SharedString::from(format!("search-retry-{}", pid.key())))
+                        .label(t!("home.retry"))
+                        .outline()
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            let keyword = keyword.clone();
+                            state.update(cx, |s, cx| {
+                                s.load_search_from(pid, keyword, kind, true, cx)
+                            })
+                        }),
+                )
+                .into_any_element()
+        }
+        Load::Ready(_) => div()
+            .px_8()
+            .py_3()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child(t!("search.empty"))
+            .into_any_element(),
+    }
 }
 
 pub(super) fn album_card(

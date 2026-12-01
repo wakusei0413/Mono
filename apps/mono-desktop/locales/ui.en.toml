@@ -58,6 +58,10 @@ searching = "Searching %{provider}…"
 play_all = "Play All"
 empty = "No results found"
 album_count = "%{count} albums"
+all_platforms = "All platforms"
+grouped = "Results from %{count} platforms, shown per platform"
+section_count = "%{count} results"
+view_all = "View all"
 
 [search_box]
 hot = "Trending on %{provider}"

@@ -215,6 +215,18 @@ pub enum SearchResults {
     Artists(Vec<ArtistSummary>),
 }
 
+impl SearchResults {
+    /// No results of `kind`.
+    pub fn empty(kind: SearchKind) -> Self {
+        match kind {
+            SearchKind::Tracks => Self::Tracks(Vec::new()),
+            SearchKind::Playlists => Self::Playlists(Vec::new()),
+            SearchKind::Albums => Self::Albums(Vec::new()),
+            SearchKind::Artists => Self::Artists(Vec::new()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchPage {
     /// Total matches on the server (may exceed what was returned).

@@ -58,6 +58,10 @@ searching = "正在 %{provider} 中搜索…"
 play_all = "播放全部"
 empty = "没有找到相关内容"
 album_count = "%{count} 张专辑"
+all_platforms = "全部平台"
+grouped = "%{count} 个平台的结果，按平台分开显示"
+section_count = "%{count} 个结果"
+view_all = "查看全部"
 
 [search_box]
 hot = "热门搜索 · %{provider}"

@@ -533,7 +533,11 @@ pub struct AppState {
     /// Active tab on the search page.
     pub search_kind: SearchKind,
     /// Active source on the search page (independent of `settings.primary`).
+    /// While `search_all` is on it is the primary platform, the first section.
     pub search_provider: ProviderId,
+    /// The search page shows every searchable platform in its own section
+    /// (see `search_platforms`) instead of a single source.
+    pub search_all: bool,
     /// Search-box dropdown: suggestions per keyword ("" = hot searches) from
     /// the primary platform.
     suggestions: HashMap<String, Load<Vec<String>>>,
@@ -815,6 +819,7 @@ impl AppState {
             searches: HashMap::new(),
             search_kind: SearchKind::Tracks,
             search_provider,
+            search_all: true,
             suggestions: HashMap::new(),
             playlist_tab: PlaylistTab::Created,
             library_source: None,
@@ -876,11 +881,15 @@ impl AppState {
         let Ok(spec) = std::env::var("MONO_DEV_ROUTE") else {
             return;
         };
-        let primary = std::env::var("MONO_DEV_PROVIDER")
+        let dev_provider = std::env::var("MONO_DEV_PROVIDER")
             .ok()
-            .and_then(|k| ProviderId::from_key(&k))
-            .unwrap_or(self.settings.primary);
+            .and_then(|k| ProviderId::from_key(&k));
+        let primary = dev_provider.unwrap_or(self.settings.primary);
         self.search_provider = primary;
+        // A targeted platform searches only that platform.
+        if dev_provider.is_some() {
+            self.search_all = false;
+        }
         let route = match spec.split_once(':') {
             Some(("playlist", id)) => Route::Playlist(primary, id.to_string()),
             Some(("album", id)) => Route::Album(primary, id.to_string()),
@@ -2832,10 +2841,44 @@ impl AppState {
     // ----------------------------------------------------------------- search
 
     pub fn search_result(&self, keyword: &str, kind: SearchKind) -> Load<SearchPage> {
+        self.search_result_for(self.search_provider, keyword, kind)
+    }
+
+    pub fn search_result_for(
+        &self,
+        pid: ProviderId,
+        keyword: &str,
+        kind: SearchKind,
+    ) -> Load<SearchPage> {
         self.searches
-            .get(&(self.search_provider, keyword.to_string(), kind))
+            .get(&(pid, keyword.to_string(), kind))
             .cloned()
             .unwrap_or(Load::Idle)
+    }
+
+    /// Platforms searched by the all-platforms view, one section each: the
+    /// primary platform, then signed-in platforms, then the local library.
+    /// Platforms the user hasn't signed in to are never queried there.
+    pub fn search_platforms(&self) -> Vec<ProviderId> {
+        let primary = self.primary();
+        let mut list = Vec::new();
+        if self.accounts.contains_key(&primary) {
+            list.push(primary);
+        }
+        for (pid, _) in self.signed_in() {
+            if pid != primary {
+                list.push(pid);
+            }
+        }
+        if primary != ProviderId::Local && self.accounts.contains_key(&ProviderId::Local) {
+            list.push(ProviderId::Local);
+        }
+        list
+    }
+
+    /// Whether the search page currently shows the all-platforms view.
+    pub fn searching_all(&self) -> bool {
+        self.search_all && self.search_platforms().len() > 1
     }
 
     /// Search-box dropdown entries for `keyword` (hot searches when empty),
@@ -2894,10 +2937,29 @@ impl AppState {
     }
 
     pub fn set_search_provider(&mut self, pid: ProviderId, cx: &mut Context<Self>) {
-        if !self.accounts.contains_key(&pid) || self.search_provider == pid {
+        if !self.accounts.contains_key(&pid) || (!self.search_all && self.search_provider == pid) {
             return;
         }
+        self.search_all = false;
         self.search_provider = pid;
+        let kind = self.search_kind;
+        if let Route::Search(keyword) = self.route.clone() {
+            self.load_search(keyword, kind, false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Switch the search page to one section per platform. Only the first
+    /// (primary) platform is queried right away; the other sections load as
+    /// they scroll into view (`load_search_from` from the page).
+    pub fn set_search_all(&mut self, cx: &mut Context<Self>) {
+        if self.search_all {
+            return;
+        }
+        self.search_all = true;
+        if let Some(&first) = self.search_platforms().first() {
+            self.search_provider = first;
+        }
         let kind = self.search_kind;
         if let Route::Search(keyword) = self.route.clone() {
             self.load_search(keyword, kind, false, cx);
@@ -2912,7 +2974,34 @@ impl AppState {
         force: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.searching_all() {
+            let platforms = self.search_platforms();
+            if let Some(&first) = platforms.first() {
+                self.search_provider = first;
+            }
+            // A refresh re-runs the sections that already ran; the rest
+            // still wait until they are shown.
+            for (i, pid) in platforms.into_iter().enumerate() {
+                let started = self.searches.contains_key(&(pid, keyword.clone(), kind));
+                if i == 0 || (force && started) {
+                    self.load_search_from(pid, keyword.clone(), kind, force, cx);
+                }
+            }
+            return;
+        }
         let pid = self.search_provider;
+        self.load_search_from(pid, keyword, kind, force, cx);
+    }
+
+    /// Run one platform's search unless it already ran (or `force`).
+    pub fn load_search_from(
+        &mut self,
+        pid: ProviderId,
+        keyword: String,
+        kind: SearchKind,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         let key = (pid, keyword.clone(), kind);
         if !force
             && matches!(
@@ -2932,6 +3021,7 @@ impl AppState {
             async move { p.search(&keyword, kind, 0, limit).await },
             move |this, res, cx| {
                 let autoplay = kind == SearchKind::Tracks
+                    && pid == this.search_provider
                     && this.autoplay_route == Some(Route::Search(key.1.clone()));
                 if let (
                     true,
@@ -2949,6 +3039,11 @@ impl AppState {
                     key,
                     match res {
                         Ok(page) => Load::Ready(page),
+                        // A platform without this kind of search has no results.
+                        Err(e) if is_unsupported(&e) => Load::Ready(SearchPage {
+                            total: 0,
+                            results: SearchResults::empty(kind),
+                        }),
                         Err(e) => Load::Failed(e.to_string()),
                     },
                 );
