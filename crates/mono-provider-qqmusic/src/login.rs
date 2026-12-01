@@ -453,15 +453,25 @@ impl QqMusicProvider {
     }
 
     /// Refresh `musickey` using stored `refresh_key` if nearing expiry.
-    pub(crate) async fn refresh_if_needed(&self) {
+    /// Fails with `SessionExpired` once the key is past its lifetime and
+    /// can't be renewed.
+    pub(crate) async fn refresh_if_needed(&self) -> anyhow::Result<()> {
         let s = self.session.lock().clone();
-        if !s.is_valid() || s.refresh_key.is_empty() {
-            return;
+        if !s.is_valid() {
+            return Ok(());
         }
         let now = chrono::Utc::now().timestamp();
         let expires_at = s.musickey_created_at + s.key_expires_in;
-        if expires_at - now > 12 * 3600 {
-            return;
+        if s.musickey_created_at > 0 && expires_at - now > 12 * 3600 {
+            return Ok(());
+        }
+        let past_due = s.musickey_created_at > 0 && expires_at <= now;
+        if s.refresh_key.is_empty() {
+            return if past_due {
+                Err(self.health.expired("musickey"))
+            } else {
+                Ok(())
+            };
         }
         log::info!("qqmusic: refreshing musickey");
         let res = self
@@ -483,16 +493,38 @@ impl QqMusicProvider {
                 }),
             )
             .await;
-        if let Ok(v) = res
-            && let Some(new_key) = v["data"]["musickey"].as_str().filter(|k| !k.is_empty())
-        {
-            let mut cur = self.session.lock();
-            cur.musickey = new_key.to_string();
-            if let Some(rk) = v["data"]["refresh_key"].as_str().filter(|k| !k.is_empty()) {
-                cur.refresh_key = rk.to_string();
+        match res {
+            Ok(v) => {
+                let Some(new_key) = v["data"]["musickey"].as_str().filter(|k| !k.is_empty()) else {
+                    log::warn!("qqmusic: refresh returned no musickey");
+                    return if past_due {
+                        Err(self.health.expired("refresh"))
+                    } else {
+                        Ok(())
+                    };
+                };
+                let mut cur = self.session.lock();
+                cur.musickey = new_key.to_string();
+                if let Some(rk) = v["data"]["refresh_key"].as_str().filter(|k| !k.is_empty()) {
+                    cur.refresh_key = rk.to_string();
+                }
+                cur.musickey_created_at = v["data"]["musickeyCreateTime"].as_i64().unwrap_or(now);
+                cur.key_expires_in = v["data"]["keyExpiresIn"].as_i64().unwrap_or(259_200);
+                drop(cur);
+                self.health.reset();
+                log::info!("qqmusic: musickey refreshed");
+                Ok(())
             }
-            cur.musickey_created_at = v["data"]["musickeyCreateTime"].as_i64().unwrap_or(now);
-            cur.key_expires_in = v["data"]["keyExpiresIn"].as_i64().unwrap_or(259_200);
+            Err(e) if mono_core::is_session_expired(&e) => Err(e),
+            Err(e) if past_due => {
+                log::warn!("qqmusic: refresh failed past expiry: {e}");
+                Err(self.health.expired("refresh"))
+            }
+            // Network hiccup while the key is still valid: try again later.
+            Err(e) => {
+                log::warn!("qqmusic: refresh failed: {e}");
+                Ok(())
+            }
         }
     }
 }

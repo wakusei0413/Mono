@@ -21,7 +21,8 @@ use mono_core::{
     AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, Credentials,
     HomeSection, LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute,
     Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, QrVariant, Quality, SearchKind,
-    SearchPage, SearchResults, StreamSource, Track, UserProfile, now_ms, unsupported,
+    SearchPage, SearchResults, SessionHealth, StreamSource, Track, UserProfile, now_ms,
+    unsupported,
 };
 use parking_lot::Mutex;
 use reqwest::header;
@@ -82,6 +83,7 @@ pub struct QqMusicProvider {
     /// Cached `tid (disstid) -> user dirId` needed by `PlaylistDetailWrite`.
     playlist_dir_ids: Mutex<HashMap<String, u64>>,
     guid: String,
+    pub(crate) health: SessionHealth,
 }
 
 impl Default for QqMusicProvider {
@@ -109,6 +111,7 @@ impl QqMusicProvider {
             comment_cursors: Mutex::new(HashMap::new()),
             playlist_dir_ids: Mutex::new(HashMap::new()),
             guid,
+            health: SessionHealth::default(),
         }
     }
 
@@ -178,6 +181,10 @@ impl QqMusicProvider {
     ) -> Result<Value> {
         let req0 = self.musicu_unchecked(comm, module, method, param).await?;
         let code = req0["code"].as_i64().unwrap_or(0);
+        // 1000: the musickey was rejected (expired or revoked).
+        if code == 1000 && self.is_logged_in() {
+            return Err(self.health.expired(format!("{module}.{method}")));
+        }
         if code != 0 {
             let msg = req0["data"]["errMsg"]
                 .as_str()
@@ -548,6 +555,14 @@ impl MusicProvider for QqMusicProvider {
         self.session.lock().is_valid()
     }
 
+    fn session_health(&self) -> Option<&SessionHealth> {
+        Some(&self.health)
+    }
+
+    async fn keep_alive(&self) -> Result<()> {
+        self.refresh_if_needed().await
+    }
+
     fn logout(&self) {
         *self.session.lock() = QqSession::default();
         self.pending_qr.lock().clear();
@@ -592,7 +607,8 @@ impl MusicProvider for QqMusicProvider {
         if !self.is_logged_in() {
             return Ok(None);
         }
-        self.refresh_if_needed().await;
+        // A failed renewal shows up as code 1000 on the next call below.
+        let _ = self.refresh_if_needed().await;
         let s = self.session.lock().clone();
         // Verify & hydrate nickname/avatar via Homepage/UserInfo service.
         let mut nickname = s.nickname.clone();
@@ -603,14 +619,19 @@ impl MusicProvider for QqMusicProvider {
             s.uin_str()
         };
 
-        if let Ok(v) = self
+        let info = self
             .musicu_raw(
                 "music.UserInfo.userInfoServer",
                 "GetLoginUserInfo",
                 json!({}),
             )
-            .await
+            .await;
+        if let Err(e) = &info
+            && mono_core::is_session_expired(e)
         {
+            return Err(info.unwrap_err());
+        }
+        if let Ok(v) = info {
             let d = &v["data"];
             let info = if d["info"].is_object() { &d["info"] } else { d };
             if let Some(n) = info["nick"]

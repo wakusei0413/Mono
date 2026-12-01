@@ -17,7 +17,8 @@ use mono_core::{
     AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, Credentials,
     HomeSection, LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute,
     Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, QrImage, QrVariant, Quality,
-    SearchKind, SearchPage, SearchResults, StreamSource, Track, UserProfile, now_ms, unsupported,
+    SearchKind, SearchPage, SearchResults, SessionExpired, SessionHealth, StreamSource, Track,
+    UserProfile, now_ms, unsupported,
 };
 use parking_lot::Mutex;
 use reqwest::header::{self, HeaderMap, HeaderValue};
@@ -59,6 +60,7 @@ pub struct NetEaseProvider {
     cookies: Mutex<BTreeMap<String, String>>,
     /// Logged-in user id, cached by `current_user` (needed by some endpoints).
     user_id: Mutex<Option<String>>,
+    health: SessionHealth,
 }
 
 impl Default for NetEaseProvider {
@@ -81,6 +83,7 @@ impl NetEaseProvider {
             http,
             cookies: Mutex::new(cookies),
             user_id: Mutex::new(None),
+            health: SessionHealth::default(),
         }
     }
 
@@ -142,10 +145,23 @@ impl NetEaseProvider {
         Ok(v)
     }
 
+    /// [`check_code`], raising the session flag when a signed-in request is
+    /// answered with 301 (needs login).
+    fn checked(&self, v: &Value, path: &str) -> Result<()> {
+        let res = check_code(v, path);
+        if let Err(e) = &res
+            && mono_core::is_session_expired(e)
+            && self.is_logged_in()
+        {
+            return Err(self.health.expired(path.to_string()));
+        }
+        res
+    }
+
     /// POST a weapi request. `path` is the part after `/weapi`, e.g. `/user/playlist`.
     async fn weapi(&self, path: &str, data: Value) -> Result<Value> {
         let v = self.weapi_unchecked(path, data).await?;
-        check_code(&v, path)?;
+        self.checked(&v, path)?;
         Ok(v)
     }
 
@@ -173,7 +189,7 @@ impl NetEaseProvider {
     /// `/song/enhance/player/url/v1`.
     async fn eapi(&self, path: &str, data: Value) -> Result<Value> {
         let v = self.eapi_unchecked(path, data).await?;
-        check_code(&v, path)?;
+        self.checked(&v, path)?;
         Ok(v)
     }
 
@@ -322,7 +338,7 @@ fn check_code(v: &Value, path: &str) -> Result<()> {
         .map(str::to_string)
         .unwrap_or_else(|| t!("error.unknown").into_owned());
     if code == 301 {
-        bail!(t!("error.login_required", path = path).into_owned());
+        return Err(SessionExpired(t!("error.login_required", path = path).into_owned()).into());
     }
     bail!(t!("error.api", code = code, msg = msg, path = path).into_owned())
 }
@@ -353,6 +369,20 @@ impl MusicProvider for NetEaseProvider {
 
     fn is_logged_in(&self) -> bool {
         self.cookies.lock().contains_key("MUSIC_U")
+    }
+
+    fn session_health(&self) -> Option<&SessionHealth> {
+        Some(&self.health)
+    }
+
+    /// Renew the login cookie (`MUSIC_U` comes back via `Set-Cookie`).
+    async fn keep_alive(&self) -> Result<()> {
+        if !self.is_logged_in() {
+            return Ok(());
+        }
+        self.weapi("/login/token/refresh", json!({}))
+            .await
+            .map(|_| ())
     }
 
     fn logout(&self) {
@@ -495,6 +525,10 @@ impl MusicProvider for NetEaseProvider {
         }
         let v = self.weapi("/w/nuser/account/get", json!({})).await?;
         let user = parse::user(&v["profile"]);
+        if user.is_none() {
+            // MUSIC_U is still there but no longer names an account.
+            return Err(self.health.expired("/w/nuser/account/get"));
+        }
         *self.user_id.lock() = user.as_ref().map(|u| u.id.clone());
         Ok(user)
     }

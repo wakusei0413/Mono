@@ -62,6 +62,51 @@ pub fn is_unsupported(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Unsupported>().is_some()
 }
 
+// ---------------------------------------------------------------- session expiry
+
+/// The platform rejected the saved session (cookie / token expired or
+/// revoked). The desktop asks the user to sign in to that platform again;
+/// other platforms keep working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionExpired(pub String);
+
+impl fmt::Display for SessionExpired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", t!("error.session_expired", detail = self.0))
+    }
+}
+
+impl std::error::Error for SessionExpired {}
+
+/// Whether `e` is (or wraps) a [`SessionExpired`] error.
+pub fn is_session_expired(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<SessionExpired>().is_some()
+}
+
+/// Shared "the signed-in session was rejected" flag for a provider. The
+/// provider raises it where it sees an auth failure; the app polls
+/// [`MusicProvider::session_health`] so every failing call path (not just
+/// the ones the UI happens to report) leads to one re-login prompt.
+#[derive(Debug, Default)]
+pub struct SessionHealth(std::sync::atomic::AtomicBool);
+
+impl SessionHealth {
+    /// Raise the flag and return the matching error.
+    pub fn expired(&self, detail: impl Into<String>) -> anyhow::Error {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        SessionExpired(detail.into()).into()
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Clear after a new session was established.
+    pub fn reset(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 // ---------------------------------------------------------------- capabilities
 
 /// A feature a platform may or may not offer.
@@ -303,6 +348,16 @@ pub trait MusicProvider: Send + Sync {
         false
     }
     fn logout(&self) {}
+    /// The provider's session-expiry flag, if it detects expiry.
+    fn session_health(&self) -> Option<&SessionHealth> {
+        None
+    }
+    /// Silently renew the session if the platform supports it (e.g. QQ
+    /// Music's `refresh_key`). Called periodically while signed in. Returns
+    /// [`SessionExpired`] when the session can no longer be renewed.
+    async fn keep_alive(&self) -> Result<()> {
+        Ok(())
+    }
 
     // ---- login
 

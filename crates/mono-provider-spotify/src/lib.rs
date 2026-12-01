@@ -269,6 +269,18 @@ impl MusicProvider for SpotifyProvider {
         self.api.is_logged_in()
     }
 
+    fn session_health(&self) -> Option<&mono_core::SessionHealth> {
+        Some(&self.api.health)
+    }
+
+    /// Fetching a token is what notices a dead `sp_dc` (guest token).
+    async fn keep_alive(&self) -> Result<()> {
+        if !self.is_logged_in() {
+            return Ok(());
+        }
+        self.api.access_token(false).await.map(|_| ())
+    }
+
     fn logout(&self) {
         *self.api.session.lock() = SpotifySession::default();
         *self.user.lock() = None;

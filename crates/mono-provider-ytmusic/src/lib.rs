@@ -221,6 +221,10 @@ impl MusicProvider for YouTubeMusicProvider {
         self.it.is_logged_in()
     }
 
+    fn session_health(&self) -> Option<&mono_core::SessionHealth> {
+        Some(&self.it.health)
+    }
+
     fn logout(&self) {
         *self.it.session.lock() = YtmSession::default();
         *self.user.lock() = None;

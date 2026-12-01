@@ -160,6 +160,7 @@ pub struct Client {
     token: tokio::sync::Mutex<Option<Token>>,
     ops: Mutex<HashMap<String, String>>,
     ops_refresh: tokio::sync::Mutex<Option<Instant>>,
+    pub health: mono_core::SessionHealth,
 }
 
 impl Client {
@@ -181,6 +182,7 @@ impl Client {
             token: tokio::sync::Mutex::new(None),
             ops: Mutex::new(ops),
             ops_refresh: tokio::sync::Mutex::new(None),
+            health: mono_core::SessionHealth::default(),
         }
     }
 
@@ -190,7 +192,7 @@ impl Client {
 
     /// A valid access token for the current session (cached until shortly
     /// before it expires).
-    async fn access_token(&self, force: bool) -> Result<String> {
+    pub async fn access_token(&self, force: bool) -> Result<String> {
         let mut slot = self.token.lock().await;
         let cookie = self.session.lock().cookie_header();
         if !force
@@ -203,7 +205,8 @@ impl Client {
         let t = self.fetch_token().await?;
         let logged_in = self.is_logged_in();
         if logged_in && t.anonymous {
-            bail!(t!("client.expired").into_owned());
+            // sp_dc no longer signs in: the web page hands out a guest token.
+            return Err(self.health.expired(t!("client.expired").into_owned()));
         }
         let value = t.value.clone();
         *slot = Some(t);

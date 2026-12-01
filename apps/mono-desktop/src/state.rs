@@ -348,6 +348,11 @@ pub enum PlaylistTab {
 /// How long a loaded page counts as fresh before navigating to it again
 /// refetches it in the background.
 const PAGE_FRESH: Duration = Duration::from_secs(20);
+/// How often provider session flags are checked.
+const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// Session renewal cadence, in [`SESSION_CHECK_INTERVAL`] ticks (30 min).
+const KEEP_ALIVE_EVERY_TICKS: u32 = 15 * 60;
+
 /// Minimum gap between background library syncs (playlists, likes, albums…).
 const LIBRARY_SYNC_GAP: Duration = Duration::from_secs(15);
 
@@ -365,6 +370,8 @@ pub enum AppEvent {
     Navigated,
     /// The UI language changed; views refresh cached labels and placeholders.
     LanguageChanged,
+    /// A platform's session was rejected: offer to sign in again.
+    SessionExpired(ProviderId),
     /// Velopack staged an update; exit cleanly so `Update.exe` can apply and relaunch.
     QuitForUpdate,
 }
@@ -379,6 +386,8 @@ pub struct Account {
     pub followed_artists: Vec<ArtistSummary>,
     /// A saved session is being verified on startup.
     pub restoring: bool,
+    /// The platform rejected the session; the user was asked to sign in again.
+    pub expired: bool,
 }
 
 impl Account {
@@ -391,6 +400,7 @@ impl Account {
             saved_albums: Vec::new(),
             followed_artists: Vec::new(),
             restoring: false,
+            expired: false,
         }
     }
 
@@ -532,6 +542,7 @@ pub struct AppState {
     _ticker: Task<()>,
     _local_watcher: Task<()>,
     _update_checker: Task<()>,
+    _session_watch: Task<()>,
 }
 
 impl EventEmitter<AppEvent> for AppState {}
@@ -708,6 +719,26 @@ impl AppState {
             }
         });
 
+        // Session health: notice rejected sessions within a couple of seconds,
+        // and renew sessions (QQ musickey, NetEase token) every half hour.
+        let session_watch = cx.spawn(async move |this, cx| {
+            let mut ticks: u32 = 0;
+            loop {
+                cx.background_executor().timer(SESSION_CHECK_INTERVAL).await;
+                ticks = ticks.wrapping_add(1);
+                let renew = ticks.is_multiple_of(KEEP_ALIVE_EVERY_TICKS);
+                let ok = this.update(cx, |this, cx| {
+                    this.check_sessions(cx);
+                    if renew {
+                        this.keep_sessions_alive(cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
         let recent = db.list_play_history(RECENT_DISPLAY_LIMIT);
         let mut this = Self {
             db,
@@ -765,6 +796,7 @@ impl AppState {
             _ticker: ticker,
             _local_watcher: local_watcher,
             _update_checker: update_checker,
+            _session_watch: session_watch,
         };
         this.bootstrap(cx);
         if restored_session {
@@ -1007,6 +1039,10 @@ impl AppState {
                         }
                         let _ = this.db.clear_provider_cache(id);
                     }
+                    Err(e) if mono_core::is_session_expired(&e) => {
+                        log::info!("{} session expired on startup: {e}", id.name());
+                        this.mark_session_expired(id, cx);
+                    }
                     Err(e) => cx.emit(AppEvent::Error(
                         t!("state.login_check_failed", provider = id.name(), error = e)
                             .into_owned(),
@@ -1016,8 +1052,75 @@ impl AppState {
         );
     }
 
+    /// Raise the re-login prompt for accounts whose provider flagged its
+    /// session as rejected.
+    fn check_sessions(&mut self, cx: &mut Context<Self>) {
+        let newly: Vec<ProviderId> = self
+            .accounts
+            .iter()
+            .filter(|(_, a)| {
+                !a.expired
+                    && a.user.is_some()
+                    && a.provider.session_health().is_some_and(|h| h.is_expired())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in newly {
+            log::info!("{} session rejected at runtime", id.name());
+            self.mark_session_expired(id, cx);
+        }
+    }
+
+    /// Keep the account and its cached library visible (other platforms and
+    /// cached pages keep working) and ask once to sign in again.
+    fn mark_session_expired(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        let Some(a) = self.accounts.get_mut(&id) else {
+            return;
+        };
+        if a.expired {
+            return;
+        }
+        a.expired = true;
+        cx.emit(AppEvent::SessionExpired(id));
+        cx.notify();
+    }
+
+    /// Renew every live session the platform can renew silently, and save
+    /// the renewed cookies / keys.
+    fn keep_sessions_alive(&mut self, cx: &mut Context<Self>) {
+        let live: Vec<(ProviderId, Arc<dyn MusicProvider>)> = self
+            .accounts
+            .iter()
+            .filter(|(_, a)| a.user.is_some() && !a.expired && a.provider.is_logged_in())
+            .map(|(id, a)| (*id, a.provider.clone()))
+            .collect();
+        for (id, p) in live {
+            self.io(
+                cx,
+                async move { p.keep_alive().await },
+                move |this, res, cx| match res {
+                    Ok(()) => this.persist_session(id),
+                    Err(e) if mono_core::is_session_expired(&e) => {
+                        this.mark_session_expired(id, cx)
+                    }
+                    Err(e) => log::warn!("{} keep-alive failed: {e}", id.name()),
+                },
+            );
+        }
+    }
+
+    fn clear_session_expired(&mut self, id: ProviderId) {
+        if let Some(a) = self.accounts.get_mut(&id) {
+            a.expired = false;
+            if let Some(h) = a.provider.session_health() {
+                h.reset();
+            }
+        }
+    }
+
     /// Called by the login dialog once the QR code was confirmed.
     pub fn on_login_confirmed(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        self.clear_session_expired(id);
         self.persist_session(id);
         if id == ProviderId::Spotify {
             self.spotify_player.reset();
@@ -1294,6 +1397,10 @@ impl AppState {
         };
         account.provider.logout();
         account.user = None;
+        account.expired = false;
+        if let Some(h) = account.provider.session_health() {
+            h.reset();
+        }
         if id == ProviderId::Spotify {
             self.spotify_player.reset();
         }

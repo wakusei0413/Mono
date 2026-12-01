@@ -32,6 +32,7 @@ pub struct InnerTube {
     /// Dedicated unauthenticated `visitorData` for anonymous player clients
     /// (`VISIONOS` / `ANDROID_VR` / `IOS`), kept separate from web cookies.
     pub anon_visitor_data: Mutex<Option<String>>,
+    pub health: mono_core::SessionHealth,
 }
 
 impl InnerTube {
@@ -47,6 +48,7 @@ impl InnerTube {
             session: Mutex::new(YtmSession::default()),
             visitor_data: Mutex::new(None),
             anon_visitor_data: Mutex::new(None),
+            health: mono_core::SessionHealth::default(),
         }
     }
 
@@ -233,7 +235,11 @@ impl InnerTube {
                 .map(str::to_string)
                 .unwrap_or_else(|| t!("error.unknown").into_owned());
             if code == 401 || code == 403 {
-                bail!(t!("error.auth_failed", code = code).into_owned());
+                let msg = t!("error.auth_failed", code = code).into_owned();
+                if self.is_logged_in() {
+                    return Err(self.health.expired(msg));
+                }
+                bail!(msg);
             }
             bail!(t!("error.api", code = code, msg = msg, endpoint = endpoint).into_owned());
         }

@@ -277,6 +277,28 @@ impl MonoApp {
                     AppEvent::QuitForUpdate => {
                         this.quit_app(window, cx);
                     }
+                    AppEvent::SessionExpired(id) => {
+                        let id = *id;
+                        let state = this.state.clone();
+                        window.push_notification(
+                            Notification::warning(
+                                t!("state.session_expired", provider = id.name()).into_owned(),
+                            )
+                            .action(move |_, _, cx| {
+                                use gpui_kit::component::button::{Button, ButtonVariants as _};
+                                let state = state.clone();
+                                let note = cx.entity();
+                                Button::new("relogin")
+                                    .primary()
+                                    .label(t!("state.relogin"))
+                                    .on_click(move |_, window, cx| {
+                                        note.update(cx, |n, cx| n.dismiss(window, cx));
+                                        login::open_login_dialog(state.clone(), id, window, cx);
+                                    })
+                            }),
+                            cx,
+                        );
+                    }
                 },
             ),
             cx.subscribe_in(

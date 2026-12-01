@@ -307,6 +307,8 @@ quit = "Quit Mono"
 tooltip = "Mono"
 
 [state]
+session_expired = "%{provider} sign-in expired. Sign in again (other platforms are unaffected)."
+relogin = "Sign in again"
 login_check_failed = "%{provider} sign-in check failed: %{error}"
 logged_in = "%{provider} signed in: %{user}"
 login_no_account = "Sign-in failed: no account information returned"

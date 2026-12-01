@@ -94,3 +94,4 @@ post_comment = "发表评论"
 
 [error]
 unsupported = "该平台不支持：%{what}"
+session_expired = "登录已过期：%{detail}"

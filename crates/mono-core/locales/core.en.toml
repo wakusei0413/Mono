@@ -94,3 +94,4 @@ post_comment = "posting comments"
 
 [error]
 unsupported = "Not supported by this platform: %{what}"
+session_expired = "Sign-in expired: %{detail}"
