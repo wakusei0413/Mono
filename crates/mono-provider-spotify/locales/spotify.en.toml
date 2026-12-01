@@ -3,6 +3,17 @@ _version = 1
 [fallback]
 liked_playlist = "Liked Songs"
 
+[charts]
+top_global = "Top 50 - Global"
+top_songs_global = "Top Songs - Global"
+todays_top_hits = "Today's Top Hits"
+top_usa = "Top 50 - USA"
+top_japan = "Top 50 - Japan"
+top_taiwan = "Top 50 - Taiwan"
+top_hong_kong = "Top 50 - Hong Kong"
+daily = "Updated daily"
+weekly = "Updated weekly"
+
 [login]
 instructions = "Click the button below to sign in to Spotify in the pop-up window (free accounts work).\nOnce the Spotify web player opens, Mono reads the sign-in state automatically and closes the window.\nPlayback uses Spotify's official player, so free accounts can listen in full too."
 placeholder = "Optional: paste the Cookie from open.spotify.com (must include sp_dc), a cURL command, or Cookie-Editor JSON…"

@@ -303,6 +303,53 @@ pub enum HomeSection {
     },
 }
 
+/// Summary of an official music chart / ranking (e.g. 热歌榜, 飙升榜, Top 50).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChartSummary {
+    pub id: String,
+    pub name: String,
+    pub cover_url: Option<String>,
+    /// Update cadence or note from the platform, e.g. "每天更新", "每周更新".
+    #[serde(default)]
+    pub update_hint: Option<String>,
+    #[serde(default)]
+    pub play_count: u64,
+}
+
+/// Rank movement or popularity surge indicator for a chart entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RankTrend {
+    /// Climbed by `n` positions.
+    Up(u32),
+    /// Dropped by `n` positions.
+    Down(u32),
+    /// Unchanged position.
+    Same,
+    /// Newly entered the chart.
+    New,
+    /// Surge percentage (e.g. 飙升榜 `+293%`).
+    Surge(u32),
+}
+
+/// One ranked track on a chart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChartEntry {
+    /// 1-based position on the chart.
+    pub rank: u32,
+    #[serde(default)]
+    pub trend: Option<RankTrend>,
+    pub track: Track,
+}
+
+/// Full contents of a platform's music chart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chart {
+    pub summary: ChartSummary,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub entries: Vec<ChartEntry>,
+}
+
 /// Requested audio quality.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Quality {

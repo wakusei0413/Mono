@@ -2,8 +2,8 @@
 //! `mono-core` domain models.
 
 use mono_core::{
-    Album, AlbumSummary, Artist, ArtistSummary, Comment, PlaylistSummary, ProviderId, Quality,
-    Track, TrackKey, UserProfile,
+    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, PlaylistSummary, ProviderId,
+    Quality, RankTrend, Track, TrackKey, UserProfile,
 };
 use rust_i18n::t;
 use serde_json::Value;
@@ -67,6 +67,58 @@ pub fn num_u64(v: &Value) -> u64 {
         .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
         .unwrap_or(0)
+}
+
+pub fn chart_summary(v: &Value) -> Option<ChartSummary> {
+    let id = id_str(&v["topId"])?;
+    let name = v["title"]
+        .as_str()
+        .or_else(|| v["musichallTitle"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let cover_url = https_url(&v["frontPicUrl"])
+        .or_else(|| https_url(&v["musichallPicUrl"]))
+        .or_else(|| https_url(&v["headPicUrl"]))
+        .or_else(|| https_url(&v["mbFrontPicUrl"]));
+    let update_hint = v["updateTips"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ChartSummary {
+        id,
+        name,
+        cover_url,
+        update_hint,
+        play_count: num_u64(&v["listenNum"]),
+    })
+}
+
+pub fn chart_rank_trend(song_meta: &Value) -> Option<RankTrend> {
+    let kind = song_meta["rankType"].as_i64().unwrap_or(0);
+    let raw_val = song_meta["rankValue"].as_str().unwrap_or("").trim();
+    match kind {
+        1 => raw_val
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map(RankTrend::Up),
+        2 => raw_val
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map(RankTrend::Down),
+        3 => Some(RankTrend::Same),
+        4 => Some(RankTrend::New),
+        6 => raw_val
+            .trim_end_matches('%')
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+            .map(RankTrend::Surge),
+        _ => None,
+    }
 }
 
 /// Parse a track object (handles both new `musicu` shape and legacy `songinfo` shape).
@@ -457,5 +509,29 @@ mod tests {
         let c = comment(&v).unwrap();
         assert_eq!(c.content, "诗超绊\n对mygo第10集\n不过歌还是很好听的");
         assert_eq!(c.reply_to.unwrap().1, "x\ny");
+    }
+
+    #[test]
+    fn chart_rank_trends_parse_all_types() {
+        assert_eq!(
+            chart_rank_trend(&serde_json::json!({ "rankType": 1, "rankValue": "6" })),
+            Some(RankTrend::Up(6))
+        );
+        assert_eq!(
+            chart_rank_trend(&serde_json::json!({ "rankType": 2, "rankValue": "2" })),
+            Some(RankTrend::Down(2))
+        );
+        assert_eq!(
+            chart_rank_trend(&serde_json::json!({ "rankType": 3, "rankValue": "0" })),
+            Some(RankTrend::Same)
+        );
+        assert_eq!(
+            chart_rank_trend(&serde_json::json!({ "rankType": 4, "rankValue": "0" })),
+            Some(RankTrend::New)
+        );
+        assert_eq!(
+            chart_rank_trend(&serde_json::json!({ "rankType": 6, "rankValue": "195%" })),
+            Some(RankTrend::Surge(195))
+        );
     }
 }

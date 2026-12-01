@@ -18,11 +18,11 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, Credentials,
-    HomeSection, LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute,
-    Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, QrVariant, Quality, SearchKind,
-    SearchPage, SearchResults, SessionHealth, StreamSource, Track, UserProfile, now_ms,
-    unsupported,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Chart, ChartEntry, ChartSummary,
+    Comment, CommentPage, Credentials, HomeSection, LoginChallenge, LoginMethod, LoginStatus,
+    Lyrics, MusicProvider, PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities,
+    ProviderId, QrVariant, Quality, SearchKind, SearchPage, SearchResults, SessionHealth,
+    StreamSource, Track, UserProfile, now_ms, unsupported,
 };
 use parking_lot::Mutex;
 use reqwest::header;
@@ -56,6 +56,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::CommentWrite,
     Capability::PlaylistWrite,
     Capability::Radio,
+    Capability::Charts,
 ]);
 
 /// `data.code` of a comment write, which can fail even when `req_0.code` is 0.
@@ -767,6 +768,123 @@ impl MusicProvider for QqMusicProvider {
             items,
         });
         Ok(sections)
+    }
+
+    async fn charts(&self) -> Result<Vec<ChartSummary>> {
+        /// Official flagship song charts in display order (热歌榜 first).
+        const PREFERRED: &[&str] = &[
+            "26",  // 热歌榜
+            "62",  // 飙升榜
+            "427", // 新歌榜
+            "4",   // 流行指数榜
+            "60",  // 抖音热歌榜
+            "28",  // 网络歌曲榜
+            "3",   // 欧美榜
+            "16",  // 韩国榜
+            "17",  // 日本榜
+        ];
+        /// Non-song charts (albums, MVs) excluded from song rankings.
+        const EXCLUDED: &[i64] = &[23, 201];
+        const MAX_CHARTS: usize = 8;
+
+        let v = self
+            .musicu_raw("musicToplist.ToplistInfoServer", "GetAll", json!({}))
+            .await?;
+        let mut all = Vec::new();
+        if let Some(groups) = v["data"]["group"].as_array() {
+            for g in groups {
+                if let Some(list) = g["toplist"].as_array() {
+                    for item in list {
+                        let top_id = item["topId"].as_i64().unwrap_or(0);
+                        let total = parse::num_u64(&item["totalNum"]);
+                        if EXCLUDED.contains(&top_id) || total < 10 {
+                            continue;
+                        }
+                        if let Some(summary) = parse::chart_summary(item)
+                            && !all.iter().any(|c: &ChartSummary| c.id == summary.id)
+                        {
+                            all.push(summary);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(MAX_CHARTS);
+        for pref in PREFERRED {
+            if let Some(c) = all.iter().find(|c| c.id == *pref) {
+                out.push(c.clone());
+                if out.len() >= MAX_CHARTS {
+                    return Ok(out);
+                }
+            }
+        }
+        let mut rest: Vec<ChartSummary> = all
+            .into_iter()
+            .filter(|c| !out.iter().any(|x| x.id == c.id))
+            .collect();
+        rest.sort_by_key(|c| std::cmp::Reverse(c.play_count));
+        for c in rest {
+            if out.len() >= MAX_CHARTS {
+                break;
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    async fn chart(&self, id: &str) -> Result<Chart> {
+        let top_id: i64 = id
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid QQ Music chart id: {id}"))?;
+        let v = self
+            .musicu_raw(
+                "musicToplist.ToplistInfoServer",
+                "GetDetail",
+                json!({
+                    "topId": top_id,
+                    "offset": 0,
+                    "num": 100,
+                    "period": "",
+                }),
+            )
+            .await?;
+        let meta = &v["data"]["data"];
+        let summary = parse::chart_summary(meta).unwrap_or(ChartSummary {
+            id: id.to_string(),
+            name: id.to_string(),
+            cover_url: None,
+            update_hint: None,
+            play_count: 0,
+        });
+        let description = meta["intro"]
+            .as_str()
+            .map(|s| s.replace("<br>", "\n").replace("<br/>", "\n"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let song_metas = meta["song"].as_array().cloned().unwrap_or_default();
+        let tracks = self.cache_tracks(&v["data"]["songInfoList"]);
+        let entries = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| {
+                let rank_meta = song_metas.get(i);
+                let rank = rank_meta
+                    .and_then(|m| m["rank"].as_u64())
+                    .filter(|&r| r > 0)
+                    .map(|r| r as u32)
+                    .unwrap_or((i + 1) as u32);
+                let trend = rank_meta.and_then(parse::chart_rank_trend);
+                ChartEntry { rank, trend, track }
+            })
+            .collect();
+        Ok(Chart {
+            summary,
+            description,
+            entries,
+        })
     }
 
     async fn radio(&self, seed: Option<&str>) -> Result<Vec<Track>> {

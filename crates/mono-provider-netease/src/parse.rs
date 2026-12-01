@@ -1,8 +1,8 @@
 //! JSON -> domain model mapping.
 
 use mono_core::{
-    Album, AlbumSummary, Artist, ArtistSummary, Comment, PlaylistSummary, ProviderId, Track,
-    TrackKey, UserProfile,
+    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, PlaylistSummary, ProviderId,
+    RankTrend, Track, TrackKey, UserProfile,
 };
 use rust_i18n::t;
 use serde_json::Value;
@@ -101,6 +101,43 @@ pub fn playlists(v: &Value) -> Vec<PlaylistSummary> {
         .unwrap_or_default()
 }
 
+pub fn chart_summary(v: &Value) -> Option<ChartSummary> {
+    Some(ChartSummary {
+        id: id(&v["id"])?,
+        name: s(&v["name"]).unwrap_or_default(),
+        cover_url: s(&v["coverImgUrl"]).or_else(|| s(&v["picUrl"])),
+        update_hint: s(&v["updateFrequency"]),
+        play_count: num(&v["playCount"])
+            .or_else(|| num(&v["playcount"]))
+            .unwrap_or(0),
+    })
+}
+
+/// Extract per-track rank movement from NetEase's `playlist.trackIds`.
+pub fn chart_trends(track_ids: &[Value]) -> Vec<Option<RankTrend>> {
+    let has_lr = track_ids.iter().any(|t| t["lr"].as_u64().is_some());
+    track_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            if let Some(ratio) = item["ratio"].as_u64().filter(|&r| r > 0) {
+                return Some(RankTrend::Surge(ratio as u32));
+            }
+            if let Some(lr) = item["lr"].as_u64() {
+                let lr = lr as usize;
+                return Some(if lr > idx {
+                    RankTrend::Up((lr - idx) as u32)
+                } else if lr < idx {
+                    RankTrend::Down((idx - lr) as u32)
+                } else {
+                    RankTrend::Same
+                });
+            }
+            if has_lr { Some(RankTrend::New) } else { None }
+        })
+        .collect()
+}
+
 pub fn album(v: &Value) -> Option<AlbumSummary> {
     let artist_name = v["artists"]
         .as_array()
@@ -174,4 +211,47 @@ pub fn comments(v: &Value) -> Vec<Comment> {
     v.as_array()
         .map(|a| a.iter().filter_map(comment).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chart_trends_distinguish_surge_movement_and_new() {
+        let items = vec![
+            json!({ "id": 1, "lr": 0 }),
+            json!({ "id": 2, "lr": 4 }),
+            json!({ "id": 3, "lr": 1 }),
+            json!({ "id": 4 }),
+            json!({ "id": 5, "ratio": 293 }),
+        ];
+        assert_eq!(
+            chart_trends(&items),
+            vec![
+                Some(RankTrend::Same),
+                Some(RankTrend::Up(3)),
+                Some(RankTrend::Down(1)),
+                Some(RankTrend::New),
+                Some(RankTrend::Surge(293)),
+            ]
+        );
+    }
+
+    #[test]
+    fn chart_summary_reads_update_frequency() {
+        let v = json!({
+            "id": 3778678,
+            "name": "热歌榜",
+            "coverImgUrl": "https://p1.music.126.net/x.jpg",
+            "updateFrequency": "每天更新",
+            "playCount": 14275346432u64
+        });
+        let c = chart_summary(&v).unwrap();
+        assert_eq!(c.id, "3778678");
+        assert_eq!(c.name, "热歌榜");
+        assert_eq!(c.update_hint.as_deref(), Some("每天更新"));
+        assert_eq!(c.play_count, 14275346432);
+    }
 }

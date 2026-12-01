@@ -3,6 +3,17 @@ _version = 1
 [fallback]
 liked_playlist = "已点赞的歌曲"
 
+[charts]
+top_global = "全球前 50 名"
+top_songs_global = "全球热门歌曲"
+todays_top_hits = "Today's Top Hits"
+top_usa = "美国前 50 名"
+top_japan = "日本前 50 名"
+top_taiwan = "台湾前 50 名"
+top_hong_kong = "香港前 50 名"
+daily = "每日更新"
+weekly = "每周更新"
+
 [login]
 instructions = "点击下方按钮，在弹出的窗口中登录 Spotify（免费账号即可）。\n进入 Spotify 网页版后，Mono 会自动读取登录状态并关闭窗口。\n播放使用 Spotify 官方播放器，免费账号同样可以完整收听。"
 placeholder = "备用：粘贴 open.spotify.com 的 Cookie（需含 sp_dc）、cURL 或 Cookie-Editor JSON…"

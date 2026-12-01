@@ -5,8 +5,8 @@ use rust_i18n::t;
 use std::collections::HashMap;
 
 use mono_core::{
-    Album, AlbumSummary, Artist, ArtistSummary, Comment, HomeSection, Playlist, PlaylistSummary,
-    ProviderId, Track, TrackKey, UserProfile,
+    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, HomeSection, Playlist,
+    PlaylistSummary, ProviderId, Track, TrackKey, UserProfile,
 };
 use serde_json::Value;
 
@@ -1529,6 +1529,35 @@ fn find_top_level_comment_continuation(v: &Value) -> Option<String> {
     None
 }
 
+/// Extract playlist-backed chart cards from `FEmusic_charts`.
+pub fn parse_charts(v: &Value) -> Vec<ChartSummary> {
+    let mut cards = Vec::new();
+    collect_by_key(v, "musicTwoRowItemRenderer", &mut cards);
+    let mut out = Vec::new();
+    for card in cards {
+        let Some(raw_id) = browse_id(&card["navigationEndpoint"]) else {
+            continue;
+        };
+        let id = strip_vl(raw_id);
+        if !id.starts_with("PL") && !id.starts_with("OLAK") {
+            continue;
+        }
+        let name = runs_text(&card["title"]).trim().to_string();
+        if name.is_empty() || out.iter().any(|c: &ChartSummary| c.id == id) {
+            continue;
+        }
+        let subtitle = runs_text(&card["subtitle"]).trim().to_string();
+        out.push(ChartSummary {
+            id: id.to_string(),
+            name,
+            cover_url: best_thumbnail(card),
+            update_hint: (!subtitle.is_empty()).then_some(subtitle),
+            play_count: 0,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1617,5 +1646,36 @@ mod tests {
         assert_eq!(t.album.name, "叶惠美");
         assert_eq!(t.album.id, "MPREb_123");
         assert_eq!(t.duration_ms, 269_000);
+    }
+
+    #[test]
+    fn parse_charts_strips_vl_and_dedups() {
+        let v = json!({
+            "contents": [
+                {
+                    "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Daily Top Music Videos - Global" }] },
+                        "subtitle": { "runs": [{ "text": "Updated daily" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL4fGSI1pDJn6t3TXLGiiJdD-sZbrG3tG0" } }
+                    }
+                },
+                {
+                    "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Duplicate" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPL4fGSI1pDJn6t3TXLGiiJdD-sZbrG3tG0" } }
+                    }
+                },
+                {
+                    "musicTwoRowItemRenderer": {
+                        "title": { "runs": [{ "text": "Artist channel" }] },
+                        "navigationEndpoint": { "browseEndpoint": { "browseId": "UC12345" } }
+                    }
+                }
+            ]
+        });
+        let charts = parse_charts(&v);
+        assert_eq!(charts.len(), 1);
+        assert_eq!(charts[0].id, "PL4fGSI1pDJn6t3TXLGiiJdD-sZbrG3tG0");
+        assert_eq!(charts[0].update_hint.as_deref(), Some("Updated daily"));
     }
 }

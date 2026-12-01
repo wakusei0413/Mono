@@ -106,6 +106,13 @@ impl MonoApp {
             t!("sidebar.radio").into(),
             lucide("radio"),
         );
+        let discover = discover.child(nav(
+            state,
+            &route,
+            t!("sidebar.charts"),
+            lucide("flame"),
+            Route::Charts,
+        ));
 
         let mine = feed(
             SidebarMenu::new(),

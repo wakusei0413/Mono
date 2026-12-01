@@ -65,6 +65,7 @@ oauth = "Sign in to %{provider} in your browser"
 
 [unsupported]
 radio = "radio"
+charts = "charts"
 login = "Sign in"
 oauth = "Browser sign-in"
 login_method = "this sign-in method"

@@ -555,7 +555,7 @@ pub(super) fn column_header(cx: &App) -> impl IntoElement {
 
 /// Shared track action menu used by both the row's `···` ("更多") button and right-click.
 #[allow(clippy::too_many_arguments)]
-fn build_track_menu(
+pub(super) fn build_track_menu(
     mut menu: gpui_kit::component::menu::PopupMenu,
     app: &Entity<MonoApp>,
     state: &Entity<AppState>,

@@ -32,6 +32,7 @@ artist_subtitle = "Artist · Top %{count} · Albums: %{albums}"
 
 [sidebar]
 radio = "Radio"
+charts = "Charts"
 liked = "Liked Songs"
 daily = "Daily Mixes"
 recent = "Recently Played"
@@ -476,3 +477,12 @@ larger = "Larger text"
 expand = "Show main window"
 close = "Close desktop lyrics"
 no_lyrics = "No lyrics"
+
+[charts]
+title = "Charts"
+subtitle = "Live song popularity rankings across platforms"
+play_all = "Play All"
+refresh = "Refresh"
+empty = "No chart entries"
+col_trend = "Trend"
+new_badge = "NEW"

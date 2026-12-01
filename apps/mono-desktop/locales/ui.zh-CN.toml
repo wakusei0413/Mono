@@ -32,6 +32,7 @@ artist_subtitle = "歌手 · 热门 %{count} 首 · %{albums} 张专辑"
 
 [sidebar]
 radio = "私人 FM"
+charts = "排行榜"
 liked = "我喜欢的音乐"
 daily = "每日推荐"
 recent = "最近播放"
@@ -476,3 +477,12 @@ larger = "放大字号"
 expand = "显示主窗口"
 close = "关闭桌面歌词"
 no_lyrics = "暂无歌词"
+
+[charts]
+title = "排行榜"
+subtitle = "各大音乐平台实时热度榜单"
+play_all = "播放全部"
+refresh = "刷新"
+empty = "暂无榜单数据"
+col_trend = "热度"
+new_badge = "NEW"

@@ -23,10 +23,10 @@ use std::collections::HashMap;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, HomeSection,
-    LoginChallenge, LoginMethod, Lyrics, MusicProvider, PlaybackRoute, Playlist, PlaylistSummary,
-    ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage, SearchResults, Track,
-    UserProfile, unsupported,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Chart, ChartEntry, ChartSummary,
+    Comment, CommentPage, HomeSection, LoginChallenge, LoginMethod, Lyrics, MusicProvider,
+    PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, Quality,
+    SearchKind, SearchPage, SearchResults, Track, UserProfile, unsupported,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -53,6 +53,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Qualities,
     Capability::Comments,
     Capability::CommentWrite,
+    Capability::Charts,
 ]);
 
 /// Official YouTube Music search filter params (base64 protobuf).
@@ -324,6 +325,64 @@ impl MusicProvider for YouTubeMusicProvider {
 
         self.remember_tracks(&quick_picks);
         Ok(sections)
+    }
+
+    async fn charts(&self) -> Result<Vec<ChartSummary>> {
+        let global_res = self
+            .it
+            .web_remix(
+                "browse",
+                json!({ "browseId": "FEmusic_charts", "formData": { "selectedValues": ["ZZ"] } }),
+            )
+            .await;
+        let local_res = self
+            .it
+            .web_remix("browse", json!({ "browseId": "FEmusic_charts" }))
+            .await;
+        let mut out = Vec::new();
+        if let Ok(v) = &global_res {
+            out.extend(parse::parse_charts(v));
+        }
+        if let Ok(v) = &local_res {
+            for c in parse::parse_charts(v) {
+                if !out.iter().any(|x| x.id == c.id) {
+                    out.push(c);
+                }
+            }
+        }
+        if out.is_empty()
+            && let Err(e) = local_res
+        {
+            return Err(e);
+        }
+        out.truncate(8);
+        Ok(out)
+    }
+
+    async fn chart(&self, id: &str) -> Result<Chart> {
+        let pl = self.playlist(id).await?;
+        let summary = ChartSummary {
+            id: pl.summary.id,
+            name: pl.summary.name,
+            cover_url: pl.summary.cover_url,
+            update_hint: None,
+            play_count: pl.summary.play_count,
+        };
+        let entries = pl
+            .tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| ChartEntry {
+                rank: (i + 1) as u32,
+                trend: None,
+                track,
+            })
+            .collect();
+        Ok(Chart {
+            summary,
+            description: pl.description,
+            entries,
+        })
     }
 
     async fn radio(&self, seed: Option<&str>) -> Result<Vec<Track>> {

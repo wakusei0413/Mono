@@ -14,11 +14,11 @@ use std::collections::BTreeMap;
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Capabilities, Capability, Comment, CommentPage, Credentials,
-    HomeSection, LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute,
-    Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, QrImage, QrVariant, Quality,
-    SearchKind, SearchPage, SearchResults, SessionExpired, SessionHealth, StreamSource, Track,
-    UserProfile, now_ms, unsupported,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Chart, ChartEntry, ChartSummary,
+    Comment, CommentPage, Credentials, HomeSection, LoginChallenge, LoginMethod, LoginStatus,
+    Lyrics, MusicProvider, PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities,
+    ProviderId, QrImage, QrVariant, Quality, SearchKind, SearchPage, SearchResults, SessionExpired,
+    SessionHealth, StreamSource, Track, UserProfile, now_ms, unsupported,
 };
 use parking_lot::Mutex;
 use reqwest::header::{self, HeaderMap, HeaderValue};
@@ -53,6 +53,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::CommentWrite,
     Capability::LikeCount,
     Capability::Radio,
+    Capability::Charts,
     Capability::PlaylistWrite,
 ]);
 
@@ -559,6 +560,86 @@ impl MusicProvider for NetEaseProvider {
             items,
         });
         Ok(sections)
+    }
+
+    async fn charts(&self) -> Result<Vec<ChartSummary>> {
+        /// Official flagship charts in display order (热歌榜 first).
+        const PREFERRED: &[&str] = &[
+            "3778678",    // 热歌榜
+            "19723756",   // 飙升榜
+            "3779629",    // 新歌榜
+            "2884035",    // 原创榜
+            "2809513713", // 欧美热歌榜
+            "991319590",  // 网易云中文说唱榜
+            "1978921795", // 网易云电音榜
+            "5059644681", // 网易云日语榜
+        ];
+        const MAX_CHARTS: usize = 8;
+
+        let v = self.weapi("/toplist/detail", json!({})).await?;
+        let all: Vec<ChartSummary> = v["list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(parse::chart_summary)
+            .collect();
+
+        let mut out = Vec::with_capacity(MAX_CHARTS);
+        for pref in PREFERRED {
+            if let Some(c) = all.iter().find(|c| c.id == *pref) {
+                out.push(c.clone());
+            }
+        }
+        // Fill remaining slots with the highest-play official charts.
+        let mut rest: Vec<ChartSummary> = all
+            .into_iter()
+            .filter(|c| !out.iter().any(|x| x.id == c.id))
+            .collect();
+        rest.sort_by_key(|c| std::cmp::Reverse(c.play_count));
+        for c in rest {
+            if out.len() >= MAX_CHARTS {
+                break;
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
+    async fn chart(&self, id: &str) -> Result<Chart> {
+        let v = self
+            .weapi(
+                "/v6/playlist/detail",
+                json!({ "id": id, "n": 100000, "s": 8 }),
+            )
+            .await?;
+        let p = &v["playlist"];
+        let summary = parse::chart_summary(p)
+            .ok_or_else(|| anyhow!(t!("error.playlist_missing").into_owned()))?;
+        let mut tracks = parse::tracks(&p["tracks"]);
+        let raw_track_ids = p["trackIds"].as_array().cloned().unwrap_or_default();
+        let ids: Vec<String> = raw_track_ids
+            .iter()
+            .take(200)
+            .filter_map(|t| parse::id(&t["id"]))
+            .collect();
+        if ids.len() > tracks.len() {
+            tracks = self.song_details(&ids).await?;
+        }
+        let trends = parse::chart_trends(&raw_track_ids);
+        let entries = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| ChartEntry {
+                rank: (i + 1) as u32,
+                trend: trends.get(i).copied().flatten(),
+                track,
+            })
+            .collect();
+        Ok(Chart {
+            summary,
+            description: p["description"].as_str().map(str::to_string),
+            entries,
+        })
     }
 
     async fn radio(&self, seed: Option<&str>) -> Result<Vec<Track>> {

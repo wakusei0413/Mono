@@ -13,8 +13,9 @@ use async_trait::async_trait;
 use rust_i18n::t;
 
 use crate::{
-    AlbumSummary, ArtistSummary, Comment, CommentPage, HomeSection, Lyrics, PlaybackRoute,
-    Playlist, PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, Track, UserProfile,
+    AlbumSummary, ArtistSummary, Chart, ChartSummary, Comment, CommentPage, HomeSection, Lyrics,
+    PlaybackRoute, Playlist, PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, Track,
+    UserProfile,
 };
 
 // ---------------------------------------------------------------- unsupported
@@ -149,6 +150,8 @@ pub enum Capability {
     PlaylistWrite,
     /// Endless radio: a personal station (私人 FM) and similar-song radio.
     Radio,
+    /// Official song popularity / heat charts (排行榜).
+    Charts,
 }
 
 /// A set of [`Capability`] values.
@@ -410,6 +413,16 @@ pub trait MusicProvider: Send + Sync {
     /// [`Capability::Home`]
     async fn home(&self) -> Result<Vec<HomeSection>> {
         unsupported("unsupported.home")
+    }
+    /// Official song popularity / heat charts offered by this platform.
+    /// [`Capability::Charts`]
+    async fn charts(&self) -> Result<Vec<ChartSummary>> {
+        unsupported("unsupported.charts")
+    }
+    /// Full ranked tracks of one chart from [`MusicProvider::charts`].
+    /// [`Capability::Charts`]
+    async fn chart(&self, _id: &str) -> Result<Chart> {
+        unsupported("unsupported.charts")
     }
     /// [`Capability::Daily`]
     async fn daily_tracks(&self) -> Result<Vec<Track>> {

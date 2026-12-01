@@ -19,10 +19,10 @@ use rust_i18n::t;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, BackendKind, Capabilities, Capability, DelegatedPlayback,
-    HomeSection, LoginChallenge, LoginMethod, MusicProvider, PlaybackRoute, Playlist,
-    PlaylistSummary, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
-    SearchResults, Track, UserProfile, clean_keywords, unsupported,
+    AlbumSummary, ArtistSummary, BackendKind, Capabilities, Capability, Chart, ChartEntry,
+    ChartSummary, DelegatedPlayback, HomeSection, LoginChallenge, LoginMethod, MusicProvider,
+    PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, Quality,
+    SearchKind, SearchPage, SearchResults, Track, UserProfile, clean_keywords, unsupported,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -50,6 +50,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Albums,
     Capability::Artists,
     Capability::ArtistAlbums,
+    Capability::Charts,
 ]);
 
 /// Page size for list operations.
@@ -415,6 +416,94 @@ impl MusicProvider for SpotifyProvider {
             )
             .await?;
         Ok(parse::home(&data))
+    }
+
+    async fn charts(&self) -> Result<Vec<ChartSummary>> {
+        let daily = || Some(t!("charts.daily").into_owned());
+        let weekly = || Some(t!("charts.weekly").into_owned());
+        Ok(vec![
+            ChartSummary {
+                id: "37i9dQZEVXbMDoHDwVN2tF".into(),
+                name: t!("charts.top_global").into_owned(),
+                cover_url: None,
+                update_hint: daily(),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "37i9dQZEVXbNG2KDcFcKOF".into(),
+                name: t!("charts.top_songs_global").into_owned(),
+                cover_url: None,
+                update_hint: weekly(),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "37i9dQZF1DXcBWIGoYBM5M".into(),
+                name: t!("charts.todays_top_hits").into_owned(),
+                cover_url: None,
+                update_hint: weekly(),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "37i9dQZEVXbLRQDuF5jeBp".into(),
+                name: t!("charts.top_usa").into_owned(),
+                cover_url: None,
+                update_hint: daily(),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "37i9dQZEVXbKXQ4mDTEBXq".into(),
+                name: t!("charts.top_japan").into_owned(),
+                cover_url: None,
+                update_hint: daily(),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "37i9dQZEVXbMnZEatlMSiu".into(),
+                name: t!("charts.top_taiwan").into_owned(),
+                cover_url: None,
+                update_hint: daily(),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "37i9dQZEVXbLwpL8TjsxOG".into(),
+                name: t!("charts.top_hong_kong").into_owned(),
+                cover_url: None,
+                update_hint: daily(),
+                play_count: 0,
+            },
+        ])
+    }
+
+    async fn chart(&self, id: &str) -> Result<Chart> {
+        let pl = self.playlist(id).await?;
+        let update_hint = match id {
+            "37i9dQZEVXbNG2KDcFcKOF" | "37i9dQZF1DXcBWIGoYBM5M" => {
+                Some(t!("charts.weekly").into_owned())
+            }
+            _ => Some(t!("charts.daily").into_owned()),
+        };
+        let summary = ChartSummary {
+            id: pl.summary.id,
+            name: pl.summary.name,
+            cover_url: pl.summary.cover_url,
+            update_hint,
+            play_count: pl.summary.play_count,
+        };
+        let entries = pl
+            .tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| ChartEntry {
+                rank: (i + 1) as u32,
+                trend: None,
+                track,
+            })
+            .collect();
+        Ok(Chart {
+            summary,
+            description: pl.description,
+            entries,
+        })
     }
 
     async fn daily_tracks(&self) -> Result<Vec<Track>> {

@@ -15,10 +15,11 @@ use mono_audio::{
     LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Player, PrefetchRequest, Status,
 };
 use mono_core::{
-    AlbumSummary, ArtistSummary, BackendKind, Capability, CommentPage, Database, DelegatedPlayback,
-    HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue, PlaybackRoute, PlaylistSummary,
-    ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage, SearchResults, StreamSource,
-    Track, TrackKey, UserProfile, is_unsupported, now_ms, storage,
+    AlbumSummary, ArtistSummary, BackendKind, Capability, Chart, ChartSummary, CommentPage,
+    Database, DelegatedPlayback, HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue,
+    PlaybackRoute, PlaylistSummary, ProviderCapabilities, ProviderId, Quality, SearchKind,
+    SearchPage, SearchResults, StreamSource, Track, TrackKey, UserProfile, is_unsupported, now_ms,
+    storage,
 };
 use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID, LocalPlaylist, LocalProvider};
 use mono_provider_netease::NetEaseProvider;
@@ -69,6 +70,8 @@ pub enum Route {
     /// A platform's personal radio (私人 FM).
     Radio(ProviderId),
     Playlist(ProviderId, String),
+    /// Multi-platform official song popularity / heat charts (发现 -> 排行榜).
+    Charts,
     Search(String),
     Album(ProviderId, String),
     Artist(ProviderId, String),
@@ -528,6 +531,16 @@ pub struct AppState {
     queue_dirty: bool,
 
     pub home: Load<Vec<HomeSection>>,
+    /// Active platform shown in the Discover charts sidebar.
+    pub chart_provider: ProviderId,
+    /// Available charts per platform.
+    chart_lists: HashMap<ProviderId, Load<Vec<ChartSummary>>>,
+    chart_lists_loaded_at: HashMap<ProviderId, Instant>,
+    /// Selected chart id per platform.
+    chart_selected: HashMap<ProviderId, String>,
+    /// Loaded chart entries per `(platform, chart_id)`.
+    chart_details: HashMap<(ProviderId, String), Load<Arc<Chart>>>,
+    chart_loaded_at: HashMap<(ProviderId, String), Instant>,
     pages: HashMap<Route, Load<TrackPage>>,
     searches: HashMap<(ProviderId, String, SearchKind), Load<SearchPage>>,
     /// Active tab on the search page.
@@ -663,6 +676,14 @@ impl AppState {
             settings.primary = ProviderId::NetEase;
         }
         let search_provider = settings.primary;
+        let chart_provider = if accounts
+            .get(&settings.primary)
+            .is_some_and(|a| a.provider.capabilities().has(Capability::Charts))
+        {
+            settings.primary
+        } else {
+            ProviderId::NetEase
+        };
         let cached_home = db
             .load_collection::<Vec<HomeSection>>(settings.primary, "home")
             .map(Load::Ready)
@@ -815,6 +836,12 @@ impl AppState {
             last_playback_save: Instant::now(),
             queue_dirty,
             home: cached_home,
+            chart_provider,
+            chart_lists: HashMap::new(),
+            chart_lists_loaded_at: HashMap::new(),
+            chart_selected: HashMap::new(),
+            chart_details: HashMap::new(),
+            chart_loaded_at: HashMap::new(),
             pages: HashMap::new(),
             searches: HashMap::new(),
             search_kind: SearchKind::Tracks,
@@ -878,6 +905,11 @@ impl AppState {
     /// `MONO_DEV_PLAY=1` starts playing it, `MONO_DEV_LYRICS=1` opens lyrics,
     /// `MONO_DEV_PROVIDER=<key>` targets another platform than the primary one.
     fn apply_dev_start(&mut self, cx: &mut Context<Self>) {
+        if let Ok(key) = std::env::var("MONO_DEV_CHART_PROVIDER")
+            && let Some(pid) = ProviderId::from_key(&key)
+        {
+            self.select_chart_provider(pid, cx);
+        }
         let Ok(spec) = std::env::var("MONO_DEV_ROUTE") else {
             return;
         };
@@ -912,6 +944,7 @@ impl AppState {
             }
             _ if spec == "daily" => Route::Daily(primary),
             _ if spec == "radio" => Route::Radio(primary),
+            _ if spec == "charts" => Route::Charts,
             _ if spec == "playlists" => Route::Playlists,
             _ if spec == "albums" => Route::SavedAlbums,
             _ if spec == "artists" => Route::FollowedArtists,
@@ -1246,8 +1279,15 @@ impl AppState {
                     if *p == id
             )
         });
+        if matches!(self.chart_lists.get(&id), Some(Load::Failed(_))) {
+            self.chart_lists.remove(&id);
+        }
+        self.chart_details
+            .retain(|(p, _), v| *p != id || !matches!(v, Load::Failed(_)));
         if id == self.primary() {
             self.load_home(cx);
+        } else if id == self.chart_provider {
+            self.load_charts(id, true, cx);
         }
 
         let p2 = p.clone();
@@ -2100,6 +2140,9 @@ impl AppState {
             Route::Playlists | Route::SavedAlbums | Route::FollowedArtists => {
                 self.sync_library(false, cx);
             }
+            Route::Charts => {
+                self.load_charts(self.chart_provider, false, cx);
+            }
             Route::Playlist(..)
             | Route::Album(..)
             | Route::Artist(..)
@@ -2294,6 +2337,7 @@ impl AppState {
         let route = self.route.clone();
         match route {
             Route::Home => self.load_home(cx),
+            Route::Charts => self.refresh_active_chart(cx),
             Route::Playlists | Route::SavedAlbums | Route::FollowedArtists => {
                 self.sync_library(true, cx);
             }
@@ -2655,6 +2699,10 @@ impl AppState {
                 }
                 return;
             }
+            Route::Charts => {
+                self.load_charts(self.chart_provider, force, cx);
+                return;
+            }
             Route::Playlists | Route::SavedAlbums | Route::FollowedArtists | Route::Recent => {
                 return;
             }
@@ -2723,6 +2771,7 @@ impl AppState {
         };
         match route.clone() {
             Route::Home
+            | Route::Charts
             | Route::Playlists
             | Route::SavedAlbums
             | Route::FollowedArtists
@@ -2839,6 +2888,210 @@ impl AppState {
                 },
                 done,
             ),
+        }
+    }
+
+    // ----------------------------------------------------------------- charts
+
+    /// Online platforms that offer song popularity charts, primary first, then
+    /// signed-in platforms, then remaining chart-capable platforms.
+    pub fn chart_platforms(&self) -> Vec<ProviderId> {
+        let primary = self.primary();
+        let mut out: Vec<ProviderId> = ProviderId::ALL
+            .into_iter()
+            .filter(|pid| {
+                self.accounts
+                    .get(pid)
+                    .is_some_and(|a| a.provider.capabilities().has(Capability::Charts))
+            })
+            .collect();
+        out.sort_by_key(|pid| {
+            let signed_in = self.accounts.get(pid).is_some_and(|a| a.user.is_some());
+            (*pid != primary, !signed_in)
+        });
+        out
+    }
+
+    pub fn chart_list(&self, pid: ProviderId) -> Load<Vec<ChartSummary>> {
+        self.chart_lists.get(&pid).cloned().unwrap_or(Load::Idle)
+    }
+
+    pub fn selected_chart_id(&self, pid: ProviderId) -> Option<String> {
+        if let Some(id) = self.chart_selected.get(&pid) {
+            return Some(id.clone());
+        }
+        if let Some(Load::Ready(list)) = self.chart_lists.get(&pid) {
+            return list.first().map(|c| c.id.clone());
+        }
+        None
+    }
+
+    pub fn chart_detail(&self, pid: ProviderId, id: &str) -> Load<Arc<Chart>> {
+        self.chart_details
+            .get(&(pid, id.to_string()))
+            .cloned()
+            .unwrap_or(Load::Idle)
+    }
+
+    pub fn select_chart_provider(&mut self, pid: ProviderId, cx: &mut Context<Self>) {
+        if self.chart_provider != pid {
+            self.chart_provider = pid;
+            cx.notify();
+        }
+        self.load_charts(pid, false, cx);
+    }
+
+    pub fn select_chart(&mut self, pid: ProviderId, chart_id: String, cx: &mut Context<Self>) {
+        self.chart_selected.insert(pid, chart_id.clone());
+        self.load_chart_detail(pid, chart_id, false, cx);
+        cx.notify();
+    }
+
+    pub fn refresh_active_chart(&mut self, cx: &mut Context<Self>) {
+        let pid = self.chart_provider;
+        self.load_charts(pid, true, cx);
+        if let Some(id) = self.selected_chart_id(pid) {
+            self.load_chart_detail(pid, id, true, cx);
+        }
+    }
+
+    pub fn load_charts(&mut self, pid: ProviderId, force: bool, cx: &mut Context<Self>) {
+        const CHART_FRESH: Duration = Duration::from_secs(15 * 60);
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        if !p.capabilities().has(Capability::Charts) {
+            return;
+        }
+        // Hydrate from SQLite so switching platforms shows immediately.
+        if !matches!(self.chart_lists.get(&pid), Some(Load::Ready(_)))
+            && let Some(cached) = self.db.load_collection::<Vec<ChartSummary>>(pid, "charts")
+            && !cached.is_empty()
+        {
+            let pick = self
+                .chart_selected
+                .get(&pid)
+                .cloned()
+                .filter(|id| cached.iter().any(|c| c.id == *id))
+                .or_else(|| cached.first().map(|c| c.id.clone()));
+            self.chart_lists.insert(pid, Load::Ready(cached));
+            if let Some(id) = pick {
+                self.chart_selected.insert(pid, id.clone());
+                self.load_chart_detail(pid, id, false, cx);
+            }
+        }
+        let is_fresh = self
+            .chart_lists_loaded_at
+            .get(&pid)
+            .is_some_and(|t| t.elapsed() < CHART_FRESH);
+        if !force
+            && (matches!(self.chart_lists.get(&pid), Some(Load::Loading))
+                || (is_fresh && matches!(self.chart_lists.get(&pid), Some(Load::Ready(_)))))
+        {
+            if let Some(id) = self.selected_chart_id(pid) {
+                self.load_chart_detail(pid, id, false, cx);
+            }
+            return;
+        }
+        let had = matches!(self.chart_lists.get(&pid), Some(Load::Ready(_)));
+        if !had {
+            self.chart_lists.insert(pid, Load::Loading);
+        }
+        self.io(
+            cx,
+            async move { p.charts().await },
+            move |this, res, cx| match res {
+                Ok(list) => {
+                    let _ = this.db.save_collection(pid, "charts", &list);
+                    this.chart_lists_loaded_at.insert(pid, Instant::now());
+                    let pick = this
+                        .chart_selected
+                        .get(&pid)
+                        .cloned()
+                        .filter(|id| list.iter().any(|c| c.id == *id))
+                        .or_else(|| list.first().map(|c| c.id.clone()));
+                    this.chart_lists.insert(pid, Load::Ready(list));
+                    if let Some(id) = pick {
+                        this.chart_selected.insert(pid, id.clone());
+                        this.load_chart_detail(pid, id, force, cx);
+                    }
+                }
+                Err(_) if had && matches!(this.chart_lists.get(&pid), Some(Load::Ready(_))) => {}
+                Err(e) => {
+                    this.chart_lists.insert(pid, Load::Failed(e.to_string()));
+                }
+            },
+        );
+    }
+
+    pub fn load_chart_detail(
+        &mut self,
+        pid: ProviderId,
+        id: String,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        const CHART_FRESH: Duration = Duration::from_secs(15 * 60);
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        let key = (pid, id.clone());
+        let cache_key = format!("chart_detail:{}:{}", pid.key(), id);
+
+        if !self.chart_details.contains_key(&key)
+            && let Some((cached, _)) = self.db.load_page::<Chart>(&cache_key)
+        {
+            self.chart_details
+                .insert(key.clone(), Load::Ready(Arc::new(cached)));
+        }
+
+        let is_fresh = self
+            .chart_loaded_at
+            .get(&key)
+            .is_some_and(|t| t.elapsed() < CHART_FRESH);
+        if !force
+            && (matches!(self.chart_details.get(&key), Some(Load::Loading))
+                || (is_fresh && matches!(self.chart_details.get(&key), Some(Load::Ready(_)))))
+        {
+            return;
+        }
+        let had = matches!(self.chart_details.get(&key), Some(Load::Ready(_)));
+        if !had {
+            self.chart_details.insert(key.clone(), Load::Loading);
+        }
+        self.io(
+            cx,
+            async move { p.chart(&id).await },
+            move |this, res, _| match res {
+                Ok(chart) => {
+                    let chart = Arc::new(chart);
+                    let _ = this.db.save_page(&cache_key, pid, &*chart);
+                    this.chart_loaded_at.insert(key.clone(), Instant::now());
+                    this.chart_details.insert(key, Load::Ready(chart));
+                }
+                Err(_) if had && matches!(this.chart_details.get(&key), Some(Load::Ready(_))) => {}
+                Err(e) => {
+                    this.chart_details.insert(key, Load::Failed(e.to_string()));
+                }
+            },
+        );
+    }
+
+    pub fn play_chart(&mut self, pid: ProviderId, id: &str, index: usize, cx: &mut Context<Self>) {
+        if let Some(Load::Ready(chart)) = self.chart_details.get(&(pid, id.to_string())) {
+            let tracks: Vec<Track> = chart.entries.iter().map(|e| e.track.clone()).collect();
+            if !tracks.is_empty() {
+                self.play_list(&tracks, index.min(tracks.len() - 1), cx);
+            }
+        }
+    }
+
+    pub fn shuffle_chart(&mut self, pid: ProviderId, id: &str, cx: &mut Context<Self>) {
+        if let Some(Load::Ready(chart)) = self.chart_details.get(&(pid, id.to_string())) {
+            let tracks: Vec<Track> = chart.entries.iter().map(|e| e.track.clone()).collect();
+            if !tracks.is_empty() {
+                self.play_shuffled(&tracks, cx);
+            }
         }
     }
 

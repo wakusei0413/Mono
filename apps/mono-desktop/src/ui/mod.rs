@@ -1,3 +1,4 @@
+mod charts;
 mod collection;
 mod comments;
 mod desktop_lyrics;
@@ -215,6 +216,7 @@ pub struct MonoApp {
     /// User is dragging the progress slider; don't overwrite it from playback.
     seeking: bool,
     home_scroll: ScrollHandle,
+    charts_list: charts::ChartsListState,
     /// Home element under the pointer (drives its hover spring).
     home_hover: Option<SharedString>,
     /// Ambient backdrop of the home hero, tinted by today's lead cover.
@@ -467,6 +469,7 @@ impl MonoApp {
             volume,
             seeking: false,
             home_scroll: ScrollHandle::new(),
+            charts_list: charts::ChartsListState::default(),
             home_hover: None,
             home_backdrop: crate::backdrop::BackdropController::new(),
             track_list: tracks::TrackListState::default(),
@@ -988,6 +991,7 @@ impl MonoApp {
         };
         let page = match route {
             Route::Home => self.render_home(window, cx),
+            Route::Charts => self.render_charts_page(window, cx),
             Route::Search(keyword) => self.render_search(keyword, window, cx),
             Route::Playlists => self.render_library(collection::LibraryKind::Playlists, window, cx),
             Route::SavedAlbums => self.render_library(collection::LibraryKind::Albums, window, cx),
