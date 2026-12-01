@@ -43,6 +43,14 @@ gpui_kit::assets::icon_assets!(
         Moon,
         Timer,
         PictureInPicture2,
+        Captions,
+        Languages,
+        Lock,
+        LockOpen,
+        Maximize2,
+        Minus,
+        Plus,
+        X,
     ]
 );
 

@@ -79,6 +79,9 @@ impl MonoApp {
         let sleep = s.sleep;
         let sleep_left = s.sleep_remaining();
         let normalize = s.settings.normalize;
+        let mini_open = self.is_mini_open();
+        let desktop_lyrics_open = self.is_desktop_lyrics_open();
+        let desktop_lyrics_locked = self.is_desktop_lyrics_locked();
         // Qualities this song can't be played at are greyed out up front.
         let playable = s.track_qualities.clone();
         let volume = s.settings.volume;
@@ -599,6 +602,40 @@ impl MonoApp {
                                         },
                                     )
                             })
+                            .child(
+                                Button::new("desktop-lyrics")
+                                    .ghost()
+                                    .xsmall()
+                                    .text_color(if desktop_lyrics_open {
+                                        theme.primary
+                                    } else {
+                                        fg
+                                    })
+                                    .icon(lucide(if desktop_lyrics_locked {
+                                        "lock"
+                                    } else {
+                                        "captions"
+                                    }))
+                                    .tooltip(if desktop_lyrics_locked {
+                                        t!("desktop_lyrics.toggle_unlock")
+                                    } else {
+                                        t!("desktop_lyrics.toggle")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.on_desktop_lyrics_bar_click(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("mini-player")
+                                    .ghost()
+                                    .xsmall()
+                                    .text_color(if mini_open { theme.primary } else { fg })
+                                    .icon(lucide("picture-in-picture-2"))
+                                    .tooltip(t!("mini.toggle"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_mini_player(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("mute")
                                     .ghost()

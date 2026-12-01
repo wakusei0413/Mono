@@ -287,6 +287,10 @@ pub struct Settings {
     pub update_channel: crate::updater::UpdateChannel,
     /// Check GitHub Releases automatically on startup and periodically in the background.
     pub auto_check_updates: bool,
+    /// Show the translation / secondary line in desktop lyrics.
+    pub desktop_lyrics_translation: bool,
+    /// Font size (logical px) of the active line in desktop lyrics.
+    pub desktop_lyrics_font_size: f32,
 }
 
 impl Default for Settings {
@@ -306,6 +310,8 @@ impl Default for Settings {
             language: crate::i18n::Language::Auto,
             update_channel: crate::updater::UpdateChannel::Auto,
             auto_check_updates: true,
+            desktop_lyrics_translation: true,
+            desktop_lyrics_font_size: 24.0,
         }
     }
 }
@@ -3397,6 +3403,21 @@ impl AppState {
         let gain = self.track_gain(self.current_stream.as_ref().and_then(|s| s.gain_mb));
         self.backend().set_gain(gain);
         cx.notify();
+    }
+
+    pub fn toggle_desktop_lyrics_translation(&mut self, cx: &mut Context<Self>) {
+        self.settings.desktop_lyrics_translation = !self.settings.desktop_lyrics_translation;
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn adjust_desktop_lyrics_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let next = (self.settings.desktop_lyrics_font_size + delta).clamp(16.0, 36.0);
+        if (next - self.settings.desktop_lyrics_font_size).abs() > 0.01 {
+            self.settings.desktop_lyrics_font_size = next;
+            self.save_settings();
+            cx.notify();
+        }
     }
 
     /// Stop playback after `minutes`, or at the end of the current track

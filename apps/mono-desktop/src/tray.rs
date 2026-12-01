@@ -13,6 +13,9 @@ const ICON_PNG: &[u8] = include_bytes!("../assets/mono.png");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
+    ToggleMiniPlayer,
+    ToggleDesktopLyrics,
+    ToggleDesktopLyricsLock,
     TogglePlay,
     Next,
     Prev,
@@ -25,15 +28,22 @@ pub struct TrayController {
     play_pause_item: MenuItem,
     prev_item: MenuItem,
     next_item: MenuItem,
+    mini_item: MenuItem,
+    lyrics_item: MenuItem,
+    lock_lyrics_item: MenuItem,
     show_item: MenuItem,
     quit_item: MenuItem,
     id_show: MenuId,
+    id_mini: MenuId,
+    id_lyrics: MenuId,
+    id_lock_lyrics: MenuId,
     id_toggle: MenuId,
     id_prev: MenuId,
     id_next: MenuId,
     id_quit: MenuId,
     shown_track: Option<TrackKey>,
     shown_playing: Option<bool>,
+    shown_lyrics_state: Option<(bool, bool)>,
 }
 
 impl TrayController {
@@ -48,10 +58,16 @@ impl TrayController {
         let play_pause_item = MenuItem::new(t!("tray.play_pause"), true, None);
         let prev_item = MenuItem::new(t!("tray.previous"), true, None);
         let next_item = MenuItem::new(t!("tray.next"), true, None);
+        let mini_item = MenuItem::new(t!("tray.mini_player"), true, None);
+        let lyrics_item = MenuItem::new(t!("tray.desktop_lyrics"), true, None);
+        let lock_lyrics_item = MenuItem::new(t!("tray.lock_lyrics"), false, None);
         let show_item = MenuItem::new(t!("tray.show_window"), true, None);
         let quit_item = MenuItem::new(t!("tray.quit"), true, None);
 
         let id_show = show_item.id().clone();
+        let id_mini = mini_item.id().clone();
+        let id_lyrics = lyrics_item.id().clone();
+        let id_lock_lyrics = lock_lyrics_item.id().clone();
         let id_toggle = play_pause_item.id().clone();
         let id_prev = prev_item.id().clone();
         let id_next = next_item.id().clone();
@@ -63,6 +79,10 @@ impl TrayController {
         let _ = menu.append(&play_pause_item);
         let _ = menu.append(&prev_item);
         let _ = menu.append(&next_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let _ = menu.append(&mini_item);
+        let _ = menu.append(&lyrics_item);
+        let _ = menu.append(&lock_lyrics_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&show_item);
         let _ = menu.append(&PredefinedMenuItem::separator());
@@ -88,15 +108,22 @@ impl TrayController {
             play_pause_item,
             prev_item,
             next_item,
+            mini_item,
+            lyrics_item,
+            lock_lyrics_item,
             show_item,
             quit_item,
             id_show,
+            id_mini,
+            id_lyrics,
+            id_lock_lyrics,
             id_toggle,
             id_prev,
             id_next,
             id_quit,
             shown_track: None,
             shown_playing: None,
+            shown_lyrics_state: None,
         })
     }
 
@@ -119,6 +146,12 @@ impl TrayController {
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == self.id_show {
                 actions.push(TrayAction::ShowWindow);
+            } else if ev.id == self.id_mini {
+                actions.push(TrayAction::ToggleMiniPlayer);
+            } else if ev.id == self.id_lyrics {
+                actions.push(TrayAction::ToggleDesktopLyrics);
+            } else if ev.id == self.id_lock_lyrics {
+                actions.push(TrayAction::ToggleDesktopLyricsLock);
             } else if ev.id == self.id_toggle {
                 actions.push(TrayAction::TogglePlay);
             } else if ev.id == self.id_prev {
@@ -130,6 +163,19 @@ impl TrayController {
             }
         }
         actions
+    }
+
+    pub fn sync_desktop_lyrics(&mut self, open: bool, locked: bool) {
+        if self.shown_lyrics_state == Some((open, locked)) {
+            return;
+        }
+        self.shown_lyrics_state = Some((open, locked));
+        self.lock_lyrics_item.set_enabled(open);
+        self.lock_lyrics_item.set_text(if locked {
+            t!("tray.unlock_lyrics")
+        } else {
+            t!("tray.lock_lyrics")
+        });
     }
 
     pub fn sync(&mut self, track: Option<&Track>, playing: bool) {
@@ -172,12 +218,15 @@ impl TrayController {
         self.play_pause_item.set_text(t!("tray.play_pause"));
         self.prev_item.set_text(t!("tray.previous"));
         self.next_item.set_text(t!("tray.next"));
+        self.mini_item.set_text(t!("tray.mini_player"));
+        self.lyrics_item.set_text(t!("tray.desktop_lyrics"));
         self.show_item.set_text(t!("tray.show_window"));
         self.quit_item.set_text(t!("tray.quit"));
         // Force the next sync to rewrite the now-playing line and the
         // play/pause verb in the new language.
         self.shown_track = None;
         self.shown_playing = None;
+        self.shown_lyrics_state = None;
     }
 }
 
