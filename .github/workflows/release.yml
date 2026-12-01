@@ -16,7 +16,7 @@ on:
           - beta
           - stable
       tag:
-        description: "Optional custom tag (leave blank to auto-generate v<base>-<channel>.<YYYYMMDD>.<run>; required for stable e.g. v1.0.0)"
+        description: "Optional custom tag (leave blank to auto-generate v<base>-<channel>.<YYYYMMDD>.<run>; required for stable e.g. v0.0.1)"
         required: false
         type: string
   # Run every night at 02:00 UTC+8 (03:00 UTC+9).
@@ -110,9 +110,20 @@ jobs:
           $dateCompact = $nowCn.ToString("yyyyMMdd")
           $runNumber = [int]"${{ github.run_number }}"
 
+          # If the current Cargo.toml version already has a published stable tag (vX.Y.Z),
+          # advance the nightly/beta target to the next patch so pre-releases never sort below a released stable version.
+          $nightlyBase = $baseVersion
+          $stableTagExists = [bool](git tag --list "v$baseVersion")
+          if ($stableTagExists -and ($baseVersion -match '^(\d+)\.(\d+)\.(\d+)$')) {
+            $nightlyBase = "$($Matches[1]).$($Matches[2]).$([int]$Matches[3] + 1)"
+          }
+
           $syncTag = $false
           if ("${{ github.event_name }}" -eq "schedule") {
-            $tag = "v$baseVersion-nightly.$dateCompact.$runNumber"
+            if ($nightlyBase -ne $baseVersion) {
+              Write-Warning "Stable tag v$baseVersion already exists; using $nightlyBase for nightly. Consider bumping Cargo.toml to $nightlyBase (or your next target version)."
+            }
+            $tag = "v$nightlyBase-nightly.$dateCompact.$runNumber"
             $syncTag = $true
           } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
             $customTag = "${{ inputs.tag }}".Trim()
@@ -120,9 +131,12 @@ jobs:
             if ($customTag) {
               $tag = $customTag
             } elseif ($channel -eq "nightly" -or $channel -eq "beta") {
-              $tag = "v$baseVersion-$channel.$dateCompact.$runNumber"
+              if ($nightlyBase -ne $baseVersion) {
+                Write-Warning "Stable tag v$baseVersion already exists; using $nightlyBase for $channel. Consider bumping Cargo.toml."
+              }
+              $tag = "v$nightlyBase-$channel.$dateCompact.$runNumber"
             } else {
-              throw "channel=stable requires a tag input (e.g. v1.0.0)"
+              throw "channel=stable requires a tag input (e.g. v0.0.1 or v0.0.2)"
             }
             $syncTag = $true
           } else {
@@ -138,6 +152,11 @@ jobs:
           $appVersion = "$semverCore$suffix"
           $artifactVersion = $appVersion
           $isPrerelease = if ($suffix -match "-") { "true" } else { "false" }
+
+          # For stable releases, enforce that Cargo.toml matches the released version.
+          if ($isPrerelease -eq "false" -and $semverCore -ne $baseVersion) {
+            throw "Stable release tag '$tag' does not match Cargo.toml version '$baseVersion'. Please update Cargo.toml to '$semverCore' first."
+          }
 
           # MSI ProductVersion supports 4 numeric fields (Major.Minor.Build.Revision, max 255.255.65535.65535).
           if ($suffix -match '\.(\d+)$') {
@@ -157,8 +176,14 @@ jobs:
             $releaseName = "Mono v$appVersion"
           }
 
-          # Build concise release notes + collapsible full changelog since previous tag.
-          $prevTag = (git tag --list 'v*' --merged HEAD --sort=-creatordate | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+          # Stable releases diff against the previous stable tag (full changelog between stable versions);
+          # Nightly/Beta releases diff against the most recent v* tag (incremental changes since last build).
+          $allMergedTags = @(git tag --list 'v*' --merged HEAD --sort=-creatordate | Where-Object { $_ -and $_ -ne $tag })
+          if ($isPrerelease -eq "false") {
+            $prevTag = ($allMergedTags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1)
+          } else {
+            $prevTag = ($allMergedTags | Select-Object -First 1)
+          }
           $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
           $commits = @(git log $range --no-merges --pretty=format:"%h|%s" 2>$null | Where-Object { $_ })
           $commitCount = $commits.Count
