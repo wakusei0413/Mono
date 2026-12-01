@@ -5,6 +5,7 @@ mod home;
 mod login;
 mod lyrics;
 mod mini;
+mod motion;
 mod player_bar;
 mod playlist_picker;
 mod queue;
@@ -977,7 +978,15 @@ impl MonoApp {
             // Unmounted cards never report the pointer leaving.
             self.home_hover = None;
         }
-        match route {
+        // A new route gets a new animation id, so every page switch (and only
+        // a page switch) plays the shared transition once.
+        let page_id = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            route.hash(&mut h);
+            ("page", h.finish() as usize)
+        };
+        let page = match route {
             Route::Home => self.render_home(window, cx),
             Route::Search(keyword) => self.render_search(keyword, window, cx),
             Route::Playlists => self.render_library(collection::LibraryKind::Playlists, window, cx),
@@ -986,7 +995,16 @@ impl MonoApp {
                 self.render_library(collection::LibraryKind::Artists, window, cx)
             }
             route => self.render_track_page(route, window, cx),
-        }
+        };
+        div()
+            .size_full()
+            .child(page)
+            .with_animation(
+                page_id,
+                Animation::new(motion::PAGE_DURATION).with_easing(motion::ease),
+                |el, t| el.opacity(t),
+            )
+            .into_any_element()
     }
 }
 

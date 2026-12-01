@@ -72,8 +72,8 @@ impl LyricsAnim {
     pub fn progress(&self) -> (f32, bool) {
         let total = if self.opening { self.open } else { self.close };
         let t = (self.start.elapsed().as_secs_f32() / total.as_secs_f32()).min(1.0);
-        // Ease-out quart: fast start, soft landing (Apple-like).
-        let e = 1.0 - (1.0 - t).powi(4);
+        // The shared transition curve: fast start, soft landing.
+        let e = super::motion::ease(t);
         let p = if self.opening { e } else { 1.0 - e };
         (p, t >= 1.0)
     }
