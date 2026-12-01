@@ -3,25 +3,23 @@ name: Release
 on:
   push:
     tags:
-      - "beta-*"
-      - "nightly-*"
       - "v*"
   workflow_dispatch:
     inputs:
       channel:
-        description: "Release channel (beta / nightly auto-use today's date YYYY.MM.DD)"
+        description: "Release channel"
         required: true
-        default: "beta"
+        default: "nightly"
         type: choice
         options:
-          - beta
           - nightly
+          - beta
           - stable
       tag:
-        description: "Optional custom tag (leave blank for beta-YYYY.MM.DD / nightly-YYYY.MM.DD; required for stable e.g. v1.0.0)"
+        description: "Optional custom tag (leave blank to auto-generate v<base>-<channel>.<YYYYMMDD>.<run>; required for stable e.g. v1.0.0)"
         required: false
         type: string
-  # Optional: uncomment to publish a date-stamped Nightly build automatically every day at 03:00 UTC+8.
+  # Optional: uncomment to publish a Nightly build automatically every day at 03:00 UTC+8.
   # Note: Windows runners consume 2x Actions minutes on private repositories.
   # schedule:
   #   - cron: "0 19 * * *"
@@ -36,27 +34,32 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Resolve release metadata
         id: meta
         shell: pwsh
         run: |
-          $shortSha = "${{ github.sha }}".Substring(0, 7)
+          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $baseVersion = ($cargoVersion -split "-")[0]
+          $fullSha = "${{ github.sha }}"
+          $shortSha = $fullSha.Substring(0, 12)
           $nowCn = (Get-Date).ToUniversalTime().AddHours(8)
-          $today = $nowCn.ToString("yyyy.MM.dd")
-          $buildDate = $nowCn.ToString("yyyy-MM-dd HH:mm 'UTC+8'")
+          $dateCompact = $nowCn.ToString("yyyyMMdd")
+          $runNumber = [int]"${{ github.run_number }}"
 
           $syncTag = $false
           if ("${{ github.event_name }}" -eq "schedule") {
-            $tag = "nightly-$today"
+            $tag = "v$baseVersion-nightly.$dateCompact.$runNumber"
             $syncTag = $true
           } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
             $customTag = "${{ inputs.tag }}".Trim()
             $channel = "${{ inputs.channel }}"
             if ($customTag) {
               $tag = $customTag
-            } elseif ($channel -eq "beta" -or $channel -eq "nightly") {
-              $tag = "$channel-$today"
+            } elseif ($channel -eq "nightly" -or $channel -eq "beta") {
+              $tag = "v$baseVersion-$channel.$dateCompact.$runNumber"
             } else {
               throw "channel=stable requires a tag input (e.g. v1.0.0)"
             }
@@ -65,55 +68,73 @@ jobs:
             $tag = "${{ github.ref_name }}"
           }
 
-          if ($tag -match '^(?i)(?:(beta|nightly)-|v)?(20\d{2})\.(\d{1,2})\.(\d{1,2})(.*)$') {
-            $prefix = if ($Matches[1]) { $Matches[1].ToLowerInvariant() } else { "" }
-            $year = [int]$Matches[2]
-            $month = [int]$Matches[3]
-            $day = [int]$Matches[4]
-            $suffix = $Matches[5]
+          if ($tag -notmatch '^v?(\d+\.\d+\.\d+)(.*)$') {
+            throw "Unsupported tag format '$tag'. Expected vX.Y.Z or vX.Y.Z-nightly.YYYYMMDD.N"
+          }
 
-            $dateStr = "{0:D4}.{1:D2}.{2:D2}" -f $year, $month, $day
-            # Windows MSI ProductVersion requires Major<=255, Minor<=255, Build<=65535.
-            # Encode YYYY.MM.DD as 0.<YY>.<MMDD> (e.g. 2026.12.01 -> 0.26.1201):
-            # strictly monotonic by date and always < 1.0.0 for seamless future upgrade to stable v1.0.0.
-            $msiVersion = "0.$($year % 100).$($month * 100 + $day)"
+          $semverCore = $Matches[1]
+          $suffix = $Matches[2]
+          $appVersion = "$semverCore$suffix"
+          $artifactVersion = $appVersion
+          $isPrerelease = if ($suffix -match "-") { "true" } else { "false" }
 
-            if ($prefix) {
-              $appVersion = "$dateStr-$prefix$suffix"
-              $label = if ($prefix -eq "nightly") { "Nightly" } else { "Beta" }
-              $releaseName = "Mono $dateStr$suffix ($label)"
-            } else {
-              $appVersion = if ($suffix) { "$dateStr$suffix" } else { "$dateStr-beta" }
-              $releaseName = "Mono $appVersion"
+          # MSI ProductVersion supports 4 numeric fields (Major.Minor.Build.Revision, max 255.255.65535.65535).
+          if ($suffix -match '\.(\d+)$') {
+            $rev = [Math]::Min([int]$Matches[1], 65535)
+            $msiVersion = "$semverCore.$rev"
+          } else {
+            $msiVersion = $semverCore
+          }
+
+          if ($suffix -match '^-nightly') {
+            $releaseName = "Mono Nightly $appVersion ($shortSha)"
+          } elseif ($suffix -match '^-beta') {
+            $releaseName = "Mono Beta $appVersion ($shortSha)"
+          } elseif ($isPrerelease -eq "true") {
+            $releaseName = "Mono $appVersion ($shortSha)"
+          } else {
+            $releaseName = "Mono v$appVersion"
+          }
+
+          # Build concise release notes + collapsible full changelog since previous tag.
+          $prevTag = (git tag --sort=-creatordate | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+          $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
+          $commits = @(git log $range --no-merges --pretty=format:"%h|%s" 2>$null | Where-Object { $_ })
+          $commitCount = $commits.Count
+
+          $bodyLines = [System.Collections.Generic.List[string]]::new()
+          if ($commitCount -gt 0) {
+            $plural = if ($commitCount -eq 1) { "change" } else { "changes" }
+            $bodyLines.Add("$tag · $commitCount $plural")
+            $bodyLines.Add("")
+            $highlights = $commits | Select-Object -First 10
+            foreach ($line in $highlights) {
+              $parts = $line -split "\|", 2
+              $bodyLines.Add("- $($parts[1]) (``$($parts[0])``)")
             }
-            $artifactVersion = $appVersion
-            $isPrerelease = "true"
-            $body = @(
-              "> ⚠️ **测试版（Beta / Nightly）**：按日期构建的预览版本，功能与数据格式仍在快速迭代中。"
-              ""
-              "- **版本**：``$appVersion``（MSI 版本 ``$msiVersion``）"
-              "- **Commit**：``$shortSha``"
-              "- **构建时间**：$buildDate"
-            ) -join "`n"
-          } elseif ($tag -match '^v?(\d+\.\d+\.\d+)(.*)$') {
-            $msiVersion = $Matches[1]
-            $suffix = $Matches[2]
-            $appVersion = "$msiVersion$suffix"
-            $artifactVersion = $appVersion
-            $isPrerelease = if (($suffix -match "-") -or ($msiVersion -match '^0\.0\.')) { "true" } else { "false" }
-            $releaseName = if ($isPrerelease -eq "true" -and -not ($suffix -match "-")) {
-              "Mono $tag (Beta)"
-            } else {
-              "Mono $tag"
-            }
-            $body = if ($isPrerelease -eq "true") {
-              "> ⚠️ **测试版（Pre-release）**：当前处于测试与快速迭代阶段，欢迎反馈问题。"
-            } else {
-              ""
+            if ($commitCount -gt 10) {
+              $more = $commitCount - 10
+              $bodyLines.Add("")
+              $bodyLines.Add("**Plus $more more commits.**")
+              $bodyLines.Add("")
+              $bodyLines.Add("<details>")
+              $bodyLines.Add("<summary>Full changelog</summary>")
+              $bodyLines.Add("")
+              foreach ($line in $commits) {
+                $parts = $line -split "\|", 2
+                $bodyLines.Add("- ``$($parts[0])`` $($parts[1])")
+              }
+              $bodyLines.Add("")
+              $bodyLines.Add("</details>")
             }
           } else {
-            throw "Unsupported tag format '$tag'. Expected beta-YYYY.MM.DD, nightly-YYYY.MM.DD, vYYYY.MM.DD-beta, or vX.Y.Z."
+            $bodyLines.Add("$tag · ``$shortSha``")
           }
+          if ($prevTag) {
+            $bodyLines.Add("")
+            $bodyLines.Add("**Compare**: https://github.com/${{ github.repository }}/compare/$prevTag...$tag")
+          }
+          $body = $bodyLines -join "`n"
 
           "sync_tag=$(if ($syncTag) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
@@ -196,7 +217,7 @@ jobs:
           body: ${{ steps.meta.outputs.body }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           make_latest: ${{ steps.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
-          generate_release_notes: true
+          generate_release_notes: false
           files: |
             dist/*.msi
             dist/SHA256SUMS.txt
