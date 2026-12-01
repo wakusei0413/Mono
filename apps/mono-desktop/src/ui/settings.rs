@@ -33,13 +33,16 @@ const SCALES: [(f32, &str); 5] = [
 
 fn section(title: &str, hint: Option<&str>, cx: &App) -> Div {
     v_flex()
+        .w_full()
+        .min_w_0()
         .gap_1()
         .mt_8()
         .mb_3()
-        .child(div().text_lg().font_bold().child(title.to_string()))
+        .child(div().font_bold().text_lg().child(title.to_string()))
         .when_some(hint, |d, h| {
             d.child(
                 div()
+                    .w_full()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(h.to_string()),
@@ -50,6 +53,7 @@ fn section(title: &str, hint: Option<&str>, cx: &App) -> Div {
 fn card(cx: &App) -> Div {
     h_flex()
         .w_full()
+        .min_w_0()
         .px_5()
         .py_4()
         .gap_4()
@@ -63,14 +67,25 @@ fn card(cx: &App) -> Div {
 fn settings_row(label: &str, hint: &str, control: AnyElement, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
     card(cx)
+        .flex_wrap()
+        .justify_between()
+        .gap_x_4()
+        .gap_y_3()
         .child(
             v_flex()
                 .flex_1()
+                .min_w(sz(200.))
                 .gap_1()
                 .child(div().font_semibold().child(label.to_string()))
-                .child(div().text_sm().text_color(muted).child(hint.to_string())),
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(hint.to_string()),
+                ),
         )
-        .child(control)
+        .child(div().flex_none().max_w_full().child(control))
 }
 
 fn badge(id: ProviderId) -> impl IntoElement {
@@ -313,20 +328,22 @@ impl SettingsWindow {
                 UpdateChannel::Nightly => t!("updater.channel_nightly").into_owned(),
             }
         };
-        let update_channel_row = h_flex()
-            .gap_2()
-            .children(UpdateChannel::ALL.iter().map(|&ch| {
-                let state = state.clone();
-                let selected = update_channel == ch;
-                Button::new(SharedString::from(format!("upd-ch-{}", ch.key())))
-                    .label(update_channel_label(ch))
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_update_channel(ch, cx))
-                    })
-            }));
+        let update_channel_row =
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .children(UpdateChannel::ALL.iter().map(|&ch| {
+                    let state = state.clone();
+                    let selected = update_channel == ch;
+                    Button::new(SharedString::from(format!("upd-ch-{}", ch.key())))
+                        .label(update_channel_label(ch))
+                        .selected(selected)
+                        .when(selected, |b| b.primary())
+                        .when(!selected, |b| b.outline())
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |s, cx| s.set_update_channel(ch, cx))
+                        })
+                }));
         let auto_update_toggle = h_flex()
             .gap_2()
             .child({
@@ -487,12 +504,23 @@ impl SettingsWindow {
         let update_notes_preview = update_notes.map(|raw| {
             let trimmed: String = raw
                 .lines()
-                .filter(|l| !l.trim().starts_with("<details") && !l.trim().starts_with("</details"))
+                .filter(|l| {
+                    let t = l.trim();
+                    !t.starts_with("<details")
+                        && !t.starts_with("</details")
+                        && !t.starts_with("<summary")
+                        && !t.starts_with("</summary")
+                        && !t.starts_with("**Compare**:")
+                })
                 .take(8)
                 .collect::<Vec<_>>()
-                .join("\n");
+                .join("\n")
+                .trim()
+                .to_string();
             div()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .px_3()
                 .py_2p5()
                 .rounded(cx.theme().radius)
@@ -510,6 +538,7 @@ impl SettingsWindow {
 
         let about_update_card = v_flex()
             .w_full()
+            .min_w_0()
             .px_5()
             .py_4()
             .gap_3()
@@ -520,11 +549,16 @@ impl SettingsWindow {
             .child(
                 h_flex()
                     .w_full()
-                    .gap_4()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_x_4()
+                    .gap_y_3()
                     .items_center()
                     .child(
                         v_flex()
                             .flex_1()
+                            .min_w(sz(200.))
                             .gap_1()
                             .child(
                                 h_flex()
@@ -537,13 +571,21 @@ impl SettingsWindow {
                                     )
                                     .child(track_badge),
                             )
-                            .child(div().text_sm().text_color(muted).child(update_hint)),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(update_hint),
+                            ),
                     )
-                    .child(update_actions),
+                    .child(div().flex_none().max_w_full().child(update_actions)),
             )
             .when_some(update_notes_preview, |d, preview| d.child(preview));
 
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap_3()
             .child(about_update_card)
             .child(settings_row(
@@ -562,6 +604,7 @@ impl SettingsWindow {
                 t!("settings.data_title").as_ref(),
                 &t!("settings.data_dir", path = data_dir.display()),
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("open-data")
@@ -855,15 +898,18 @@ impl Render for SettingsWindow {
         }
 
         // ---- Playback
-        let quality_row = h_flex().gap_2().children(Quality::ALL.iter().map(|&q| {
-            let state = state.clone();
-            Button::new(SharedString::from(format!("q-{}", q.label())))
-                .label(q.label())
-                .selected(q == quality)
-                .when(q == quality, |b| b.primary())
-                .when(q != quality, |b| b.outline())
-                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_quality(q, cx)))
-        }));
+        let quality_row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(Quality::ALL.iter().map(|&q| {
+                let state = state.clone();
+                Button::new(SharedString::from(format!("q-{}", q.label())))
+                    .label(q.label())
+                    .selected(q == quality)
+                    .when(q == quality, |b| b.primary())
+                    .when(q != quality, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_quality(q, cx)))
+            }));
 
         let cache_limits: [(u64, String); 5] = [
             (0, t!("settings.cache_off").into_owned()),
@@ -884,6 +930,7 @@ impl Render for SettingsWindow {
             .into_owned()
         };
         let cache_controls = h_flex()
+            .flex_wrap()
             .gap_2()
             .items_center()
             .children(cache_limits.iter().map(|(mb, label)| {
@@ -912,6 +959,7 @@ impl Render for SettingsWindow {
 
         // ---- Desktop & hotkeys
         let close_behavior_row = h_flex()
+            .flex_wrap()
             .gap_2()
             .child({
                 let state = state.clone();
@@ -978,26 +1026,32 @@ impl Render for SettingsWindow {
         );
 
         // ---- Interface
-        let scale_row = h_flex().gap_2().children(SCALES.iter().map(|&(v, label)| {
-            let state = state.clone();
-            let selected = (v - ui_scale).abs() < 0.01;
-            Button::new(SharedString::from(format!("scale-{label}")))
-                .label(label)
-                .selected(selected)
-                .when(selected, |b| b.primary())
-                .when(!selected, |b| b.outline())
-                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_ui_scale(v, cx)))
-        }));
-        let language_row = h_flex().gap_2().children(Language::ALL.iter().map(|&lang| {
-            let state = state.clone();
-            let selected = language == lang;
-            Button::new(SharedString::from(format!("lang-{}", lang.key())))
-                .label(lang.label())
-                .selected(selected)
-                .when(selected, |b| b.primary())
-                .when(!selected, |b| b.outline())
-                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
-        }));
+        let scale_row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(SCALES.iter().map(|&(v, label)| {
+                let state = state.clone();
+                let selected = (v - ui_scale).abs() < 0.01;
+                Button::new(SharedString::from(format!("scale-{label}")))
+                    .label(label)
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_ui_scale(v, cx)))
+            }));
+        let language_row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(Language::ALL.iter().map(|&lang| {
+                let state = state.clone();
+                let selected = language == lang;
+                Button::new(SharedString::from(format!("lang-{}", lang.key())))
+                    .label(lang.label())
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
+            }));
         let theme_path = crate::theme::theme_path();
 
         let row =
@@ -1005,6 +1059,7 @@ impl Render for SettingsWindow {
 
         let body = v_flex()
             .w_full()
+            .min_w_0()
             .max_w(sz(780.))
             .mx_auto()
             .child(
@@ -1043,6 +1098,7 @@ impl Render for SettingsWindow {
                     .child(
                         v_flex()
                             .w_full()
+                            .min_w_0()
                             .px_5()
                             .py_4()
                             .gap_3()
@@ -1053,11 +1109,16 @@ impl Render for SettingsWindow {
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .gap_4()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .justify_between()
+                                    .gap_x_4()
+                                    .gap_y_3()
                                     .items_center()
                                     .child(
                                         v_flex()
                                             .flex_1()
+                                            .min_w(sz(200.))
                                             .gap_1()
                                             .child(
                                                 div()
@@ -1066,12 +1127,13 @@ impl Render for SettingsWindow {
                                             )
                                             .child(
                                                 div()
+                                                    .w_full()
                                                     .text_sm()
                                                     .text_color(muted)
                                                     .child(t!("settings.global_hotkeys_hint")),
                                             ),
                                     )
-                                    .child(hotkeys_toggle),
+                                    .child(div().flex_none().child(hotkeys_toggle)),
                             )
                             .when(global_hotkeys, |d| d.child(hotkeys_cheat_sheet)),
                     ),
@@ -1152,7 +1214,7 @@ impl Render for SettingsWindow {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
-                    .child(div().px_7().pt_5().pb_12().child(body)),
+                    .child(div().w_full().min_w_0().px_7().pt_5().pb_12().child(body)),
             )
     }
 }
