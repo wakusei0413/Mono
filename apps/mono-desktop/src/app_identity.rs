@@ -9,13 +9,15 @@
 pub fn register() {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
     use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
-    use windows::core::{HSTRING, w};
+    use windows::core::HSTRING;
 
     const KEY: &str = r"Software\Classes\AppUserModelId\Mono.Desktop";
 
     let icon = mono_core::storage::data_dir().join("mono.png");
-    if !icon.exists() {
-        let _ = std::fs::write(&icon, include_bytes!("../assets/mono.png"));
+    let embedded = include_bytes!("../assets/mono.png");
+    let needs_write = std::fs::read(&icon).map_or(true, |existing| existing != embedded);
+    if needs_write {
+        let _ = std::fs::write(&icon, embedded);
     }
 
     let set = |name: &str, value: &str| {
@@ -37,7 +39,9 @@ pub fn register() {
     set("DisplayName", "Mono");
     set("IconUri", &icon.to_string_lossy());
 
-    if let Err(e) = unsafe { SetCurrentProcessExplicitAppUserModelID(w!("Mono.Desktop")) } {
+    if let Err(e) =
+        unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(crate::updater::AUMID)) }
+    {
         log::warn!("app identity: {e}");
     }
 }

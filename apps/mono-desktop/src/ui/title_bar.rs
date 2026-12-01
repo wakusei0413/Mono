@@ -9,9 +9,10 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::widgets::{own_icon, sz, thumb};
+use super::widgets::{lucide, own_icon, sz, thumb};
 use crate::assets::own;
 use crate::ui::sidebar::sidebar_width;
+use crate::updater::UpdateStatus;
 
 pub fn title_bar_height() -> Pixels {
     sz(60.)
@@ -37,6 +38,7 @@ impl MonoApp {
         let user = s.primary_user().cloned();
         let restoring = s.account(primary).is_some_and(|a| a.restoring);
         let can_back = s.can_go_back();
+        let update_status = s.update.status.clone();
         let in_settings = self.is_settings_open();
         let theme = cx.theme();
 
@@ -144,6 +146,52 @@ impl MonoApp {
                                 })),
                         )),
                     })
+                    .when_some(
+                        match &update_status {
+                            UpdateStatus::Available { version, .. }
+                            | UpdateStatus::ManualAvailable { version, .. } => Some((
+                                t!("updater.badge_available").into_owned(),
+                                t!("updater.badge_available_tip", version = version).into_owned(),
+                                false,
+                                false,
+                            )),
+                            UpdateStatus::Downloading { progress, .. } => Some((
+                                t!("updater.badge_downloading", progress = progress).into_owned(),
+                                t!("updater.downloading_short").into_owned(),
+                                false,
+                                true,
+                            )),
+                            UpdateStatus::ReadyToRestart { version, .. } => Some((
+                                t!("updater.badge_restart").into_owned(),
+                                t!("updater.badge_restart_tip", version = version).into_owned(),
+                                true,
+                                false,
+                            )),
+                            _ => None,
+                        },
+                        |this, (label, tooltip, restart_now, loading)| {
+                            let state = state.clone();
+                            this.child(control(
+                                Button::new("update-badge")
+                                    .icon(lucide("download"))
+                                    .label(label)
+                                    .small()
+                                    .loading(loading)
+                                    .when(restart_now, |b| b.primary())
+                                    .when(!restart_now, |b| b.outline())
+                                    .tooltip(tooltip)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if restart_now {
+                                            state.update(cx, |s, cx| {
+                                                s.apply_update_and_restart(cx);
+                                            });
+                                        } else {
+                                            this.open_settings_window(cx);
+                                        }
+                                    })),
+                            ))
+                        },
+                    )
                     .child(control(
                         Button::new("settings")
                             .icon(IconName::Settings)

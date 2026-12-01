@@ -269,6 +269,10 @@ pub struct Settings {
     pub audio_cache_mb: u64,
     /// UI language; `Auto` follows the system language.
     pub language: crate::i18n::Language,
+    /// Preferred Velopack release channel (`Auto` follows the installed track).
+    pub update_channel: crate::updater::UpdateChannel,
+    /// Check GitHub Releases automatically on startup and periodically in the background.
+    pub auto_check_updates: bool,
 }
 
 impl Default for Settings {
@@ -284,6 +288,8 @@ impl Default for Settings {
             global_hotkeys: true,
             audio_cache_mb: DEFAULT_CACHE_LIMIT_MB,
             language: crate::i18n::Language::Auto,
+            update_channel: crate::updater::UpdateChannel::Auto,
+            auto_check_updates: true,
         }
     }
 }
@@ -341,6 +347,8 @@ pub enum AppEvent {
     Navigated,
     /// The UI language changed; views refresh cached labels and placeholders.
     LanguageChanged,
+    /// Velopack staged an update; exit cleanly so `Update.exe` can apply and relaunch.
+    QuitForUpdate,
 }
 
 /// One connected music platform and the user's data on it.
@@ -475,6 +483,7 @@ pub struct AppState {
     pub status: Status,
     pub lyrics: Load<Lyrics>,
     pub settings: Settings,
+    pub update: crate::updater::UpdateState,
     /// Quality actually delivered for the current track.
     pub stream_quality: Option<Quality>,
     /// Qualities the account can play for the current track (`None` = unknown).
@@ -502,6 +511,7 @@ pub struct AppState {
     autoplay_route: Option<Route>,
     _ticker: Task<()>,
     _local_watcher: Task<()>,
+    _update_checker: Task<()>,
 }
 
 impl EventEmitter<AppEvent> for AppState {}
@@ -645,6 +655,39 @@ impl AppState {
             }
         });
 
+        let update = crate::updater::UpdateState::detect();
+        let update_checker = cx.spawn(async move |this, cx| {
+            // Skip automatic background checks in debug builds unless opted in
+            // (manual "Check for Updates" still works everywhere).
+            let disabled = std::env::var("MONO_NO_UPDATE_CHECK").is_ok_and(|v| v == "1")
+                || (cfg!(debug_assertions)
+                    && !std::env::var("MONO_DEV_AUTO_UPDATE").is_ok_and(|v| v == "1"));
+            if disabled {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            loop {
+                let ok = this.update(cx, |this, cx| {
+                    if this.settings.auto_check_updates
+                        && matches!(
+                            this.update.status,
+                            crate::updater::UpdateStatus::Idle
+                                | crate::updater::UpdateStatus::UpToDate
+                                | crate::updater::UpdateStatus::Error(_)
+                        )
+                    {
+                        this.check_for_updates(false, cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(6 * 60 * 60))
+                    .await;
+            }
+        });
+
         let recent = db.list_play_history(RECENT_DISPLAY_LIMIT);
         let mut this = Self {
             db,
@@ -681,6 +724,7 @@ impl AppState {
             status,
             lyrics: Load::Idle,
             settings,
+            update,
             stream_quality: None,
             track_qualities: None,
             like_count: None,
@@ -699,6 +743,7 @@ impl AppState {
             autoplay_route: None,
             _ticker: ticker,
             _local_watcher: local_watcher,
+            _update_checker: update_checker,
         };
         this.bootstrap(cx);
         if restored_session {
@@ -1251,6 +1296,234 @@ impl AppState {
             .unwrap_or(false)
         {
             self.save_playback_queue();
+        }
+    }
+
+    /// Save playback state and cleanly stop playback backends (including the
+    /// hidden Spotify WebView2 host) right before the process exits.
+    pub fn prepare_for_quit(&mut self) {
+        self.save_playback();
+        for backend in &self.backends {
+            backend.pause();
+        }
+        self.spotify_player.shutdown();
+    }
+
+    pub fn set_update_channel(
+        &mut self,
+        channel: crate::updater::UpdateChannel,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.update_channel == channel {
+            return;
+        }
+        self.settings.update_channel = channel;
+        self.save_settings();
+        if !self.update.status.is_busy() {
+            self.update.status = crate::updater::UpdateStatus::Idle;
+        }
+        cx.notify();
+    }
+
+    pub fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.auto_check_updates == enabled {
+            return;
+        }
+        self.settings.auto_check_updates = enabled;
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        use crate::updater::{CheckOutcome, UpdateStatus};
+
+        if self.update.status.is_busy() {
+            return;
+        }
+        let installed = self.update.installed;
+        let pref = self.settings.update_channel;
+        let installed_channel = self.update.installed_channel.clone();
+        self.update.status = UpdateStatus::Checking;
+        cx.notify();
+
+        let task = cx.background_executor().spawn(async move {
+            crate::updater::check_blocking(installed, pref, installed_channel.as_deref())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update.last_checked_at = Some(Instant::now());
+                match result {
+                    Ok(CheckOutcome::UpToDate) => {
+                        this.update.status = UpdateStatus::UpToDate;
+                        if manual {
+                            cx.emit(AppEvent::Notify(
+                                t!("updater.up_to_date_toast").into_owned(),
+                            ));
+                        }
+                    }
+                    Ok(CheckOutcome::Available {
+                        version,
+                        notes,
+                        info,
+                    }) => {
+                        let ver_toast = version.clone();
+                        this.update.status = UpdateStatus::Available {
+                            version,
+                            notes,
+                            info,
+                        };
+                        cx.emit(AppEvent::Notify(
+                            t!("updater.available_toast", version = ver_toast).into_owned(),
+                        ));
+                    }
+                    Ok(CheckOutcome::ManualAvailable {
+                        version,
+                        notes,
+                        release_url,
+                    }) => {
+                        let ver_toast = version.clone();
+                        this.update.status = UpdateStatus::ManualAvailable {
+                            version,
+                            notes,
+                            release_url,
+                        };
+                        if manual {
+                            cx.emit(AppEvent::Notify(
+                                t!("updater.available_toast", version = ver_toast).into_owned(),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("updater: check failed: {err}");
+                        this.update.status = UpdateStatus::Error(err.clone());
+                        if manual {
+                            cx.emit(AppEvent::Error(
+                                t!("updater.check_failed", error = err).into_owned(),
+                            ));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn download_update(&mut self, cx: &mut Context<Self>) {
+        use crate::updater::UpdateStatus;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+        let (version, notes, info) = match &self.update.status {
+            UpdateStatus::Available {
+                version,
+                notes,
+                info,
+            } => (version.clone(), notes.clone(), info.clone()),
+            _ => return,
+        };
+
+        let pref = self.settings.update_channel;
+        let installed_channel = self.update.installed_channel.clone();
+        self.update.status = UpdateStatus::Downloading {
+            version: version.clone(),
+            progress: 0,
+            notes: notes.clone(),
+        };
+        cx.notify();
+
+        let pct_atomic = Arc::new(AtomicU8::new(0));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let pct_writer = pct_atomic.clone();
+        let done_writer = done_flag.clone();
+
+        let download_task = cx.background_executor().spawn(async move {
+            let res = crate::updater::download_blocking(
+                pref,
+                installed_channel.as_deref(),
+                &info,
+                move |p| {
+                    pct_writer.store(p, Ordering::Relaxed);
+                },
+            );
+            done_writer.store(true, Ordering::Release);
+            res
+        });
+
+        let pct_reader = pct_atomic;
+        let done_reader = done_flag;
+        cx.spawn(async move |this, cx| {
+            let mut last_seen = 0u8;
+            while !done_reader.load(Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let cur = pct_reader.load(Ordering::Relaxed);
+                if cur != last_seen {
+                    last_seen = cur;
+                    let _ = this.update(cx, |this, cx| {
+                        if let UpdateStatus::Downloading { progress, .. } = &mut this.update.status
+                        {
+                            *progress = cur;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+
+            let result = download_task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(asset) => {
+                        let ver_toast = version.clone();
+                        this.update.status = UpdateStatus::ReadyToRestart {
+                            version,
+                            notes,
+                            asset,
+                        };
+                        cx.emit(AppEvent::Notify(
+                            t!("updater.ready_toast", version = ver_toast).into_owned(),
+                        ));
+                    }
+                    Err(err) => {
+                        log::warn!("updater: download failed: {err}");
+                        this.update.status = UpdateStatus::Error(err.clone());
+                        cx.emit(AppEvent::Error(
+                            t!("updater.download_failed", error = err).into_owned(),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_update_and_restart(&mut self, cx: &mut Context<Self>) {
+        use crate::updater::UpdateStatus;
+
+        let (version, asset) = match &self.update.status {
+            UpdateStatus::ReadyToRestart { version, asset, .. } => (version.clone(), asset.clone()),
+            _ => return,
+        };
+
+        self.update.status = UpdateStatus::Applying {
+            version: version.clone(),
+        };
+        cx.notify();
+
+        match crate::updater::stage_apply_and_restart(&asset) {
+            Ok(()) => {
+                cx.emit(AppEvent::QuitForUpdate);
+            }
+            Err(err) => {
+                log::error!("updater: failed to stage restart apply: {err}");
+                self.update.status = UpdateStatus::Error(err.clone());
+                cx.emit(AppEvent::Error(
+                    t!("updater.apply_failed", error = err).into_owned(),
+                ));
+                cx.notify();
+            }
         }
     }
 

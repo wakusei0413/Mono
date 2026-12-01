@@ -230,6 +230,7 @@ impl MonoApp {
                     hidden_close.set(true);
                     return false;
                 }
+                state_close.update(cx, |s, _| s.prepare_for_quit());
                 if let Some(handle) = settings_close.take() {
                     let _ = handle.update(cx, |_, w, _| w.remove_window());
                 }
@@ -272,6 +273,9 @@ impl MonoApp {
                         this.refresh_placeholders(window, cx);
                         this.retranslate_tray();
                         cx.notify();
+                    }
+                    AppEvent::QuitForUpdate => {
+                        this.quit_app(window, cx);
                     }
                 },
             ),
@@ -488,7 +492,7 @@ impl MonoApp {
     }
 
     fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.update(cx, |s, _| s.save_playback());
+        self.state.update(cx, |s, _| s.prepare_for_quit());
         self.force_quit.set(true);
         self.close_settings_window(cx);
         // Drop tray & hotkeys cleanly before quitting.

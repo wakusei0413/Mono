@@ -199,6 +199,16 @@ impl SpotifyPlayer {
         host::close(&s);
     }
 
+    /// Tear down the hidden WebView2 host and wait briefly for its thread to
+    /// exit (used when quitting or restarting for an update so no file handles
+    /// stay locked).
+    pub fn shutdown(&self) {
+        self.reset();
+        if let Some(handle) = self.thread.lock().take() {
+            let _ = handle.join();
+        }
+    }
+
     fn send(&self, cmd: Value) {
         let mut s = self.shared.lock();
         s.pending.push(cmd);

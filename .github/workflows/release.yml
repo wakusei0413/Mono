@@ -88,7 +88,7 @@ jobs:
           fi
 
   build-windows:
-    name: Windows (x86_64 MSI)
+    name: Windows (x86_64 Velopack)
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: windows-latest
@@ -150,7 +150,6 @@ jobs:
           $semverCore = $Matches[1]
           $suffix = $Matches[2]
           $appVersion = "$semverCore$suffix"
-          $artifactVersion = $appVersion
           $isPrerelease = if ($suffix -match "-") { "true" } else { "false" }
 
           # For stable releases, enforce that Cargo.toml matches the released version.
@@ -158,23 +157,22 @@ jobs:
             throw "Stable release tag '$tag' does not match Cargo.toml version '$baseVersion'. Please update Cargo.toml to '$semverCore' first."
           }
 
-          # MSI ProductVersion supports 4 numeric fields (Major.Minor.Build.Revision, max 255.255.65535.65535).
-          if ($suffix -match '\.(\d+)$') {
-            $rev = [Math]::Min([int]$Matches[1], 65535)
-            $msiVersion = "$semverCore.$rev"
-          } else {
-            $msiVersion = $semverCore
-          }
-
           if ($suffix -match '^-nightly') {
+            $track = "nightly"
             $releaseName = "Mono Nightly $appVersion ($shortSha)"
           } elseif ($suffix -match '^-beta') {
+            $track = "beta"
             $releaseName = "Mono Beta $appVersion ($shortSha)"
           } elseif ($isPrerelease -eq "true") {
+            $track = "beta"
             $releaseName = "Mono $appVersion ($shortSha)"
           } else {
+            $track = "stable"
             $releaseName = "Mono v$appVersion"
           }
+
+          # Platform-scoped Velopack channel (matches updater.rs::platform_prefix()).
+          $vpkChannel = "win-x64-$track"
 
           # Stable releases diff against the previous stable tag (full changelog between stable versions);
           # Nightly/Beta releases diff against the most recent v* tag (incremental changes since last build).
@@ -221,12 +219,12 @@ jobs:
             $bodyLines.Add("**Compare**: https://github.com/${{ github.repository }}/compare/$prevTag...$tag")
           }
           $body = $bodyLines -join "`n"
+          Set-Content -Path release-notes.md -Value $body -Encoding utf8NoBOM
 
           "sync_tag=$(if ($syncTag) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "app_version=$appVersion" >> $env:GITHUB_OUTPUT
-          "artifact_version=$artifactVersion" >> $env:GITHUB_OUTPUT
-          "msi_version=$msiVersion" >> $env:GITHUB_OUTPUT
+          "vpk_channel=$vpkChannel" >> $env:GITHUB_OUTPUT
           "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
           "release_name=$releaseName" >> $env:GITHUB_OUTPUT
           "body<<EOF" >> $env:GITHUB_OUTPUT
@@ -255,35 +253,84 @@ jobs:
           MONO_VERSION: ${{ steps.meta.outputs.app_version }}
         run: cargo build --release -p mono-desktop
 
-      - name: Setup .NET 8 for WiX v5
+      - name: Setup .NET 8 for Velopack CLI
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
 
-      - name: Install WiX v5
+      - name: Install Velopack CLI (vpk)
         shell: pwsh
         run: |
-          dotnet tool install --global wix --version 5.0.2
+          dotnet tool install --global vpk --version 1.2.161
           "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & "$env:USERPROFILE\.dotnet\tools\wix.exe" extension add -g WixToolset.UI.wixext/5.0.2
 
-      - name: Build MSI installer
+      - name: Pack Velopack release (Setup + Portable + Delta)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $artifactVersion = "${{ steps.meta.outputs.artifact_version }}"
-          $msiVersion = "${{ steps.meta.outputs.msi_version }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $msi = "dist/Mono-$artifactVersion-x86_64.msi"
-          wix build apps/mono-desktop/wix/main.wxs `
-            -ext WixToolset.UI.wixext `
-            -arch x64 `
-            -culture zh-CN `
-            -d "Version=$msiVersion" `
-            -d "ExePath=target/release/mono.exe" `
-            -d "IconPath=apps/mono-desktop/assets/mono.ico" `
-            -o $msi
-          $hash = (Get-FileHash -Algorithm SHA256 $msi).Hash.ToLowerInvariant()
-          "$hash  Mono-$artifactVersion-x86_64.msi" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+          $appVersion = "${{ steps.meta.outputs.app_version }}"
+          $vpkChannel = "${{ steps.meta.outputs.vpk_channel }}"
+          $isPrerelease = "${{ steps.meta.outputs.prerelease }}"
+
+          New-Item -ItemType Directory -Force -Path stage, dist, upload | Out-Null
+          Copy-Item "target/release/mono.exe" "stage/mono.exe"
+
+          # Pull the previous release for this channel so Velopack generates a small delta patch.
+          $dlArgs = @(
+            "download", "github",
+            "--repoUrl", "https://github.com/${{ github.repository }}",
+            "--token", $env:GH_TOKEN,
+            "--channel", $vpkChannel,
+            "--outputDir", "dist"
+          )
+          if ($isPrerelease -eq "true") {
+            $dlArgs += "--pre"
+          }
+          & vpk @dlArgs
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No previous Velopack release found for channel '$vpkChannel' (expected on first release); building full package."
+          }
+
+          # Remove any previously downloaded installers so upload/ only receives freshly packed installers.
+          Get-ChildItem -Path dist -Include *.exe, *.zip -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
+
+          vpk pack `
+            --packId "Mono" `
+            --packTitle "Mono" `
+            --packAuthors "Mono" `
+            --packVersion "$appVersion" `
+            --packDir "stage" `
+            --mainExe "mono.exe" `
+            --icon "apps/mono-desktop/assets/mono.ico" `
+            --aumid "Mono.Desktop" `
+            --shortcuts "Desktop,StartMenuRoot" `
+            --channel "$vpkChannel" `
+            --releaseNotes "release-notes.md" `
+            --delta BestSpeed `
+            --outputDir "dist"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "vpk pack failed with exit code $LASTEXITCODE"
+          }
+
+          # Collect only the newly built artifacts + updated channel feed for this GitHub Release.
+          Copy-Item "dist/releases.$vpkChannel.json" "upload/"
+          Get-ChildItem -Path dist -Filter "*-Setup.exe" | Copy-Item -Destination "upload/"
+          Get-ChildItem -Path dist -Filter "*-Portable.zip" | Copy-Item -Destination "upload/"
+          Get-ChildItem -Path dist -Filter "Mono-$appVersion-*.nupkg" | Copy-Item -Destination "upload/"
+
+          $checksumLines = Get-ChildItem -Path upload -File |
+            Where-Object { $_.Extension -in ".exe", ".zip", ".nupkg" } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+          $checksumLines | Out-File -FilePath "upload/SHA256SUMS.txt" -Encoding ascii
+
+          Write-Host "Prepared release artifacts:"
+          Get-ChildItem -Path upload | Format-Table Name, Length -AutoSize
 
       - name: Sync tag for manual or scheduled release
         if: steps.meta.outputs.sync_tag == 'true'
@@ -304,6 +351,4 @@ jobs:
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           make_latest: ${{ steps.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: false
-          files: |
-            dist/*.msi
-            dist/SHA256SUMS.txt
+          files: upload/*

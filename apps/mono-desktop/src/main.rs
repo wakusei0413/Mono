@@ -8,6 +8,8 @@ mod backdrop;
 mod hotkeys;
 mod i18n;
 mod image_cache;
+mod instance;
+mod logging;
 mod media;
 mod runtime;
 mod smooth_scroll;
@@ -17,6 +19,7 @@ mod theme;
 mod touch;
 mod tray;
 mod ui;
+mod updater;
 mod webview_login;
 
 rust_i18n::i18n!("locales", fallback = "en");
@@ -31,10 +34,16 @@ pub const APP_VERSION: &str = match option_env!("MONO_VERSION") {
 };
 
 fn main() {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,naga=warn,wgpu=warn"),
-    )
-    .init();
+    logging::init();
+
+    // Must run before single-instance locking or window creation: Velopack
+    // invokes the binary with internal lifecycle hook flags during install,
+    // update, and uninstall, and auto-applies staged updates on startup.
+    updater::init_velopack();
+
+    let Some(_instance_guard) = instance::acquire() else {
+        return;
+    };
 
     // Must run before any window exists.
     app_identity::register();

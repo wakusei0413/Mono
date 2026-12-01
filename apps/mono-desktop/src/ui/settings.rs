@@ -17,6 +17,7 @@ use rust_i18n::t;
 use crate::assets::own;
 use crate::i18n::Language;
 use crate::state::{AppEvent, AppState};
+use crate::updater::{UpdateChannel, UpdateStatus};
 
 use super::login::open_login_dialog;
 use super::widgets::{lucide, own_icon, sz, thumb};
@@ -57,6 +58,19 @@ fn card(cx: &App) -> Div {
         .border_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().background)
+}
+
+fn settings_row(label: &str, hint: &str, control: AnyElement, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    card(cx)
+        .child(
+            v_flex()
+                .flex_1()
+                .gap_1()
+                .child(div().font_semibold().child(label.to_string()))
+                .child(div().text_sm().text_color(muted).child(hint.to_string())),
+        )
+        .child(control)
 }
 
 fn badge(id: ProviderId) -> impl IntoElement {
@@ -276,6 +290,295 @@ impl SettingsWindow {
             _touch: crate::touch::WindowsTouch::install(window, cx),
             _subscriptions: subscriptions,
         }
+    }
+
+    #[inline(never)]
+    fn render_about_and_updates(&self, cx: &App) -> AnyElement {
+        let state = self.state.clone();
+        let s = self.state.read(cx);
+        let update_channel = s.settings.update_channel;
+        let auto_check_updates = s.settings.auto_check_updates;
+        let update_installed = s.update.installed;
+        let update_effective_channel = s.update.effective_channel(update_channel);
+        let update_status = s.update.status.clone();
+        let muted = cx.theme().muted_foreground;
+        let data_dir = mono_core::storage::data_dir();
+        let log_dir = crate::logging::log_dir();
+
+        let update_channel_label = |ch: UpdateChannel| -> String {
+            match ch {
+                UpdateChannel::Auto => t!("updater.channel_auto").into_owned(),
+                UpdateChannel::Stable => t!("updater.channel_stable").into_owned(),
+                UpdateChannel::Beta => t!("updater.channel_beta").into_owned(),
+                UpdateChannel::Nightly => t!("updater.channel_nightly").into_owned(),
+            }
+        };
+        let update_channel_row = h_flex()
+            .gap_2()
+            .children(UpdateChannel::ALL.iter().map(|&ch| {
+                let state = state.clone();
+                let selected = update_channel == ch;
+                Button::new(SharedString::from(format!("upd-ch-{}", ch.key())))
+                    .label(update_channel_label(ch))
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_update_channel(ch, cx))
+                    })
+            }));
+        let auto_update_toggle = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("auto-upd-on")
+                    .label(t!("common.on"))
+                    .selected(auto_check_updates)
+                    .when(auto_check_updates, |b| b.primary())
+                    .when(!auto_check_updates, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_auto_check_updates(true, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("auto-upd-off")
+                    .label(t!("common.off"))
+                    .selected(!auto_check_updates)
+                    .when(!auto_check_updates, |b| b.primary())
+                    .when(auto_check_updates, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_auto_check_updates(false, cx))
+                    })
+            });
+
+        let (update_hint, update_notes): (String, Option<String>) = match &update_status {
+            UpdateStatus::Idle => (
+                if update_installed {
+                    t!("updater.status_idle").into_owned()
+                } else {
+                    t!("updater.status_unpacked").into_owned()
+                },
+                None,
+            ),
+            UpdateStatus::Checking => (t!("updater.status_checking").into_owned(), None),
+            UpdateStatus::UpToDate => (t!("updater.status_up_to_date").into_owned(), None),
+            UpdateStatus::Available { version, notes, .. } => (
+                t!("updater.status_available", version = version).into_owned(),
+                (!notes.trim().is_empty()).then(|| notes.clone()),
+            ),
+            UpdateStatus::ManualAvailable { version, notes, .. } => (
+                t!("updater.status_manual_available", version = version).into_owned(),
+                (!notes.trim().is_empty()).then(|| notes.clone()),
+            ),
+            UpdateStatus::Downloading {
+                version,
+                progress,
+                notes,
+            } => (
+                t!(
+                    "updater.status_downloading",
+                    version = version,
+                    progress = progress
+                )
+                .into_owned(),
+                (!notes.trim().is_empty()).then(|| notes.clone()),
+            ),
+            UpdateStatus::ReadyToRestart { version, notes, .. } => (
+                t!("updater.status_ready", version = version).into_owned(),
+                (!notes.trim().is_empty()).then(|| notes.clone()),
+            ),
+            UpdateStatus::Applying { version } => (
+                t!("updater.status_applying", version = version).into_owned(),
+                None,
+            ),
+            UpdateStatus::Error(err) => {
+                (t!("updater.status_error", error = err).into_owned(), None)
+            }
+        };
+
+        let update_actions: AnyElement = match &update_status {
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+                let state = state.clone();
+                Button::new("check-updates")
+                    .icon(lucide("refresh-cw"))
+                    .label(t!("updater.check_now"))
+                    .outline()
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.check_for_updates(true, cx))
+                    })
+                    .into_any_element()
+            }
+            UpdateStatus::Checking => Button::new("check-updates-busy")
+                .label(t!("updater.checking"))
+                .outline()
+                .loading(true)
+                .disabled(true)
+                .into_any_element(),
+            UpdateStatus::Available { .. } => h_flex()
+                .gap_2()
+                .child({
+                    let state = state.clone();
+                    Button::new("download-update")
+                        .icon(lucide("download"))
+                        .label(t!("updater.download"))
+                        .primary()
+                        .on_click(move |_, _, cx| state.update(cx, |s, cx| s.download_update(cx)))
+                })
+                .child({
+                    let state = state.clone();
+                    Button::new("recheck-updates")
+                        .icon(lucide("refresh-cw"))
+                        .outline()
+                        .tooltip(t!("updater.check_now"))
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |s, cx| s.check_for_updates(true, cx))
+                        })
+                })
+                .into_any_element(),
+            UpdateStatus::ManualAvailable { release_url, .. } => {
+                let url = release_url.clone();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("open-release-url")
+                            .icon(lucide("external-link"))
+                            .label(t!("updater.open_release"))
+                            .primary()
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    )
+                    .child({
+                        let state = state.clone();
+                        Button::new("recheck-updates-manual")
+                            .icon(lucide("refresh-cw"))
+                            .outline()
+                            .tooltip(t!("updater.check_now"))
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |s, cx| s.check_for_updates(true, cx))
+                            })
+                    })
+                    .into_any_element()
+            }
+            UpdateStatus::Downloading { progress, .. } => Button::new("downloading-update")
+                .label(t!("updater.badge_downloading", progress = progress))
+                .outline()
+                .loading(true)
+                .disabled(true)
+                .into_any_element(),
+            UpdateStatus::ReadyToRestart { .. } => {
+                let state = state.clone();
+                Button::new("restart-update")
+                    .icon(lucide("refresh-cw"))
+                    .label(t!("updater.restart_to_update"))
+                    .primary()
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.apply_update_and_restart(cx))
+                    })
+                    .into_any_element()
+            }
+            UpdateStatus::Applying { .. } => Button::new("applying-update")
+                .label(t!("updater.applying"))
+                .primary()
+                .loading(true)
+                .disabled(true)
+                .into_any_element(),
+        };
+
+        let update_notes_preview = update_notes.map(|raw| {
+            let trimmed: String = raw
+                .lines()
+                .filter(|l| !l.trim().starts_with("<details") && !l.trim().starts_with("</details"))
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("\n");
+            div()
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary)
+                .text_xs()
+                .text_color(muted)
+                .child(trimmed)
+        });
+
+        let track_badge = match crate::updater::track_from_channel(&update_effective_channel) {
+            "nightly" => Tag::secondary().small().child("Nightly"),
+            "beta" => Tag::secondary().small().child("Beta"),
+            _ => Tag::secondary().small().child("Stable"),
+        };
+
+        let about_update_card = v_flex()
+            .w_full()
+            .px_5()
+            .py_4()
+            .gap_3()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_4()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .child(format!("Mono {}", crate::APP_VERSION)),
+                                    )
+                                    .child(track_badge),
+                            )
+                            .child(div().text_sm().text_color(muted).child(update_hint)),
+                    )
+                    .child(update_actions),
+            )
+            .when_some(update_notes_preview, |d, preview| d.child(preview));
+
+        v_flex()
+            .gap_3()
+            .child(about_update_card)
+            .child(settings_row(
+                t!("updater.channel_title").as_ref(),
+                &t!("updater.channel_hint", channel = update_effective_channel),
+                update_channel_row.into_any_element(),
+                cx,
+            ))
+            .child(settings_row(
+                t!("updater.auto_check_title").as_ref(),
+                t!("updater.auto_check_hint").as_ref(),
+                auto_update_toggle.into_any_element(),
+                cx,
+            ))
+            .child(settings_row(
+                t!("settings.data_title").as_ref(),
+                &t!("settings.data_dir", path = data_dir.display()),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("open-data")
+                            .label(t!("settings.open_data"))
+                            .outline()
+                            .on_click(move |_, _, cx| cx.open_with_system(&data_dir)),
+                    )
+                    .child(
+                        Button::new("open-logs")
+                            .label(t!("settings.open_logs"))
+                            .outline()
+                            .on_click(move |_, _, cx| cx.open_with_system(&log_dir)),
+                    )
+                    .into_any_element(),
+                cx,
+            ))
+            .into_any_element()
     }
 }
 
@@ -696,19 +999,9 @@ impl Render for SettingsWindow {
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
         }));
         let theme_path = crate::theme::theme_path();
-        let data_dir = mono_core::storage::data_dir();
 
-        let row = |label: &str, hint: &str, control: AnyElement| {
-            card(cx)
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .gap_1()
-                        .child(div().font_semibold().child(label.to_string()))
-                        .child(div().text_sm().text_color(muted).child(hint.to_string())),
-                )
-                .child(control)
-        };
+        let row =
+            |label: &str, hint: &str, control: AnyElement| settings_row(label, hint, control, cx);
 
         let body = v_flex()
             .w_full()
@@ -808,15 +1101,7 @@ impl Render for SettingsWindow {
                     )),
             )
             .child(section(t!("settings.about").as_ref(), None, cx))
-            .child(row(
-                &format!("Mono {}", crate::APP_VERSION),
-                &t!("settings.data_dir", path = data_dir.display()),
-                Button::new("open-data")
-                    .label(t!("settings.open_data"))
-                    .outline()
-                    .on_click(move |_, _, cx| cx.open_with_system(&data_dir))
-                    .into_any_element(),
-            ));
+            .child(self.render_about_and_updates(cx));
 
         let theme = cx.theme();
         let title_bar = TitleBar::new()
