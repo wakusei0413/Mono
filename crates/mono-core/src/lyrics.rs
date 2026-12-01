@@ -196,10 +196,33 @@ fn merge_translations(lines: &mut [LyricLine], tr: &[(u64, String)], max_drift_m
             .iter()
             .filter(|(ms, _)| ms.abs_diff(line.time_ms) <= max_drift_ms)
             .min_by_key(|(ms, _)| ms.abs_diff(line.time_ms))
+            && !is_placeholder_translation(t, &line.text)
         {
-            line.translation = Some(t.clone());
+            line.translation = Some(t.trim().to_string());
         }
     }
+}
+
+impl Lyrics {
+    /// Clear translations that carry nothing (see [`is_placeholder_translation`]).
+    pub fn drop_placeholder_translations(&mut self) {
+        for line in &mut self.lines {
+            if line
+                .translation
+                .as_deref()
+                .is_some_and(|t| is_placeholder_translation(t, &line.text))
+            {
+                line.translation = None;
+            }
+        }
+    }
+}
+
+/// A translation line that carries nothing: empty, only slashes (QQ Music
+/// fills untranslated lines such as credits with `//`), or the original text.
+fn is_placeholder_translation(tr: &str, original: &str) -> bool {
+    let tr = tr.trim();
+    tr.is_empty() || tr.chars().all(|c| c == '/' || c.is_whitespace()) || tr == original.trim()
 }
 
 fn parse_pair_ms(tag: &str) -> Option<(u64, u64)> {
@@ -430,5 +453,15 @@ mod tests {
         let fallback = Lyrics::from_lrc("[00:01.10]風が吹く", Some("[00:01.10]风在吹"));
         word_lyrics.fill_missing_translations(&fallback);
         assert_eq!(word_lyrics.lines[0].translation.as_deref(), Some("风在吹"));
+    }
+
+    #[test]
+    fn placeholder_translations_are_dropped() {
+        let lrc = "[00:00.00]Lyrics by: Cassie Wei\n[00:05.00]Hello\n[00:09.00]Same";
+        let tr = "[00:00.00]//\n[00:05.00]你好\n[00:09.00]Same";
+        let l = Lyrics::from_lrc(lrc, Some(tr));
+        assert_eq!(l.lines[0].translation, None);
+        assert_eq!(l.lines[1].translation.as_deref(), Some("你好"));
+        assert_eq!(l.lines[2].translation, None);
     }
 }

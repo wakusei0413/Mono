@@ -359,15 +359,23 @@ pub fn comments(v: &Value) -> Vec<Comment> {
     arr.iter().filter_map(comment).collect()
 }
 
+/// QQ Music sends line breaks in comments as a literal `\n` (backslash, n).
+fn comment_text(raw: &str) -> String {
+    raw.replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\r\n", "\n")
+        .trim()
+        .to_string()
+}
+
 pub fn comment(v: &Value) -> Option<Comment> {
     let id = id_str(&v["CmId"])
         .or_else(|| id_str(&v["commentid"]))
         .or_else(|| id_str(&v["id"]))?;
     let content = v["Content"]
         .as_str()
-        .or_else(|| v["rootcommentcontent"].as_str())?
-        .trim()
-        .to_string();
+        .or_else(|| v["rootcommentcontent"].as_str())
+        .map(comment_text)?;
     if content.is_empty() {
         return None;
     }
@@ -399,8 +407,8 @@ pub fn comment(v: &Value) -> Option<Comment> {
         .and_then(|arr| arr.first())
         .and_then(|r| {
             let who = r["Nick"].as_str()?.trim();
-            let text = r["Content"].as_str()?.trim();
-            (!who.is_empty() && !text.is_empty()).then(|| (who.to_string(), text.to_string()))
+            let text = comment_text(r["Content"].as_str()?);
+            (!who.is_empty() && !text.is_empty()).then(|| (who.to_string(), text))
         });
 
     Some(Comment {
@@ -417,4 +425,22 @@ pub fn comment(v: &Value) -> Option<Comment> {
         location,
         reply_to,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comment_literal_newlines_become_line_breaks() {
+        let v = serde_json::json!({
+            "CmId": "1",
+            "Nick": "a",
+            "Content": "诗超绊\n对mygo第10集\n不过歌还是很好听的",
+            "RepliedComments": [{ "Nick": "b", "Content": "x\ny" }],
+        });
+        let c = comment(&v).unwrap();
+        assert_eq!(c.content, "诗超绊\n对mygo第10集\n不过歌还是很好听的");
+        assert_eq!(c.reply_to.unwrap().1, "x\ny");
+    }
 }

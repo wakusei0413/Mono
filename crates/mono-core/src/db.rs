@@ -524,7 +524,9 @@ impl Database {
             .ok()
             .flatten();
         let (json, word_timing, ts) = row?;
-        let lyrics = serde_json::from_str(&json).ok()?;
+        let mut lyrics: Lyrics = serde_json::from_str(&json).ok()?;
+        // Entries cached before placeholder translations were filtered.
+        lyrics.drop_placeholder_translations();
         Some(CachedLyrics {
             lyrics,
             has_word_timing: word_timing != 0,
