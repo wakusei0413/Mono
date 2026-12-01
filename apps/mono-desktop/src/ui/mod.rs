@@ -82,10 +82,15 @@ fn win32_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     }
 }
 
-/// Remove the 1px top border Windows draws on `WS_OVERLAPPED` popup windows.
+/// Remove the 1px top border and DWM frame/shadow Windows draws on
+/// `WS_OVERLAPPED` popup windows.
 #[cfg(target_os = "windows")]
 pub(super) fn configure_floating_window(window: &Window) {
     if let Some(hwnd) = win32_hwnd(window) {
+        use windows::Win32::Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
         use windows::Win32::UI::WindowsAndMessaging::{
             GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION, WS_POPUP,
@@ -95,6 +100,20 @@ pub(super) fn configure_floating_window(window: &Window) {
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
             let next = (style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0)) | WS_POPUP.0;
             SetWindowLongPtrW(hwnd, GWL_STYLE, next as isize);
+            let policy = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &policy as *const _ as *const _,
+                std::mem::size_of_val(&policy) as u32,
+            );
+            let corner = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const _,
+                std::mem::size_of_val(&corner) as u32,
+            );
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -233,6 +252,7 @@ pub struct MonoApp {
 
 impl MonoApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::instance::register_main_window(window);
         let state = cx.new(AppState::new);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search.placeholder")));
         let comment_input =
@@ -555,7 +575,10 @@ impl MonoApp {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(820.), px(700.)), cx)),
             window_min_size: Some(size(px(640.), px(520.))),
-            titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("Mono - {}", t!("settings.title")).into()),
+                ..gpui_kit::component::TitleBar::title_bar_options()
+            }),
             app_owns_titlebar_drag: true,
             ..Default::default()
         };
@@ -842,6 +865,11 @@ impl MonoApp {
         use crate::media::SeekDirection;
         use crate::tray::TrayAction as T;
         use souvlaki::MediaControlEvent as E;
+
+        // 0. Second-instance activation request
+        if crate::instance::poll_activate_request() {
+            self.show_window(window, cx);
+        }
 
         // 1. SMTC / OS media controls
         if let Some(media) = self.media.as_mut() {

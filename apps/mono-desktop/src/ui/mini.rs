@@ -41,6 +41,7 @@ impl MiniWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         super::configure_floating_window(window);
+        window.set_window_title("Mono Mini");
         let focus = cx.focus_handle();
         let sub = cx.observe_in(&state, window, |_, _, _, cx| cx.notify());
         Self {

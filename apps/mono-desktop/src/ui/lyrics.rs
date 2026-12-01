@@ -614,7 +614,7 @@ fn now_tabs(state: &Entity<AppState>, current: NowTab, comments: Option<u64>) ->
 ///
 /// Produces a smooth, jitter-free left-to-right feathered glow sweep and a
 /// subtle upward float as each syllable is sung (Apple Music style).
-pub(super) fn render_word_sweep(
+fn render_word_sweep(
     raw_text: &str,
     progress: f32,
     font: &Font,

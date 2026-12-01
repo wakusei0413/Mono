@@ -75,7 +75,10 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(820.)), cx)),
                 window_min_size: Some(size(px(960.), px(640.))),
-                titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Mono".into()),
+                    ..gpui_kit::component::TitleBar::title_bar_options()
+                }),
                 app_owns_titlebar_drag: true,
                 ..Default::default()
             };
