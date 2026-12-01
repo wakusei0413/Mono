@@ -86,23 +86,32 @@ impl MonoApp {
         let has_albums = !s.library_albums().is_empty();
         let has_artists = !s.library_artists().is_empty();
 
+        // 发现: what the platforms recommend; 我的音乐: the user's own library.
+        let discover = SidebarMenu::new().child(nav(
+            state,
+            &route,
+            t!("sidebar.featured"),
+            lucide("sparkles"),
+            Route::Home,
+        ));
+        let discover = feed(
+            discover,
+            Feed::Daily,
+            t!("sidebar.daily").into(),
+            Icon::new(IconName::Calendar),
+        );
+        let discover = feed(
+            discover,
+            Feed::Radio,
+            t!("sidebar.radio").into(),
+            lucide("radio"),
+        );
+
         let mine = feed(
             SidebarMenu::new(),
             Feed::Liked,
             t!("sidebar.liked").into(),
             own_icon(own::HEART_FILL),
-        );
-        let mine = feed(
-            mine,
-            Feed::Daily,
-            t!("sidebar.daily").into(),
-            Icon::new(IconName::Calendar),
-        );
-        let mine = feed(
-            mine,
-            Feed::Radio,
-            t!("sidebar.radio").into(),
-            lucide("radio"),
         );
         let mine = mine.child(nav(
             state,
@@ -163,15 +172,7 @@ impl MonoApp {
             .w(sidebar_width())
             .border_r_0()
             .bg(cx.theme().sidebar)
-            .child(
-                SidebarGroup::new(t!("sidebar.discover")).child(SidebarMenu::new().child(nav(
-                    state,
-                    &route,
-                    t!("sidebar.featured"),
-                    lucide("sparkles"),
-                    Route::Home,
-                ))),
-            )
+            .child(SidebarGroup::new(t!("sidebar.discover")).child(discover))
             .child(SidebarGroup::new(t!("sidebar.my_music")).child(mine))
     }
 }
