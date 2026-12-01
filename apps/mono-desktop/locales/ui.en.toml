@@ -295,6 +295,37 @@ cancelled = "Web sign-in cancelled"
 
 [home]
 retry = "Retry"
+greeting_morning = "Good morning"
+greeting_noon = "Good afternoon"
+greeting_afternoon = "Good afternoon"
+greeting_evening = "Good evening"
+greeting_night = "Late night"
+date = "%{weekday}, %{month} %{day}"
+play_all = "Play"
+daily_more = "and %{count} more"
+
+[home.month]
+m1 = "January"
+m2 = "February"
+m3 = "March"
+m4 = "April"
+m5 = "May"
+m6 = "June"
+m7 = "July"
+m8 = "August"
+m9 = "September"
+m10 = "October"
+m11 = "November"
+m12 = "December"
+
+[home.weekday]
+w0 = "Sunday"
+w1 = "Monday"
+w2 = "Tuesday"
+w3 = "Wednesday"
+w4 = "Thursday"
+w5 = "Friday"
+w6 = "Saturday"
 
 [hotkeys]
 play_pause = "Play / Pause"

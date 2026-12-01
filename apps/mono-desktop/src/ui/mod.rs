@@ -214,6 +214,10 @@ pub struct MonoApp {
     /// User is dragging the progress slider; don't overwrite it from playback.
     seeking: bool,
     home_scroll: ScrollHandle,
+    /// Home element under the pointer (drives its hover spring).
+    home_hover: Option<SharedString>,
+    /// Ambient backdrop of the home hero, tinted by today's lead cover.
+    home_backdrop: crate::backdrop::BackdropController,
     track_list: tracks::TrackListState,
     search_list: search::SearchListState,
     search_box: search_box::SearchBox,
@@ -462,6 +466,8 @@ impl MonoApp {
             volume,
             seeking: false,
             home_scroll: ScrollHandle::new(),
+            home_hover: None,
+            home_backdrop: crate::backdrop::BackdropController::new(),
             track_list: tracks::TrackListState::default(),
             search_list: search::SearchListState::default(),
             search_box: Default::default(),
@@ -967,6 +973,10 @@ impl MonoApp {
 
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let route = self.state.read(cx).route.clone();
+        if route != Route::Home {
+            // Unmounted cards never report the pointer leaving.
+            self.home_hover = None;
+        }
         match route {
             Route::Home => self.render_home(window, cx),
             Route::Search(keyword) => self.render_search(keyword, window, cx),

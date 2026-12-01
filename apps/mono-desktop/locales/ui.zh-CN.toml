@@ -295,6 +295,37 @@ cancelled = "已取消网页登录"
 
 [home]
 retry = "重试"
+greeting_morning = "早上好"
+greeting_noon = "中午好"
+greeting_afternoon = "下午好"
+greeting_evening = "晚上好"
+greeting_night = "夜深了"
+date = "%{month}月%{day}日 %{weekday}"
+play_all = "播放"
+daily_more = "等 %{count} 首"
+
+[home.month]
+m1 = "1"
+m2 = "2"
+m3 = "3"
+m4 = "4"
+m5 = "5"
+m6 = "6"
+m7 = "7"
+m8 = "8"
+m9 = "9"
+m10 = "10"
+m11 = "11"
+m12 = "12"
+
+[home.weekday]
+w0 = "星期日"
+w1 = "星期一"
+w2 = "星期二"
+w3 = "星期三"
+w4 = "星期四"
+w5 = "星期五"
+w6 = "星期六"
 
 [hotkeys]
 play_pause = "播放 / 暂停"

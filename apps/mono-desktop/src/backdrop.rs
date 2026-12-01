@@ -250,6 +250,12 @@ impl BackdropController {
 
     /// Render the ambient backdrop layer (with smooth crossfade on track change).
     pub fn render(&mut self, window: &mut Window) -> AnyElement {
+        self.render_rounded(window, px(0.))
+    }
+
+    /// [`Self::render`] for a rounded card: content masks are rectangular, so
+    /// the images carry the corner radius themselves.
+    pub fn render_rounded(&mut self, window: &mut Window, radius: Pixels) -> AnyElement {
         let mut fade_alpha = 1.0_f32;
         let mut prev_img = None;
 
@@ -278,6 +284,7 @@ impl BackdropController {
                         .absolute()
                         .inset_0()
                         .size_full()
+                        .rounded(radius)
                         .object_fit(ObjectFit::Fill),
                 )
             })
@@ -286,6 +293,7 @@ impl BackdropController {
                     .absolute()
                     .inset_0()
                     .size_full()
+                    .rounded(radius)
                     .object_fit(ObjectFit::Fill)
                     .opacity(fade_alpha),
             )

@@ -2618,6 +2618,10 @@ impl AppState {
         let Some(p) = self.provider(primary) else {
             return;
         };
+        // The home hero shows today's daily picks as a cover deck.
+        if self.provider_caps(primary).has(Capability::Daily) {
+            self.ensure_loaded(&Route::Daily(primary), false, cx);
+        }
         if !matches!(self.home, Load::Ready(_)) {
             if let Some(cached) = self.db.load_collection::<Vec<HomeSection>>(primary, "home") {
                 self.home = Load::Ready(cached);
