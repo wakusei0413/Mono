@@ -1,0 +1,18 @@
+_version = 1
+
+[error]
+api = "哔哩哔哩接口错误 %{code}: %{msg} (%{path})"
+risk_control = "哔哩哔哩暂时拒绝了请求（风控 %{code}），请稍后再试"
+login_required = "需要登录哔哩哔哩"
+video_missing = "视频不存在或已失效"
+playlist_missing = "收藏夹不存在"
+album_missing = "合集不存在"
+creator_missing = "创作者不存在"
+no_audio = "该视频没有可播放的音频（可能是充电专属或已下架）"
+create_failed = "创建收藏夹失败"
+not_a_folder = "只能添加到自己的收藏夹"
+playlist_name_empty = "收藏夹名称不能为空"
+comment_post_failed = "评论发布失败"
+
+[login]
+confirm_missing = "登录已确认，但未拿到登录凭据 (SESSDATA)"

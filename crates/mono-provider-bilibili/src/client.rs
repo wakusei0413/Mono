@@ -1,0 +1,403 @@
+//! HTTP plumbing: cookies, the `buvid` device cookies, WBI request signing
+//! and response-code checking.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use md5::{Digest, Md5};
+use mono_core::SessionHealth;
+use parking_lot::Mutex;
+use reqwest::header::{self, HeaderMap};
+use rust_i18n::t;
+use serde_json::Value;
+
+pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
+pub const REFERER: &str = "https://www.bilibili.com/";
+pub const ORIGIN: &str = "https://www.bilibili.com";
+pub const API: &str = "https://api.bilibili.com";
+
+/// Cookies that make up a signed-in session.
+pub const SESSION_COOKIES: [&str; 5] = [
+    "SESSDATA",
+    "bili_jct",
+    "DedeUserID",
+    "DedeUserID__ckMd5",
+    "sid",
+];
+
+/// Cookies worth keeping from `Set-Cookie`.
+const KEPT_COOKIES: [&str; 9] = [
+    "SESSDATA",
+    "bili_jct",
+    "DedeUserID",
+    "DedeUserID__ckMd5",
+    "sid",
+    "buvid3",
+    "buvid4",
+    "b_nut",
+    "bili_ticket",
+];
+
+/// Re-fetch the WBI keys after this long (Bilibili rotates them daily).
+const WBI_TTL: Duration = Duration::from_secs(60 * 60);
+
+const MIXIN_KEY_ENC_TAB: [usize; 64] = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
+    28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25,
+    54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+];
+
+pub struct Client {
+    http: reqwest::Client,
+    cookies: Mutex<BTreeMap<String, String>>,
+    /// `(mixin key, fetched at)`.
+    wbi: Mutex<Option<(String, Instant)>>,
+    pub health: SessionHealth,
+}
+
+impl Client {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .gzip(true)
+            .timeout(Duration::from_secs(20))
+            .build()
+            .expect("http client");
+        Self {
+            http,
+            cookies: Mutex::new(BTreeMap::new()),
+            wbi: Mutex::new(None),
+            health: SessionHealth::default(),
+        }
+    }
+
+    pub fn cookie(&self, name: &str) -> Option<String> {
+        self.cookies.lock().get(name).cloned()
+    }
+
+    pub fn cookies(&self) -> BTreeMap<String, String> {
+        self.cookies.lock().clone()
+    }
+
+    pub fn set_cookies(&self, map: BTreeMap<String, String>) {
+        self.cookies.lock().extend(map);
+    }
+
+    pub fn clear_session(&self) {
+        let mut c = self.cookies.lock();
+        for k in SESSION_COOKIES {
+            c.remove(k);
+        }
+    }
+
+    pub fn is_logged_in(&self) -> bool {
+        self.cookies.lock().contains_key("SESSDATA")
+    }
+
+    pub fn csrf(&self) -> String {
+        self.cookie("bili_jct").unwrap_or_default()
+    }
+
+    fn cookie_header(&self) -> String {
+        self.cookies
+            .lock()
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    pub fn absorb_cookies(&self, headers: &HeaderMap) {
+        for value in headers.get_all(header::SET_COOKIE) {
+            let Ok(s) = value.to_str() else { continue };
+            let Some((k, v)) = s.split(';').next().and_then(|kv| kv.split_once('=')) else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            if v.is_empty() || !KEPT_COOKIES.contains(&k) {
+                continue;
+            }
+            log::debug!("bilibili cookie received: {k}");
+            self.cookies.lock().insert(k.to_string(), v.to_string());
+        }
+    }
+
+    /// The anonymous device cookies (`buvid3` / `buvid4`). Without them
+    /// search and several other endpoints answer `-412`.
+    async fn ensure_buvid(&self) -> Result<()> {
+        if self.cookies.lock().contains_key("buvid3") {
+            return Ok(());
+        }
+        let resp = self
+            .http
+            .get(format!("{API}/x/frontend/finger/spi"))
+            .header(header::USER_AGENT, UA)
+            .header(header::REFERER, REFERER)
+            .send()
+            .await?;
+        let v: Value = resp.json().await?;
+        let mut c = self.cookies.lock();
+        if let Some(b3) = v["data"]["b_3"].as_str() {
+            c.insert("buvid3".into(), b3.to_string());
+        }
+        if let Some(b4) = v["data"]["b_4"].as_str() {
+            c.insert("buvid4".into(), b4.to_string());
+        }
+        c.entry("b_nut".into())
+            .or_insert_with(|| (mono_core::now_ms() / 1000).to_string());
+        Ok(())
+    }
+
+    async fn mixin_key(&self, force: bool) -> Result<String> {
+        if !force
+            && let Some((key, at)) = self.wbi.lock().clone()
+            && at.elapsed() < WBI_TTL
+        {
+            return Ok(key);
+        }
+        // `nav` answers -101 when signed out but still carries the keys.
+        let v = self.get_raw(&format!("{API}/x/web-interface/nav"), &[]).await?;
+        let stem = |url: &str| {
+            url.rsplit('/')
+                .next()
+                .and_then(|f| f.split('.').next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let img = stem(v["data"]["wbi_img"]["img_url"].as_str().unwrap_or_default());
+        let sub = stem(v["data"]["wbi_img"]["sub_url"].as_str().unwrap_or_default());
+        if img.is_empty() || sub.is_empty() {
+            bail!("bilibili: missing wbi keys");
+        }
+        let key = mixin_key(&format!("{img}{sub}"));
+        *self.wbi.lock() = Some((key.clone(), Instant::now()));
+        Ok(key)
+    }
+
+    /// GET without checking `code`.
+    pub async fn get_raw(&self, url: &str, params: &[(&str, String)]) -> Result<Value> {
+        self.ensure_buvid().await?;
+        let query = encode_query(params);
+        let full = if query.is_empty() {
+            url.to_string()
+        } else {
+            format!("{url}?{query}")
+        };
+        let resp = self
+            .http
+            .get(&full)
+            .header(header::USER_AGENT, UA)
+            .header(header::REFERER, REFERER)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, self.cookie_header())
+            .send()
+            .await?;
+        self.read_json(resp).await
+    }
+
+    pub async fn read_json(&self, resp: reqwest::Response) -> Result<Value> {
+        self.absorb_cookies(resp.headers());
+        let status = resp.status();
+        let text = resp.text().await?;
+        serde_json::from_str(&text).with_context(|| {
+            format!(
+                "Bilibili returned non-JSON ({status}): {}",
+                text.chars().take(200).collect::<String>()
+            )
+        })
+    }
+
+    /// GET and check `code`.
+    pub async fn get(&self, url: &str, params: &[(&str, String)]) -> Result<Value> {
+        let v = self.get_raw(url, params).await?;
+        self.check(&v, url)?;
+        Ok(v)
+    }
+
+    /// [`Client::get`] owning its arguments, for futures built in closures.
+    pub async fn get_owned(&self, url: String, params: Vec<(&'static str, String)>) -> Result<Value> {
+        self.get(&url, &params).await
+    }
+
+    /// [`Client::get_wbi`] owning its arguments.
+    pub async fn get_wbi_owned(
+        &self,
+        url: String,
+        params: Vec<(&'static str, String)>,
+    ) -> Result<Value> {
+        self.get_wbi(&url, &params).await
+    }
+
+    /// GET with a WBI signature (`w_rid` / `wts`). Retries once with fresh
+    /// keys when the signature is rejected.
+    pub async fn get_wbi(&self, url: &str, params: &[(&str, String)]) -> Result<Value> {
+        let mut force = false;
+        loop {
+            let key = self.mixin_key(force).await?;
+            let signed = sign(params, &key, mono_core::now_ms() / 1000);
+            let refs: Vec<(&str, String)> =
+                signed.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let v = self.get_raw(url, &refs).await?;
+            if v["code"].as_i64() == Some(-403) && !force {
+                force = true;
+                continue;
+            }
+            self.check(&v, url)?;
+            return Ok(v);
+        }
+    }
+
+    /// POST a form for an account-changing call; adds the `csrf` token.
+    pub async fn post(&self, url: &str, form: &[(&str, String)]) -> Result<Value> {
+        self.ensure_buvid().await?;
+        let csrf = self.csrf();
+        if csrf.is_empty() {
+            return Err(self
+                .health
+                .expired(t!("error.login_required").into_owned()));
+        }
+        let mut body: Vec<(&str, String)> = form.to_vec();
+        body.push(("csrf", csrf));
+        let resp = self
+            .http
+            .post(url)
+            .header(header::USER_AGENT, UA)
+            .header(header::REFERER, REFERER)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, self.cookie_header())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(encode_query(&body))
+            .send()
+            .await?;
+        let v = self.read_json(resp).await?;
+        self.check(&v, url)?;
+        Ok(v)
+    }
+
+    /// Fetch any JSON document (subtitle files live on a CDN without `code`).
+    pub async fn get_json_plain(&self, url: &str) -> Result<Value> {
+        let resp = self
+            .http
+            .get(url)
+            .header(header::USER_AGENT, UA)
+            .header(header::REFERER, REFERER)
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    pub fn check(&self, v: &Value, url: &str) -> Result<()> {
+        let code = v["code"].as_i64().unwrap_or(0);
+        if code == 0 {
+            return Ok(());
+        }
+        let msg = v["message"]
+            .as_str()
+            .or_else(|| v["msg"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let path = url
+            .split("bilibili.com")
+            .nth(1)
+            .unwrap_or(url)
+            .to_string();
+        log::warn!("bilibili {path}: code {code} {msg}");
+        match code {
+            -101 | -111 if self.is_logged_in() => Err(self.health.expired(path)),
+            -101 => Err(anyhow!(t!("error.login_required").into_owned())),
+            -352 | -412 | -509 | -799 => {
+                Err(anyhow!(t!("error.risk_control", code = code).into_owned()))
+            }
+            _ => Err(anyhow!(
+                t!("error.api", code = code, msg = msg, path = path).into_owned()
+            )),
+        }
+    }
+}
+
+/// `encodeURIComponent` for one value.
+pub fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn encode_query(params: &[(&str, String)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn mixin_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    MIXIN_KEY_ENC_TAB
+        .iter()
+        .filter_map(|&i| bytes.get(i).map(|&b| b as char))
+        .take(32)
+        .collect()
+}
+
+/// Sign `params` WBI-style: add `wts`, sort, strip `!'()*` from values and
+/// append `w_rid = md5(query + mixin_key)`.
+fn sign(params: &[(&str, String)], mixin_key: &str, wts: u64) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = params
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string(),
+                v.chars().filter(|c| !"!'()*".contains(*c)).collect(),
+            )
+        })
+        .collect();
+    all.push(("wts".into(), wts.to_string()));
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    let query = all
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let digest = Md5::digest(format!("{query}{mixin_key}").as_bytes());
+    let w_rid: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    all.push(("w_rid".into(), w_rid));
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wbi_signature_matches_reference() {
+        // Reference values from the public WBI documentation.
+        let key = mixin_key(
+            "7cd084941338484aae1ad9425b84077c4932caff0ff746eab6f01bf08b70ac45",
+        );
+        assert_eq!(key, "ea1db124af3c7062474693fa704f4ff8");
+        let signed = sign(
+            &[
+                ("foo", "114".into()),
+                ("bar", "514".into()),
+                ("zab", "1919810".into()),
+            ],
+            &key,
+            1702204169,
+        );
+        let w_rid = &signed.iter().find(|(k, _)| k == "w_rid").unwrap().1;
+        assert_eq!(w_rid, "8f6f2b5b3d485fe1886cec6a0be8c5d4");
+    }
+
+    #[test]
+    fn uri_component_encoding() {
+        assert_eq!(enc("a b/中"), "a%20b%2F%E4%B8%AD");
+        assert_eq!(enc("A-z_0.~"), "A-z_0.~");
+    }
+}

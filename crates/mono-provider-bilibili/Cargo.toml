@@ -1,0 +1,23 @@
+[package]
+name = "mono-provider-bilibili"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Bilibili provider for Mono: videos as audio (DASH audio streams), favourites as playlists, uploaders as creators, subtitles as lyrics."
+
+[dependencies]
+mono-core.workspace = true
+anyhow.workspace = true
+rust-i18n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+parking_lot.workspace = true
+log.workspace = true
+async-trait = "0.1"
+futures = "0.3"
+md-5 = "0.10"
+
+[dev-dependencies]
+tokio.workspace = true
+mono-audio.workspace = true

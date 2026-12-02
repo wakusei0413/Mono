@@ -1,0 +1,18 @@
+_version = 1
+
+[error]
+api = "Bilibili API error %{code}: %{msg} (%{path})"
+risk_control = "Bilibili temporarily refused the request (risk control %{code}). Try again later"
+login_required = "Sign in to Bilibili first"
+video_missing = "The video doesn't exist or was removed"
+playlist_missing = "The favourites folder doesn't exist"
+album_missing = "The collection doesn't exist"
+creator_missing = "The creator doesn't exist"
+no_audio = "This video has no playable audio (it may be for supporters only or taken down)"
+create_failed = "Couldn't create the favourites folder"
+not_a_folder = "Tracks can only be added to your own favourites folders"
+playlist_name_empty = "The folder name can't be empty"
+comment_post_failed = "Couldn't post the comment"
+
+[login]
+confirm_missing = "Sign-in was confirmed, but no session cookie (SESSDATA) arrived"

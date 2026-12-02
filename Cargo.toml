@@ -8,6 +8,7 @@ members = [
     "crates/mono-provider-ytmusic",
     "crates/mono-provider-spotify",
     "crates/mono-provider-local",
+    "crates/mono-provider-bilibili",
     "apps/mono-desktop",
 ]
 default-members = ["apps/mono-desktop"]
@@ -25,6 +26,7 @@ mono-provider-qqmusic = { path = "crates/mono-provider-qqmusic" }
 mono-provider-ytmusic = { path = "crates/mono-provider-ytmusic" }
 mono-provider-spotify = { path = "crates/mono-provider-spotify" }
 mono-provider-local = { path = "crates/mono-provider-local" }
+mono-provider-bilibili = { path = "crates/mono-provider-bilibili" }
 
 gpui-kit = "=0.11.0"
 reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.14" }
