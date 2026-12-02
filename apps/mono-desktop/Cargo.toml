@@ -18,6 +18,7 @@ mono-provider-qqmusic.workspace = true
 mono-provider-ytmusic.workspace = true
 mono-provider-spotify.workspace = true
 mono-provider-local.workspace = true
+mono-provider-bilibili.workspace = true
 
 gpui-kit.workspace = true
 reqwest_client.workspace = true

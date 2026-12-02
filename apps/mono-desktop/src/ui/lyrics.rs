@@ -10,6 +10,7 @@ use gpui_kit::component::{ActiveTheme as _, IconName, StyledExt as _, TitleBar};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use mono_core::{Chapter, format_duration};
 use rust_i18n::t;
 
 use super::MonoApp;
@@ -116,7 +117,7 @@ impl Default for LyricsScroll {
 }
 
 impl LyricsScroll {
-    fn smooth_position_ms(&mut self, status_pos_ms: u64, playing: bool) -> u64 {
+    fn smooth_position_ms(&mut self, status_pos_ms: u64, playing: bool, speed: f32) -> u64 {
         if !playing {
             self.clock_pos_ms = status_pos_ms;
             self.clock_at = Instant::now();
@@ -127,7 +128,8 @@ impl LyricsScroll {
             self.clock_pos_ms = status_pos_ms;
             self.clock_at = Instant::now();
         }
-        let extra = (self.clock_at.elapsed().as_millis() as u64).min(240);
+        let extra =
+            ((self.clock_at.elapsed().as_secs_f64() * speed as f64 * 1000.0) as u64).min(480);
         let raw = self.clock_pos_ms + extra;
         // Snap immediately on seek/restart (>350ms jump); otherwise stay monotonic.
         let smooth = if raw.abs_diff(self.last_smooth_ms) > 350 {
@@ -244,18 +246,23 @@ impl MonoApp {
         };
         let status_pos_ms = s.status.position.as_millis() as u64;
         let playing = s.status.state == mono_audio::PlaybackState::Playing;
+        let speed = s.settings.speed;
+        let transcript_mode = s.settings.transcript_mode;
         let lyrics = s.lyrics.clone();
+        let chapters = s.chapters.clone();
+        let has_chapters = !chapters.is_empty();
         let state = self.state.clone();
         let tab = s.now_tab;
         let supports_comments = s
             .provider_caps(track.key.provider)
             .has(mono_core::Capability::Comments);
-        let active_tab = if supports_comments {
-            tab
-        } else {
-            NowTab::Lyrics
+        let active_tab = match tab {
+            NowTab::Comments if supports_comments => NowTab::Comments,
+            NowTab::Chapters if has_chapters => NowTab::Chapters,
+            _ => NowTab::Lyrics,
         };
         let comment_total = s.comments.ready().map(|c| c.total);
+        let accent = cx.theme().primary;
 
         if self.lyrics.track_id.as_deref() != Some(track.id()) {
             self.lyrics.track_id = Some(track.id().to_string());
@@ -267,8 +274,10 @@ impl MonoApp {
             self.lyrics.handle.set_offset(point(sz(0.), sz(0.)));
         }
 
-        let smooth_ms = self.lyrics.smooth_position_ms(status_pos_ms, playing);
-        let has_words = lyrics.ready().is_some_and(|l| l.has_word_timing());
+        let smooth_ms = self
+            .lyrics
+            .smooth_position_ms(status_pos_ms, playing, speed);
+        let has_words = !transcript_mode && lyrics.ready().is_some_and(|l| l.has_word_timing());
         // Line-level LRC feels snappier ~150ms ahead; word-by-word YRC/QRC is
         // already syllable-accurate so keep a tiny 40ms audio-buffer compensation.
         let position_ms = smooth_ms + if has_words { 40 } else { 150 };
@@ -281,6 +290,8 @@ impl MonoApp {
                 window.request_animation_frame();
             }
         }
+        let active_chapter_idx = chapters.iter().rposition(|c| c.start_ms <= status_pos_ms);
+        let active_chapter_title = active_chapter_idx.and_then(|i| chapters.get(i).map(|c| c.title.clone()));
 
         let viewport_h = window.viewport_size().height - player_bar_height() - sz(200.);
         let fs = sz(mono.lyric_font_size);
@@ -296,6 +307,89 @@ impl MonoApp {
         active_font.weight = FontWeight::BOLD;
 
         let lines: AnyElement = match &lyrics {
+            Load::Ready(l) if !l.is_empty() && transcript_mode => {
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(l.lines.len());
+                for (i, line) in l.lines.iter().enumerate() {
+                    let is_active = Some(i) == active;
+                    let state = state.clone();
+                    let at = line.time_ms;
+                    rows.push(
+                        h_flex()
+                            .id(("transcript", i))
+                            .items_start()
+                            .gap_3()
+                            .py_2()
+                            .px_3()
+                            .rounded_lg()
+                            .border_l_2()
+                            .border_color(if is_active {
+                                accent
+                            } else {
+                                transparent_black()
+                            })
+                            .when(is_active, |d| d.bg(white().opacity(0.11)))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(white().opacity(if is_active { 0.14 } else { 0.06 })))
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
+                            })
+                            .child(
+                                div()
+                                    .w(sz(44.))
+                                    .flex_none()
+                                    .pt(sz(2.))
+                                    .text_xs()
+                                    .text_color(if is_active {
+                                        white().opacity(0.85)
+                                    } else {
+                                        white().opacity(0.38)
+                                    })
+                                    .child(format_duration(at)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(sz(15.5))
+                                            .line_height(sz(25.))
+                                            .when(is_active, |d| d.font_semibold())
+                                            .text_color(if is_active {
+                                                white()
+                                            } else {
+                                                white().opacity(0.68)
+                                            })
+                                            .child(line.text.clone()),
+                                    )
+                                    .when_some(line.translation.clone(), |d, tr| {
+                                        d.child(
+                                            div()
+                                                .text_size(sz(13.))
+                                                .line_height(sz(20.))
+                                                .text_color(white().opacity(if is_active {
+                                                    0.72
+                                                } else {
+                                                    0.42
+                                                }))
+                                                .child(tr),
+                                        )
+                                    }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                div()
+                    .id("lyrics-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.lyrics.handle)
+                    .child(div().h(sz(16.)))
+                    .children(rows)
+                    .child(div().h(viewport_h * 0.45))
+                    .into_any_element()
+            }
             Load::Ready(l) if !l.is_empty() => {
                 let mut rows: Vec<AnyElement> = Vec::with_capacity(l.lines.len());
                 for (i, line) in l.lines.iter().enumerate() {
@@ -430,13 +524,14 @@ impl MonoApp {
                     .pb(player_bar_height())
                     .px_16()
                     .gap_16()
-                    // Left: artwork
+                    // Left: artwork (+ current chapter pill when present)
                     .child(
                         v_flex()
                             .flex_1()
                             .h_full()
                             .items_center()
                             .justify_center()
+                            .gap_4()
                             .child(
                                 div()
                                     .relative()
@@ -464,7 +559,30 @@ impl MonoApp {
                                         .left_0()
                                         .size_full(),
                                     ),
-                            ),
+                            )
+                            .when_some(active_chapter_title.clone(), |d, ch_title| {
+                                let state = state.clone();
+                                d.child(
+                                    div()
+                                        .id("np-current-chapter")
+                                        .max_w(sz(BIG_COVER))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(white().opacity(0.10))
+                                        .hover(|s| s.bg(white().opacity(0.16)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(white().opacity(0.85))
+                                        .truncate()
+                                        .on_click(move |_, _, cx| {
+                                            state.update(cx, |s, cx| {
+                                                s.set_now_tab(NowTab::Chapters, cx)
+                                            })
+                                        })
+                                        .child(ch_title),
+                                )
+                            }),
                     )
                     // Right: title + lyrics
                     .child(
@@ -499,20 +617,32 @@ impl MonoApp {
                                         white().opacity(0.65),
                                         white(),
                                     ))
-                                    .child(div().flex_none().child("·"))
-                                    .child(album_link(
-                                        &state,
-                                        &track,
-                                        "np-album",
-                                        track.album.name.clone(),
-                                        white(),
-                                    )),
+                                    .when(!track.album.name.is_empty(), |d| {
+                                        d.child(div().flex_none().child("·")).child(album_link(
+                                            &state,
+                                            &track,
+                                            "np-album",
+                                            track.album.name.clone(),
+                                            white(),
+                                        ))
+                                    }),
                             )
-                            .when(supports_comments, |d| {
-                                d.child(now_tabs(&state, active_tab, comment_total))
-                            })
+                            .child(now_header_bar(
+                                &state,
+                                active_tab,
+                                transcript_mode,
+                                supports_comments,
+                                comment_total,
+                                has_chapters.then_some(chapters.len()),
+                            ))
                             .child(div().flex_1().min_h_0().mt_2().child(match active_tab {
                                 NowTab::Lyrics => lines,
+                                NowTab::Chapters => render_chapters_column(
+                                    &state,
+                                    &chapters,
+                                    active_chapter_idx,
+                                    accent,
+                                ),
                                 NowTab::Comments => self.render_comments_column(cx),
                             })),
                     ),
@@ -558,8 +688,17 @@ impl MonoApp {
     }
 }
 
-/// 歌词 | 评论 segmented control on the now-playing page.
-fn now_tabs(state: &Entity<AppState>, current: NowTab, comments: Option<u64>) -> impl IntoElement {
+/// Top control strip on the right side of the now-playing page:
+/// - Main tabs (`歌词 | 章节 | 评论`, omitting tabs not supported/present)
+/// - `歌词 | 文稿` view-mode switch when viewing lyrics/subtitles
+fn now_header_bar(
+    state: &Entity<AppState>,
+    current: NowTab,
+    transcript_mode: bool,
+    supports_comments: bool,
+    comments: Option<u64>,
+    chapter_count: Option<usize>,
+) -> impl IntoElement {
     let tab = |id: &'static str, t: NowTab, label: String| {
         let state = state.clone();
         let active = t == current;
@@ -582,31 +721,167 @@ fn now_tabs(state: &Entity<AppState>, current: NowTab, comments: Option<u64>) ->
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_now_tab(t, cx)))
             .child(label)
     };
+    let show_main_tabs = supports_comments || chapter_count.is_some();
+    let mode_btn = |id: &'static str, mode_val: bool, label: String| {
+        let state = state.clone();
+        let active = transcript_mode == mode_val;
+        div()
+            .id(id)
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .text_xs()
+            .cursor_pointer()
+            .when(active, |d| {
+                d.bg(white().opacity(0.18))
+                    .text_color(white())
+                    .font_semibold()
+            })
+            .when(!active, |d| {
+                d.text_color(white().opacity(0.55))
+                    .hover(|d| d.text_color(white().opacity(0.88)))
+            })
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_transcript_mode(mode_val, cx)))
+            .child(label)
+    };
+
     h_flex()
         .mt_4()
-        .p_1()
-        .gap_1()
-        .w_auto()
-        .self_start()
-        .rounded_full()
-        .bg(white().opacity(0.08))
-        .child(tab(
-            "tab-lyrics",
-            NowTab::Lyrics,
-            t!("lyrics.tab").into_owned(),
-        ))
-        .child(tab(
-            "tab-comments",
-            NowTab::Comments,
-            match comments {
-                Some(n) => t!(
-                    "comments.tab_count",
-                    count = super::comments::group_digits(n)
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(if show_main_tabs {
+            h_flex()
+                .p_1()
+                .gap_1()
+                .rounded_full()
+                .bg(white().opacity(0.08))
+                .child(tab(
+                    "tab-lyrics",
+                    NowTab::Lyrics,
+                    t!("lyrics.tab").into_owned(),
+                ))
+                .when_some(chapter_count, |d, n| {
+                    d.child(tab(
+                        "tab-chapters",
+                        NowTab::Chapters,
+                        t!("chapters.tab_count", count = n).into_owned(),
+                    ))
+                })
+                .when(supports_comments, |d| {
+                    d.child(tab(
+                        "tab-comments",
+                        NowTab::Comments,
+                        match comments {
+                            Some(n) => t!(
+                                "comments.tab_count",
+                                count = super::comments::group_digits(n)
+                            )
+                            .into_owned(),
+                            None => t!("comments.tab").into_owned(),
+                        },
+                    ))
+                })
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        })
+        .when(current == NowTab::Lyrics, |d| {
+            d.child(
+                h_flex()
+                    .p_1()
+                    .gap_0p5()
+                    .rounded_full()
+                    .bg(white().opacity(0.08))
+                    .child(mode_btn(
+                        "mode-lyrics",
+                        false,
+                        t!("lyrics.mode_lyrics").into_owned(),
+                    ))
+                    .child(mode_btn(
+                        "mode-transcript",
+                        true,
+                        t!("lyrics.mode_transcript").into_owned(),
+                    )),
+            )
+        })
+}
+
+/// Scrollable chapter list for tracks that provide titled sections (e.g. Bilibili 分段章节).
+fn render_chapters_column(
+    state: &Entity<AppState>,
+    chapters: &[Chapter],
+    active: Option<usize>,
+    accent: Hsla,
+) -> AnyElement {
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(chapters.len());
+    for (i, ch) in chapters.iter().enumerate() {
+        let is_active = Some(i) == active;
+        let state = state.clone();
+        let at = ch.start_ms;
+        rows.push(
+            h_flex()
+                .id(("chapter", i))
+                .items_center()
+                .gap_3()
+                .py_2p5()
+                .px_3()
+                .rounded_lg()
+                .border_l_2()
+                .border_color(if is_active {
+                    accent
+                } else {
+                    transparent_black()
+                })
+                .when(is_active, |d| d.bg(white().opacity(0.12)))
+                .cursor_pointer()
+                .hover(|s| s.bg(white().opacity(if is_active { 0.16 } else { 0.06 })))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
+                })
+                .child(
+                    div()
+                        .w(sz(24.))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(if is_active {
+                            accent
+                        } else {
+                            white().opacity(0.4)
+                        })
+                        .child(format!("{:02}", i + 1)),
                 )
-                .into_owned(),
-                None => t!("comments.tab").into_owned(),
-            },
-        ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .when(is_active, |d| d.font_semibold())
+                        .text_color(if is_active {
+                            white()
+                        } else {
+                            white().opacity(0.82)
+                        })
+                        .truncate()
+                        .child(ch.title.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(white().opacity(if is_active { 0.8 } else { 0.45 }))
+                        .child(format_duration(at)),
+                )
+                .into_any_element(),
+        );
+    }
+    div()
+        .id("chapters-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .child(v_flex().py_2().gap_1().children(rows))
+        .into_any_element()
 }
 
 /// Render a single word/syllable of the active lyric line using GPUI's native

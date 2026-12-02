@@ -114,6 +114,7 @@ fn locales_are_complete_and_consistent() {
         "mono-provider-ytmusic",
         "mono-provider-spotify",
         "mono-provider-local",
+        "mono-provider-bilibili",
     ] {
         check_crate(
             crate_name,

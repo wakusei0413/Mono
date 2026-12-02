@@ -52,6 +52,8 @@ gpui_kit::assets::icon_assets!(
         Plus,
         X,
         Flame,
+        RotateCcw,
+        RotateCw,
     ]
 );
 

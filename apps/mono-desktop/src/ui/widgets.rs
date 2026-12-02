@@ -75,6 +75,11 @@ pub fn thumb(url: &str, display_px: f32) -> SharedString {
             return format!("{}=w{n}-h{n}-l90-rj", &url[..eq]).into();
         }
     }
+    // Bilibili covers are 16:9; ask the CDN for a square center crop.
+    if url.contains("hdslb.com") && !url.contains('?') {
+        let base = url.split('@').next().unwrap_or(url);
+        return format!("{base}@{n}w_{n}h_1c.webp").into();
+    }
     url.to_string().into()
 }
 

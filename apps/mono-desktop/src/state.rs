@@ -15,12 +15,13 @@ use mono_audio::{
     LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Player, PrefetchRequest, Status,
 };
 use mono_core::{
-    AlbumSummary, ArtistSummary, BackendKind, Capability, Chart, ChartSummary, CommentPage,
+    AlbumSummary, ArtistSummary, BackendKind, Capability, Chapter, Chart, ChartSummary, CommentPage,
     Database, DelegatedPlayback, HomeSection, Lyrics, MusicProvider, PlayMode, PlayQueue,
     PlaybackRoute, PlaylistSummary, ProviderCapabilities, ProviderId, Quality, SearchKind,
     SearchPage, SearchResults, StreamSource, Track, TrackKey, UserProfile, is_unsupported, now_ms,
     storage,
 };
+use mono_provider_bilibili::BilibiliProvider;
 use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID, LocalPlaylist, LocalProvider};
 use mono_provider_netease::NetEaseProvider;
 use mono_provider_qqmusic::QqMusicProvider;
@@ -39,6 +40,11 @@ const PLAYBACK_SAVE_INTERVAL: Duration = Duration::from_secs(3);
 const PREFETCH_REMAINING: Duration = Duration::from_secs(20);
 /// Cached lyrics younger than this skip re-fetching from the provider.
 const LYRICS_CACHE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Ignore resume positions earlier than this (just starting a track).
+const RESUME_MIN_MS: u64 = 5_000;
+/// Once a track reaches this percentage of its duration, clear its saved
+/// position so the next play starts from the beginning.
+const RESUME_DONE_PERCENT: u64 = 95;
 /// What the UI calls "100%": the user found 90% of the raw layout the right
 /// size, so all zoom steps are relative to that.
 pub const UI_BASE: f32 = 0.9;
@@ -294,6 +300,10 @@ pub struct Settings {
     pub desktop_lyrics_translation: bool,
     /// Font size (logical px) of the active line in desktop lyrics.
     pub desktop_lyrics_font_size: f32,
+    /// Playback speed multiplier (1.0 = normal, pitch-preserving).
+    pub speed: f32,
+    /// Render subtitles/lyrics as a readable transcript instead of centered scrolling lyrics.
+    pub transcript_mode: bool,
 }
 
 impl Default for Settings {
@@ -315,6 +325,8 @@ impl Default for Settings {
             auto_check_updates: true,
             desktop_lyrics_translation: true,
             desktop_lyrics_font_size: 24.0,
+            speed: 1.0,
+            transcript_mode: false,
         }
     }
 }
@@ -351,6 +363,7 @@ impl Feed {
 pub enum NowTab {
     #[default]
     Lyrics,
+    Chapters,
     Comments,
 }
 
@@ -578,6 +591,10 @@ pub struct AppState {
     pub queue: PlayQueue,
     pub status: Status,
     pub lyrics: Load<Lyrics>,
+    /// Titled sections of the current track (e.g. Bilibili 分段章节).
+    pub chapters: Vec<Chapter>,
+    /// Saved resume positions per track (`(position_ms, duration_ms)`).
+    track_positions: HashMap<TrackKey, (u64, u64)>,
     pub settings: Settings,
     pub update: crate::updater::UpdateState,
     /// Quality actually delivered for the current track.
@@ -629,12 +646,14 @@ impl AppState {
         let ytmusic: Arc<dyn MusicProvider> = Arc::new(YouTubeMusicProvider::new());
         let spotify = Arc::new(SpotifyProvider::new());
         let spotify_dyn: Arc<dyn MusicProvider> = spotify.clone();
+        let bilibili: Arc<dyn MusicProvider> = Arc::new(BilibiliProvider::new());
         let local = Arc::new(LocalProvider::with_db(db.clone()));
         let local_provider: Arc<dyn MusicProvider> = local.clone();
         accounts.insert(ProviderId::NetEase, Account::new(netease));
         accounts.insert(ProviderId::QqMusic, Account::new(qqmusic));
         accounts.insert(ProviderId::YouTubeMusic, Account::new(ytmusic));
         accounts.insert(ProviderId::Spotify, Account::new(spotify_dyn));
+        accounts.insert(ProviderId::Bilibili, Account::new(bilibili));
         accounts.insert(ProviderId::Local, Account::new(local_provider));
         for (id, account) in &mut accounts {
             if account.provider.capabilities().requires_login
@@ -696,6 +715,10 @@ impl AppState {
         let audio_cache = Arc::new(AudioCache::new(settings.audio_cache_mb));
         let engine: Arc<dyn PlaybackBackend> = Arc::new(Player::with_cache(audio_cache.clone()));
         engine.set_volume(settings.volume);
+        settings.speed = settings
+            .speed
+            .clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED);
+        engine.set_speed(settings.speed);
         let spotify_player = Arc::new(SpotifyPlayer::new(Arc::new(move || spotify.web_cookies())));
         spotify_player.set_volume(settings.volume);
 
@@ -821,6 +844,11 @@ impl AppState {
         });
 
         let recent = db.list_play_history(RECENT_DISPLAY_LIMIT);
+        let track_positions: HashMap<TrackKey, (u64, u64)> = db
+            .list_track_positions()
+            .into_iter()
+            .map(|((provider, id), pos)| (TrackKey { provider, id }, pos))
+            .collect();
         let mut this = Self {
             db,
             accounts,
@@ -863,6 +891,8 @@ impl AppState {
             queue,
             status,
             lyrics: Load::Idle,
+            chapters: Vec::new(),
+            track_positions,
             settings,
             update,
             stream_quality: None,
@@ -1570,6 +1600,72 @@ impl AppState {
         let _ = self.db.kv_set(SETTINGS_KV_KEY, &self.settings);
     }
 
+    /// Save or clear the current track's resume position according to rule B:
+    /// remember positions >= 5s and < 95% (and > 3s before end); clear otherwise.
+    fn record_current_position(&mut self) {
+        let Some(track) = self.queue.current() else {
+            return;
+        };
+        let key = track.key.clone();
+        let pos_ms = self.status.position.as_millis() as u64;
+        let dur_ms = (self.status.duration.as_millis() as u64).max(track.duration_ms);
+        let finished = dur_ms > 0
+            && (pos_ms.saturating_mul(100) >= dur_ms.saturating_mul(RESUME_DONE_PERCENT)
+                || dur_ms.saturating_sub(pos_ms) <= 3_000);
+        if pos_ms < RESUME_MIN_MS || finished {
+            if self.track_positions.remove(&key).is_some() {
+                let _ = self.db.clear_track_position(key.provider, &key.id);
+            }
+        } else {
+            self.track_positions.insert(key.clone(), (pos_ms, dur_ms));
+            let _ = self
+                .db
+                .save_track_position(key.provider, &key.id, pos_ms, dur_ms);
+        }
+    }
+
+    fn clear_current_position(&mut self) {
+        let Some(track) = self.queue.current() else {
+            return;
+        };
+        let key = track.key.clone();
+        if self.track_positions.remove(&key).is_some() {
+            let _ = self.db.clear_track_position(key.provider, &key.id);
+        }
+    }
+
+    fn saved_resume_position(&self, track: &Track) -> Duration {
+        let Some(&(pos_ms, saved_dur)) = self.track_positions.get(&track.key) else {
+            return Duration::ZERO;
+        };
+        let dur_ms = saved_dur.max(track.duration_ms);
+        if pos_ms < RESUME_MIN_MS {
+            return Duration::ZERO;
+        }
+        if dur_ms > 0
+            && (pos_ms.saturating_mul(100) >= dur_ms.saturating_mul(RESUME_DONE_PERCENT)
+                || dur_ms.saturating_sub(pos_ms) <= 3_000)
+        {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(pos_ms)
+    }
+
+    /// Saved listening progress for `key` as an integer percentage `1..=94`,
+    /// when the track has an unfinished resume point.
+    pub fn track_progress_pct(&self, key: &TrackKey) -> Option<u8> {
+        let &(pos_ms, dur_ms) = self.track_positions.get(key)?;
+        if pos_ms < RESUME_MIN_MS || dur_ms == 0 {
+            return None;
+        }
+        let pct = (pos_ms.saturating_mul(100) / dur_ms).min(100);
+        if pct == 0 || pct >= RESUME_DONE_PERCENT {
+            None
+        } else {
+            Some(pct as u8)
+        }
+    }
+
     /// Persist both the full playback queue and progress (call when queue
     /// contents, order, cursor, or mode change).
     fn save_playback_queue(&mut self) {
@@ -1579,6 +1675,7 @@ impl AppState {
             let _ = self.db.clear_playback();
             return;
         }
+        self.record_current_position();
         let pos_ms = self.status.position.as_millis() as u64;
         let dur_ms = self.status.duration.as_millis() as u64;
         let _ = self.db.save_playback_full(&self.queue, pos_ms, dur_ms);
@@ -1597,6 +1694,7 @@ impl AppState {
             self.save_playback_queue();
             return;
         }
+        self.record_current_position();
         let pos_ms = self.status.position.as_millis() as u64;
         let dur_ms = self.status.duration.as_millis() as u64;
         if !self
@@ -3428,6 +3526,7 @@ impl AppState {
             }
             return;
         }
+        self.record_current_position();
         self.queue
             .replace(tracks.to_vec(), start.min(tracks.len() - 1));
         self.radio = self.radio_for_list(tracks);
@@ -3571,6 +3670,7 @@ impl AppState {
             .map(|d| d.subsec_nanos() as usize)
             .unwrap_or(0))
             % tracks.len();
+        self.record_current_position();
         self.queue.replace(tracks.to_vec(), start);
         self.radio = self.radio_for_list(tracks);
         self.failures = 0;
@@ -3578,6 +3678,7 @@ impl AppState {
     }
 
     pub fn play_queue_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.record_current_position();
         if self.queue.jump_to(index).is_some() {
             self.failures = 0;
             self.start_current(cx);
@@ -3655,15 +3756,18 @@ impl AppState {
     }
 
     fn stop_playback(&mut self) {
+        self.record_current_position();
         self.backend().stop();
         self.current_stream = None;
         self.play_token += 1;
         self.loaded_generation = None;
         self.status = Status::default();
         self.lyrics = Load::Idle;
+        self.chapters.clear();
     }
 
     pub fn next(&mut self, cx: &mut Context<Self>) {
+        self.record_current_position();
         if self.queue.advance(false).is_some() {
             self.start_current(cx);
         }
@@ -3675,6 +3779,7 @@ impl AppState {
             self.seek(Duration::ZERO, cx);
             return;
         }
+        self.record_current_position();
         if self.queue.back().is_some() {
             self.start_current(cx);
         }
@@ -3736,6 +3841,39 @@ impl AppState {
         }
         self.status.position = to;
         self.save_playback();
+        cx.notify();
+    }
+
+    pub fn skip_by(&mut self, delta_secs: i64, cx: &mut Context<Self>) {
+        if self.queue.current().is_none() {
+            return;
+        }
+        let cur = self.status.position.as_millis() as i64;
+        let max = self.status.duration.as_millis() as i64;
+        let next = (cur + delta_secs * 1000).max(0);
+        let clamped = if max > 0 { next.min(max) } else { next };
+        self.seek(Duration::from_millis(clamped as u64), cx);
+    }
+
+    pub fn set_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        let clamped = speed.clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED);
+        if (clamped - self.settings.speed).abs() < 0.005 {
+            return;
+        }
+        self.settings.speed = clamped;
+        for b in &self.backends {
+            b.set_speed(clamped);
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_transcript_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.transcript_mode == on {
+            return;
+        }
+        self.settings.transcript_mode = on;
+        self.save_settings();
         cx.notify();
     }
 
@@ -3897,6 +4035,20 @@ impl AppState {
                 },
             );
         }
+        {
+            let id = track.id().to_string();
+            let p_ch = p.clone();
+            self.io(
+                cx,
+                async move { p_ch.chapters(&id).await },
+                move |this, res, cx| {
+                    if this.play_token == token {
+                        this.chapters = res.unwrap_or_default();
+                        cx.notify();
+                    }
+                },
+            );
+        }
         if track.key.provider != ProviderId::Local
             && let Some(cached) = self.db.load_lyrics(track.key.provider, track.id())
             && !cached.lyrics.is_empty()
@@ -3922,6 +4074,10 @@ impl AppState {
                 }
                 match res {
                     Ok(l) => {
+                        if l.is_empty() && track_for_upgrade.key.provider == ProviderId::Bilibili {
+                            this.load_fallback_lyrics(token, track_for_upgrade, cx);
+                            return;
+                        }
                         if !l.is_empty() && track_for_upgrade.key.provider != ProviderId::Local {
                             let _ = this.db.save_lyrics(
                                 track_for_upgrade.key.provider,
@@ -3929,7 +4085,9 @@ impl AppState {
                                 &l,
                             );
                         }
-                        let should_upgrade = !l.has_word_timing() && l.lines.len() >= 3;
+                        let should_upgrade = !l.has_word_timing()
+                            && l.lines.len() >= 3
+                            && track_for_upgrade.key.provider != ProviderId::Bilibili;
                         this.lyrics = Load::Ready(l.clone());
                         if should_upgrade {
                             this.maybe_upgrade_word_lyrics(token, track_for_upgrade, l, cx);
@@ -4028,7 +4186,7 @@ impl AppState {
             return;
         }
         let artist = track.artist_names();
-        let query = if artist.is_empty() || artist == "未知歌手" {
+        let query = if artist.is_empty() || artist == "未知歌手" || artist == "未知创作者" {
             track.name.clone()
         } else {
             format!("{} {}", track.name, artist)
@@ -4084,7 +4242,12 @@ impl AppState {
     }
 
     fn start_current(&mut self, cx: &mut Context<Self>) {
-        self.load_current(Duration::ZERO, true, LoadKind::Fresh, cx);
+        let resume = self
+            .queue
+            .current()
+            .map(|t| self.saved_resume_position(t))
+            .unwrap_or(Duration::ZERO);
+        self.load_current(resume, true, LoadKind::Fresh, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4234,6 +4397,10 @@ impl AppState {
         if kind == LoadKind::Fresh {
             self.stream_refreshed = false;
             self.lyrics = Load::Loading;
+            self.chapters.clear();
+            if self.now_tab == NowTab::Chapters {
+                self.now_tab = NowTab::Lyrics;
+            }
             self.stream_quality = None;
             self.track_qualities = None;
             self.record_recent(&track);
@@ -4598,6 +4765,7 @@ impl AppState {
         }
         if ended && self.sleep == SleepTimer::AfterTrack {
             // Sleep timer "after this track": stop instead of advancing.
+            self.clear_current_position();
             self.sleep = SleepTimer::Off;
             self.status.state = PlaybackState::Ended;
             self.save_playback();
@@ -4606,6 +4774,7 @@ impl AppState {
             return;
         }
         if ended {
+            self.clear_current_position();
             if self.queue.advance(true).is_some() {
                 self.start_current(cx);
             } else {
@@ -4647,7 +4816,7 @@ impl AppState {
     pub fn is_liked(&self, track: &Track) -> bool {
         self.accounts
             .get(&track.key.provider)
-            .is_some_and(|a| a.liked.contains(track.id()))
+            .is_some_and(|a| a.liked.contains(&a.provider.like_key(track.id())))
     }
 
     pub fn toggle_like(&mut self, track: &Track, cx: &mut Context<Self>) {
@@ -4664,12 +4833,13 @@ impl AppState {
             return;
         };
         let id = track.id().to_string();
-        let like = !account.liked.contains(&id);
+        let like_key = account.provider.like_key(&id);
+        let like = !account.liked.contains(&like_key);
         // Optimistic update.
         if like {
-            account.liked.insert(id.clone());
+            account.liked.insert(like_key.clone());
         } else {
-            account.liked.remove(&id);
+            account.liked.remove(&like_key);
         }
         let p = account.provider.clone();
         // Keep the "liked songs" page in sync without a refetch.
@@ -4680,20 +4850,25 @@ impl AppState {
         {
             let mut tracks = (*page.tracks).clone();
             if like {
+                tracks.retain(|t| p.like_key(t.id()) != like_key);
                 tracks.insert(0, track.clone());
             } else {
-                tracks.retain(|t| t.id() != id);
+                tracks.retain(|t| p.like_key(t.id()) != like_key);
             }
             page.tracks = Arc::new(tracks);
         }
         cx.notify();
 
-        let rollback_id = id.clone();
+        let rollback_key = like_key;
         self.io(
             cx,
             async move { p.set_liked(&id, like).await },
             move |this, res, cx| match res {
                 Ok(()) => {
+                    if pid == ProviderId::Bilibili {
+                        // Persist the "Mono" folder id when created on first like.
+                        this.persist_session(pid);
+                    }
                     if pid != ProviderId::Local
                         && let Some(a) = this.accounts.get(&pid)
                     {
@@ -4714,9 +4889,9 @@ impl AppState {
                 Err(e) => {
                     if let Some(a) = this.accounts.get_mut(&pid) {
                         if like {
-                            a.liked.remove(&rollback_id);
+                            a.liked.remove(&rollback_key);
                         } else {
-                            a.liked.insert(rollback_id);
+                            a.liked.insert(rollback_key);
                         }
                     }
                     cx.emit(AppEvent::Error(

@@ -263,7 +263,7 @@ impl DesktopLyricsWindow {
         cx.notify();
     }
 
-    fn smooth_position_ms(&mut self, status_pos_ms: u64, playing: bool) -> u64 {
+    fn smooth_position_ms(&mut self, status_pos_ms: u64, playing: bool, speed: f32) -> u64 {
         if !playing {
             self.clock_pos_ms = status_pos_ms;
             self.clock_at = Instant::now();
@@ -280,9 +280,8 @@ impl DesktopLyricsWindow {
                 self.last_smooth_ms = status_pos_ms;
             }
         }
-        let est = self
-            .clock_pos_ms
-            .saturating_add(now.duration_since(self.clock_at).as_millis() as u64);
+        let extra = (now.duration_since(self.clock_at).as_secs_f64() * speed as f64 * 1000.0) as u64;
+        let est = self.clock_pos_ms.saturating_add(extra);
         let smooth = est.max(self.last_smooth_ms);
         self.last_smooth_ms = smooth;
         smooth
@@ -544,6 +543,7 @@ impl Render for DesktopLyricsWindow {
         let s = self.state.read(cx);
         let track = s.current_track().cloned();
         let playing = s.status.state == PlaybackState::Playing;
+        let speed = s.settings.speed;
         let status_pos_ms = s.status.position.as_millis() as u64;
         let lyrics = s.lyrics.clone();
         let show_sub = s.settings.desktop_lyrics_translation;
@@ -557,7 +557,7 @@ impl Render for DesktopLyricsWindow {
             self.last_smooth_ms = status_pos_ms;
         }
 
-        let smooth_ms = self.smooth_position_ms(status_pos_ms, playing);
+        let smooth_ms = self.smooth_position_ms(status_pos_ms, playing, speed);
         let has_words = lyrics.ready().is_some_and(|l| l.has_word_timing());
         let position_ms = smooth_ms + if has_words { 40 } else { 150 };
         if has_words && playing {

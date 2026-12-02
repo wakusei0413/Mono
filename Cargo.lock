@@ -4913,6 +4913,7 @@ dependencies = [
  "rust-i18n",
  "serde",
  "serde_json",
+ "symphonia",
 ]
 
 [[package]]
@@ -4944,6 +4945,7 @@ dependencies = [
  "log",
  "mono-audio",
  "mono-core",
+ "mono-provider-bilibili",
  "mono-provider-local",
  "mono-provider-netease",
  "mono-provider-qqmusic",
@@ -4966,6 +4968,25 @@ dependencies = [
  "webview2-com",
  "windows 0.62.2",
  "winresource",
+]
+
+[[package]]
+name = "mono-provider-bilibili"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "futures",
+ "log",
+ "md-5",
+ "mono-audio",
+ "mono-core",
+ "parking_lot",
+ "reqwest",
+ "rust-i18n",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

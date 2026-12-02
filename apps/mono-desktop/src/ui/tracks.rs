@@ -690,6 +690,7 @@ pub(super) fn track_row(
     let is_current = s.current_track().is_some_and(|t| t.key == track.key);
     let playing = is_current && s.is_playing();
     let liked = s.is_liked(track);
+    let progress_pct = s.track_progress_pct(&track.key);
     let can_like = caps.has(Capability::Like);
     let can_playlist_write = caps.has(Capability::PlaylistWrite);
     let can_radio = caps.has(Capability::Radio);
@@ -816,6 +817,14 @@ pub(super) fn track_row(
                                 .text_color(theme.muted_foreground)
                                 .when(track.vip, |h| {
                                     h.child(Tag::danger().outline().xsmall().child("VIP"))
+                                })
+                                .when_some(progress_pct, |h, pct| {
+                                    h.child(
+                                        Tag::secondary()
+                                            .outline()
+                                            .xsmall()
+                                            .child(t!("tracks.progress_pct", pct = pct).into_owned()),
+                                    )
                                 })
                                 .child({
                                     let state = state.clone();

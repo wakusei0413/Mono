@@ -40,6 +40,16 @@ fn quality_menu_label(q: Quality) -> String {
     }
 }
 
+const SPEED_PRESETS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+fn format_speed(speed: f32) -> String {
+    if (speed * 2.0).fract().abs() < 0.01 {
+        format!("{speed:.1}x")
+    } else {
+        format!("{speed:.2}x")
+    }
+}
+
 use super::MonoApp;
 use super::widgets::{album_link, artist_links, cover, icon_button, own_icon, sz};
 use crate::assets::own;
@@ -72,6 +82,7 @@ impl MonoApp {
         let status = s.status.clone();
         let mode = s.settings.mode;
         let quality = s.settings.quality;
+        let speed = s.settings.speed;
         // Show what is actually playing; fall back to the chosen quality.
         let shown_quality = s.stream_quality.unwrap_or(quality);
         // Official players (Spotify) pick the quality themselves.
@@ -151,7 +162,7 @@ impl MonoApp {
                     // Left: now playing
                     .child(
                         h_flex()
-                            .w(sz(350.))
+                            .w(sz(330.))
                             .flex_none()
                             .gap_3()
                             .items_center()
@@ -402,7 +413,7 @@ impl MonoApp {
                         h_flex()
                             .flex_1()
                             .justify_center()
-                            .gap_4()
+                            .gap_3()
                             .items_center()
                             .child(
                                 Button::new("mode")
@@ -413,6 +424,19 @@ impl MonoApp {
                                     .on_click({
                                         let state = state.clone();
                                         move |_, _, cx| state.update(cx, |s, cx| s.cycle_mode(cx))
+                                    }),
+                            )
+                            .child(
+                                Button::new("skip-back-15")
+                                    .ghost()
+                                    .small()
+                                    .text_color(muted)
+                                    .icon(lucide("rotate-ccw"))
+                                    .disabled(!has_track)
+                                    .tooltip(t!("player.skip_back_15"))
+                                    .on_click({
+                                        let state = state.clone();
+                                        move |_, _, cx| state.update(cx, |s, cx| s.skip_by(-15, cx))
                                     }),
                             )
                             .child(
@@ -471,6 +495,19 @@ impl MonoApp {
                                     }),
                             )
                             .child(
+                                Button::new("skip-fwd-15")
+                                    .ghost()
+                                    .small()
+                                    .text_color(muted)
+                                    .icon(lucide("rotate-cw"))
+                                    .disabled(!has_track)
+                                    .tooltip(t!("player.skip_fwd_15"))
+                                    .on_click({
+                                        let state = state.clone();
+                                        move |_, _, cx| state.update(cx, |s, cx| s.skip_by(15, cx))
+                                    }),
+                            )
+                            .child(
                                 Button::new("queue")
                                     .ghost()
                                     .text_color(if show_queue { theme.primary } else { fg })
@@ -482,10 +519,10 @@ impl MonoApp {
                                     }),
                             ),
                     )
-                    // Right: time, quality, lyrics, volume
+                    // Right: time, speed, quality, lyrics, volume
                     .child(
                         h_flex()
-                            .w(sz(320.))
+                            .w(sz(370.))
                             .flex_none()
                             .justify_end()
                             .gap_2()
@@ -495,6 +532,42 @@ impl MonoApp {
                                 format_duration(status.position.as_millis() as u64),
                                 format_duration(status.duration.as_millis() as u64)
                             )))
+                            .when(!official, |d| {
+                                let state = state.clone();
+                                let active_speed = (speed - 1.0).abs() >= 0.01;
+                                d.child(
+                                    Button::new("speed")
+                                        .outline()
+                                        .xsmall()
+                                        .text_color(if active_speed { theme.primary } else { muted })
+                                        .when(p > 0.0, |b| {
+                                            b.bg(transparent_black()).border_color(if active_speed {
+                                                theme.primary.opacity(0.8)
+                                            } else {
+                                                muted.opacity(0.6)
+                                            })
+                                        })
+                                        .label(format_speed(speed))
+                                        .tooltip(t!("player.speed"))
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomRight,
+                                            move |menu, _, _| {
+                                                SPEED_PRESETS.iter().fold(menu, |menu, &sp| {
+                                                    let state = state.clone();
+                                                    menu.item(
+                                                        PopupMenuItem::new(format_speed(sp))
+                                                            .checked((sp - speed).abs() < 0.01)
+                                                            .on_click(move |_, _, cx| {
+                                                                state.update(cx, |s, cx| {
+                                                                    s.set_speed(sp, cx)
+                                                                })
+                                                            }),
+                                                    )
+                                                })
+                                            },
+                                        ),
+                                )
+                            })
                             .when(!official, |d| {
                                 let state = state.clone();
                                 d.child(
