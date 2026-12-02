@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use rust_i18n::t;
 
 use crate::{
-    AlbumSummary, ArtistSummary, Chart, ChartSummary, Comment, CommentPage, HomeSection, Lyrics,
+    AlbumSummary, ArtistSummary, Chapter, Chart, ChartSummary, Comment, CommentPage, HomeSection, Lyrics,
     PlaybackRoute, Playlist, PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, Track,
     UserProfile,
 };
@@ -466,9 +466,20 @@ pub trait MusicProvider: Send + Sync {
     async fn lyrics(&self, _track_id: &str) -> Result<Lyrics> {
         unsupported("unsupported.lyrics")
     }
+    /// Titled sections of the track (Bilibili's 分段章节), in order.
+    async fn chapters(&self, _track_id: &str) -> Result<Vec<Chapter>> {
+        unsupported("unsupported.chapters")
+    }
 
     // ---- library
 
+    /// The id under which `track_id` counts as liked. Platforms that like a
+    /// whole item for several tracks (a Bilibili video with several parts)
+    /// map each of them to the same key; [`MusicProvider::liked_track_ids`]
+    /// returns these keys.
+    fn like_key(&self, track_id: &str) -> String {
+        track_id.to_string()
+    }
     /// [`Capability::LikedTracks`]
     async fn liked_track_ids(&self, _user_id: &str) -> Result<Vec<String>> {
         unsupported("unsupported.liked")

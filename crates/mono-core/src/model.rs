@@ -303,6 +303,15 @@ pub enum HomeSection {
     },
 }
 
+/// A titled section of a track, e.g. a Bilibili video's 分段章节.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chapter {
+    pub start_ms: u64,
+    /// 0 when the platform doesn't say (the next chapter's start applies).
+    pub end_ms: u64,
+    pub title: String,
+}
+
 /// Summary of an official music chart / ranking (e.g. 热歌榜, 飙升榜, Top 50).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChartSummary {

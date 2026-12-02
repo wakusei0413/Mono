@@ -2,15 +2,15 @@ _version = 1
 
 [provider.netease]
 name = "网易云音乐"
-description = "扫码登录，同步歌单、每日推荐与红心"
+description = "扫码登录，同步播放列表、每日推荐与我喜欢的"
 
 [provider.qqmusic]
 name = "QQ 音乐"
-description = "QQ 音乐账号与歌单"
+description = "QQ 音乐账号与播放列表"
 
 [provider.ytmusic]
 name = "YouTube Music"
-description = "网页登录 Google 账号，同步歌单与推荐（国内访问需开启代理）"
+description = "网页登录 Google 账号，同步播放列表与推荐（国内访问需开启代理）"
 
 [provider.spotify]
 name = "Spotify"
@@ -22,7 +22,7 @@ description = "通过 MusicKit 播放（需订阅）"
 
 [provider.bilibili]
 name = "哔哩哔哩"
-description = "收听视频中的音乐与二创作品"
+description = "把哔哩哔哩当作音频平台：收听音乐、播客与分P视频，支持字幕与章节"
 
 [provider.local]
 name = "本地音乐"
@@ -30,9 +30,9 @@ description = "本机文件夹中的音乐，支持无损格式"
 
 [search_kind]
 tracks = "单曲"
-playlists = "歌单"
+playlists = "播放列表"
 albums = "专辑"
-artists = "歌手"
+artists = "创作者"
 
 [quality]
 standard = "标准"
@@ -64,6 +64,7 @@ browser_cookie = "在浏览器登录%{provider}后粘贴请求头或 Cookie"
 oauth = "在浏览器中登录%{provider}"
 
 [unsupported]
+chapters = "章节"
 radio = "电台"
 charts = "排行榜"
 login = "登录"
@@ -73,22 +74,22 @@ hot_searches = "热搜"
 suggestions = "搜索建议"
 home = "精选"
 daily = "每日推荐"
-playlists = "歌单"
+playlists = "播放列表"
 album = "专辑"
-artist = "歌手"
-artist_albums = "歌手专辑"
+artist = "创作者"
+artist_albums = "创作者专辑"
 qualities = "音质选择"
 lyrics = "歌词"
-liked = "我喜欢的音乐"
+liked = "我喜欢的"
 like = "喜欢"
-subscribe_playlist = "收藏歌单"
-create_playlist = "新建歌单"
-add_to_playlist = "添加到歌单"
-remove_from_playlist = "从歌单移除"
+subscribe_playlist = "收藏播放列表"
+create_playlist = "新建播放列表"
+add_to_playlist = "添加到播放列表"
+remove_from_playlist = "从播放列表移除"
 saved_albums = "收藏的专辑"
 save_album = "收藏专辑"
-followed_artists = "关注的歌手"
-follow_artist = "关注歌手"
+followed_artists = "关注的创作者"
+follow_artist = "关注创作者"
 like_count = "红心数"
 comments = "评论"
 comment_like = "评论点赞"

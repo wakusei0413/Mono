@@ -2,7 +2,7 @@ _version = 1
 
 [provider.netease]
 name = "NetEase Cloud Music"
-description = "Scan to sign in; sync playlists, daily mixes and liked songs"
+description = "Scan to sign in; sync playlists, daily mixes and liked items"
 
 [provider.qqmusic]
 name = "QQ Music"
@@ -22,17 +22,17 @@ description = "Plays through MusicKit (subscription required)"
 
 [provider.bilibili]
 name = "Bilibili"
-description = "Listen to music and covers from videos"
+description = "Use Bilibili as an audio platform: listen to music, podcasts and multi-part videos with subtitles and chapters"
 
 [provider.local]
 name = "Local Music"
 description = "Music from folders on this device; lossless formats supported"
 
 [search_kind]
-tracks = "Songs"
+tracks = "Tracks"
 playlists = "Playlists"
 albums = "Albums"
-artists = "Artists"
+artists = "Creators"
 
 [quality]
 standard = "Standard"
@@ -64,6 +64,7 @@ browser_cookie = "Sign in to %{provider} in your browser, then paste the request
 oauth = "Sign in to %{provider} in your browser"
 
 [unsupported]
+chapters = "chapters"
 radio = "radio"
 charts = "charts"
 login = "Sign in"
@@ -75,11 +76,11 @@ home = "Home"
 daily = "Daily Mixes"
 playlists = "playlists"
 album = "albums"
-artist = "artists"
-artist_albums = "artist albums"
+artist = "creators"
+artist_albums = "creator albums"
 qualities = "audio quality"
 lyrics = "lyrics"
-liked = "liked songs"
+liked = "liked items"
 like = "likes"
 subscribe_playlist = "saving playlists"
 create_playlist = "creating playlists"
@@ -87,8 +88,8 @@ add_to_playlist = "adding to playlists"
 remove_from_playlist = "removing from playlists"
 saved_albums = "saved albums"
 save_album = "saving albums"
-followed_artists = "followed artists"
-follow_artist = "following artists"
+followed_artists = "followed creators"
+follow_artist = "following creators"
 like_count = "like counts"
 comments = "comments"
 comment_like = "liking comments"

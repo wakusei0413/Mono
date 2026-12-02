@@ -19,9 +19,10 @@ use crate::{
 };
 
 const DB_FILE: &str = "mono.db";
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const PAGE_CACHE_MAX: usize = 200;
 const LYRICS_CACHE_MAX: usize = 2000;
+const TRACK_POSITIONS_MAX: usize = 2000;
 
 /// Cached playback queue and progress snapshot.
 #[derive(Debug, Clone)]
@@ -170,8 +171,11 @@ impl Database {
         let tx = conn.transaction()?;
         if version < 1 {
             tx.execute_batch(SCHEMA_V1)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        if version < 2 {
+            tx.execute_batch(SCHEMA_V2)?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
     }
@@ -373,6 +377,92 @@ impl Database {
         tx.execute("DELETE FROM playback_queue", [])?;
         tx.commit()?;
         Ok(())
+    }
+
+    // --------------------------------------------------- per-track positions
+
+    /// Remember where the listener left off in a track (for resume playback).
+    pub fn save_track_position(
+        &self,
+        provider: ProviderId,
+        track_id: &str,
+        position_ms: u64,
+        duration_ms: u64,
+    ) -> Result<()> {
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO track_positions (provider, track_id, position_ms, duration_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(provider, track_id) DO UPDATE SET
+                position_ms = excluded.position_ms,
+                duration_ms = excluded.duration_ms,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                provider.key(),
+                track_id,
+                position_ms as i64,
+                duration_ms as i64,
+                ts,
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM track_positions WHERE rowid IN (
+                SELECT rowid FROM track_positions
+                ORDER BY updated_at_ms DESC
+                LIMIT -1 OFFSET ?1
+            )",
+            [TRACK_POSITIONS_MAX as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_track_position(&self, provider: ProviderId, track_id: &str) -> Option<(u64, u64)> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT position_ms, duration_ms FROM track_positions
+             WHERE provider = ?1 AND track_id = ?2",
+            params![provider.key(), track_id],
+            |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn clear_track_position(&self, provider: ProviderId, track_id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "DELETE FROM track_positions WHERE provider = ?1 AND track_id = ?2",
+            params![provider.key(), track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_track_positions(&self) -> HashMap<(ProviderId, String), (u64, u64)> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT provider, track_id, position_ms, duration_ms FROM track_positions",
+        ) else {
+            return HashMap::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, i64>(3)?.max(0) as u64,
+            ))
+        }) else {
+            return HashMap::new();
+        };
+        let mut out = HashMap::new();
+        for (prov, tid, pos, dur) in rows.flatten() {
+            if let Some(pid) = ProviderId::from_key(&prov) {
+                out.insert((pid, tid), (pos, dur));
+            }
+        }
+        out
     }
 
     // --------------------------------------------------------- account cache
@@ -1302,6 +1392,19 @@ CREATE TABLE IF NOT EXISTS local_enrichment (
 );
 "#;
 
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS track_positions (
+    provider TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    position_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider, track_id)
+);
+CREATE INDEX IF NOT EXISTS idx_track_positions_updated
+    ON track_positions(updated_at_ms DESC);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1392,6 +1495,26 @@ mod tests {
         db.clear_playback().unwrap();
         assert!(db.load_playback().is_none());
         assert!(!db.save_playback_position(1_000, 2_000).unwrap());
+    }
+
+    #[test]
+    fn track_positions_round_trip() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.load_track_position(ProviderId::Bilibili, "BV1abc"), None);
+        db.save_track_position(ProviderId::Bilibili, "BV1abc", 45_000, 300_000)
+            .unwrap();
+        assert_eq!(
+            db.load_track_position(ProviderId::Bilibili, "BV1abc"),
+            Some((45_000, 300_000))
+        );
+        let all = db.list_track_positions();
+        assert_eq!(
+            all.get(&(ProviderId::Bilibili, "BV1abc".into())),
+            Some(&(45_000, 300_000))
+        );
+        db.clear_track_position(ProviderId::Bilibili, "BV1abc")
+            .unwrap();
+        assert_eq!(db.load_track_position(ProviderId::Bilibili, "BV1abc"), None);
     }
 
     #[test]
