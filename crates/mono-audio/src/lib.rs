@@ -11,6 +11,8 @@
 //! not `Send`); [`Player`] is a cheap, cloneable handle to it.
 
 pub mod cache;
+mod fmp4;
+pub mod speed;
 mod stream;
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -28,9 +30,13 @@ pub use cache::{
 };
 pub use mono_core::BackendKind;
 use parking_lot::Mutex;
-use rodio::{Decoder, OutputStreamBuilder, Sink, Source as _};
+use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
 
+pub use speed::{MAX_SPEED, MIN_SPEED};
+use speed::{Clock, Stretch};
 use stream::{CacheTarget, Shared, StreamReader};
+
+type BoxedSource = Box<dyn Source<Item = f32> + Send>;
 
 /// Default opening segment prefetched for the next track (~2 MiB).
 pub const DEFAULT_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
@@ -90,6 +96,9 @@ pub trait PlaybackBackend: Send + Sync {
     /// Loudness normalization factor for the loaded track (1.0 = off).
     /// Backends that can't change it ignore this.
     fn set_gain(&self, _gain: f32) {}
+    /// Playback speed multiplier (1.0 = normal, pitch-preserving).
+    /// Backends that can't change it ignore this.
+    fn set_speed(&self, _speed: f32) {}
     fn stop(&self);
     fn status(&self) -> Status;
     /// Events since the last call, oldest first.
@@ -162,7 +171,7 @@ enum Command {
     CancelPrefetch,
     Ready {
         generation: u64,
-        decoder: Decoder<AudioReader>,
+        source: BoxedSource,
         range_start: Duration,
         range_end: Option<Duration>,
     },
@@ -186,6 +195,7 @@ pub struct Player {
     status: Arc<Mutex<Status>>,
     events: Arc<Mutex<Vec<PlaybackEvent>>>,
     generation: Arc<Mutex<u64>>,
+    clock: Arc<Clock>,
     cache: Arc<AudioCache>,
 }
 
@@ -198,17 +208,19 @@ impl Player {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let (s, e, c) = (status.clone(), events.clone(), cache.clone());
+        let clock = Arc::new(Clock::default());
+        let (s, e, cl, c) = (status.clone(), events.clone(), clock.clone(), cache.clone());
         let loop_tx = tx.clone();
         std::thread::Builder::new()
             .name("mono-audio".into())
-            .spawn(move || audio_thread(rx, loop_tx, s, e, c))
+            .spawn(move || audio_thread(rx, loop_tx, s, e, cl, c))
             .expect("spawn audio thread");
         Self {
             tx,
             status,
             events,
             generation: Arc::new(Mutex::new(0)),
+            clock,
             cache,
         }
     }
@@ -275,6 +287,14 @@ impl Player {
         let _ = self.tx.send(Command::Volume(v.clamp(0.0, 1.0)));
     }
 
+    pub fn set_speed(&self, speed: f32) {
+        self.clock.set_speed(speed);
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.clock.speed()
+    }
+
     pub fn stop(&self) {
         let _ = self.tx.send(Command::Stop);
     }
@@ -314,6 +334,9 @@ impl PlaybackBackend for Player {
     fn set_gain(&self, gain: f32) {
         Player::set_gain(self, gain)
     }
+    fn set_speed(&self, speed: f32) {
+        Player::set_speed(self, speed)
+    }
     fn stop(&self) {
         Player::stop(self)
     }
@@ -341,6 +364,30 @@ fn local_file_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url))
 }
 
+fn open_source(
+    mut reader: AudioReader,
+    byte_len: Option<u64>,
+    format: Option<&str>,
+) -> Result<BoxedSource, String> {
+    if fmp4::is_fmp4(&mut reader) {
+        return fmp4::Fmp4Source::new(reader)
+            .map(|s| Box::new(s) as BoxedSource)
+            .map_err(|e| e.to_string());
+    }
+    let mut b = Decoder::builder().with_data(reader).with_gapless(true);
+    if let Some(len) = byte_len.filter(|&l| l > 0) {
+        b = b.with_byte_len(len);
+    } else {
+        b = b.with_seekable(true);
+    }
+    if let Some(f) = format {
+        b = b.with_hint(f);
+    }
+    b.build()
+        .map(|d| Box::new(d) as BoxedSource)
+        .map_err(|e| e.to_string())
+}
+
 fn spawn_file_probe(
     path: PathBuf,
     format: Option<String>,
@@ -365,19 +412,10 @@ fn spawn_file_probe(
             };
             let file_len = file.metadata().ok().map(|m| m.len());
             let reader = AudioReader::File(BufReader::new(file));
-            let mut b = Decoder::builder().with_data(reader).with_gapless(true);
-            if let Some(len) = file_len.filter(|&l| l > 0) {
-                b = b.with_byte_len(len);
-            } else {
-                b = b.with_seekable(true);
-            }
-            if let Some(f) = &format {
-                b = b.with_hint(f);
-            }
-            let _ = match b.build() {
-                Ok(decoder) => tx.send(Command::Ready {
+            let _ = match open_source(reader, file_len, format.as_deref()) {
+                Ok(source) => tx.send(Command::Ready {
                     generation,
-                    decoder,
+                    source,
                     range_start,
                     range_end,
                 }),
@@ -396,6 +434,7 @@ fn audio_thread(
     tx: Sender<Command>,
     status: Arc<Mutex<Status>>,
     events: Arc<Mutex<Vec<PlaybackEvent>>>,
+    clock: Arc<Clock>,
     cache: Arc<AudioCache>,
 ) {
     let mut stream = match OutputStreamBuilder::open_default_stream() {
@@ -526,21 +565,11 @@ fn audio_thread(
                             .name("mono-audio-probe".into())
                             .spawn(move || {
                                 let reader = AudioReader::Http(StreamReader::new(shared.clone()));
-                                let mut b = Decoder::builder().with_data(reader).with_gapless(true);
-                                if let Some(len) =
-                                    req.size.filter(|&l| l > 0).or_else(|| shared.total())
-                                {
-                                    b = b.with_byte_len(len);
-                                } else {
-                                    b = b.with_seekable(true);
-                                }
-                                if let Some(f) = &req.format {
-                                    b = b.with_hint(f);
-                                }
-                                let _ = match b.build() {
-                                    Ok(decoder) => tx.send(Command::Ready {
+                                let byte_len = req.size.filter(|&l| l > 0).or_else(|| shared.total());
+                                let _ = match open_source(reader, byte_len, req.format.as_deref()) {
+                                    Ok(source) => tx.send(Command::Ready {
                                         generation,
-                                        decoder,
+                                        source,
                                         range_start: req.range_start,
                                         range_end: req.range_end,
                                     }),
@@ -566,7 +595,7 @@ fn audio_thread(
                 }
                 Command::Ready {
                     generation,
-                    decoder,
+                    source,
                     range_start: rs,
                     range_end: re,
                 } => {
@@ -575,7 +604,7 @@ fn audio_thread(
                     }
                     range_start = rs;
                     range_end = re;
-                    if let Some(d) = decoder.total_duration() {
+                    if let Some(d) = source.total_duration() {
                         let mut s = status.lock();
                         if s.duration.is_zero() {
                             s.duration = re
@@ -583,7 +612,8 @@ fn audio_thread(
                                 .unwrap_or_else(|| d.saturating_sub(rs));
                         }
                     }
-                    sink.append(decoder);
+                    let stretched = Stretch::new(source, clock.clone(), Duration::ZERO);
+                    sink.append(stretched);
                     source_loaded = true;
                     let rel_pos = status.lock().position;
                     let abs_pos = range_start + rel_pos;
@@ -671,7 +701,7 @@ fn audio_thread(
             continue;
         }
         if source_loaded {
-            let abs_pos = sink.get_pos();
+            let abs_pos = clock.position();
             if let Some(end) = range_end
                 && abs_pos >= end
             {

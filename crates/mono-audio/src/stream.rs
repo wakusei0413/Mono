@@ -13,9 +13,21 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::cache::{AudioCache, CachedAudioMeta};
 
+/// A read this far past the downloaded bytes restarts the download there
+/// (HTTP `Range`) instead of waiting for everything in between.
+const JUMP_BYTES: u64 = 1024 * 1024;
+
 #[derive(Default)]
 struct Inner {
+    /// Bytes `base..base + buf.len()` of the resource.
     buf: Vec<u8>,
+    /// Offset of `buf[0]`; non-zero after a jump.
+    base: u64,
+    /// A reader asked to continue the download from this offset.
+    restart_at: Option<u64>,
+    /// The download jumped at least once, so `buf` is not the whole file
+    /// (and must not go to the disk cache).
+    rebased: bool,
     total: Option<u64>,
     /// When `Some(n)`, pause downloading once `buf.len() >= n` until promoted.
     limit: Option<u64>,
@@ -58,7 +70,7 @@ impl Shared {
     /// The download stopped before the whole body arrived.
     pub fn failed(&self) -> bool {
         let i = self.inner.lock();
-        i.done && i.error.is_some() && i.total.is_none_or(|t| (i.buf.len() as u64) < t)
+        i.done && i.error.is_some() && i.total.is_none_or(|t| i.base + (i.buf.len() as u64) < t)
     }
 
     /// The server rejected the URL as expired / no longer authorised.
@@ -74,7 +86,7 @@ impl Shared {
     pub fn progress(&self) -> f32 {
         let i = self.inner.lock();
         match i.total {
-            Some(t) if t > 0 => (i.buf.len() as f32 / t as f32).min(1.0),
+            Some(t) if t > 0 => ((i.base + i.buf.len() as u64) as f32 / t as f32).min(1.0),
             _ if i.done => 1.0,
             _ => 0.0,
         }
@@ -152,13 +164,14 @@ pub fn spawn_download(
                 let mut i = s.inner.lock();
                 i.done = true;
                 if finished_ok && i.total.is_none() {
-                    i.total = Some(i.buf.len() as u64);
+                    i.total = Some(i.base + i.buf.len() as u64);
                 }
             }
             s.cv.notify_all();
 
             if finished_ok
                 && !s.inner.lock().cancelled
+                && !s.inner.lock().rebased
                 && let Some(target) = cache_target
                 && let Err(e) = target
                     .cache
@@ -171,22 +184,43 @@ pub fn spawn_download(
     shared
 }
 
+/// After a jump the tail of the file is there but not its start: keep the
+/// thread around so a reader can ask for an earlier offset. Returns whether
+/// a jump was requested (false: the download is complete or cancelled).
+fn wait_for_jump(s: &Shared) -> bool {
+    let mut i = s.inner.lock();
+    if !i.rebased || i.base == 0 {
+        return i.restart_at.is_some();
+    }
+    while !i.cancelled && i.restart_at.is_none() {
+        s.cv.wait(&mut i);
+    }
+    i.restart_at.is_some()
+}
+
 /// Returns `Ok(true)` if the entire stream completed cleanly, `Ok(false)` if cancelled.
 fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Result<bool> {
     let client = reqwest::blocking::Client::builder()
         .timeout(None)
         .connect_timeout(std::time::Duration::from_secs(15))
+        .referer(false)
         .build()?;
 
     let mut chunk = vec![0u8; 64 * 1024];
 
     loop {
         let have = {
-            let i = s.inner.lock();
+            let mut i = s.inner.lock();
             if i.cancelled {
                 return Ok(false);
             }
-            i.buf.len() as u64
+            if let Some(at) = i.restart_at.take() {
+                log::debug!("download: jumping to byte {at}");
+                i.base = at;
+                i.buf.clear();
+                i.rebased = true;
+            }
+            i.base + i.buf.len() as u64
         };
 
         let mut req = client.get(url);
@@ -201,7 +235,10 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
         let status = resp.status();
         if have > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
             // Already downloaded the full body.
-            return Ok(true);
+            if wait_for_jump(s) {
+                continue;
+            }
+            return Ok(!s.inner.lock().cancelled);
         }
         if !status.is_success() {
             s.inner.lock().http_status = Some(status.as_u16());
@@ -226,11 +263,16 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
             }
         }
 
+        let mut jumped = false;
         loop {
             {
                 let i = s.inner.lock();
                 if i.cancelled {
                     return Ok(false);
+                }
+                if i.restart_at.is_some() {
+                    jumped = true;
+                    break;
                 }
                 if let Some(lim) = i.limit
                     && (i.buf.len() as u64) >= lim
@@ -240,7 +282,18 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
             }
             let n = resp.read(&mut chunk)?;
             if n == 0 {
-                return Ok(true);
+                {
+                    let mut i = s.inner.lock();
+                    if i.total.is_none() {
+                        i.total = Some(i.base + i.buf.len() as u64);
+                    }
+                }
+                s.cv.notify_all();
+                if wait_for_jump(s) {
+                    jumped = true;
+                    break;
+                }
+                return Ok(!s.inner.lock().cancelled);
             }
             if skip > 0 {
                 let drop_n = (skip as usize).min(n);
@@ -257,6 +310,9 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
 
         // Release HTTP connection while waiting for promotion or cancellation.
         drop(resp);
+        if jumped {
+            continue;
+        }
 
         let mut i = s.inner.lock();
         while !i.cancelled && i.limit.is_some() {
@@ -287,13 +343,21 @@ impl Read for StreamReader {
             if i.cancelled {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
-            let have = i.buf.len() as u64;
-            if self.pos < have {
-                let start = self.pos as usize;
+            let have = i.base + i.buf.len() as u64;
+            if self.pos >= i.base && self.pos < have {
+                let start = (self.pos - i.base) as usize;
                 let n = out.len().min(i.buf.len() - start);
                 out[..n].copy_from_slice(&i.buf[start..start + n]);
                 self.pos += n as u64;
                 return Ok(n);
+            }
+            if i.total.is_some_and(|t| self.pos >= t) {
+                return Ok(0);
+            }
+            let far = self.pos < i.base || self.pos > have + JUMP_BYTES;
+            if far && !i.done && i.restart_at != Some(self.pos) {
+                i.restart_at = Some(self.pos);
+                self.shared.cv.notify_all();
             }
             if i.done {
                 if let Some(e) = &i.error
@@ -320,7 +384,7 @@ impl Seek for StreamReader {
                         break t;
                     }
                     if i.done {
-                        break i.buf.len() as u64;
+                        break i.base + i.buf.len() as u64;
                     }
                     self.shared.cv.wait(&mut i);
                 };
