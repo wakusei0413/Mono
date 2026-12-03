@@ -304,6 +304,8 @@ pub struct Settings {
     pub speed: f32,
     /// Render subtitles/lyrics as a readable transcript instead of centered scrolling lyrics.
     pub transcript_mode: bool,
+    /// Preferred audio output device name (`None` = follow system default).
+    pub output_device: Option<String>,
 }
 
 impl Default for Settings {
@@ -327,6 +329,7 @@ impl Default for Settings {
             desktop_lyrics_font_size: 24.0,
             speed: 1.0,
             transcript_mode: false,
+            output_device: None,
         }
     }
 }
@@ -556,6 +559,8 @@ pub struct AppState {
     chart_loaded_at: HashMap<(ProviderId, String), Instant>,
     pages: HashMap<Route, Load<TrackPage>>,
     searches: HashMap<(ProviderId, String, SearchKind), Load<SearchPage>>,
+    search_loading_more: HashSet<(ProviderId, String, SearchKind)>,
+    search_exhausted: HashSet<(ProviderId, String, SearchKind)>,
     /// Active tab on the search page.
     pub search_kind: SearchKind,
     /// Active source on the search page (independent of `settings.primary`).
@@ -611,6 +616,8 @@ pub struct AppState {
     pub recent: Vec<Track>,
     pub artist_tab: ArtistTab,
     artist_albums: HashMap<(ProviderId, String), Load<Vec<AlbumSummary>>>,
+    artist_loading_more: HashSet<(ProviderId, String)>,
+    artist_exhausted: HashSet<(ProviderId, String)>,
     pub show_lyrics: bool,
     pub show_queue: bool,
 
@@ -719,6 +726,9 @@ impl AppState {
             .speed
             .clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED);
         engine.set_speed(settings.speed);
+        if settings.output_device.is_some() {
+            engine.set_output_device(settings.output_device.clone());
+        }
         let spotify_player = Arc::new(SpotifyPlayer::new(Arc::new(move || spotify.web_cookies())));
         spotify_player.set_volume(settings.volume);
 
@@ -745,6 +755,7 @@ impl AppState {
                         duration: Duration::from_millis(dur_ms),
                         buffered: 0.0,
                         generation: 0,
+                        output_device: engine.status().output_device,
                     };
                     (snap.queue, st, true, dirty)
                 } else {
@@ -872,6 +883,8 @@ impl AppState {
             chart_loaded_at: HashMap::new(),
             pages: HashMap::new(),
             searches: HashMap::new(),
+            search_loading_more: HashSet::new(),
+            search_exhausted: HashSet::new(),
             search_kind: SearchKind::Tracks,
             search_provider,
             search_all: true,
@@ -905,6 +918,8 @@ impl AppState {
             recent,
             artist_tab: ArtistTab::Songs,
             artist_albums: HashMap::new(),
+            artist_loading_more: HashSet::new(),
+            artist_exhausted: HashSet::new(),
             show_lyrics: false,
             show_queue: false,
             play_token: 0,
@@ -2481,6 +2496,102 @@ impl AppState {
             .unwrap_or(Load::Idle)
     }
 
+    pub fn can_load_more_artist(&self, pid: ProviderId, id: &str) -> bool {
+        if pid != ProviderId::Bilibili {
+            return false;
+        }
+        let key = (pid, id.to_string());
+        if self.artist_exhausted.contains(&key) {
+            return false;
+        }
+        let route = Route::Artist(pid, id.to_string());
+        match self.pages.get(&route) {
+            Some(Load::Ready(page)) => match page.subtitle {
+                PageSubtitle::Artist { albums, .. } => {
+                    !page.tracks.is_empty() && (page.tracks.len() as u64) < albums
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    pub fn is_loading_more_artist(&self, pid: ProviderId, id: &str) -> bool {
+        self.artist_loading_more.contains(&(pid, id.to_string()))
+    }
+
+    pub fn load_more_artist_tracks(
+        &mut self,
+        pid: ProviderId,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_load_more_artist(pid, &id) {
+            return;
+        }
+        let key = (pid, id.clone());
+        if !self.artist_loading_more.insert(key.clone()) {
+            return;
+        }
+        let route = Route::Artist(pid, id.clone());
+        let offset = match self.pages.get(&route) {
+            Some(Load::Ready(p)) => p.tracks.len() as u32,
+            _ => {
+                self.artist_loading_more.remove(&key);
+                return;
+            }
+        };
+        let Some(p) = self.provider(pid) else {
+            self.artist_loading_more.remove(&key);
+            return;
+        };
+        cx.notify();
+        self.io(
+            cx,
+            async move { p.artist_tracks(&id, offset, 50).await },
+            move |this, res, cx| {
+                this.artist_loading_more.remove(&key);
+                match res {
+                    Ok(more) => {
+                        let mut added = 0usize;
+                        if let Some(Load::Ready(page)) = this.pages.get_mut(&route) {
+                            let mut tracks = (*page.tracks).clone();
+                            for t in more {
+                                if !tracks.iter().any(|old| old.key == t.key) {
+                                    tracks.push(t);
+                                    added += 1;
+                                }
+                            }
+                            if added > 0 {
+                                let new_count = tracks.len();
+                                page.tracks = Arc::new(tracks);
+                                if let PageSubtitle::Artist { count, .. } = &mut page.subtitle {
+                                    *count = new_count;
+                                }
+                                if let Some((cp, ck)) = route_cache_key(&route) {
+                                    let _ = this.db.save_page(
+                                        &ck,
+                                        cp,
+                                        &CachedTrackPage::from(page as &TrackPage),
+                                    );
+                                }
+                            }
+                        }
+                        if added == 0 {
+                            this.artist_exhausted.insert(key);
+                        }
+                    }
+                    Err(e) if is_unsupported(&e) => {
+                        this.artist_exhausted.insert(key);
+                    }
+                    Err(e) => {
+                        cx.emit(AppEvent::Error(e.to_string()));
+                    }
+                }
+            },
+        );
+    }
+
     pub fn set_artist_tab(&mut self, tab: ArtistTab, cx: &mut Context<Self>) {
         self.artist_tab = tab;
         self.prefetch_artist_albums(cx);
@@ -2968,24 +3079,28 @@ impl AppState {
                 },
                 done,
             ),
-            Route::Artist(_, id) => self.io(
-                cx,
-                async move {
-                    let (artist, tracks) = p.artist(&id).await?;
-                    Ok(TrackPage {
-                        title: PageTitle::Text(artist.name),
-                        subtitle: PageSubtitle::Artist {
-                            count: tracks.len(),
-                            albums: artist.album_count,
-                        },
-                        cover_url: artist.avatar_url,
-                        is_liked_list: false,
-                        round_cover: true,
-                        tracks: Arc::new(tracks),
-                    })
-                },
-                done,
-            ),
+            Route::Artist(pid, id) => {
+                self.artist_loading_more.remove(&(pid, id.clone()));
+                self.artist_exhausted.remove(&(pid, id.clone()));
+                self.io(
+                    cx,
+                    async move {
+                        let (artist, tracks) = p.artist(&id).await?;
+                        Ok(TrackPage {
+                            title: PageTitle::Text(artist.name),
+                            subtitle: PageSubtitle::Artist {
+                                count: tracks.len(),
+                                albums: artist.album_count,
+                            },
+                            cover_url: artist.avatar_url,
+                            is_liked_list: false,
+                            round_cover: true,
+                            tracks: Arc::new(tracks),
+                        })
+                    },
+                    done,
+                )
+            }
         }
     }
 
@@ -3370,7 +3485,15 @@ impl AppState {
             return;
         };
         self.searches.insert(key.clone(), Load::Loading);
-        let limit = if kind == SearchKind::Tracks { 100 } else { 60 };
+        self.search_loading_more.remove(&key);
+        self.search_exhausted.remove(&key);
+        let limit = if pid == ProviderId::Bilibili {
+            50
+        } else if kind == SearchKind::Tracks {
+            100
+        } else {
+            60
+        };
         self.io(
             cx,
             async move { p.search(&keyword, kind, 0, limit).await },
@@ -3402,6 +3525,121 @@ impl AppState {
                         Err(e) => Load::Failed(e.to_string()),
                     },
                 );
+            },
+        );
+    }
+
+    pub fn can_load_more_search(&self, pid: ProviderId, keyword: &str, kind: SearchKind) -> bool {
+        let key = (pid, keyword.to_string(), kind);
+        if self.search_exhausted.contains(&key) {
+            return false;
+        }
+        matches!(
+            self.searches.get(&key),
+            Some(Load::Ready(page)) if !page.is_empty() && (page.len() as u64) < page.total
+        )
+    }
+
+    pub fn is_loading_more_search(
+        &self,
+        pid: ProviderId,
+        keyword: &str,
+        kind: SearchKind,
+    ) -> bool {
+        self.search_loading_more
+            .contains(&(pid, keyword.to_string(), kind))
+    }
+
+    pub fn load_more_search(
+        &mut self,
+        pid: ProviderId,
+        keyword: String,
+        kind: SearchKind,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_load_more_search(pid, &keyword, kind) {
+            return;
+        }
+        let key = (pid, keyword.clone(), kind);
+        if !self.search_loading_more.insert(key.clone()) {
+            return;
+        }
+        let offset = match self.searches.get(&key) {
+            Some(Load::Ready(page)) => page.len() as u32,
+            _ => {
+                self.search_loading_more.remove(&key);
+                return;
+            }
+        };
+        let Some(p) = self.provider(pid) else {
+            self.search_loading_more.remove(&key);
+            return;
+        };
+        let limit = if pid == ProviderId::Bilibili {
+            50
+        } else if kind == SearchKind::Tracks {
+            100
+        } else {
+            60
+        };
+        cx.notify();
+        self.io(
+            cx,
+            async move { p.search(&keyword, kind, offset, limit).await },
+            move |this, res, cx| {
+                this.search_loading_more.remove(&key);
+                match res {
+                    Ok(next) => {
+                        let mut added = 0usize;
+                        if let Some(Load::Ready(page)) = this.searches.get_mut(&key) {
+                            page.total = page.total.max(next.total);
+                            match (&mut page.results, next.results) {
+                                (SearchResults::Tracks(dst), SearchResults::Tracks(src)) => {
+                                    for item in src {
+                                        if !dst.iter().any(|old| old.key == item.key) {
+                                            dst.push(item);
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                (
+                                    SearchResults::Playlists(dst),
+                                    SearchResults::Playlists(src),
+                                ) => {
+                                    for item in src {
+                                        if !dst.iter().any(|old| old.id == item.id) {
+                                            dst.push(item);
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                (SearchResults::Albums(dst), SearchResults::Albums(src)) => {
+                                    for item in src {
+                                        if !dst.iter().any(|old| old.id == item.id) {
+                                            dst.push(item);
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                (SearchResults::Artists(dst), SearchResults::Artists(src)) => {
+                                    for item in src {
+                                        if !dst.iter().any(|old| old.id == item.id) {
+                                            dst.push(item);
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if added == 0 {
+                            this.search_exhausted.insert(key);
+                        }
+                    }
+                    Err(e) => {
+                        cx.emit(AppEvent::Error(e.to_string()));
+                    }
+                }
             },
         );
     }
@@ -3866,6 +4104,26 @@ impl AppState {
         }
         self.save_settings();
         cx.notify();
+    }
+
+    pub fn set_output_device(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        let normalized = name.filter(|s| !s.is_empty());
+        if self.settings.output_device == normalized {
+            return;
+        }
+        self.settings.output_device = normalized.clone();
+        for b in &self.backends {
+            b.set_output_device(normalized.clone());
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn active_output_device(&self) -> Option<String> {
+        self.status
+            .output_device
+            .clone()
+            .or_else(|| self.backend().status().output_device)
     }
 
     pub fn set_transcript_mode(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -4728,6 +4986,11 @@ impl AppState {
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.check_sleep_timer(cx);
         let Some(generation) = self.loaded_generation else {
+            let dev = self.backend().status().output_device;
+            if dev != self.status.output_device {
+                self.status.output_device = dev;
+                cx.notify();
+            }
             return;
         };
         // Events first: they decide auto-advance and URL refresh.
@@ -4790,6 +5053,7 @@ impl AppState {
             return;
         }
         let changed = s.state != self.status.state
+            || s.output_device != self.status.output_device
             || s.position.as_millis() / 100 != self.status.position.as_millis() / 100
             || (s.buffered - self.status.buffered).abs() > 0.01;
         if !changed {

@@ -11,7 +11,9 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt a
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{HomeSection, PlaylistSummary, ProviderId, Track, format_count};
+use mono_core::{
+    HomeSection, PlaylistSummary, ProviderId, Track, format_count, format_duration,
+};
 use rust_i18n::t;
 
 use super::MonoApp;
@@ -204,6 +206,30 @@ impl MonoApp {
                                         .gap_4()
                                         .child(section_title(title, cx))
                                         .child(grid.child(rest))
+                                        .into_any_element(),
+                                );
+                            }
+                            HomeSection::TrackGrid { title, items } => {
+                                first_grid = false;
+                                let tracks = Arc::new(items);
+                                let sec_idx = children.len();
+                                let mut grid = div().flex().flex_wrap().gap(sz(GAP));
+                                for i in 0..tracks.len() {
+                                    grid = grid.child(home_track_card(
+                                        &state,
+                                        tracks.clone(),
+                                        sec_idx,
+                                        i,
+                                        card,
+                                        &is_hovered,
+                                        cx,
+                                    ));
+                                }
+                                children.push(
+                                    v_flex()
+                                        .gap_4()
+                                        .child(section_title(title, cx))
+                                        .child(grid)
                                         .into_any_element(),
                                 );
                             }
@@ -634,6 +660,115 @@ fn home_card(
                 .child(name),
         );
     card.into_any_element()
+}
+
+/// A directly playable track card (used by Bilibili's recommendation & picks grids).
+#[allow(clippy::too_many_arguments)]
+fn home_track_card(
+    state: &Entity<AppState>,
+    tracks: Arc<Vec<Track>>,
+    section_idx: usize,
+    index: usize,
+    size: f32,
+    is_hovered: &dyn Fn(&str) -> bool,
+    cx: &mut Context<MonoApp>,
+) -> AnyElement {
+    let track = &tracks[index];
+    let key: SharedString = format!("tcard-{section_idx}-{}-{}", index, track.key.id).into();
+    let hovered = is_hovered(&key);
+    let accent = MonoTheme::get(cx).accent();
+    let muted = cx.theme().muted;
+    let muted_fg = cx.theme().muted_foreground;
+    let primary = cx.theme().primary;
+    let radius = sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0));
+    let on_hover = hover_tracker(key.clone(), cx);
+    let cover_url = track.album.cover_url.clone();
+    let name = track.name.clone();
+    let artist = track.artist_names();
+    let dur = (track.duration_ms > 0).then(|| format_duration(track.duration_ms));
+    let zoom = 0.03;
+    let fab = 40.;
+
+    let state_card = state.clone();
+    let tracks_card = tracks.clone();
+    let state_fab = state.clone();
+    let tracks_fab = tracks.clone();
+    let fab_id = SharedString::from(format!("play-{key}"));
+
+    v_flex()
+        .id(key.clone())
+        .w(sz(size))
+        .gap(sz(8.))
+        .cursor_pointer()
+        .on_hover(on_hover)
+        .on_click(move |_, _, cx| {
+            state_card.update(cx, |s, cx| s.play_list(&tracks_card, index, cx))
+        })
+        .child(div().relative().size(sz(size)).flex_none().with_spring(
+            SharedString::from(format!("{key}-zoom")),
+            hover_spring(hovered),
+            move |el, h| {
+                let grow = size * zoom * h;
+                el.child(
+                    div()
+                        .absolute()
+                        .left(sz(-grow))
+                        .top(sz(-grow))
+                        .size(sz(size + 2. * grow))
+                        .rounded(radius)
+                        .bg(muted)
+                        .when_some(cover_url, |d, url| {
+                            d.child(
+                                img(img_source(&url, size * scale()))
+                                    .size_full()
+                                    .rounded(radius)
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                        })
+                        .when_some(dur, |d, dur| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top_2()
+                                    .right_2()
+                                    .px_2()
+                                    .py(sz(2.))
+                                    .rounded_full()
+                                    .bg(black().opacity(0.45))
+                                    .text_color(white())
+                                    .text_xs()
+                                    .child(dur),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .right(sz(fab / 4.))
+                                .bottom(sz(fab / 4.))
+                                .child(play_fab(fab_id, fab, accent, h, move |_, _, cx| {
+                                    state_fab.update(cx, |s, cx| {
+                                        s.play_list(&tracks_fab, index, cx)
+                                    })
+                                })),
+                        ),
+                )
+            },
+        ))
+        .child(
+            v_flex()
+                .gap(sz(2.))
+                .child(
+                    div()
+                        .line_clamp(2)
+                        .text_sm()
+                        .when(hovered, |d| d.text_color(primary))
+                        .child(name),
+                )
+                .when(!artist.is_empty(), |d| {
+                    d.child(div().text_xs().text_color(muted_fg).truncate().child(artist))
+                }),
+        )
+        .into_any_element()
 }
 
 /// Round accent play button that fades in with the card's hover.

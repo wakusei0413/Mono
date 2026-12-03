@@ -111,6 +111,18 @@ impl MonoApp {
             .ready()
             .map(|c| mono_core::format_compact(c.total));
         let has_track = track.is_some();
+        let chapters = s.chapters.clone();
+        let pos_ms = status.position.as_millis() as u64;
+        let dur_ms = status.duration.as_millis() as u64;
+        let active_chapter = (!chapters.is_empty()).then(|| {
+            chapters
+                .iter()
+                .rev()
+                .find(|c| c.start_ms <= pos_ms)
+                .unwrap_or(&chapters[0])
+                .title
+                .clone()
+        });
         let loading = status.state == PlaybackState::Loading;
         let playing = matches!(
             status.state,
@@ -144,14 +156,43 @@ impl MonoApp {
             .border_t_1()
             .border_color(border)
             .text_color(fg)
-            // Thin progress slider across the full width.
+            // Thin progress slider across the full width, with chapter ticks when available.
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .h(sz(10.))
                     .mt(sz(-6.))
                     .px_0()
-                    .child(Slider::new(&self.progress).disabled(!has_track)),
+                    .child(Slider::new(&self.progress).disabled(!has_track))
+                    .when(has_track && dur_ms > 0 && !chapters.is_empty(), |d| {
+                        d.children(chapters.iter().filter_map(|ch| {
+                            if ch.start_ms == 0 || ch.start_ms >= dur_ms {
+                                return None;
+                            }
+                            let frac = (ch.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
+                            let passed = ch.start_ms <= pos_ms;
+                            let tick_color = if passed {
+                                if p > 0.0 {
+                                    white().opacity(0.85)
+                                } else {
+                                    theme.background.opacity(0.9)
+                                }
+                            } else {
+                                muted.opacity(0.65)
+                            };
+                            Some(
+                                div()
+                                    .absolute()
+                                    .left(relative(frac))
+                                    .top(sz(2.))
+                                    .w(sz(2.))
+                                    .h(sz(6.))
+                                    .rounded_full()
+                                    .bg(tick_color),
+                            )
+                        }))
+                    }),
             )
             .child(
                 h_flex()
@@ -254,12 +295,57 @@ impl MonoApp {
                                             )
                                             .text_sm(),
                                         )
-                                        .child(div().text_xs().child(artist_links(
-                                            &state_links,
-                                            &t,
-                                            muted,
-                                            fg,
-                                        ))),
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .min_w_0()
+                                                .child(div().text_xs().flex_none().child(
+                                                    artist_links(&state_links, &t, muted, fg),
+                                                ))
+                                                .when_some(active_chapter.clone(), |d, ch| {
+                                                    let state_ch = state_links.clone();
+                                                    let tip = t!(
+                                                        "player.chapter_tooltip",
+                                                        title = ch
+                                                    )
+                                                    .into_owned();
+                                                    d.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .flex_none()
+                                                            .child("·"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("now-chapter")
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .text_xs()
+                                                            .text_color(theme.primary.opacity(0.9))
+                                                            .truncate()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.underline())
+                                                            .tooltip(move |window, cx| {
+                                                                gpui_kit::component::tooltip::Tooltip::new(
+                                                                    tip.clone(),
+                                                                )
+                                                                .build(window, cx)
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                state_ch.update(cx, |s, cx| {
+                                                                    s.show_lyrics = true;
+                                                                    s.show_queue = false;
+                                                                    s.now_tab =
+                                                                        crate::state::NowTab::Chapters;
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                            .child(ch),
+                                                    )
+                                                }),
+                                        ),
                                 )
                                 .child(with_count(
                                     like_count.clone(),

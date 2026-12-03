@@ -75,18 +75,7 @@ impl MediaKeys {
             self.shown_playback = None;
             if let Some(t) = track {
                 let artist = t.artist_names();
-                let cover = t.album.cover_url.as_deref().map(|u| {
-                    if u.contains("music.126.net") || u.contains("music.163.com") {
-                        format!("{u}?param=300y300")
-                    } else if u.starts_with("http://")
-                        || u.starts_with("https://")
-                        || u.starts_with("file://")
-                    {
-                        u.to_string()
-                    } else {
-                        format!("file:///{}", u.replace('\\', "/"))
-                    }
-                });
+                let cover = t.album.cover_url.as_deref().map(smtc_cover_url);
                 let _ = self.controls.set_metadata(MediaMetadata {
                     title: Some(&t.name),
                     artist: Some(&artist),
@@ -110,5 +99,45 @@ impl MediaKeys {
             self.shown_playback = Some(stamp);
             let _ = self.controls.set_playback(playback);
         }
+    }
+}
+
+/// Format a track cover URL for OS media controls (300x300 square crop where supported).
+fn smtc_cover_url(u: &str) -> String {
+    if u.contains("music.126.net") || u.contains("music.163.com") {
+        let base = u.split('?').next().unwrap_or(u);
+        format!("{base}?param=300y300")
+    } else if u.contains("hdslb.com") && !u.contains('?') {
+        let base = u.split('@').next().unwrap_or(u);
+        format!("{base}@300w_300h_1c.jpg")
+    } else if u.starts_with("http://") || u.starts_with("https://") || u.starts_with("file://") {
+        u.to_string()
+    } else {
+        format!("file:///{}", u.replace('\\', "/"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smtc_cover_url_crops_netease_and_bilibili() {
+        assert_eq!(
+            smtc_cover_url("https://p1.music.126.net/abc/123.jpg"),
+            "https://p1.music.126.net/abc/123.jpg?param=300y300"
+        );
+        assert_eq!(
+            smtc_cover_url("https://i0.hdslb.com/bfs/archive/abc.jpg"),
+            "https://i0.hdslb.com/bfs/archive/abc.jpg@300w_300h_1c.jpg"
+        );
+        assert_eq!(
+            smtc_cover_url("https://i0.hdslb.com/bfs/archive/abc.jpg@640w_400h.webp"),
+            "https://i0.hdslb.com/bfs/archive/abc.jpg@300w_300h_1c.jpg"
+        );
+        assert_eq!(
+            smtc_cover_url("C:\\Music\\cover.png"),
+            "file:///C:/Music/cover.png"
+        );
     }
 }

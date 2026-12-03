@@ -90,12 +90,20 @@ impl MonoApp {
             _ => None,
         };
         let (cols, card) = super::home::grid_metrics(window);
+        let artist_more = match (&route, &albums) {
+            (Route::Artist(pid, id), None) if s.can_load_more_artist(*pid, id) => Some((
+                *pid,
+                id.clone(),
+                s.is_loading_more_artist(*pid, id),
+            )),
+            _ => None,
+        };
         match s.page(&route) {
             Load::Ready(page) => {
                 let body_items = match &albums {
                     Some(Load::Ready(list)) => list.len().div_ceil(cols),
                     Some(_) => 1,
-                    None => page.tracks.len(),
+                    None => page.tracks.len() + usize::from(artist_more.is_some()),
                 };
                 self.track_list.sync(&route, body_items);
                 let page = Arc::new(page);
@@ -123,15 +131,44 @@ impl MonoApp {
                                 .child(Spinner::new())
                                 .into_any_element(),
                         },
-                        _ => track_row(
-                            &app,
-                            &state,
-                            &page.tracks,
-                            ix - 1,
-                            editable_pl.as_ref().map(|(p, id)| (*p, id.as_str())),
-                            cx,
-                        )
-                        .into_any_element(),
+                        _ => {
+                            if ix - 1 == page.tracks.len()
+                                && let Some((pid, id, loading)) = artist_more.clone()
+                            {
+                                let state = state.clone();
+                                return div()
+                                    .w_full()
+                                    .py_6()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        Button::new("artist-load-more")
+                                            .outline()
+                                            .label(if loading {
+                                                t!("common.loading")
+                                            } else {
+                                                t!("common.load_more")
+                                            })
+                                            .disabled(loading)
+                                            .on_click(move |_, _, cx| {
+                                                let id = id.clone();
+                                                state.update(cx, |s, cx| {
+                                                    s.load_more_artist_tracks(pid, id, cx)
+                                                })
+                                            }),
+                                    )
+                                    .into_any_element();
+                            }
+                            track_row(
+                                &app,
+                                &state,
+                                &page.tracks,
+                                ix - 1,
+                                editable_pl.as_ref().map(|(p, id)| (*p, id.as_str())),
+                                cx,
+                            )
+                            .into_any_element()
+                        }
                     }
                 })
                 .size_full()

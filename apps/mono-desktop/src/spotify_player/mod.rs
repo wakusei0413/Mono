@@ -366,6 +366,7 @@ impl PlaybackBackend for SpotifyPlayer {
             duration: Duration::from_millis(s.dur_ms),
             buffered: 1.0,
             generation: s.generation,
+            output_device: None,
         }
     }
 

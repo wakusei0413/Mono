@@ -3,6 +3,7 @@
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -641,6 +642,8 @@ impl Render for SettingsWindow {
         let primary = s.primary();
         let available = s.available_providers();
         let quality = s.settings.quality;
+        let output_device = s.settings.output_device.clone();
+        let active_output_device = s.active_output_device();
         let ui_scale = s.settings.ui_scale;
         let language = s.settings.language;
         let close_to_tray = s.settings.close_to_tray;
@@ -898,6 +901,60 @@ impl Render for SettingsWindow {
         }
 
         // ---- Playback
+        let output_device_hint = match (&output_device, &active_output_device) {
+            (None, Some(active)) => {
+                t!("settings.output_device_follow_hint", device = active).into_owned()
+            }
+            (None, None) => t!("settings.output_device_follow_empty_hint").into_owned(),
+            (Some(selected), Some(active)) if selected != active => {
+                t!("settings.output_device_fallback_hint", device = active).into_owned()
+            }
+            (Some(_), _) => t!("settings.output_device_pinned_hint").into_owned(),
+        };
+        let output_device_label = output_device
+            .clone()
+            .unwrap_or_else(|| t!("settings.output_device_system").into_owned());
+        let output_device_control = {
+            let state = state.clone();
+            let current_choice = output_device.clone();
+            Button::new("output-device-picker")
+                .outline()
+                .icon(lucide("volume-2"))
+                .label(output_device_label)
+                .max_w(sz(300.))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                    let devices = mono_audio::list_output_devices();
+                    let state_sys = state.clone();
+                    let mut menu = menu.item(
+                        PopupMenuItem::new(t!("settings.output_device_system"))
+                            .checked(current_choice.is_none())
+                            .on_click(move |_, _, cx| {
+                                state_sys.update(cx, |s, cx| s.set_output_device(None, cx))
+                            }),
+                    );
+                    if !devices.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for dev in devices {
+                        let state = state.clone();
+                        let name = dev.name.clone();
+                        let label = if dev.is_default {
+                            t!("settings.output_device_default_tag", name = dev.name).into_owned()
+                        } else {
+                            dev.name
+                        };
+                        let checked = current_choice.as_deref() == Some(name.as_str());
+                        menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                            move |_, _, cx| {
+                                let name = name.clone();
+                                state.update(cx, |s, cx| s.set_output_device(Some(name), cx))
+                            },
+                        ));
+                    }
+                    menu
+                })
+        };
+
         let quality_row = h_flex()
             .flex_wrap()
             .gap_2()
@@ -1075,6 +1132,11 @@ impl Render for SettingsWindow {
             .child(
                 v_flex()
                     .gap_3()
+                    .child(row(
+                        t!("settings.output_device").as_ref(),
+                        &output_device_hint,
+                        output_device_control.into_any_element(),
+                    ))
                     .child(row(
                         t!("settings.quality").as_ref(),
                         t!("settings.quality_hint").as_ref(),

@@ -90,6 +90,8 @@ enum Row {
     Grid(usize, usize),
     /// Spinner, error or "no results" of a section.
     Status(usize),
+    /// "Load more" button at the end of a single-platform search page.
+    LoadMore(usize),
 }
 
 impl MonoApp {
@@ -142,24 +144,29 @@ impl MonoApp {
                 rows.push(Row::Head(si));
             }
             match &sec.result {
-                Load::Ready(page) if !page.is_empty() => match &page.results {
-                    SearchResults::Tracks(t) => {
-                        let n = if sec.grouped {
-                            t.len().min(SECTION_TRACKS)
-                        } else {
-                            t.len()
-                        };
-                        rows.extend((0..n).map(|i| Row::Track(si, i)));
+                Load::Ready(page) if !page.is_empty() => {
+                    match &page.results {
+                        SearchResults::Tracks(t) => {
+                            let n = if sec.grouped {
+                                t.len().min(SECTION_TRACKS)
+                            } else {
+                                t.len()
+                            };
+                            rows.extend((0..n).map(|i| Row::Track(si, i)));
+                        }
+                        _ => {
+                            let n = if sec.grouped {
+                                1
+                            } else {
+                                page.len().div_ceil(cols)
+                            };
+                            rows.extend((0..n).map(|r| Row::Grid(si, r)));
+                        }
                     }
-                    _ => {
-                        let n = if sec.grouped {
-                            1
-                        } else {
-                            page.len().div_ceil(cols)
-                        };
-                        rows.extend((0..n).map(|r| Row::Grid(si, r)));
+                    if !sec.grouped && s.can_load_more_search(sec.provider, &keyword, kind) {
+                        rows.push(Row::LoadMore(si));
                     }
-                },
+                }
                 // The single-source header already says "no results".
                 Load::Ready(_) if !sec.grouped => {}
                 _ => rows.push(Row::Status(si)),
@@ -222,6 +229,36 @@ impl MonoApp {
                     }
                 }
                 Row::Status(si) => section_status(&state, &sections[si], &keyword, kind, cx),
+                Row::LoadMore(si) => {
+                    let pid = sections[si].provider;
+                    let loading = state
+                        .read(cx)
+                        .is_loading_more_search(pid, &keyword, kind);
+                    let state = state.clone();
+                    let kw = keyword.clone();
+                    div()
+                        .w_full()
+                        .py_6()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            Button::new("search-load-more")
+                                .outline()
+                                .label(if loading {
+                                    t!("common.loading")
+                                } else {
+                                    t!("common.load_more")
+                                })
+                                .disabled(loading)
+                                .on_click(move |_, _, cx| {
+                                    let kw = kw.clone();
+                                    state.update(cx, |s, cx| {
+                                        s.load_more_search(pid, kw, kind, cx)
+                                    })
+                                }),
+                        )
+                        .into_any_element()
+                }
             }
         })
         .size_full()
