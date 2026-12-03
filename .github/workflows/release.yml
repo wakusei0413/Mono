@@ -441,20 +441,11 @@ jobs:
           Write-Host "Prepared release artifacts:"
           Get-ChildItem -Path upload | Format-Table Name, Length -AutoSize
 
-      - name: Sync tag for manual or scheduled release
-        if: steps.meta.outputs.sync_tag == 'true'
-        shell: pwsh
-        run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -f "$tag" "${{ github.sha }}"
-          git push -f origin "refs/tags/$tag"
-
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: ${{ steps.meta.outputs.release_name }}
           body: ${{ steps.meta.outputs.body }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
