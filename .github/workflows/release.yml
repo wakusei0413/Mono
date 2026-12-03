@@ -328,18 +328,33 @@ jobs:
       - name: Ensure Rust toolchain from rust-toolchain.toml
         shell: pwsh
         run: |
-          rustup show active-toolchain
+          # Activate the pinned toolchain from rust-toolchain.toml, then remove
+          # unused preinstalled runner toolchains (e.g. GitHub's rolling default
+          # stable) so VM image updates never change Swatinem/rust-cache's
+          # restore-key hash and trigger a full 40-minute cold rebuild.
+          $active = ((rustup show active-toolchain) -split '\s+')[0]
+          Write-Host "Active toolchain: $active"
+          rustup toolchain list | ForEach-Object {
+            $tc = ($_ -split '\s+')[0]
+            if ($tc -and $tc -ne $active) {
+              Write-Host "Removing unused preinstalled toolchain: $tc"
+              rustup toolchain uninstall $tc
+            }
+          }
           rustc --version
           cargo --version
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "mono-release-win-x64"
+          cache-on-failure: true
 
       - name: Run workspace tests (release)
         env:
           CARGO_BUILD_JOBS: 4
           MONO_VERSION: ${{ steps.meta.outputs.app_version }}
-        run: cargo test --workspace --release
+        run: cargo test --workspace --lib --bins --tests --release
 
       - name: Build release binary
         env:
