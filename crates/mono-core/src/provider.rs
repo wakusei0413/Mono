@@ -447,6 +447,11 @@ pub trait MusicProvider: Send + Sync {
     async fn artist(&self, _id: &str) -> Result<(ArtistSummary, Vec<Track>)> {
         unsupported("unsupported.artist")
     }
+    /// Subsequent pages of an artist's tracks / uploads when the platform
+    /// paginates beyond the initial [`MusicProvider::artist`] response.
+    async fn artist_tracks(&self, _id: &str, _offset: u32, _limit: u32) -> Result<Vec<Track>> {
+        unsupported("unsupported.artist")
+    }
     /// An artist's albums, newest first. [`Capability::ArtistAlbums`]
     async fn artist_albums(&self, _id: &str) -> Result<Vec<AlbumSummary>> {
         unsupported("unsupported.artist_albums")

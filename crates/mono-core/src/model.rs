@@ -301,6 +301,8 @@ pub enum HomeSection {
         title: String,
         items: Vec<PlaylistSummary>,
     },
+    /// A grid / row of directly playable track cards (e.g. Bilibili recommendations).
+    TrackGrid { title: String, items: Vec<Track> },
 }
 
 /// A titled section of a track, e.g. a Bilibili video's 分段章节.

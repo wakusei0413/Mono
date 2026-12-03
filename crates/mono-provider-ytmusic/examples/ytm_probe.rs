@@ -21,6 +21,9 @@ async fn main() -> anyhow::Result<()> {
             mono_core::HomeSection::PlaylistGrid { title, items } => {
                 println!("  [Grid] {title} ({} items)", items.len());
             }
+            mono_core::HomeSection::TrackGrid { title, items } => {
+                println!("  [TrackGrid] {title} ({} items)", items.len());
+            }
         }
     }
 

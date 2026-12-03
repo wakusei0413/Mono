@@ -52,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
                 home_count = items.len();
                 home_pl_id = items.first().map(|p| p.id.clone());
             }
+            HomeSection::TrackGrid { .. } => {}
         }
     }
     check(
