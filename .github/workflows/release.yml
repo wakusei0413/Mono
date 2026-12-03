@@ -3,7 +3,9 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v*.*.*"
+      - "!v*-nightly.*"
+      - "!v*-preview.*"
   workflow_dispatch:
     inputs:
       channel:
@@ -19,73 +21,164 @@ on:
         description: "Optional custom tag (leave blank to auto-generate v<base>-<channel>.<YYYYMMDD>.<run>; required for stable e.g. v0.0.1)"
         required: false
         type: string
-  # Run every night at 02:00 UTC+8 (03:00 UTC+9).
-  # Only builds when main code (apps/, crates/, Cargo.*, toolchain) changed since the last release tag.
-  # To pause nightly builds once stable releases begin, set repo variable DISABLE_NIGHTLY=true or remove schedule.
+  # Off-minute heartbeat every 30 minutes (adapted from pingdotgg/t3code).
+  # GitHub Actions `schedule` is best-effort and frequently delays or drops
+  # single daily runs at `:00`. Polling twice per hour at `:08` / `:38`
+  # decouples scheduling from release cadence; the `check` job enforces
+  # the minimum release gap (default 6h, override via repo variable
+  # `NIGHTLY_MIN_GAP_HOURS`) and only builds when shippable code changed.
+  # Set repo variable `DISABLE_NIGHTLY=true` to pause scheduled nightlies.
   schedule:
-    - cron: "0 18 * * *"
+    - cron: "8,38 * * * *"
 
 permissions:
   contents: write
 
+# Serialize nightlies (scheduled and manual) so overlapping runs cannot build
+# the same commit twice or publish out of order, while keeping stable tag
+# releases in their own group so a nightly never blocks them.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ (github.event_name == 'schedule' || inputs.channel == 'nightly' || inputs.channel == 'beta') && 'nightly' || 'stable' }}
   cancel-in-progress: false
 
 jobs:
   check:
     name: Check for code changes
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       should_build: ${{ steps.gate.outputs.should_build }}
     steps:
-      - name: Checkout history
-        if: github.event_name == 'schedule' && vars.DISABLE_NIGHTLY != 'true'
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - name: Decide whether to build
         id: gate
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "Non-scheduled event (${{ github.event_name }}); proceeding with release build."
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+        uses: actions/github-script@v8
+        env:
+          DISABLE_NIGHTLY: ${{ vars.DISABLE_NIGHTLY }}
+          NIGHTLY_MIN_GAP_HOURS: ${{ vars.NIGHTLY_MIN_GAP_HOURS }}
+        with:
+          retries: 3
+          script: |
+            if (context.eventName !== 'schedule') {
+              core.info(`Non-scheduled event (${context.eventName}); proceeding with release build.`);
+              core.setOutput('should_build', 'true');
+              return;
+            }
 
-          if [ "${{ vars.DISABLE_NIGHTLY }}" = "true" ]; then
-            echo "Nightly schedule disabled via repository variable DISABLE_NIGHTLY=true; skipping."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+            if (process.env.DISABLE_NIGHTLY === 'true') {
+              core.info('Nightly schedule disabled via repository variable DISABLE_NIGHTLY=true; skipping.');
+              core.setOutput('should_build', 'false');
+              return;
+            }
 
-          LAST_TAG="$(git tag --list 'v*' --merged HEAD --sort=-creatordate | head -n 1)"
-          if [ -z "$LAST_TAG" ]; then
-            echo "No previous v* release tag found; proceeding with initial nightly build."
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+            const rawGap = (process.env.NIGHTLY_MIN_GAP_HOURS || '').trim();
+            const parsedGap = rawGap === '' ? NaN : Number(rawGap);
+            const minGapHours = Number.isFinite(parsedGap) && parsedGap >= 0 ? parsedGap : 6;
+            const minGapMs = minGapHours * 60 * 60 * 1000;
+            const now = Date.now();
 
-          CHANGED="$(git diff --name-only "$LAST_TAG"..HEAD -- \
-            apps/ \
-            crates/ \
-            Cargo.toml \
-            Cargo.lock \
-            rust-toolchain.toml \
-            .cargo/ \
-            ':(exclude)**/*.md' \
-            ':(exclude)crates/*/examples/**')"
+            const RELEASES_QUERY = `
+              query ($owner: String!, $repo: String!, $cursor: String) {
+                repository(owner: $owner, name: $repo) {
+                  releases(first: 100, after: $cursor, orderBy: { field: CREATED_AT, direction: DESC }) {
+                    pageInfo { hasNextPage endCursor }
+                    nodes { tagName isDraft publishedAt }
+                  }
+                }
+              }
+            `;
 
-          if [ -z "$CHANGED" ]; then
-            echo "No main codebase changes since $LAST_TAG (docs/workflows/examples only); skipping nightly build."
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Main codebase changed since $LAST_TAG:"
-            echo "$CHANGED"
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-          fi
+            const isNightlyTag = (tag) => /^v.*-nightly\./.test(tag);
+            let latestNightly = null;
+            let latestRelease = null;
+            let cursor = null;
+
+            do {
+              const { repository } = await github.graphql(RELEASES_QUERY, {
+                ...context.repo,
+                cursor,
+              });
+              const { nodes, pageInfo } = repository.releases;
+              for (const release of nodes) {
+                if (release.isDraft || !release.publishedAt || !release.tagName?.startsWith('v')) {
+                  continue;
+                }
+                const publishedMs = Date.parse(release.publishedAt);
+                if (!latestRelease || publishedMs > Date.parse(latestRelease.publishedAt)) {
+                  latestRelease = release;
+                }
+                if (
+                  isNightlyTag(release.tagName) &&
+                  (!latestNightly || publishedMs > Date.parse(latestNightly.publishedAt))
+                ) {
+                  latestNightly = release;
+                }
+              }
+              // Short-circuit if any nightly is already inside the cooldown window.
+              if (latestNightly && now - Date.parse(latestNightly.publishedAt) < minGapMs) {
+                break;
+              }
+              cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
+            } while (cursor);
+
+            if (latestNightly) {
+              const elapsedMs = now - Date.parse(latestNightly.publishedAt);
+              if (elapsedMs < minGapMs) {
+                const elapsedMin = Math.floor(elapsedMs / 60000);
+                core.info(
+                  `Nightly ${latestNightly.tagName} was published ${elapsedMin}m ago (< ${minGapHours}h gap); skipping.`
+                );
+                core.setOutput('should_build', 'false');
+                return;
+              }
+            }
+
+            if (!latestRelease) {
+              core.info('No previous published v* release found; proceeding with initial nightly build.');
+              core.setOutput('should_build', 'true');
+              return;
+            }
+
+            const baseTag = latestRelease.tagName;
+            const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+              ...context.repo,
+              basehead: `${baseTag}...${context.sha}`,
+              per_page: 1,
+            });
+
+            if (comparison.ahead_by === 0) {
+              core.info(`HEAD (${context.sha.slice(0, 7)}) is ${comparison.status} relative to ${baseTag}; skipping.`);
+              core.setOutput('should_build', 'false');
+              return;
+            }
+
+            const files = comparison.files || [];
+            const isShippableFile = (filename) => {
+              if (filename.endsWith('.md')) return false;
+              if (/^crates\/[^/]+\/examples\//.test(filename)) return false;
+              return (
+                filename.startsWith('apps/') ||
+                filename.startsWith('crates/') ||
+                filename === 'Cargo.toml' ||
+                filename === 'Cargo.lock' ||
+                filename === 'rust-toolchain.toml' ||
+                filename.startsWith('.cargo/')
+              );
+            };
+
+            const changed = files.map((f) => f.filename).filter(isShippableFile);
+            if (files.length >= 300 || changed.length > 0) {
+              core.info(`Main codebase changed since ${baseTag} (${comparison.ahead_by} commits ahead):`);
+              for (const f of changed.slice(0, 30)) {
+                core.info(`  - ${f}`);
+              }
+              if (changed.length > 30) {
+                core.info(`  ... and ${changed.length - 30} more`);
+              }
+              core.setOutput('should_build', 'true');
+            } else {
+              core.info(`No main codebase changes since ${baseTag} (docs/workflows/examples only); skipping nightly build.`);
+              core.setOutput('should_build', 'false');
+            }
 
   build-windows:
     name: Windows (x86_64 Velopack)
@@ -94,9 +187,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Resolve release metadata
         id: meta
