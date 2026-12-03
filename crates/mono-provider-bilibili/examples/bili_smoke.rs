@@ -26,6 +26,37 @@ async fn main() -> anyhow::Result<()> {
 
     println!("hot: {:?}", p.hot_searches().await);
     println!("suggest: {:?}", p.search_suggestions("晴").await);
+    match p.home().await {
+        Ok(secs) => println!(
+            "home: {} sections ({:?})",
+            secs.len(),
+            secs.iter()
+                .map(|s| match s {
+                    mono_core::HomeSection::TrackGrid { title, items } => (title.as_str(), items.len()),
+                    mono_core::HomeSection::PlaylistGrid { title, items } => (title.as_str(), items.len()),
+                    mono_core::HomeSection::DailyHero { title, .. } => (title.as_str(), 0),
+                })
+                .collect::<Vec<_>>()
+        ),
+        Err(e) => println!("home error: {e}"),
+    }
+    match p.charts().await {
+        Ok(list) => {
+            println!("charts: {:?}", list.iter().map(|c| (&c.id, &c.name)).collect::<Vec<_>>());
+            if let Some(first_chart) = list.first() {
+                match p.chart(&first_chart.id).await {
+                    Ok(c) => println!(
+                        "chart {}: {} entries, #1 = {:?}",
+                        c.summary.name,
+                        c.entries.len(),
+                        c.entries.first().map(|e| &e.track.name)
+                    ),
+                    Err(e) => println!("chart error: {e}"),
+                }
+            }
+        }
+        Err(e) => println!("charts error: {e}"),
+    }
 
     let page = p.search(&keyword, SearchKind::Tracks, 0, 10).await?;
     let SearchResults::Tracks(tracks) = page.results else { unreachable!() };
@@ -67,7 +98,17 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(mid) = first.artists.first().map(|a| a.id.clone()) {
         match p.artist(&mid).await {
-            Ok((c, t)) => println!("creator {} uploads {} (archives {})", c.name, t.len(), c.album_count),
+            Ok((c, t)) => {
+                println!("creator {} uploads {} (archives {})", c.name, t.len(), c.album_count);
+                if c.album_count as usize > t.len() {
+                    println!(
+                        "  page 2 uploads: {:?}",
+                        p.artist_tracks(&mid, t.len() as u32, 50)
+                            .await
+                            .map(|v| v.len())
+                    );
+                }
+            }
             Err(e) => println!("creator error: {e}"),
         }
         match p.artist_albums(&mid).await {

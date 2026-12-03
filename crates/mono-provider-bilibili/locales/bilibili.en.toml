@@ -16,3 +16,24 @@ comment_post_failed = "Couldn't post the comment"
 
 [login]
 confirm_missing = "Sign-in was confirmed, but no session cookie (SESSDATA) arrived"
+
+[home]
+recommended = "Recommended"
+music_picks = "Music Picks"
+knowledge_picks = "Knowledge & Talks"
+
+[charts]
+music = "Music Ranking"
+music_desc = "Top trending uploads in Bilibili Music"
+knowledge = "Knowledge Ranking"
+knowledge_desc = "Popular science, humanities and deep-dive talks"
+popular = "Popular Now"
+popular_desc = "Trending uploads across Bilibili right now"
+all = "All-Site Ranking"
+all_desc = "Overall Bilibili sitewide ranking"
+precious = "Must-Listen Classics"
+precious_desc = "Curated Bilibili hall-of-fame classics"
+update_daily = "Updated daily"
+update_hourly = "Updated frequently"
+update_curated = "Curated classics"
+not_found = "Chart not found"

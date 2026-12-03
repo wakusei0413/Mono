@@ -42,6 +42,16 @@ const KEPT_COOKIES: [&str; 9] = [
 /// Re-fetch the WBI keys after this long (Bilibili rotates them daily).
 const WBI_TTL: Duration = Duration::from_secs(60 * 60);
 
+/// Backoff delays before retrying a GET rejected by transient risk control.
+const RISK_RETRY_DELAYS: [Duration; 2] = [
+    Duration::from_millis(600),
+    Duration::from_millis(1500),
+];
+
+fn is_risk_control(code: i64) -> bool {
+    matches!(code, -352 | -412 | -509 | -799)
+}
+
 const MIXIN_KEY_ENC_TAB: [usize; 64] = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
     28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25,
@@ -128,6 +138,10 @@ impl Client {
         if self.cookies.lock().contains_key("buvid3") {
             return Ok(());
         }
+        self.refresh_buvid().await
+    }
+
+    async fn refresh_buvid(&self) -> Result<()> {
         let resp = self
             .http
             .get(format!("{API}/x/frontend/finger/spi"))
@@ -143,8 +157,7 @@ impl Client {
         if let Some(b4) = v["data"]["b_4"].as_str() {
             c.insert("buvid4".into(), b4.to_string());
         }
-        c.entry("b_nut".into())
-            .or_insert_with(|| (mono_core::now_ms() / 1000).to_string());
+        c.insert("b_nut".into(), (mono_core::now_ms() / 1000).to_string());
         Ok(())
     }
 
@@ -207,11 +220,27 @@ impl Client {
         })
     }
 
-    /// GET and check `code`.
+    /// GET and check `code`, with short backoff retries on transient risk control.
     pub async fn get(&self, url: &str, params: &[(&str, String)]) -> Result<Value> {
-        let v = self.get_raw(url, params).await?;
-        self.check(&v, url)?;
-        Ok(v)
+        for attempt in 0..=RISK_RETRY_DELAYS.len() {
+            let v = self.get_raw(url, params).await?;
+            let code = v["code"].as_i64().unwrap_or(0);
+            if is_risk_control(code) && attempt < RISK_RETRY_DELAYS.len() {
+                log::info!(
+                    "bilibili risk control {code} on {url}, retrying ({}/{})",
+                    attempt + 1,
+                    RISK_RETRY_DELAYS.len()
+                );
+                tokio::time::sleep(RISK_RETRY_DELAYS[attempt]).await;
+                if attempt == 0 {
+                    let _ = self.refresh_buvid().await;
+                }
+                continue;
+            }
+            self.check(&v, url)?;
+            return Ok(v);
+        }
+        unreachable!()
     }
 
     /// [`Client::get`] owning its arguments, for futures built in closures.
@@ -229,17 +258,34 @@ impl Client {
     }
 
     /// GET with a WBI signature (`w_rid` / `wts`). Retries once with fresh
-    /// keys when the signature is rejected.
+    /// keys when the signature is rejected, and backs off on transient risk control.
     pub async fn get_wbi(&self, url: &str, params: &[(&str, String)]) -> Result<Value> {
-        let mut force = false;
+        let mut force_wbi = false;
+        let mut risk_attempt = 0usize;
         loop {
-            let key = self.mixin_key(force).await?;
+            let key = self.mixin_key(force_wbi).await?;
             let signed = sign(params, &key, mono_core::now_ms() / 1000);
             let refs: Vec<(&str, String)> =
                 signed.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
             let v = self.get_raw(url, &refs).await?;
-            if v["code"].as_i64() == Some(-403) && !force {
-                force = true;
+            let code = v["code"].as_i64().unwrap_or(0);
+            if code == -403 && !force_wbi {
+                force_wbi = true;
+                continue;
+            }
+            if is_risk_control(code) && risk_attempt < RISK_RETRY_DELAYS.len() {
+                log::info!(
+                    "bilibili risk control {code} on {url} (wbi), retrying ({}/{})",
+                    risk_attempt + 1,
+                    RISK_RETRY_DELAYS.len()
+                );
+                tokio::time::sleep(RISK_RETRY_DELAYS[risk_attempt]).await;
+                if risk_attempt == 0 {
+                    let _ = self.refresh_buvid().await;
+                } else {
+                    force_wbi = true;
+                }
+                risk_attempt += 1;
                 continue;
             }
             self.check(&v, url)?;
@@ -305,7 +351,7 @@ impl Client {
         match code {
             -101 | -111 if self.is_logged_in() => Err(self.health.expired(path)),
             -101 => Err(anyhow!(t!("error.login_required").into_owned())),
-            -352 | -412 | -509 | -799 => {
+            c if is_risk_control(c) => {
                 Err(anyhow!(t!("error.risk_control", code = code).into_owned()))
             }
             _ => Err(anyhow!(
@@ -399,5 +445,15 @@ mod tests {
     fn uri_component_encoding() {
         assert_eq!(enc("a b/中"), "a%20b%2F%E4%B8%AD");
         assert_eq!(enc("A-z_0.~"), "A-z_0.~");
+    }
+
+    #[test]
+    fn risk_control_codes() {
+        for code in [-352, -412, -509, -799] {
+            assert!(is_risk_control(code));
+        }
+        assert!(!is_risk_control(0));
+        assert!(!is_risk_control(-101));
+        assert!(!is_risk_control(-403));
     }
 }

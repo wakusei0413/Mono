@@ -16,3 +16,24 @@ comment_post_failed = "评论发布失败"
 
 [login]
 confirm_missing = "登录已确认，但未拿到登录凭据 (SESSDATA)"
+
+[home]
+recommended = "为你推荐"
+music_picks = "音乐精选"
+knowledge_picks = "知识与播客"
+
+[charts]
+music = "音乐区排行榜"
+music_desc = "哔哩哔哩音乐区近期热门投稿"
+knowledge = "知识区排行榜"
+knowledge_desc = "适合收听的科普、人文与深度长视频"
+popular = "综合热门"
+popular_desc = "哔哩哔哩全站当前最热投稿"
+all = "全站排行榜"
+all_desc = "哔哩哔哩全站综合排行"
+precious = "入站必刷"
+precious_desc = "哔哩哔哩官方精选的高口碑经典"
+update_daily = "每日更新"
+update_hourly = "实时更新"
+update_curated = "经典精选"
+not_found = "榜单不存在"

@@ -19,10 +19,11 @@ use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use futures::future::join_all;
 use mono_core::{
-    AlbumSummary, ArtistSummary, Capabilities, Capability, Chapter, Comment, CommentPage,
-    LoginChallenge, LoginMethod, LoginStatus, Lyrics, MusicProvider, PlaybackRoute, Playlist,
-    PlaylistSummary, ProviderCapabilities, ProviderId, QrImage, QrVariant, Quality, SearchKind,
-    SearchPage, SearchResults, SessionHealth, StreamSource, Track, UserProfile, unsupported,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Chapter, Chart, ChartEntry,
+    ChartSummary, Comment, CommentPage, HomeSection, LoginChallenge, LoginMethod, LoginStatus,
+    Lyrics, MusicProvider, PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities,
+    ProviderId, QrImage, QrVariant, Quality, SearchKind, SearchPage, SearchResults, SessionHealth,
+    StreamSource, Track, UserProfile, unsupported,
 };
 use parking_lot::Mutex;
 use rust_i18n::t;
@@ -49,6 +50,8 @@ const PARALLEL: usize = 4;
 
 const LOGIN_METHODS: &[LoginMethod] = &[LoginMethod::Qr(QrVariant::App)];
 const FEATURES: Capabilities = Capabilities::of(&[
+    Capability::Home,
+    Capability::Charts,
     Capability::UserPlaylists,
     Capability::LikedTracks,
     Capability::Like,
@@ -447,15 +450,17 @@ impl BilibiliProvider {
 
     /// A creator's uploads, newest first. The space endpoint is guarded by
     /// risk control; the series endpoint serves the same list as a fallback.
-    async fn uploads(&self, mid: &str) -> Result<Vec<Track>> {
+    async fn uploads_page(&self, mid: &str, pn: u32, ps: u32) -> Result<Vec<Track>> {
+        let size = ps.clamp(1, 50);
+        let page = pn.max(1);
         let res = self
             .client
             .get_wbi(
                 &format!("{API}/x/space/wbi/arc/search"),
                 &[
                     ("mid", mid.to_string()),
-                    ("ps", "50".into()),
-                    ("pn", "1".into()),
+                    ("ps", size.to_string()),
+                    ("pn", page.to_string()),
                     ("order", "pubdate".into()),
                     ("platform", "web".into()),
                     ("web_location", "1550101".into()),
@@ -480,14 +485,44 @@ impl BilibiliProvider {
                         &[
                             ("mid", mid.to_string()),
                             ("keywords", String::new()),
-                            ("ps", "50".into()),
-                            ("pn", "1".into()),
+                            ("ps", size.to_string()),
+                            ("pn", page.to_string()),
                         ],
                     )
                     .await?;
                 Ok(parse::videos(&v["data"]["archives"]))
             }
         }
+    }
+
+    async fn ranking(&self, rid: u32) -> Result<Vec<Track>> {
+        let v = self
+            .client
+            .get_wbi(
+                &format!("{API}/x/web-interface/ranking/v2"),
+                &[("rid", rid.to_string()), ("type", "all".into())],
+            )
+            .await?;
+        Ok(parse::videos(&v["data"]["list"]))
+    }
+
+    async fn popular(&self, ps: u32) -> Result<Vec<Track>> {
+        let v = self
+            .client
+            .get(
+                &format!("{API}/x/web-interface/popular"),
+                &[("pn", "1".into()), ("ps", ps.clamp(1, 50).to_string())],
+            )
+            .await?;
+        Ok(parse::videos(&v["data"]["list"]))
+    }
+
+    async fn precious(&self) -> Result<Vec<Track>> {
+        let v = self
+            .client
+            .get(&format!("{API}/x/web-interface/popular/precious"), &[])
+            .await?;
+        Ok(parse::videos(&v["data"]["list"]))
     }
 
     fn pick_audio(dash: &Value, quality: Quality) -> Option<(Value, Quality)> {
@@ -694,6 +729,157 @@ impl MusicProvider for BilibiliProvider {
     }
 
     // ---- browse
+
+    async fn home(&self) -> Result<Vec<HomeSection>> {
+        let (rcmd, music, knowledge) = futures::join!(
+            self.radio(None),
+            self.ranking(3),
+            self.ranking(36),
+        );
+        let mut sections = Vec::new();
+        let mut first_err = None;
+
+        let recommended = match rcmd {
+            Ok(list) if !list.is_empty() => Ok(list),
+            Ok(_) | Err(_) => self.popular(18).await,
+        };
+        match recommended {
+            Ok(mut items) if !items.is_empty() => {
+                items.truncate(12);
+                sections.push(HomeSection::TrackGrid {
+                    title: t!("home.recommended").into_owned(),
+                    items,
+                });
+            }
+            Err(e) => first_err = Some(e),
+            _ => {}
+        }
+        match music {
+            Ok(mut items) if !items.is_empty() => {
+                items.truncate(12);
+                sections.push(HomeSection::TrackGrid {
+                    title: t!("home.music_picks").into_owned(),
+                    items,
+                });
+            }
+            Err(e) if first_err.is_none() => first_err = Some(e),
+            _ => {}
+        }
+        match knowledge {
+            Ok(mut items) if !items.is_empty() => {
+                items.truncate(12);
+                sections.push(HomeSection::TrackGrid {
+                    title: t!("home.knowledge_picks").into_owned(),
+                    items,
+                });
+            }
+            Err(e) if first_err.is_none() => first_err = Some(e),
+            _ => {}
+        }
+        if sections.is_empty()
+            && let Some(e) = first_err
+        {
+            return Err(e);
+        }
+        Ok(sections)
+    }
+
+    async fn charts(&self) -> Result<Vec<ChartSummary>> {
+        Ok(vec![
+            ChartSummary {
+                id: "ranking:3".into(),
+                name: t!("charts.music").into_owned(),
+                cover_url: None,
+                update_hint: Some(t!("charts.update_daily").into_owned()),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "ranking:36".into(),
+                name: t!("charts.knowledge").into_owned(),
+                cover_url: None,
+                update_hint: Some(t!("charts.update_daily").into_owned()),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "popular".into(),
+                name: t!("charts.popular").into_owned(),
+                cover_url: None,
+                update_hint: Some(t!("charts.update_hourly").into_owned()),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "ranking:0".into(),
+                name: t!("charts.all").into_owned(),
+                cover_url: None,
+                update_hint: Some(t!("charts.update_daily").into_owned()),
+                play_count: 0,
+            },
+            ChartSummary {
+                id: "precious".into(),
+                name: t!("charts.precious").into_owned(),
+                cover_url: None,
+                update_hint: Some(t!("charts.update_curated").into_owned()),
+                play_count: 0,
+            },
+        ])
+    }
+
+    async fn chart(&self, id: &str) -> Result<Chart> {
+        let (name, desc, hint, tracks) = match id {
+            "ranking:3" => (
+                t!("charts.music").into_owned(),
+                t!("charts.music_desc").into_owned(),
+                t!("charts.update_daily").into_owned(),
+                self.ranking(3).await?,
+            ),
+            "ranking:36" => (
+                t!("charts.knowledge").into_owned(),
+                t!("charts.knowledge_desc").into_owned(),
+                t!("charts.update_daily").into_owned(),
+                self.ranking(36).await?,
+            ),
+            "popular" => (
+                t!("charts.popular").into_owned(),
+                t!("charts.popular_desc").into_owned(),
+                t!("charts.update_hourly").into_owned(),
+                self.popular(50).await?,
+            ),
+            "ranking:0" => (
+                t!("charts.all").into_owned(),
+                t!("charts.all_desc").into_owned(),
+                t!("charts.update_daily").into_owned(),
+                self.ranking(0).await?,
+            ),
+            "precious" => (
+                t!("charts.precious").into_owned(),
+                t!("charts.precious_desc").into_owned(),
+                t!("charts.update_curated").into_owned(),
+                self.precious().await?,
+            ),
+            _ => bail!(t!("charts.not_found").into_owned()),
+        };
+        let cover_url = tracks.first().and_then(|t| t.album.cover_url.clone());
+        let entries = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| ChartEntry {
+                rank: (i + 1) as u32,
+                trend: None,
+                track,
+            })
+            .collect();
+        Ok(Chart {
+            summary: ChartSummary {
+                id: id.to_string(),
+                name,
+                cover_url,
+                update_hint: Some(hint),
+                play_count: 0,
+            },
+            description: Some(desc),
+            entries,
+        })
+    }
 
     async fn search(
         &self,
@@ -1015,8 +1201,14 @@ impl MusicProvider for BilibiliProvider {
         let mut creator = parse::creator(&card["data"]["card"])
             .ok_or_else(|| anyhow!(t!("error.creator_missing").into_owned()))?;
         creator.album_count = u64_of(&card["data"]["archive_count"]);
-        let tracks = self.uploads(id).await?;
+        let tracks = self.uploads_page(id, 1, 50).await?;
         Ok((creator, tracks))
+    }
+
+    async fn artist_tracks(&self, id: &str, offset: u32, limit: u32) -> Result<Vec<Track>> {
+        let size = limit.clamp(1, 50);
+        let pn = offset / size + 1;
+        self.uploads_page(id, pn, size).await
     }
 
     async fn artist_albums(&self, id: &str) -> Result<Vec<AlbumSummary>> {
