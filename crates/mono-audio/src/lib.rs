@@ -30,7 +30,8 @@ pub use cache::{
 };
 pub use mono_core::BackendKind;
 use parking_lot::Mutex;
-use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
 
 pub use speed::{MAX_SPEED, MIN_SPEED};
 use speed::{Clock, Stretch};
@@ -40,6 +41,50 @@ type BoxedSource = Box<dyn Source<Item = f32> + Send>;
 
 /// Default opening segment prefetched for the next track (~2 MiB).
 pub const DEFAULT_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
+
+/// How often (in 50ms ticks) the audio thread polls for default/plugged output device changes.
+const HOTPLUG_POLL_TICKS: u32 = 30;
+
+/// An audio output device reported by the host audio backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Name of the system's current default audio output device, if any.
+pub fn default_output_device_name() -> Option<String> {
+    rodio::cpal::default_host()
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+}
+
+/// Available audio output devices, with the system default listed first.
+pub fn list_output_devices() -> Vec<OutputDevice> {
+    let host = rodio::cpal::default_host();
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+    let mut devices: Vec<OutputDevice> = Vec::new();
+    if let Ok(iter) = host.output_devices() {
+        for dev in iter {
+            let Ok(name) = dev.name() else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            let is_default = default_name.as_deref() == Some(name.as_str());
+            if let Some(existing) = devices.iter_mut().find(|d| d.name == name) {
+                existing.is_default |= is_default;
+            } else {
+                devices.push(OutputDevice { name, is_default });
+            }
+        }
+    }
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    devices
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum PlaybackState {
@@ -62,6 +107,8 @@ pub struct Status {
     pub buffered: f32,
     /// Increments for every `load`, so callers can tell sources apart.
     pub generation: u64,
+    /// Name of the currently active audio output device, if known.
+    pub output_device: Option<String>,
 }
 
 /// Something the UI must react to (as opposed to [`Status`], which it polls).
@@ -99,12 +146,16 @@ pub trait PlaybackBackend: Send + Sync {
     /// Playback speed multiplier (1.0 = normal, pitch-preserving).
     /// Backends that can't change it ignore this.
     fn set_speed(&self, _speed: f32) {}
+    /// Switch audio output device (`None` = follow system default).
+    /// Backends that don't own audio output ignore this.
+    fn set_output_device(&self, _name: Option<String>) {}
     fn stop(&self);
     fn status(&self) -> Status;
     /// Events since the last call, oldest first.
     fn drain_events(&self) -> Vec<PlaybackEvent>;
 }
 
+#[derive(Clone)]
 pub struct LoadRequest {
     /// Either an HTTP(S) URL or a local file path (or `file://` URI).
     pub url: String,
@@ -185,6 +236,7 @@ enum Command {
     Seek(Duration),
     Volume(f32),
     Gain(f32),
+    SetOutputDevice(Option<String>),
     Stop,
 }
 
@@ -295,6 +347,11 @@ impl Player {
         self.clock.speed()
     }
 
+    /// Switch audio output device (`None` = follow system default).
+    pub fn set_output_device(&self, name: Option<String>) {
+        let _ = self.tx.send(Command::SetOutputDevice(name));
+    }
+
     pub fn stop(&self) {
         let _ = self.tx.send(Command::Stop);
     }
@@ -336,6 +393,9 @@ impl PlaybackBackend for Player {
     }
     fn set_speed(&self, speed: f32) {
         Player::set_speed(self, speed)
+    }
+    fn set_output_device(&self, name: Option<String>) {
+        Player::set_output_device(self, name)
     }
     fn stop(&self) {
         Player::stop(self)
@@ -429,6 +489,169 @@ fn spawn_file_probe(
         .expect("spawn probe thread");
 }
 
+fn open_output_stream(wanted: Option<&str>) -> Result<(OutputStream, Option<String>), String> {
+    let host = rodio::cpal::default_host();
+    if let Some(target) = wanted
+        && let Ok(iter) = host.output_devices()
+        && let Some(dev) = iter
+            .into_iter()
+            .find(|d| d.name().ok().as_deref() == Some(target))
+    {
+        let mut stream = OutputStreamBuilder::from_device(dev)
+            .and_then(|b| b.open_stream_or_fallback())
+            .map_err(|e| e.to_string())?;
+        stream.log_on_drop(false);
+        return Ok((stream, Some(target.to_string())));
+    }
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+    let mut stream = OutputStreamBuilder::from_default_device()
+        .and_then(|b| b.open_stream_or_fallback())
+        .map_err(|e| e.to_string())?;
+    stream.log_on_drop(false);
+    Ok((stream, default_name))
+}
+
+/// Decide whether the audio thread should reopen its output stream given the
+/// user's selection, the currently open device, and the host's live state.
+fn should_reopen_device(
+    has_stream: bool,
+    selected: Option<&str>,
+    active: Option<&str>,
+    system_default: Option<&str>,
+    available: Option<&[String]>,
+) -> bool {
+    match selected {
+        None => system_default.is_some() && (!has_stream || active != system_default),
+        Some(want) => {
+            let want_present = available.is_some_and(|list| list.iter().any(|n| n == want));
+            if want_present {
+                !has_stream || active != Some(want)
+            } else {
+                system_default.is_some() && (!has_stream || active != system_default)
+            }
+        }
+    }
+}
+
+fn spawn_http_probe(
+    shared: Arc<Shared>,
+    size: Option<u64>,
+    format: Option<String>,
+    range_start: Duration,
+    range_end: Option<Duration>,
+    generation: u64,
+    tx: Sender<Command>,
+) {
+    std::thread::Builder::new()
+        .name("mono-audio-probe".into())
+        .spawn(move || {
+            let reader = AudioReader::Http(StreamReader::new(shared.clone()));
+            let byte_len = size.filter(|&l| l > 0).or_else(|| shared.total());
+            let _ = match open_source(reader, byte_len, format.as_deref()) {
+                Ok(source) => tx.send(Command::Ready {
+                    generation,
+                    source,
+                    range_start,
+                    range_end,
+                }),
+                // A rejected download surfaces here as a decode error;
+                // report the real cause.
+                Err(e) => tx.send(Command::Failed {
+                    generation,
+                    error: match shared.error() {
+                        Some(http) if shared.failed() => {
+                            t!("playback.download_failed", error = http).into_owned()
+                        }
+                        _ => t!("playback.decode_failed", error = e).into_owned(),
+                    },
+                    expired: shared.url_expired(),
+                }),
+            };
+        })
+        .expect("spawn probe thread");
+}
+
+fn spawn_probe(
+    req: &LoadRequest,
+    generation: u64,
+    cache: &Arc<AudioCache>,
+    current: &mut Option<Arc<Shared>>,
+    prefetched: &mut Option<(String, Arc<Shared>)>,
+    reuse_current: bool,
+    tx: Sender<Command>,
+) {
+    if let Some(path) = local_file_path(&req.url) {
+        spawn_file_probe(
+            path,
+            req.format.clone(),
+            req.range_start,
+            req.range_end,
+            generation,
+            tx,
+        );
+    } else if let Some(key) = req.cache_key.as_deref()
+        && let Some(hit) = cache.lookup(key)
+    {
+        log::debug!("audio cache hit: {key}");
+        spawn_file_probe(
+            hit.path,
+            req.format.clone().or(Some(hit.meta.format)),
+            req.range_start,
+            req.range_end,
+            generation,
+            tx,
+        );
+    } else {
+        let shared = if reuse_current
+            && let Some(cur) = current.as_ref().filter(|s| s.is_usable())
+        {
+            cur.clone()
+        } else {
+            // Reuse an in-flight prefetch when it matches this track.
+            let promoted = req.cache_key.as_deref().and_then(|key| {
+                if prefetched
+                    .as_ref()
+                    .is_some_and(|(k, s)| k == key && s.is_usable())
+                {
+                    let (_, s) = prefetched.take()?;
+                    s.promote();
+                    log::debug!("promoted prefetched stream: {key}");
+                    Some(s)
+                } else {
+                    None
+                }
+            });
+            let shared = promoted.unwrap_or_else(|| {
+                let target = req.cache_key.clone().zip(req.cache_meta.clone()).map(
+                    |(key, meta)| CacheTarget {
+                        cache: cache.clone(),
+                        key,
+                        meta,
+                    },
+                );
+                stream::spawn_download(
+                    req.url.clone(),
+                    req.size,
+                    req.headers.clone(),
+                    None,
+                    target,
+                )
+            });
+            *current = Some(shared.clone());
+            shared
+        };
+        spawn_http_probe(
+            shared,
+            req.size,
+            req.format.clone(),
+            req.range_start,
+            req.range_end,
+            generation,
+            tx,
+        );
+    }
+}
+
 fn audio_thread(
     rx: Receiver<Command>,
     tx: Sender<Command>,
@@ -437,21 +660,25 @@ fn audio_thread(
     clock: Arc<Clock>,
     cache: Arc<AudioCache>,
 ) {
-    let mut stream = match OutputStreamBuilder::open_default_stream() {
-        Ok(s) => s,
+    let mut selected_device: Option<String> = None;
+    let mut active_device: Option<String> = None;
+    let mut output: Option<(OutputStream, Sink)> = match open_output_stream(None) {
+        Ok((stream, name)) => {
+            let sink = Sink::connect_new(stream.mixer());
+            active_device = name.clone();
+            status.lock().output_device = name;
+            Some((stream, sink))
+        }
         Err(e) => {
-            status.lock().state =
-                PlaybackState::Error(t!("playback.device_failed", error = e).into_owned());
-            // Keep draining so senders never block or error.
-            while rx.recv().is_ok() {}
-            return;
+            log::warn!("initial audio output open failed: {e}");
+            None
         }
     };
-    stream.log_on_drop(false);
-    let sink = Sink::connect_new(stream.mixer());
 
     let mut current: Option<Arc<Shared>> = None;
     let mut prefetched: Option<(String, Arc<Shared>)> = None;
+    let mut last_load: Option<(LoadRequest, u64)> = None;
+    let mut pending_seek: Option<Duration> = None;
     let mut active_gen = 0u64;
     let mut source_loaded = false;
     let mut want_playing = false;
@@ -461,7 +688,68 @@ fn audio_thread(
     let mut range_end: Option<Duration> = None;
     // Whether the active generation already reported Ended / Failed.
     let mut reported = false;
+    let mut hotplug_ticks = 0u32;
     let emit = |e: PlaybackEvent| events.lock().push(e);
+
+    // Reopen the output device and seamlessly resume any active track at its
+    // current media position without bumping `active_gen` or dropping buffers.
+    macro_rules! reopen_output {
+        () => {{
+            let had_output = output.is_some();
+            let resume_pos = if source_loaded {
+                clock.position().saturating_sub(range_start)
+            } else {
+                pending_seek.unwrap_or_else(|| status.lock().position)
+            };
+            // Drop old stream before opening the new one so exclusive/WASAPI
+            // drivers release cleanly.
+            output = None;
+            match open_output_stream(selected_device.as_deref()) {
+                Ok((stream, name)) => {
+                    let sink = Sink::connect_new(stream.mixer());
+                    sink.set_volume(volume * volume * track_gain);
+                    output = Some((stream, sink));
+                    active_device = name.clone();
+                    status.lock().output_device = name.clone();
+                    log::info!(
+                        "audio output switched -> {:?} (selected: {:?})",
+                        name,
+                        selected_device
+                    );
+
+                    if let Some((req, load_gen)) = last_load.clone()
+                        && load_gen == active_gen
+                        && !reported
+                    {
+                        if source_loaded || !had_output {
+                            source_loaded = false;
+                            pending_seek = Some(resume_pos);
+                            status.lock().position = resume_pos;
+                            spawn_probe(
+                                &req,
+                                load_gen,
+                                &cache,
+                                &mut current,
+                                &mut prefetched,
+                                true,
+                                tx.clone(),
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("audio output open failed: {e}");
+                    active_device = None;
+                    source_loaded = false;
+                    let mut s = status.lock();
+                    s.output_device = None;
+                    if last_load.as_ref().is_some_and(|(_, g)| *g == active_gen) && !reported {
+                        s.state = PlaybackState::Paused;
+                    }
+                }
+            }
+        }};
+    }
 
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -502,96 +790,53 @@ fn audio_thread(
                     if let Some(old) = current.take() {
                         old.cancel();
                     }
-                    sink.clear();
+                    if let Some((_, sink)) = &output {
+                        sink.clear();
+                    }
                     track_gain = req.gain;
-                    sink.set_volume(volume * volume * track_gain);
                     active_gen = generation;
                     source_loaded = false;
                     reported = false;
                     want_playing = req.autoplay;
                     range_start = req.range_start;
                     range_end = req.range_end;
+                    pending_seek = Some(req.start_at);
+                    last_load = Some((req.clone(), generation));
 
-                    let tx = tx.clone();
-                    if let Some(path) = local_file_path(&req.url) {
-                        spawn_file_probe(
-                            path,
-                            req.format,
-                            req.range_start,
-                            req.range_end,
-                            generation,
-                            tx,
-                        );
-                    } else if let Some(key) = req.cache_key.as_deref()
-                        && let Some(hit) = cache.lookup(key)
-                    {
-                        log::debug!("audio cache hit: {key}");
-                        spawn_file_probe(
-                            hit.path,
-                            req.format.or(Some(hit.meta.format)),
-                            req.range_start,
-                            req.range_end,
-                            generation,
-                            tx,
-                        );
-                    } else {
-                        // Reuse an in-flight prefetch when it matches this track.
-                        let promoted = req.cache_key.as_deref().and_then(|key| {
-                            if prefetched
-                                .as_ref()
-                                .is_some_and(|(k, s)| k == key && s.is_usable())
-                            {
-                                let (_, s) = prefetched.take()?;
-                                s.promote();
-                                log::debug!("promoted prefetched stream: {key}");
-                                Some(s)
-                            } else {
-                                None
+                    if output.is_none() {
+                        match open_output_stream(selected_device.as_deref()) {
+                            Ok((stream, name)) => {
+                                let sink = Sink::connect_new(stream.mixer());
+                                active_device = name.clone();
+                                status.lock().output_device = name;
+                                output = Some((stream, sink));
                             }
-                        });
-                        let shared = promoted.unwrap_or_else(|| {
-                            let target =
-                                req.cache_key
-                                    .zip(req.cache_meta)
-                                    .map(|(key, meta)| CacheTarget {
-                                        cache: cache.clone(),
-                                        key,
-                                        meta,
-                                    });
-                            stream::spawn_download(req.url, req.size, req.headers, None, target)
-                        });
-                        current = Some(shared.clone());
-                        std::thread::Builder::new()
-                            .name("mono-audio-probe".into())
-                            .spawn(move || {
-                                let reader = AudioReader::Http(StreamReader::new(shared.clone()));
-                                let byte_len = req.size.filter(|&l| l > 0).or_else(|| shared.total());
-                                let _ = match open_source(reader, byte_len, req.format.as_deref()) {
-                                    Ok(source) => tx.send(Command::Ready {
-                                        generation,
-                                        source,
-                                        range_start: req.range_start,
-                                        range_end: req.range_end,
-                                    }),
-                                    // A rejected download surfaces here as a decode error;
-                                    // report the real cause.
-                                    Err(e) => tx.send(Command::Failed {
-                                        generation,
-                                        error: match shared.error() {
-                                            Some(http) if shared.failed() => {
-                                                t!("playback.download_failed", error = http)
-                                                    .into_owned()
-                                            }
-                                            _ => {
-                                                t!("playback.decode_failed", error = e).into_owned()
-                                            }
-                                        },
-                                        expired: shared.url_expired(),
-                                    }),
-                                };
-                            })
-                            .expect("spawn probe thread");
+                            Err(e) => {
+                                let error = t!("playback.device_failed", error = e).into_owned();
+                                reported = true;
+                                status.lock().state = PlaybackState::Error(error.clone());
+                                emit(PlaybackEvent::Failed {
+                                    generation,
+                                    error,
+                                    expired: false,
+                                });
+                                continue;
+                            }
+                        }
                     }
+                    if let Some((_, sink)) = &output {
+                        sink.set_volume(volume * volume * track_gain);
+                    }
+
+                    spawn_probe(
+                        &req,
+                        generation,
+                        &cache,
+                        &mut current,
+                        &mut prefetched,
+                        false,
+                        tx.clone(),
+                    );
                 }
                 Command::Ready {
                     generation,
@@ -602,6 +847,10 @@ fn audio_thread(
                     if generation != active_gen {
                         continue;
                     }
+                    let Some((_, sink)) = &output else {
+                        // Output disappeared while probing; hot-plug will re-probe once back.
+                        continue;
+                    };
                     range_start = rs;
                     range_end = re;
                     if let Some(d) = source.total_duration() {
@@ -615,7 +864,7 @@ fn audio_thread(
                     let stretched = Stretch::new(source, clock.clone(), Duration::ZERO);
                     sink.append(stretched);
                     source_loaded = true;
-                    let rel_pos = status.lock().position;
+                    let rel_pos = pending_seek.take().unwrap_or_else(|| status.lock().position);
                     let abs_pos = range_start + rel_pos;
                     if abs_pos > Duration::from_millis(50)
                         && let Err(e) = sink.try_seek(abs_pos)
@@ -645,27 +894,57 @@ fn audio_thread(
                 }
                 Command::Play => {
                     want_playing = true;
-                    sink.play();
+                    if output.is_none() {
+                        reopen_output!();
+                    }
+                    if let Some((_, sink)) = &output {
+                        sink.play();
+                    }
                 }
                 Command::Pause => {
                     want_playing = false;
-                    sink.pause();
+                    if let Some((_, sink)) = &output {
+                        sink.pause();
+                    }
                 }
                 Command::Seek(to) => {
                     if source_loaded {
-                        let abs = range_start + to;
-                        if let Err(e) = sink.try_seek(abs) {
-                            log::warn!("seek failed: {e}");
+                        if let Some((_, sink)) = &output {
+                            let abs = range_start + to;
+                            if let Err(e) = sink.try_seek(abs) {
+                                log::warn!("seek failed: {e}");
+                            }
                         }
+                    } else {
+                        pending_seek = Some(to);
                     }
                 }
                 Command::Volume(v) => {
                     volume = v;
-                    sink.set_volume(volume * volume * track_gain); // perceptual curve
+                    if let Some((_, sink)) = &output {
+                        sink.set_volume(volume * volume * track_gain); // perceptual curve
+                    }
                 }
                 Command::Gain(g) => {
                     track_gain = g;
-                    sink.set_volume(volume * volume * track_gain);
+                    if let Some((_, sink)) = &output {
+                        sink.set_volume(volume * volume * track_gain);
+                    }
+                }
+                Command::SetOutputDevice(name) => {
+                    let normalized = name.filter(|s| !s.is_empty());
+                    let target_changed = selected_device != normalized;
+                    selected_device = normalized;
+                    let need_reopen = match selected_device.as_deref() {
+                        Some(want) => output.is_none() || active_device.as_deref() != Some(want),
+                        None => {
+                            let def = default_output_device_name();
+                            output.is_none() || active_device != def
+                        }
+                    };
+                    if target_changed || need_reopen {
+                        reopen_output!();
+                    }
                 }
                 Command::Stop => {
                     if let Some(old) = current.take() {
@@ -674,7 +953,11 @@ fn audio_thread(
                     if let Some((_, old)) = prefetched.take() {
                         old.cancel();
                     }
-                    sink.clear();
+                    if let Some((_, sink)) = &output {
+                        sink.clear();
+                    }
+                    last_load = None;
+                    pending_seek = None;
                     source_loaded = false;
                     want_playing = false;
                     range_start = Duration::ZERO;
@@ -686,8 +969,28 @@ fn audio_thread(
             Err(RecvTimeoutError::Disconnected) => return,
         }
 
+        // Poll periodically for hot-plugged or default-changed audio output devices.
+        hotplug_ticks = hotplug_ticks.wrapping_add(1);
+        if hotplug_ticks >= HOTPLUG_POLL_TICKS {
+            hotplug_ticks = 0;
+            let sys_default = default_output_device_name();
+            let avail_names: Option<Vec<String>> = selected_device
+                .as_ref()
+                .map(|_| list_output_devices().into_iter().map(|d| d.name).collect());
+            if should_reopen_device(
+                output.is_some(),
+                selected_device.as_deref(),
+                active_device.as_deref(),
+                sys_default.as_deref(),
+                avail_names.as_deref(),
+            ) {
+                reopen_output!();
+            }
+        }
+
         // Publish status.
         let mut s = status.lock();
+        s.output_device = active_device.clone();
         if s.generation != active_gen {
             // A newer load was issued but its command is still queued.
             continue;
@@ -700,7 +1003,9 @@ fn audio_thread(
         if matches!(s.state, PlaybackState::Error(_) | PlaybackState::Idle) {
             continue;
         }
-        if source_loaded {
+        if source_loaded
+            && let Some((_, sink)) = &output
+        {
             let abs_pos = clock.position();
             if let Some(end) = range_end
                 && abs_pos >= end
@@ -744,8 +1049,86 @@ fn audio_thread(
             } else {
                 PlaybackState::Playing
             };
-        } else {
+        } else if output.is_some() {
             s.state = PlaybackState::Loading;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_output_devices_does_not_panic() {
+        let devices = list_output_devices();
+        // Default device, if present, is listed first.
+        if let Some(pos) = devices.iter().position(|d| d.is_default) {
+            assert_eq!(pos, 0);
+        }
+    }
+
+    #[test]
+    fn hotplug_follow_system_default() {
+        assert!(!should_reopen_device(
+            true,
+            None,
+            Some("Speakers"),
+            Some("Speakers"),
+            None
+        ));
+        assert!(should_reopen_device(
+            true,
+            None,
+            Some("Speakers"),
+            Some("Headphones"),
+            None
+        ));
+        assert!(should_reopen_device(
+            false,
+            None,
+            None,
+            Some("Speakers"),
+            None
+        ));
+        assert!(!should_reopen_device(false, None, None, None, None));
+    }
+
+    #[test]
+    fn hotplug_pinned_device_fallback_and_reconnect() {
+        let avail = vec!["Speakers".to_string(), "USB DAC".to_string()];
+        // Already on pinned device.
+        assert!(!should_reopen_device(
+            true,
+            Some("USB DAC"),
+            Some("USB DAC"),
+            Some("Speakers"),
+            Some(&avail),
+        ));
+        // Pinned device was unplugged -> fall back to system default.
+        let unplugged = vec!["Speakers".to_string()];
+        assert!(should_reopen_device(
+            true,
+            Some("USB DAC"),
+            Some("USB DAC"),
+            Some("Speakers"),
+            Some(&unplugged),
+        ));
+        // Already on fallback while pinned device stays unplugged -> no churn.
+        assert!(!should_reopen_device(
+            true,
+            Some("USB DAC"),
+            Some("Speakers"),
+            Some("Speakers"),
+            Some(&unplugged),
+        ));
+        // Pinned device reconnected -> automatically switch back!
+        assert!(should_reopen_device(
+            true,
+            Some("USB DAC"),
+            Some("Speakers"),
+            Some("Speakers"),
+            Some(&avail),
+        ));
     }
 }
