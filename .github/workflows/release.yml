@@ -6,11 +6,20 @@ on:
       - "v*.*.*"
       - "!v*-nightly.*"
       - "!v*-preview.*"
+  # Off-minute heartbeat every 30 minutes (adapted from pingdotgg/t3code).
+  # GitHub Actions `schedule` is best-effort and frequently delays or drops
+  # single daily runs at `:00`. Polling twice per hour at `:08` / `:38`
+  # decouples scheduling from release cadence; the `check` job enforces
+  # the minimum release gap (default 6h, override via repo variable
+  # `NIGHTLY_MIN_GAP_HOURS`) and only builds when shippable code changed.
+  # Set repo variable `DISABLE_NIGHTLY=true` to pause scheduled nightlies.
+  schedule:
+    - cron: "8,38 * * * *"
   workflow_dispatch:
     inputs:
       channel:
         description: "Release channel"
-        required: true
+        required: false
         default: "nightly"
         type: choice
         options:
@@ -21,15 +30,6 @@ on:
         description: "Optional custom tag (leave blank to auto-generate v<base>-<channel>.<YYYYMMDD>.<run>; required for stable e.g. v0.0.1)"
         required: false
         type: string
-  # Off-minute heartbeat every 30 minutes (adapted from pingdotgg/t3code).
-  # GitHub Actions `schedule` is best-effort and frequently delays or drops
-  # single daily runs at `:00`. Polling twice per hour at `:08` / `:38`
-  # decouples scheduling from release cadence; the `check` job enforces
-  # the minimum release gap (default 6h, override via repo variable
-  # `NIGHTLY_MIN_GAP_HOURS`) and only builds when shippable code changed.
-  # Set repo variable `DISABLE_NIGHTLY=true` to pause scheduled nightlies.
-  schedule:
-    - cron: "8,38 * * * *"
 
 permissions:
   contents: write
@@ -221,7 +221,8 @@ jobs:
             $syncTag = $true
           } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
             $customTag = "${{ inputs.tag }}".Trim()
-            $channel = "${{ inputs.channel }}"
+            $channel = "${{ inputs.channel }}".Trim()
+            if (-not $channel) { $channel = "nightly" }
             if ($customTag) {
               $tag = $customTag
             } elseif ($channel -eq "nightly" -or $channel -eq "beta") {
