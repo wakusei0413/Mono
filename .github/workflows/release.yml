@@ -2,17 +2,17 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
       - "!v*-nightly.*"
       - "!v*-preview.*"
-  # Off-minute heartbeat every 30 minutes (adapted from pingdotgg/t3code).
-  # GitHub Actions `schedule` is best-effort and frequently delays or drops
-  # single daily runs at `:00`. Polling twice per hour at `:08` / `:38`
-  # decouples scheduling from release cadence; the `check` job enforces
-  # the minimum release gap (default 6h, override via repo variable
-  # `NIGHTLY_MIN_GAP_HOURS`) and only builds when shippable code changed.
-  # Set repo variable `DISABLE_NIGHTLY=true` to pause scheduled nightlies.
+  # Automatic nightly builds primarily trigger on `push` to `main` (instant and
+  # reliable). The off-minute schedule stays as a harmless backup. The `check`
+  # job only runs the Windows build when shippable code changed since the last
+  # published `v*` release. Set repo variable `DISABLE_NIGHTLY=true` to pause
+  # automatic nightlies.
   schedule:
     - cron: "8,38 * * * *"
   workflow_dispatch:
@@ -34,12 +34,11 @@ on:
 permissions:
   contents: write
 
-# Serialize nightlies (scheduled and manual) so overlapping runs cannot build
-# the same commit twice or publish out of order, while keeping stable tag
-# releases in their own group so a nightly never blocks them.
+# Coalesce rapid pushes to `main` into one nightly build while keeping manual
+# dispatches and stable tag releases serialized without cancellation.
 concurrency:
-  group: release-${{ (github.event_name == 'schedule' || inputs.channel == 'nightly' || inputs.channel == 'beta') && 'nightly' || 'stable' }}
-  cancel-in-progress: false
+  group: release-${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.channel == 'nightly' || inputs.channel == 'beta') && 'nightly' || 'stable' }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   check:
@@ -58,14 +57,16 @@ jobs:
         with:
           retries: 3
           script: |
-            if (context.eventName !== 'schedule') {
-              core.info(`Non-scheduled event (${context.eventName}); proceeding with release build.`);
+            const isMainPush = context.eventName === 'push' && context.ref === 'refs/heads/main';
+            const isSchedule = context.eventName === 'schedule';
+            if (!isMainPush && !isSchedule) {
+              core.info(`Explicit release event (${context.eventName} @ ${context.ref}); proceeding with release build.`);
               core.setOutput('should_build', 'true');
               return;
             }
 
             if (process.env.DISABLE_NIGHTLY === 'true') {
-              core.info('Nightly schedule disabled via repository variable DISABLE_NIGHTLY=true; skipping.');
+              core.info('Automatic nightly builds disabled via repository variable DISABLE_NIGHTLY=true; skipping.');
               core.setOutput('should_build', 'false');
               return;
             }
@@ -113,14 +114,14 @@ jobs:
                   latestNightly = release;
                 }
               }
-              // Short-circuit if any nightly is already inside the cooldown window.
-              if (latestNightly && now - Date.parse(latestNightly.publishedAt) < minGapMs) {
+              // Short-circuit on scheduled runs if any nightly is already inside the cooldown window.
+              if (isSchedule && latestNightly && now - Date.parse(latestNightly.publishedAt) < minGapMs) {
                 break;
               }
               cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
             } while (cursor);
 
-            if (latestNightly) {
+            if (isSchedule && latestNightly) {
               const elapsedMs = now - Date.parse(latestNightly.publishedAt);
               if (elapsedMs < minGapMs) {
                 const elapsedMin = Math.floor(elapsedMs / 60000);
@@ -212,8 +213,9 @@ jobs:
             $nightlyBase = "$($Matches[1]).$($Matches[2]).$([int]$Matches[3] + 1)"
           }
 
+          $isAutoNightly = ("${{ github.event_name }}" -eq "schedule") -or ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/main")
           $syncTag = $false
-          if ("${{ github.event_name }}" -eq "schedule") {
+          if ($isAutoNightly) {
             if ($nightlyBase -ne $baseVersion) {
               Write-Warning "Stable tag v$baseVersion already exists; using $nightlyBase for nightly. Consider bumping Cargo.toml to $nightlyBase (or your next target version)."
             }
