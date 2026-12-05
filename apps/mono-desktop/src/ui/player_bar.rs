@@ -219,10 +219,6 @@ impl MonoApp {
                                 let app_more = app.clone();
                                 let t_like = t.clone();
                                 let t_more = t.clone();
-                                let can_playlist_write = state
-                                    .read(cx)
-                                    .provider_caps(t.key.provider)
-                                    .has(mono_core::Capability::PlaylistWrite);
                                 this.child(
                                     div()
                                         .id("now-cover")
@@ -416,7 +412,7 @@ impl MonoApp {
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomLeft,
                                             move |mut menu, _, _| {
-                                                if can_playlist_write {
+                                                {
                                                     let app = app_more.clone();
                                                     let track = t_more.clone();
                                                     menu = menu.item(
@@ -434,9 +430,7 @@ impl MonoApp {
                                                         }),
                                                     );
                                                 }
-                                                if can_playlist_write
-                                                    && (has_album || first_artist.is_some())
-                                                {
+                                                if has_album || first_artist.is_some() {
                                                     menu = menu.item(PopupMenuItem::separator());
                                                 }
                                                 if has_album {

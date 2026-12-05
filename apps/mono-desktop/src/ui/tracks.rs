@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use super::widgets::lucide;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
@@ -16,18 +17,63 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{Capability, ProviderId, Track, format_duration};
 use mono_provider_local::LOCAL_ALL_ID;
+use pinyin::ToPinyin as _;
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::widgets::{cover, cover_round, own_icon, source_label, source_pill, sz};
+use super::widgets::{
+    cover, cover_round, own_icon, provider_icon, source_label, source_pill, sz,
+};
 use crate::assets::own;
 use crate::state::{AppState, ArtistTab, Load, Route, TrackPage};
 
 const ROW_HEIGHT: f32 = 64.;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EditablePlaylist {
+    Provider(ProviderId, String),
+    Hybrid(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortCol {
+    #[default]
+    Default,
+    Title,
+    Album,
+    Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrackSort {
+    pub col: SortCol,
+    pub desc: bool,
+}
+
+impl TrackSort {
+    fn toggle(&mut self, col: SortCol) {
+        if col == SortCol::Default {
+            *self = Self::default();
+            return;
+        }
+        if self.col != col {
+            self.col = col;
+            self.desc = false;
+        } else if !self.desc {
+            self.desc = true;
+        } else {
+            *self = Self::default();
+        }
+    }
+}
+
 pub struct TrackListState {
     list: ListState,
     key: Option<(Route, usize)>,
+    filter_route: Option<Route>,
+    filter_input: Option<Entity<InputState>>,
+    _filter_sub: Option<Subscription>,
+    sort: TrackSort,
 }
 
 impl Default for TrackListState {
@@ -35,6 +81,10 @@ impl Default for TrackListState {
         Self {
             list: ListState::new(0, ListAlignment::Top, sz(600.)),
             key: None,
+            filter_route: None,
+            filter_input: None,
+            _filter_sub: None,
+            sort: TrackSort::default(),
         }
     }
 }
@@ -42,6 +92,38 @@ impl Default for TrackListState {
 impl TrackListState {
     pub fn invalidate(&mut self) {
         self.key = None;
+    }
+
+    fn ensure_filter_input(
+        &mut self,
+        route: &Route,
+        window: &mut Window,
+        cx: &mut Context<MonoApp>,
+    ) -> Entity<InputState> {
+        let input = match &self.filter_input {
+            Some(existing) => existing.clone(),
+            None => {
+                let st = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(t!("tracks.filter_placeholder"))
+                });
+                let sub = cx.subscribe_in(&st, window, |_, _, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        cx.notify();
+                    }
+                });
+                self.filter_input = Some(st.clone());
+                self._filter_sub = Some(sub);
+                st
+            }
+        };
+        if self.filter_route.as_ref() != Some(route) {
+            self.filter_route = Some(route.clone());
+            self.sort = TrackSort::default();
+            if !input.read(cx).value().is_empty() {
+                input.update(cx, |st, cx| st.set_value("", window, cx));
+            }
+        }
+        input
     }
 
     fn sync(&mut self, route: &Route, len: usize) {
@@ -58,6 +140,103 @@ impl TrackListState {
     }
 }
 
+/// Match `track` against a whitespace-separated query using direct case-insensitive
+/// substring matching plus Chinese pinyin (full spelling & initials, e.g. `zjl` / `zhoujielun`).
+fn track_matches_query(track: &Track, query: &str) -> bool {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    let artist_names = track.artist_names();
+    let haystack_lower = format!(
+        "{}\0{}\0{}",
+        track.name.to_lowercase(),
+        artist_names.to_lowercase(),
+        track.album.name.to_lowercase()
+    );
+    let mut pinyin_cache: Option<(String, String)> = None;
+    for tok in &tokens {
+        if haystack_lower.contains(tok.as_str()) {
+            continue;
+        }
+        if !tok.chars().any(|c| c.is_ascii_alphabetic()) {
+            return false;
+        }
+        let (full, initials) = pinyin_cache.get_or_insert_with(|| {
+            let combined = format!("{} {} {}", track.name, artist_names, track.album.name);
+            to_pinyin_keys(&combined)
+        });
+        if !full.contains(tok.as_str()) && !initials.contains(tok.as_str()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn to_pinyin_keys(text: &str) -> (String, String) {
+    let mut full = String::with_capacity(text.len() * 2);
+    let mut initials = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if let Some(py) = ch.to_pinyin() {
+            let plain = py.plain();
+            full.push_str(plain);
+            if let Some(first) = plain.chars().next() {
+                initials.push(first);
+            }
+        } else if !ch.is_whitespace() {
+            for lc in ch.to_lowercase() {
+                full.push(lc);
+                initials.push(lc);
+            }
+        }
+    }
+    (full, initials)
+}
+
+fn filter_and_sort_tracks(
+    tracks: &Arc<Vec<Track>>,
+    query: &str,
+    sort: TrackSort,
+) -> Arc<Vec<Track>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() && sort.col == SortCol::Default {
+        return tracks.clone();
+    }
+    let mut out: Vec<Track> = if trimmed.is_empty() {
+        tracks.as_ref().clone()
+    } else {
+        tracks
+            .iter()
+            .filter(|t| track_matches_query(t, trimmed))
+            .cloned()
+            .collect()
+    };
+    match sort.col {
+        SortCol::Default => {}
+        SortCol::Title => out.sort_by(|a, b| {
+            let ord = a.name.to_lowercase().cmp(&b.name.to_lowercase());
+            if sort.desc { ord.reverse() } else { ord }
+        }),
+        SortCol::Album => out.sort_by(|a, b| {
+            let ord = a
+                .album
+                .name
+                .to_lowercase()
+                .cmp(&b.album.name.to_lowercase());
+            if sort.desc { ord.reverse() } else { ord }
+        }),
+        SortCol::Duration => out.sort_by(|a, b| {
+            let ord = a.duration_ms.cmp(&b.duration_ms);
+            if sort.desc { ord.reverse() } else { ord }
+        }),
+    }
+    Arc::new(out)
+}
+
 impl MonoApp {
     pub(super) fn render_track_page(
         &mut self,
@@ -65,6 +244,9 @@ impl MonoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let filter_input = self.track_list.ensure_filter_input(&route, window, cx);
+        let filter_query = filter_input.read(cx).value().to_string();
+        let sort = self.track_list.sort;
         let state = self.state.clone();
         let app = cx.entity().clone();
         let s = self.state.read(cx);
@@ -73,22 +255,26 @@ impl MonoApp {
             (Route::Artist(pid, id), ArtistTab::Albums) => Some(s.artist_albums(*pid, id)),
             _ => None,
         };
-        // Editable user-owned playlist (Local custom playlist, or NetEase / QQ own non-liked playlist).
-        let editable_pl: Option<(ProviderId, String)> = match &route {
+        // Editable user-owned playlist (Mono hybrid, Local custom, or NetEase / QQ own non-liked playlist).
+        let editable_pl: Option<EditablePlaylist> = match &route {
+            Route::HybridPlaylist(id) => Some(EditablePlaylist::Hybrid(id.clone())),
             Route::Playlist(ProviderId::Local, id) if AppState::is_custom_local_playlist(id) => {
-                Some((ProviderId::Local, id.clone()))
+                Some(EditablePlaylist::Provider(ProviderId::Local, id.clone()))
             }
             Route::Playlist(pid, id)
                 if *pid != ProviderId::Local
+                    && !(*pid == ProviderId::NetEase
+                        && id == mono_provider_netease::CLOUD_PLAYLIST_ID)
                     && s.provider_caps(*pid).has(Capability::PlaylistWrite)
                     && s.account(*pid).is_some_and(|a| {
                         a.owns_playlist(id) && a.liked_playlist().is_none_or(|l| l.id != *id)
                     }) =>
             {
-                Some((*pid, id.clone()))
+                Some(EditablePlaylist::Provider(*pid, id.clone()))
             }
             _ => None,
         };
+        let is_hybrid = matches!(route, Route::HybridPlaylist(_));
         let (cols, card) = super::home::grid_metrics(window);
         let artist_more = match (&route, &albums) {
             (Route::Artist(pid, id), None) if s.can_load_more_artist(*pid, id) => Some((
@@ -100,10 +286,13 @@ impl MonoApp {
         };
         match s.page(&route) {
             Load::Ready(page) => {
+                let displayed_tracks = filter_and_sort_tracks(&page.tracks, &filter_query, sort);
+                let filtering = !filter_query.trim().is_empty();
+                let show_artist_more = !filtering && artist_more.is_some();
                 let body_items = match &albums {
                     Some(Load::Ready(list)) => list.len().div_ceil(cols),
                     Some(_) => 1,
-                    None => page.tracks.len() + usize::from(artist_more.is_some()),
+                    None => displayed_tracks.len() + usize::from(show_artist_more),
                 };
                 self.track_list.sync(&route, body_items);
                 let page = Arc::new(page);
@@ -111,7 +300,18 @@ impl MonoApp {
                 let albums = albums.map(Arc::new);
                 list(self.track_list.list.clone(), move |ix, _, cx| {
                     if ix == 0 {
-                        return header(&app, &state, &page_route, &page, cx).into_any_element();
+                        return header(
+                            &app,
+                            &state,
+                            &page_route,
+                            &page,
+                            &displayed_tracks,
+                            &filter_input,
+                            &filter_query,
+                            sort,
+                            cx,
+                        )
+                        .into_any_element();
                     }
                     match (&albums, &page_route) {
                         (Some(load), Route::Artist(pid, _)) => match &**load {
@@ -132,7 +332,8 @@ impl MonoApp {
                                 .into_any_element(),
                         },
                         _ => {
-                            if ix - 1 == page.tracks.len()
+                            if show_artist_more
+                                && ix - 1 == displayed_tracks.len()
                                 && let Some((pid, id, loading)) = artist_more.clone()
                             {
                                 let state = state.clone();
@@ -159,12 +360,13 @@ impl MonoApp {
                                     )
                                     .into_any_element();
                             }
-                            track_row(
+                            track_row_inner(
                                 &app,
                                 &state,
-                                &page.tracks,
+                                &displayed_tracks,
                                 ix - 1,
-                                editable_pl.as_ref().map(|(p, id)| (*p, id.as_str())),
+                                editable_pl.clone(),
+                                is_hybrid,
                                 cx,
                             )
                             .into_any_element()
@@ -186,11 +388,16 @@ impl MonoApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn header(
     app: &Entity<MonoApp>,
     state: &Entity<AppState>,
     route: &Route,
     page: &Arc<TrackPage>,
+    displayed_tracks: &Arc<Vec<Track>>,
+    filter_input: &Entity<InputState>,
+    filter_query: &str,
+    sort: TrackSort,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -296,6 +503,54 @@ fn header(
                 })
                 .into_any_element(),
         );
+    } else if let Route::HybridPlaylist(id) = route {
+        let app_ren = app.clone();
+        let ren_id = id.clone();
+        let cur_title = page.title.raw().unwrap_or_default().to_string();
+        local_actions.push(
+            Button::new("hybrid-pl-rename")
+                .icon(lucide("pencil"))
+                .label(t!("tracks.rename"))
+                .outline()
+                .on_click(move |_, window, cx| {
+                    let id = ren_id.clone();
+                    let cur = cur_title.clone();
+                    app_ren.update(cx, |this, cx| {
+                        this.open_rename_hybrid_playlist(id, cur, window, cx)
+                    });
+                })
+                .into_any_element(),
+        );
+        let state_del = state.clone();
+        let del_id = id.clone();
+        let del_title = page.title.raw().unwrap_or_default().to_string();
+        local_actions.push(
+            Button::new("hybrid-pl-delete")
+                .icon(lucide("trash"))
+                .label(t!("tracks.delete_playlist"))
+                .outline()
+                .on_click(move |_, window, cx| {
+                    let state = state_del.clone();
+                    let id = del_id.clone();
+                    let name = del_title.clone();
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        let state = state.clone();
+                        let id = id.clone();
+                        alert
+                            .title(t!("tracks.delete_hybrid_playlist_title", name = name))
+                            .description(t!("tracks.delete_hybrid_playlist_desc"))
+                            .confirm()
+                            .ok_text(t!("common.delete"))
+                            .ok_variant(ButtonVariant::Danger)
+                            .on_ok(move |_, _, cx| {
+                                let id = id.clone();
+                                state.update(cx, |s, cx| s.delete_hybrid_playlist(id, cx));
+                                true
+                            })
+                    });
+                })
+                .into_any_element(),
+        );
     }
 
     // 我喜欢的音乐 / 每日推荐 on several platforms: switch with pills (no
@@ -328,12 +583,16 @@ fn header(
         })
     };
 
-    let tracks = page.tracks.clone();
-    let tracks2 = page.tracks.clone();
+    let tracks = displayed_tracks.clone();
+    let tracks2 = displayed_tracks.clone();
     let state_play = state.clone();
     let state_shuffle = state.clone();
+    let total_empty = page.tracks.is_empty();
     let empty = tracks.is_empty();
+    let filtering = !filter_query.trim().is_empty();
+    let show_filter_bar = artist_tab != Some(ArtistTab::Albums) && (!total_empty || filtering);
     let app_empty_pick = app.clone();
+    let clear_filter_input = filter_input.clone();
 
     v_flex()
         .w_full()
@@ -424,7 +683,43 @@ fn header(
                                 )
                                 .children(collect)
                                 .children(local_actions)
-                                .children(clear_recent),
+                                .children(clear_recent)
+                                .when(show_filter_bar, |h| {
+                                    h.child(div().flex_1())
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .when(filtering, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!(
+                                                                "{} / {}",
+                                                                displayed_tracks.len(),
+                                                                page.tracks.len()
+                                                            )),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .w(sz(210.))
+                                                        .child(
+                                                            Input::new(filter_input)
+                                                                .small()
+                                                                .prefix(
+                                                                    Icon::new(IconName::Search)
+                                                                        .xsmall()
+                                                                        .text_color(
+                                                                            theme.muted_foreground,
+                                                                        ),
+                                                                )
+                                                                .cleanable(true),
+                                                        ),
+                                                ),
+                                        )
+                                }),
                         ),
                 ),
         )
@@ -432,7 +727,7 @@ fn header(
             d.child(artist_tabs(state, tab, page.tracks.len(), album_count, cx))
         })
         .when(artist_tab != Some(ArtistTab::Albums), |d| {
-            d.child(column_header(cx))
+            d.child(sortable_column_header(app, sort, cx))
         })
         .when(empty, |this| {
             this.child(
@@ -442,14 +737,28 @@ fn header(
                     .items_center()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(if is_local_all && !has_local_folders {
+                    .child(if filtering && !total_empty {
+                        t!("tracks.filter_empty")
+                    } else if is_local_all && !has_local_folders {
                         t!("tracks.local_no_folders")
                     } else if local_scanning && is_local_all {
                         t!("tracks.local_scanning")
                     } else {
                         t!("tracks.empty")
                     })
-                    .when(is_local_all && !has_local_folders, |d| {
+                    .when(filtering && !total_empty, |d| {
+                        d.child(
+                            Button::new("clear-track-filter")
+                                .outline()
+                                .small()
+                                .label(t!("tracks.clear_filter"))
+                                .on_click(move |_, window, cx| {
+                                    clear_filter_input
+                                        .update(cx, |st, cx| st.set_value("", window, cx));
+                                }),
+                        )
+                    })
+                    .when(is_local_all && !has_local_folders && !filtering, |d| {
                         d.child(
                             Button::new("empty-add-folder")
                                 .primary()
@@ -565,7 +874,90 @@ fn artist_tabs(
         ))
 }
 
-/// `# 标题 专辑 喜欢 时长` header shared by every track list.
+/// Clickable sortable `# 标题 专辑 喜欢 时长` header for track pages.
+fn sortable_column_header(app: &Entity<MonoApp>, sort: TrackSort, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let indicator = |col: SortCol| -> &'static str {
+        if sort.col == col {
+            if sort.desc { " ↓" } else { " ↑" }
+        } else {
+            ""
+        }
+    };
+    let sort_click = |col: SortCol| {
+        let app = app.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            app.update(cx, |this, cx| {
+                this.track_list.sort.toggle(col);
+                cx.notify();
+            });
+        }
+    };
+    h_flex()
+        .w_full()
+        .h_9()
+        .px_2()
+        .gap_4()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .id("col-sort-default")
+                .w(sz(36.))
+                .text_center()
+                .cursor_pointer()
+                .hover(|d| d.text_color(theme.foreground))
+                .on_click(sort_click(SortCol::Default))
+                .child("#"),
+        )
+        .child(
+            div()
+                .id("col-sort-title")
+                .flex_1()
+                .cursor_pointer()
+                .when(sort.col == SortCol::Title, |d| {
+                    d.text_color(theme.foreground).font_medium()
+                })
+                .hover(|d| d.text_color(theme.foreground))
+                .on_click(sort_click(SortCol::Title))
+                .child(format!("{}{}", t!("tracks.col_title"), indicator(SortCol::Title))),
+        )
+        .child(
+            div()
+                .id("col-sort-album")
+                .w(sz(240.))
+                .cursor_pointer()
+                .when(sort.col == SortCol::Album, |d| {
+                    d.text_color(theme.foreground).font_medium()
+                })
+                .hover(|d| d.text_color(theme.foreground))
+                .on_click(sort_click(SortCol::Album))
+                .child(format!("{}{}", t!("tracks.col_album"), indicator(SortCol::Album))),
+        )
+        .child(div().w(sz(40.)).text_center().child(t!("tracks.col_liked")))
+        .child(
+            div()
+                .id("col-sort-duration")
+                .w(sz(52.))
+                .text_right()
+                .cursor_pointer()
+                .when(sort.col == SortCol::Duration, |d| {
+                    d.text_color(theme.foreground).font_medium()
+                })
+                .hover(|d| d.text_color(theme.foreground))
+                .on_click(sort_click(SortCol::Duration))
+                .child(format!(
+                    "{}{}",
+                    t!("tracks.col_duration"),
+                    indicator(SortCol::Duration)
+                )),
+        )
+        .child(div().w(sz(32.)))
+}
+
+/// `# 标题 专辑 喜欢 时长` header shared by non-sortable lists (e.g. search).
 pub(super) fn column_header(cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     h_flex()
@@ -601,9 +993,9 @@ pub(super) fn build_track_menu(
     like_fn: impl Fn(&mut App) + Clone + 'static,
     can_like: bool,
     liked: bool,
-    can_playlist_write: bool,
+    _can_playlist_write: bool,
     can_radio: bool,
-    cur_editable_pl: Option<String>,
+    cur_editable_pl: Option<EditablePlaylist>,
 ) -> gpui_kit::component::menu::PopupMenu {
     let pid = track.key.provider;
 
@@ -647,35 +1039,38 @@ pub(super) fn build_track_menu(
             .on_click(move |_, _, cx| like_fn(cx)),
         );
     }
-    if can_playlist_write || cur_editable_pl.is_some() {
-        menu = menu.item(PopupMenuItem::separator());
-        if can_playlist_write {
-            let app = app.clone();
-            let t = track.clone();
-            menu = menu.item(
-                PopupMenuItem::new(t!("player.add_to_playlist"))
-                    .icon(lucide("list-music"))
-                    .on_click(move |_, window, cx| {
-                        let t = t.clone();
-                        app.update(cx, |this, cx| this.open_add_to_playlist(t, window, cx));
-                    }),
-            );
-        }
-        if let Some(pl_id) = cur_editable_pl {
-            let state = state.clone();
-            let tid = track.id().to_string();
-            menu = menu.item(
-                PopupMenuItem::new(t!("tracks.remove_from_playlist"))
-                    .icon(lucide("trash"))
-                    .on_click(move |_, _, cx| {
-                        let pl_id = pl_id.clone();
-                        let tid = tid.clone();
-                        state.update(cx, |s, cx| {
-                            s.remove_track_from_playlist(pid, pl_id, tid, cx);
-                        });
-                    }),
-            );
-        }
+    menu = menu.item(PopupMenuItem::separator());
+    {
+        let app = app.clone();
+        let t = track.clone();
+        menu = menu.item(
+            PopupMenuItem::new(t!("player.add_to_playlist"))
+                .icon(lucide("list-music"))
+                .on_click(move |_, window, cx| {
+                    let t = t.clone();
+                    app.update(cx, |this, cx| this.open_add_to_playlist(t, window, cx));
+                }),
+        );
+    }
+    if let Some(target) = cur_editable_pl {
+        let state = state.clone();
+        let key = track.key.clone();
+        menu = menu.item(
+            PopupMenuItem::new(t!("tracks.remove_from_playlist"))
+                .icon(lucide("trash"))
+                .on_click(move |_, _, cx| {
+                    let target = target.clone();
+                    let key = key.clone();
+                    state.update(cx, |s, cx| match target {
+                        EditablePlaylist::Provider(p, pl_id) => {
+                            s.remove_track_from_playlist(p, pl_id, key.id, cx);
+                        }
+                        EditablePlaylist::Hybrid(pl_id) => {
+                            s.remove_track_from_hybrid_playlist(pl_id, key, cx);
+                        }
+                    });
+                }),
+        );
     }
     let has_album = !track.album.id.is_empty();
     let first_artist = track.artists.first().filter(|a| !a.id.is_empty()).cloned();
@@ -717,6 +1112,19 @@ pub(super) fn track_row(
     editable_playlist: Option<(ProviderId, &str)>,
     cx: &App,
 ) -> impl IntoElement {
+    let editable = editable_playlist.map(|(p, id)| EditablePlaylist::Provider(p, id.to_string()));
+    track_row_inner(app, state, tracks, ix, editable, false, cx)
+}
+
+fn track_row_inner(
+    app: &Entity<MonoApp>,
+    state: &Entity<AppState>,
+    tracks: &Arc<Vec<Track>>,
+    ix: usize,
+    editable_playlist: Option<EditablePlaylist>,
+    show_provider_badge: bool,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     let Some(track) = tracks.get(ix) else {
         return div().into_any_element();
@@ -731,9 +1139,13 @@ pub(super) fn track_row(
     let can_like = caps.has(Capability::Like);
     let can_playlist_write = caps.has(Capability::PlaylistWrite);
     let can_radio = caps.has(Capability::Radio);
-    let cur_editable_pl: Option<String> = editable_playlist
-        .filter(|(p, _)| *p == pid)
-        .map(|(_, id)| id.to_string());
+    let cur_editable_pl: Option<EditablePlaylist> = match editable_playlist {
+        Some(EditablePlaylist::Hybrid(id)) => Some(EditablePlaylist::Hybrid(id)),
+        Some(EditablePlaylist::Provider(p, id)) if p == pid => {
+            Some(EditablePlaylist::Provider(p, id))
+        }
+        _ => None,
+    };
     let accent = theme.primary;
     let row_id = SharedString::from(format!("row-{}-{}", ix, track.id()));
 
@@ -850,8 +1262,16 @@ pub(super) fn track_row(
                             h_flex()
                                 .gap_1()
                                 .min_w_0()
+                                .items_center()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
+                                .when(show_provider_badge, |h| {
+                                    h.child(
+                                        provider_icon(pid)
+                                            .size(sz(12.))
+                                            .text_color(rgb(pid.color())),
+                                    )
+                                })
                                 .when(track.vip, |h| {
                                     h.child(Tag::danger().outline().xsmall().child("VIP"))
                                 })
@@ -992,4 +1412,63 @@ pub(super) fn track_row(
                 }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use mono_core::{Album, Artist, ProviderId, Track, TrackKey};
+
+    use super::{SortCol, TrackSort, filter_and_sort_tracks, track_matches_query};
+
+    fn make_track(id: &str, name: &str, artist: &str, album: &str, duration_ms: u64) -> Track {
+        Track {
+            key: TrackKey {
+                provider: ProviderId::NetEase,
+                id: id.into(),
+            },
+            name: name.into(),
+            alias: None,
+            artists: vec![Artist {
+                id: "a1".into(),
+                name: artist.into(),
+            }],
+            album: Album {
+                id: "al1".into(),
+                name: album.into(),
+                cover_url: None,
+            },
+            duration_ms,
+            vip: false,
+        }
+    }
+
+    #[test]
+    fn pinyin_filter_and_sort_work_for_chinese_and_ascii() {
+        let t1 = make_track("1", "晴天", "周杰伦", "叶惠美", 269_000);
+        let t2 = make_track("2", "夜曲", "周杰伦", "十一月的萧邦", 226_000);
+        let t3 = make_track("3", "Lemon", "米津玄師", "STRAY SHEEP", 255_000);
+
+        assert!(track_matches_query(&t1, "晴天"));
+        assert!(track_matches_query(&t1, "zjl"));
+        assert!(track_matches_query(&t1, "zhoujielun"));
+        assert!(track_matches_query(&t1, "zjl qt"));
+        assert!(track_matches_query(&t1, "yhm"));
+        assert!(!track_matches_query(&t1, "lemon"));
+        assert!(track_matches_query(&t3, "lemon"));
+
+        let list = Arc::new(vec![t1, t2, t3]);
+        let filtered = filter_and_sort_tracks(
+            &list,
+            "zjl",
+            TrackSort {
+                col: SortCol::Duration,
+                desc: false,
+            },
+        );
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].name, "夜曲");
+        assert_eq!(filtered[1].name, "晴天");
+    }
 }

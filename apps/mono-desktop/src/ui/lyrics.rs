@@ -248,7 +248,13 @@ impl MonoApp {
         let playing = s.status.state == mono_audio::PlaybackState::Playing;
         let speed = s.settings.speed;
         let transcript_mode = s.settings.transcript_mode;
+        let show_translation = s.settings.show_lyric_translation;
+        let show_romaji = s.settings.show_lyric_romaji;
+        let lyric_offset_ms = s.lyric_offset_ms;
         let lyrics = s.lyrics.clone();
+        let has_lyrics = lyrics.ready().is_some_and(|l| !l.is_empty());
+        let has_translation = lyrics.ready().is_some_and(|l| l.has_translation());
+        let has_romaji = lyrics.ready().is_some_and(|l| l.has_romaji());
         let chapters = s.chapters.clone();
         let has_chapters = !chapters.is_empty();
         let state = self.state.clone();
@@ -280,7 +286,8 @@ impl MonoApp {
         let has_words = !transcript_mode && lyrics.ready().is_some_and(|l| l.has_word_timing());
         // Line-level LRC feels snappier ~150ms ahead; word-by-word YRC/QRC is
         // already syllable-accurate so keep a tiny 40ms audio-buffer compensation.
-        let position_ms = smooth_ms + if has_words { 40 } else { 150 };
+        let lead_ms = if has_words { 40 } else { 150 };
+        let position_ms = (smooth_ms.saturating_add(lead_ms) as i64 + lyric_offset_ms).max(0) as u64;
 
         let active = lyrics.ready().and_then(|l| l.line_at(position_ms));
         if active_tab == NowTab::Lyrics && lyrics.ready().is_some_and(|l| !l.is_empty()) {
@@ -363,19 +370,40 @@ impl MonoApp {
                                             })
                                             .child(line.text.clone()),
                                     )
-                                    .when_some(line.translation.clone(), |d, tr| {
-                                        d.child(
-                                            div()
-                                                .text_size(sz(13.))
-                                                .line_height(sz(20.))
-                                                .text_color(white().opacity(if is_active {
-                                                    0.72
-                                                } else {
-                                                    0.42
-                                                }))
-                                                .child(tr),
-                                        )
-                                    }),
+                                    .when_some(
+                                        show_romaji.then(|| line.romaji.clone()).flatten(),
+                                        |d, rm| {
+                                            d.child(
+                                                div()
+                                                    .text_size(sz(12.5))
+                                                    .line_height(sz(19.))
+                                                    .text_color(white().opacity(if is_active {
+                                                        0.62
+                                                    } else {
+                                                        0.34
+                                                    }))
+                                                    .child(rm),
+                                            )
+                                        },
+                                    )
+                                    .when_some(
+                                        show_translation
+                                            .then(|| line.translation.clone())
+                                            .flatten(),
+                                        |d, tr| {
+                                            d.child(
+                                                div()
+                                                    .text_size(sz(13.))
+                                                    .line_height(sz(20.))
+                                                    .text_color(white().opacity(if is_active {
+                                                        0.72
+                                                    } else {
+                                                        0.42
+                                                    }))
+                                                    .child(tr),
+                                            )
+                                        },
+                                    ),
                             )
                             .into_any_element(),
                     );
@@ -461,18 +489,38 @@ impl MonoApp {
                                 state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
                             })
                             .child(text_el)
-                            .when_some(line.translation.clone(), |d, tr| {
-                                d.child(
-                                    div()
-                                        .text_size(fs * 0.62)
-                                        .text_color(white().opacity(if is_active {
-                                            0.78
-                                        } else {
-                                            (dim_opacity * 0.72).max(0.14)
-                                        }))
-                                        .child(tr),
-                                )
-                            })
+                            .when_some(
+                                show_romaji.then(|| line.romaji.clone()).flatten(),
+                                |d, rm| {
+                                    d.child(
+                                        div()
+                                            .text_size(fs * 0.56)
+                                            .text_color(white().opacity(if is_active {
+                                                0.66
+                                            } else {
+                                                (dim_opacity * 0.62).max(0.12)
+                                            }))
+                                            .child(rm),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                show_translation
+                                    .then(|| line.translation.clone())
+                                    .flatten(),
+                                |d, tr| {
+                                    d.child(
+                                        div()
+                                            .text_size(fs * 0.62)
+                                            .text_color(white().opacity(if is_active {
+                                                0.78
+                                            } else {
+                                                (dim_opacity * 0.72).max(0.14)
+                                            }))
+                                            .child(tr),
+                                    )
+                                },
+                            )
                             .into_any_element(),
                     );
                 }
@@ -634,6 +682,12 @@ impl MonoApp {
                                 supports_comments,
                                 comment_total,
                                 has_chapters.then_some(chapters.len()),
+                                has_lyrics,
+                                has_translation,
+                                show_translation,
+                                has_romaji,
+                                show_romaji,
+                                lyric_offset_ms,
                             ))
                             .child(div().flex_1().min_h_0().mt_2().child(match active_tab {
                                 NowTab::Lyrics => lines,
@@ -691,6 +745,7 @@ impl MonoApp {
 /// Top control strip on the right side of the now-playing page:
 /// - Main tabs (`歌词 | 章节 | 评论`, omitting tabs not supported/present)
 /// - `歌词 | 文稿` view-mode switch when viewing lyrics/subtitles
+#[allow(clippy::too_many_arguments)]
 fn now_header_bar(
     state: &Entity<AppState>,
     current: NowTab,
@@ -698,6 +753,12 @@ fn now_header_bar(
     supports_comments: bool,
     comments: Option<u64>,
     chapter_count: Option<usize>,
+    has_lyrics: bool,
+    has_translation: bool,
+    show_translation: bool,
+    has_romaji: bool,
+    show_romaji: bool,
+    lyric_offset_ms: i64,
 ) -> impl IntoElement {
     let tab = |id: &'static str, t: NowTab, label: String| {
         let state = state.clone();
@@ -788,22 +849,166 @@ fn now_header_bar(
             div().into_any_element()
         })
         .when(current == NowTab::Lyrics, |d| {
+            let offset_label = if lyric_offset_ms == 0 {
+                "0.0s".to_string()
+            } else {
+                format!("{:+.1}s", lyric_offset_ms as f64 / 1000.0)
+            };
+            let st_tr = state.clone();
+            let st_rm = state.clone();
+            let st_minus = state.clone();
+            let st_reset = state.clone();
+            let st_plus = state.clone();
             d.child(
                 h_flex()
-                    .p_1()
-                    .gap_0p5()
-                    .rounded_full()
-                    .bg(white().opacity(0.08))
-                    .child(mode_btn(
-                        "mode-lyrics",
-                        false,
-                        t!("lyrics.mode_lyrics").into_owned(),
-                    ))
-                    .child(mode_btn(
-                        "mode-transcript",
-                        true,
-                        t!("lyrics.mode_transcript").into_owned(),
-                    )),
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when(has_lyrics && (has_translation || has_romaji), |h| {
+                        h.child(
+                            h_flex()
+                                .p_1()
+                                .gap_0p5()
+                                .rounded_full()
+                                .bg(white().opacity(0.08))
+                                .when(has_translation, |b| {
+                                    b.child(
+                                        div()
+                                            .id("lyric-toggle-tr")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .when(show_translation, |el| {
+                                                el.bg(white().opacity(0.18))
+                                                    .text_color(white())
+                                                    .font_semibold()
+                                            })
+                                            .when(!show_translation, |el| {
+                                                el.text_color(white().opacity(0.55))
+                                                    .hover(|el| el.text_color(white().opacity(0.88)))
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                st_tr.update(cx, |s, cx| {
+                                                    s.toggle_lyric_translation(cx)
+                                                })
+                                            })
+                                            .child(t!("lyrics.toggle_translation").into_owned()),
+                                    )
+                                })
+                                .when(has_romaji, |b| {
+                                    b.child(
+                                        div()
+                                            .id("lyric-toggle-roma")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_full()
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .when(show_romaji, |el| {
+                                                el.bg(white().opacity(0.18))
+                                                    .text_color(white())
+                                                    .font_semibold()
+                                            })
+                                            .when(!show_romaji, |el| {
+                                                el.text_color(white().opacity(0.55))
+                                                    .hover(|el| el.text_color(white().opacity(0.88)))
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                st_rm.update(cx, |s, cx| s.toggle_lyric_romaji(cx))
+                                            })
+                                            .child(t!("lyrics.toggle_romaji").into_owned()),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(has_lyrics, |h| {
+                        h.child(
+                            h_flex()
+                                .p_1()
+                                .gap_0p5()
+                                .items_center()
+                                .rounded_full()
+                                .bg(white().opacity(0.08))
+                                .child(
+                                    div()
+                                        .id("lyric-offset-minus")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_full()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .text_color(white().opacity(0.65))
+                                        .hover(|el| {
+                                            el.bg(white().opacity(0.12)).text_color(white())
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_minus.update(cx, |s, cx| {
+                                                s.adjust_lyric_offset(-500, cx)
+                                            })
+                                        })
+                                        .child("−0.5s"),
+                                )
+                                .child(
+                                    div()
+                                        .id("lyric-offset-reset")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_full()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .when(lyric_offset_ms != 0, |el| {
+                                            el.bg(white().opacity(0.18))
+                                                .text_color(white())
+                                                .font_semibold()
+                                        })
+                                        .when(lyric_offset_ms == 0, |el| {
+                                            el.text_color(white().opacity(0.5))
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_reset.update(cx, |s, cx| s.reset_lyric_offset(cx))
+                                        })
+                                        .child(offset_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("lyric-offset-plus")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_full()
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .text_color(white().opacity(0.65))
+                                        .hover(|el| {
+                                            el.bg(white().opacity(0.12)).text_color(white())
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_plus.update(cx, |s, cx| {
+                                                s.adjust_lyric_offset(500, cx)
+                                            })
+                                        })
+                                        .child("+0.5s"),
+                                ),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .p_1()
+                            .gap_0p5()
+                            .rounded_full()
+                            .bg(white().opacity(0.08))
+                            .child(mode_btn(
+                                "mode-lyrics",
+                                false,
+                                t!("lyrics.mode_lyrics").into_owned(),
+                            ))
+                            .child(mode_btn(
+                                "mode-transcript",
+                                true,
+                                t!("lyrics.mode_transcript").into_owned(),
+                            )),
+                    ),
             )
         })
 }

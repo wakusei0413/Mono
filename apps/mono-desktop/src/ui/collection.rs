@@ -9,13 +9,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{AlbumSummary, ArtistSummary, PlaylistSummary, ProviderId, format_count};
+use mono_core::{
+    AlbumSummary, ArtistSummary, HybridPlaylistRecord, PlaylistSummary, ProviderId, format_count,
+};
 use rust_i18n::t;
 
 use super::MonoApp;
 use super::home::{GAP, grid_metrics};
 use super::search::{album_card, artist_card};
-use super::widgets::{cover, provider_icon, source_label, source_pill, sz};
+use super::widgets::{cover, own_icon, provider_icon, source_label, source_pill, sz};
+use crate::assets::own;
 use crate::state::{AppState, PlaylistTab, Route};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,9 +98,16 @@ impl MonoApp {
                 .map(|(pid, a)| (pid, Item::Artist(a)))
                 .collect(),
         };
+        let hybrid_lists: Vec<HybridPlaylistRecord> =
+            if kind == LibraryKind::Playlists && tab == PlaylistTab::Created {
+                s.hybrid_playlists.clone()
+            } else {
+                Vec::new()
+            };
+        let hybrid_count = s.hybrid_playlists.len();
         let tab_counts = (kind == LibraryKind::Playlists).then(|| {
             (
-                s.library_playlists(PlaylistTab::Created).len(),
+                s.library_playlists(PlaylistTab::Created).len() + hybrid_count,
                 s.library_playlists(PlaylistTab::Collected).len(),
             )
         });
@@ -111,14 +121,15 @@ impl MonoApp {
         }
         // A filter that matches nothing here falls back to 全部.
         let filter = s.library_source.filter(|f| sources.contains(f));
-        let mixed = filter.is_none() && sources.len() > 1;
+        let show_hybrids = filter.is_none() && !hybrid_lists.is_empty();
+        let mixed = filter.is_none() && (sources.len() > 1 || (show_hybrids && !sources.is_empty()));
         let shown: Vec<(ProviderId, Item)> = all
             .into_iter()
             .filter(|(pid, _)| filter.is_none_or(|f| f == *pid))
             .collect();
-        let count = shown.len();
+        let count = shown.len() + if show_hybrids { hybrid_lists.len() } else { 0 };
 
-        // 新建歌单: straight to the filtered / only platform, else a menu.
+        // 新建歌单: always offer Mono cross-platform hybrid playlist plus any writable platforms.
         let creators: Vec<ProviderId> =
             if kind == LibraryKind::Playlists && tab == PlaylistTab::Created {
                 s.playlist_creators()
@@ -129,32 +140,46 @@ impl MonoApp {
                 Vec::new()
             };
 
-        let cards: Vec<AnyElement> = shown
-            .into_iter()
-            .map(|(pid, item)| {
-                let (key, el) = match item {
-                    Item::Playlist(p, show_creator) => (
-                        format!("pl-{}", p.id),
-                        collection_playlist_card(&state, pid, p, show_creator, card, cx)
-                            .into_any_element(),
-                    ),
-                    Item::Album(a) => (
-                        format!("al-{}", a.id),
-                        album_card(&state, pid, &a, card, cx).into_any_element(),
-                    ),
-                    Item::Artist(a) => (
-                        format!("ar-{}", a.id),
-                        artist_card(&state, pid, &a, card, cx).into_any_element(),
-                    ),
-                };
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(count);
+        if show_hybrids {
+            for pl in hybrid_lists {
+                let id = pl.id.clone();
+                let el = hybrid_playlist_card(&state, pl, card, cx).into_any_element();
+                cards.push(
+                    div()
+                        .id(SharedString::from(format!("lib-hybrid-{id}")))
+                        .relative()
+                        .child(el)
+                        .when(mixed, |d| d.child(hybrid_source_badge(cx)))
+                        .into_any_element(),
+                );
+            }
+        }
+        for (pid, item) in shown {
+            let (key, el) = match item {
+                Item::Playlist(p, show_creator) => (
+                    format!("pl-{}", p.id),
+                    collection_playlist_card(&state, pid, p, show_creator, card, cx)
+                        .into_any_element(),
+                ),
+                Item::Album(a) => (
+                    format!("al-{}", a.id),
+                    album_card(&state, pid, &a, card, cx).into_any_element(),
+                ),
+                Item::Artist(a) => (
+                    format!("ar-{}", a.id),
+                    artist_card(&state, pid, &a, card, cx).into_any_element(),
+                ),
+            };
+            cards.push(
                 div()
                     .id(SharedString::from(format!("lib-{}-{key}", pid.key())))
                     .relative()
                     .child(el)
                     .when(mixed, |d| d.child(source_badge(pid)))
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element(),
+            );
+        }
 
         let empty_hint = match (kind, tab) {
             (LibraryKind::Playlists, PlaylistTab::Created) if !creators.is_empty() => {
@@ -238,24 +263,21 @@ impl MonoApp {
                 }))
         });
 
-        let create_button = match creators.as_slice() {
-            [] => None,
-            [only] => {
-                let pid = *only;
+        let create_button = if kind == LibraryKind::Playlists && tab == PlaylistTab::Created {
+            if creators.is_empty() {
                 Some(
                     Button::new("create-playlist")
                         .outline()
                         .small()
                         .icon(IconName::Plus)
                         .label(t!("library.new_playlist"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_create_playlist(pid, None, window, cx)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_create_hybrid_playlist(None, window, cx)
                         }))
                         .into_any_element(),
                 )
-            }
-            many => {
-                let many = many.to_vec();
+            } else {
+                let many = creators.clone();
                 Some(
                     Button::new("create-playlist")
                         .outline()
@@ -263,6 +285,17 @@ impl MonoApp {
                         .icon(IconName::Plus)
                         .label(t!("library.new_playlist"))
                         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                            let app_hybrid = app.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(t!("library.hybrid_playlist"))
+                                    .icon(own_icon(own::LOGO))
+                                    .on_click(move |_, window, cx| {
+                                        app_hybrid.update(cx, |this, cx| {
+                                            this.open_create_hybrid_playlist(None, window, cx)
+                                        })
+                                    }),
+                            );
+                            menu = menu.separator();
                             for &pid in &many {
                                 let app = app.clone();
                                 let label = if pid == ProviderId::Local {
@@ -285,6 +318,8 @@ impl MonoApp {
                         .into_any_element(),
                 )
             }
+        } else {
+            None
         };
 
         let subtitle = match (filter, sources.as_slice()) {
@@ -433,4 +468,66 @@ fn collection_playlist_card(
                     .child(sub),
             )
         })
+}
+
+fn hybrid_source_badge(cx: &App) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(sz(8.))
+        .left(sz(8.))
+        .size(sz(22.))
+        .rounded_full()
+        .bg(white().opacity(0.92))
+        .shadow_sm()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            own_icon(own::LOGO)
+                .size(sz(14.))
+                .text_color(cx.theme().primary),
+        )
+}
+
+fn hybrid_playlist_card(
+    state: &Entity<AppState>,
+    pl: HybridPlaylistRecord,
+    size: f32,
+    cx: &App,
+) -> impl IntoElement {
+    let state = state.clone();
+    let id = pl.id.clone();
+    let cover_url = pl.tracks.iter().find_map(|t| t.album.cover_url.clone());
+    let subtitle = t!(
+        "page.hybrid_subtitle",
+        count = t!("common.track_count", count = pl.tracks.len())
+    )
+    .into_owned();
+
+    v_flex()
+        .id(SharedString::from(format!("hybrid-card-{}", pl.id)))
+        .w(sz(size))
+        .gap_1()
+        .cursor_pointer()
+        .group("card")
+        .on_click(move |_, _, cx| {
+            let id = id.clone();
+            state.update(cx, |s, cx| s.navigate(Route::HybridPlaylist(id), cx))
+        })
+        .child(cover(cover_url.as_deref(), size, cx))
+        .child(
+            div()
+                .mt_1()
+                .text_sm()
+                .line_clamp(2)
+                .group_hover("card", |s| s.text_color(cx.theme().primary))
+                .child(pl.name),
+        )
+        .child(
+            div()
+                .text_xs()
+                .truncate()
+                .text_color(cx.theme().muted_foreground)
+                .child(subtitle),
+        )
 }

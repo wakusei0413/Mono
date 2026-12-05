@@ -37,6 +37,7 @@ reqwest.workspace = true
 velopack.workspace = true
 semver.workspace = true
 qrcode = { version = "0.14", default-features = false }
+pinyin = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 souvlaki = "0.9"
 tray-icon = "0.26"

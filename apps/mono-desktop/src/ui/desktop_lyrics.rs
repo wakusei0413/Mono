@@ -545,6 +545,7 @@ impl Render for DesktopLyricsWindow {
         let playing = s.status.state == PlaybackState::Playing;
         let speed = s.settings.speed;
         let status_pos_ms = s.status.position.as_millis() as u64;
+        let lyric_offset_ms = s.lyric_offset_ms;
         let lyrics = s.lyrics.clone();
         let show_sub = s.settings.desktop_lyrics_translation;
         let font_size_f = s.settings.desktop_lyrics_font_size.clamp(16.0, 36.0);
@@ -559,7 +560,9 @@ impl Render for DesktopLyricsWindow {
 
         let smooth_ms = self.smooth_position_ms(status_pos_ms, playing, speed);
         let has_words = lyrics.ready().is_some_and(|l| l.has_word_timing());
-        let position_ms = smooth_ms + if has_words { 40 } else { 150 };
+        let lead_ms = if has_words { 40 } else { 150 };
+        let position_ms =
+            (smooth_ms.saturating_add(lead_ms) as i64 + lyric_offset_ms).max(0) as u64;
         if has_words && playing {
             window.request_animation_frame();
         }
@@ -659,6 +662,11 @@ impl Render for DesktopLyricsWindow {
             .filter(|s| !s.trim().is_empty())
         {
             Some((tr.to_string(), 0.94))
+        } else if let Some(rm) = active_line
+            .and_then(|l| l.romaji.as_deref())
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some((rm.to_string(), 0.88))
         } else {
             next_line.map(|n| (n.to_string(), 0.78))
         };

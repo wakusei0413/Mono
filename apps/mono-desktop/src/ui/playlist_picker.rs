@@ -24,7 +24,7 @@ use crate::state::AppState;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickerMode {
     Pick,
-    Create,
+    Create { hybrid: bool },
 }
 
 pub struct PlaylistPickerView {
@@ -62,8 +62,8 @@ impl PlaylistPickerView {
         }
     }
 
-    fn switch_to_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mode = PickerMode::Create;
+    fn switch_to_create(&mut self, hybrid: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = PickerMode::Create { hybrid };
         self.name_input.update(cx, |st, cx| st.focus(window, cx));
         cx.notify();
     }
@@ -78,11 +78,16 @@ impl PlaylistPickerView {
         if name.is_empty() {
             return;
         }
-        let pid = self.track.key.provider;
+        let hybrid = matches!(self.mode, PickerMode::Create { hybrid: true });
         let track = self.track.clone();
-        let ok = self
-            .state
-            .update(cx, |s, cx| s.create_playlist(pid, name, Some(track), cx));
+        let ok = if hybrid {
+            self.state
+                .update(cx, |s, cx| s.create_hybrid_playlist(name, Some(track), cx))
+        } else {
+            let pid = self.track.key.provider;
+            self.state
+                .update(cx, |s, cx| s.create_playlist(pid, name, Some(track), cx))
+        };
         if ok {
             window.close_dialog(cx);
         }
@@ -137,12 +142,19 @@ impl PlaylistPickerView {
         let s = self.state.read(cx);
         let caps = s.provider_caps(pid);
         let can_like = caps.has(Capability::Like);
+        let can_write_provider = caps.has(Capability::PlaylistWrite)
+            && (!caps.requires_login || s.account(pid).is_some_and(|a| a.user.is_some()));
         let liked = s.is_liked(&self.track);
         let liked_count = s
             .account(pid)
             .and_then(|a| a.liked_playlist())
             .map(|p| p.track_count);
-        let owned = s.owned_playlists(pid);
+        let hybrid_lists = s.hybrid_playlists.clone();
+        let owned = if can_write_provider {
+            s.owned_playlists(pid)
+        } else {
+            Vec::new()
+        };
         let state = self.state.clone();
         let track = self.track.clone();
 
@@ -214,7 +226,7 @@ impl PlaylistPickerView {
             );
         }
 
-        // 2. Section label for user-created playlists
+        // 2. Mono cross-platform hybrid playlists
         list = list.child(
             div()
                 .px_3()
@@ -223,46 +235,64 @@ impl PlaylistPickerView {
                 .text_xs()
                 .font_medium()
                 .text_color(theme.muted_foreground)
-                .child(t!("picker.my_playlists", count = owned.len()).into_owned()),
+                .child(t!("picker.hybrid_playlists", count = hybrid_lists.len()).into_owned()),
         );
-
-        // 3. Existing user-created playlists or clean empty state
-        if owned.is_empty() {
+        if hybrid_lists.is_empty() {
             list = list.child(
-                v_flex()
+                h_flex()
+                    .id("picker-hybrid-empty-create")
                     .w_full()
-                    .py_8()
-                    .px_4()
-                    .gap_2()
+                    .px_3()
+                    .py_2p5()
+                    .gap_3()
                     .items_center()
                     .rounded(theme.radius)
-                    .bg(theme.secondary.opacity(0.5))
-                    .child(
-                        lucide("list-music")
-                            .size(sz(24.))
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(t!("picker.no_playlists", provider = pid.name()).into_owned()),
-                    )
+                    .bg(theme.secondary.opacity(0.45))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme.list_hover))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_to_create(true, window, cx);
+                    }))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground.opacity(0.8))
-                            .child(t!("picker.create_hint")),
+                            .size(sz(42.))
+                            .flex_none()
+                            .rounded(sz(8.))
+                            .bg(theme.primary.opacity(0.14))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.primary)
+                            .child(Icon::new(IconName::Plus).small()),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .child(t!("picker.create_hybrid_now")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(t!("picker.hybrid_hint")),
+                            ),
                     ),
             );
         } else {
-            for (idx, pl) in owned.into_iter().enumerate() {
+            for (idx, pl) in hybrid_lists.into_iter().enumerate() {
                 let state = state.clone();
                 let pl_id = pl.id.clone();
-                let t = track.clone();
+                let t_add = track.clone();
+                let cover_url = pl.tracks.iter().find_map(|t| t.album.cover_url.clone());
                 list = list.child(
                     h_flex()
-                        .id(("picker-pl", idx))
+                        .id(("picker-hybrid", idx))
                         .group("picker-row")
                         .w_full()
                         .px_3()
@@ -274,11 +304,13 @@ impl PlaylistPickerView {
                         .hover(|d| d.bg(theme.list_hover))
                         .on_click(move |_, window, cx| {
                             let pl_id = pl_id.clone();
-                            let t = t.clone();
-                            state.update(cx, |s, cx| s.add_track_to_playlist(pid, pl_id, t, cx));
+                            let t_add = t_add.clone();
+                            state.update(cx, |s, cx| {
+                                s.add_track_to_hybrid_playlist(pl_id, t_add, cx)
+                            });
                             window.close_dialog(cx);
                         })
-                        .child(cover(pl.cover_url.as_deref(), 42., cx))
+                        .child(cover(cover_url.as_deref(), 42., cx))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -295,7 +327,13 @@ impl PlaylistPickerView {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(t!("common.track_count", count = pl.track_count)),
+                                        .child(t!(
+                                            "page.hybrid_subtitle",
+                                            count = t!(
+                                                "common.track_count",
+                                                count = pl.tracks.len()
+                                            )
+                                        )),
                                 ),
                         )
                         .child(
@@ -306,6 +344,109 @@ impl PlaylistPickerView {
                                 .child(Icon::new(IconName::Plus).small()),
                         ),
                 );
+            }
+        }
+
+        // 3. Section label & list for the track's own platform playlists
+        if can_write_provider {
+            list = list.child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(theme.muted_foreground)
+                    .child(t!("picker.my_playlists", count = owned.len()).into_owned()),
+            );
+
+            if owned.is_empty() {
+                list = list.child(
+                    v_flex()
+                        .w_full()
+                        .py_6()
+                        .px_4()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .bg(theme.secondary.opacity(0.5))
+                        .child(
+                            lucide("list-music")
+                                .size(sz(24.))
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(
+                                    t!("picker.no_playlists", provider = pid.name()).into_owned(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground.opacity(0.8))
+                                .child(t!("picker.create_hint")),
+                        ),
+                );
+            } else {
+                for (idx, pl) in owned.into_iter().enumerate() {
+                    let state = state.clone();
+                    let pl_id = pl.id.clone();
+                    let t = track.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("picker-pl", idx))
+                            .group("picker-row")
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .gap_3()
+                            .items_center()
+                            .rounded(theme.radius)
+                            .cursor_pointer()
+                            .hover(|d| d.bg(theme.list_hover))
+                            .on_click(move |_, window, cx| {
+                                let pl_id = pl_id.clone();
+                                let t = t.clone();
+                                state.update(cx, |s, cx| {
+                                    s.add_track_to_playlist(pid, pl_id, t, cx)
+                                });
+                                window.close_dialog(cx);
+                            })
+                            .child(cover(pl.cover_url.as_deref(), 42., cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .truncate()
+                                            .child(pl.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(t!(
+                                                "common.track_count",
+                                                count = pl.track_count
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .invisible()
+                                    .group_hover("picker-row", |d| d.visible())
+                                    .text_color(theme.muted_foreground)
+                                    .child(Icon::new(IconName::Plus).small()),
+                            ),
+                    );
+                }
             }
         }
 
@@ -328,14 +469,30 @@ impl PlaylistPickerView {
                     .border_color(theme.border)
                     .justify_between()
                     .items_center()
+                    .gap_2()
                     .child(
-                        Button::new("picker-go-create")
-                            .outline()
-                            .icon(IconName::Plus)
-                            .label(t!("library.new_playlist"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.switch_to_create(window, cx);
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("picker-go-create-hybrid")
+                                    .outline()
+                                    .icon(IconName::Plus)
+                                    .label(t!("library.new_hybrid_playlist"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.switch_to_create(true, window, cx);
+                                    })),
+                            )
+                            .when(can_write_provider, |h| {
+                                h.child(
+                                    Button::new("picker-go-create")
+                                        .outline()
+                                        .icon(IconName::Plus)
+                                        .label(pid.name())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.switch_to_create(false, window, cx);
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         Button::new("picker-cancel")
@@ -346,11 +503,13 @@ impl PlaylistPickerView {
             )
     }
 
-    fn render_create_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_create_body(&self, hybrid: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let pid = self.track.key.provider;
         let is_empty = self.name_input.read(cx).value().trim().is_empty();
-        let heading = if pid == ProviderId::Local {
+        let heading = if hybrid {
+            t!("settings.new_hybrid_playlist").into_owned()
+        } else if pid == ProviderId::Local {
             t!("settings.new_local_playlist").into_owned()
         } else {
             t!("settings.new_provider_playlist", provider = pid.name()).into_owned()
@@ -422,49 +581,29 @@ impl Render for PlaylistPickerView {
             .child(self.render_track_banner(cx))
             .child(match self.mode {
                 PickerMode::Pick => self.render_pick_body(cx).into_any_element(),
-                PickerMode::Create => self.render_create_body(cx).into_any_element(),
+                PickerMode::Create { hybrid } => {
+                    self.render_create_body(hybrid, cx).into_any_element()
+                }
             })
     }
 }
 
 impl MonoApp {
     /// Open the dedicated "添加到歌单" modal dialog for `track`.
+    /// Works for every platform (via Mono cross-platform hybrid playlists, plus
+    /// native playlists when the track's own platform supports writing).
     pub(super) fn open_add_to_playlist(
         &mut self,
         track: Track,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let pid = track.key.provider;
-        let (supported, logged_in) = {
-            let s = self.state.read(cx);
-            let caps = s.provider_caps(pid);
-            let ok_login = !caps.requires_login || s.account(pid).is_some_and(|a| a.user.is_some());
-            (caps.has(Capability::PlaylistWrite), ok_login)
-        };
-        if !supported {
-            self.state.update(cx, |_, cx| {
-                cx.emit(crate::state::AppEvent::Error(
-                    t!("picker.unsupported", provider = pid.name()).into_owned(),
-                ));
-            });
-            return;
-        }
-        if !logged_in {
-            self.state.update(cx, |_, cx| {
-                cx.emit(crate::state::AppEvent::Error(
-                    t!("picker.login_required", provider = pid.name()).into_owned(),
-                ));
-            });
-            return;
-        }
-
         let state = self.state.clone();
         let view = cx.new(|cx| PlaylistPickerView::new(state, track, window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title(t!("picker.add_title"))
-                .w(sz(440.))
+                .w(sz(460.))
                 .child(view.clone())
         });
     }
