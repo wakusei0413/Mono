@@ -73,6 +73,50 @@ pub fn tracks(v: &Value) -> Vec<Track> {
         .unwrap_or_default()
 }
 
+/// Parse an entry from `/v1/cloud/get` (`data[]`). Falls back to top-level
+/// `songName` / `artist` / `album` fields for unmatched private uploads.
+pub fn cloud_track(v: &Value) -> Option<Track> {
+    let mut t = track(&v["simpleSong"]).or_else(|| {
+        let id = id(&v["songId"])?;
+        Some(Track {
+            key: TrackKey {
+                provider: ProviderId::NetEase,
+                id,
+            },
+            name: s(&v["songName"]).unwrap_or_default(),
+            alias: None,
+            artists: Vec::new(),
+            album: Album {
+                id: String::new(),
+                name: s(&v["album"]).unwrap_or_default(),
+                cover_url: None,
+            },
+            duration_ms: 0,
+            vip: false,
+        })
+    })?;
+    if t.name.is_empty()
+        && let Some(name) = s(&v["songName"])
+    {
+        t.name = name;
+    }
+    if t.artists.is_empty()
+        && let Some(artist_name) = s(&v["artist"]).filter(|a| a != "未知")
+    {
+        t.artists.push(Artist {
+            id: String::new(),
+            name: artist_name,
+        });
+    }
+    if t.album.name.is_empty()
+        && let Some(album_name) = s(&v["album"]).filter(|a| a != "未知")
+    {
+        t.album.name = album_name;
+    }
+    t.vip = false;
+    Some(t)
+}
+
 pub fn user(v: &Value) -> Option<UserProfile> {
     Some(UserProfile {
         id: id(&v["userId"])?,

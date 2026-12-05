@@ -1451,7 +1451,7 @@ impl MusicProvider for QqMusicProvider {
                     "qrc": 1,
                     "qrc_t": 0,
                     "lrc_t": 0,
-                    "roma": 0,
+                    "roma": 1,
                     "trans": 1,
                     "trans_t": 0,
                 }),
@@ -1462,7 +1462,8 @@ impl MusicProvider for QqMusicProvider {
                 let d = &v["data"];
                 if let Some(raw_qrc) = decode_field(&d["lyric"]) {
                     let tr = decode_field(&d["trans"]).filter(|s| !s.trim().is_empty());
-                    let parsed = Lyrics::from_qrc(&raw_qrc, tr.as_deref());
+                    let rm = decode_field(&d["roma"]).filter(|s| !s.trim().is_empty());
+                    let parsed = Lyrics::from_qrc(&raw_qrc, tr.as_deref()).with_romaji(rm.as_deref());
                     if !parsed.is_empty() {
                         return Ok(parsed);
                     }
@@ -1484,7 +1485,7 @@ impl MusicProvider for QqMusicProvider {
                     "songMID": track_id,
                     "crypt": 0,
                     "lrc_t": 0,
-                    "roma": 0,
+                    "roma": 1,
                     "trans": 1,
                     "trans_t": 0,
                 }),
@@ -1498,7 +1499,8 @@ impl MusicProvider for QqMusicProvider {
         let d = &v["data"];
         let lrc = decode_field(&d["lyric"]).unwrap_or_default();
         let tr = decode_field(&d["trans"]).filter(|s| !s.trim().is_empty());
-        Ok(Lyrics::from_lrc(&lrc, tr.as_deref()))
+        let rm = decode_field(&d["roma"]).filter(|s| !s.trim().is_empty());
+        Ok(Lyrics::from_lrc(&lrc, tr.as_deref()).with_romaji(rm.as_deref()))
     }
 
     async fn liked_track_ids(&self, _user_id: &str) -> Result<Vec<String>> {

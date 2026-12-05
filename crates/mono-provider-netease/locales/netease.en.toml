@@ -30,6 +30,8 @@ failed_code = "%{msg} (%{code})"
 daily_title = "Daily Mixes"
 daily_subtitle = "Made for your taste, refreshed daily at 6:00"
 recommended_playlists = "Recommended Playlists"
+cloud_disk = "Cloud Disk"
+cloud_disk_desc = "Private tracks uploaded to your NetEase Cloud Disk"
 
 [fallback]
 unknown_artist = "Unknown Artist"

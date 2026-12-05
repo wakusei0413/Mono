@@ -28,6 +28,9 @@ const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 const PC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.0.18.203152";
 const PC_APPVER: &str = "3.0.18.203152";
 
+/// Synthetic playlist ID representing the signed-in user's NetEase Cloud Disk.
+pub const CLOUD_PLAYLIST_ID: &str = "netease-cloud-disk";
+
 const LOGIN_METHODS: &[LoginMethod] = &[
     LoginMethod::Password,
     LoginMethod::SmsCode,
@@ -675,10 +678,84 @@ impl MusicProvider for NetEaseProvider {
                 json!({ "uid": user_id, "limit": 1000, "offset": 0, "includeVideo": true }),
             )
             .await?;
-        Ok(parse::playlists(&v["playlist"]))
+        let mut list = parse::playlists(&v["playlist"]);
+
+        // Include the signed-in user's Cloud Disk as a virtual playlist when non-empty.
+        if self.user_id.lock().as_deref() == Some(user_id)
+            && let Ok(cv) = self
+                .weapi("/v1/cloud/get", json!({ "limit": 1, "offset": 0 }))
+                .await
+        {
+            let count = cv["count"].as_u64().unwrap_or(0);
+            if count > 0 {
+                let cover = cv["data"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(parse::cloud_track)
+                    .and_then(|t| t.album.cover_url);
+                let cloud = PlaylistSummary {
+                    id: CLOUD_PLAYLIST_ID.to_string(),
+                    name: t!("home.cloud_disk").into_owned(),
+                    cover_url: cover,
+                    play_count: 0,
+                    track_count: count,
+                    creator: Some(UserProfile {
+                        id: user_id.to_string(),
+                        nickname: t!("fallback.netease_user").into_owned(),
+                        avatar_url: None,
+                    }),
+                    is_liked: false,
+                };
+                let insert_at = usize::from(list.first().is_some_and(|p| p.is_liked));
+                list.insert(insert_at, cloud);
+            }
+        }
+        Ok(list)
     }
 
     async fn playlist(&self, id: &str) -> Result<Playlist> {
+        if id == CLOUD_PLAYLIST_ID {
+            let mut tracks = Vec::new();
+            let mut offset = 0u64;
+            let limit = 200u64;
+            let mut total = 0u64;
+            for _ in 0..25 {
+                let v = self
+                    .weapi("/v1/cloud/get", json!({ "limit": limit, "offset": offset }))
+                    .await?;
+                total = v["count"].as_u64().unwrap_or(total);
+                let batch: Vec<Track> = v["data"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(parse::cloud_track).collect())
+                    .unwrap_or_default();
+                let batch_len = batch.len() as u64;
+                tracks.extend(batch);
+                let has_more = v["hasMore"].as_bool().unwrap_or(false);
+                if !has_more || batch_len == 0 || tracks.len() as u64 >= total {
+                    break;
+                }
+                offset += batch_len;
+            }
+            let uid = self.user_id.lock().clone();
+            let summary = PlaylistSummary {
+                id: CLOUD_PLAYLIST_ID.to_string(),
+                name: t!("home.cloud_disk").into_owned(),
+                cover_url: tracks.iter().find_map(|t| t.album.cover_url.clone()),
+                play_count: 0,
+                track_count: tracks.len() as u64,
+                creator: uid.map(|id| UserProfile {
+                    id,
+                    nickname: t!("fallback.netease_user").into_owned(),
+                    avatar_url: None,
+                }),
+                is_liked: false,
+            };
+            return Ok(Playlist {
+                summary,
+                description: Some(t!("home.cloud_disk_desc").into_owned()),
+                tracks,
+            });
+        }
         let v = self
             .weapi(
                 "/v6/playlist/detail",
@@ -888,22 +965,28 @@ impl MusicProvider for NetEaseProvider {
             let tr = v["tlyric"]["lyric"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty());
+            let yrm = v["yromalrc"]["lyric"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty());
+            let rm = v["romalrc"]["lyric"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty());
             if let Some(yrc) = yrc {
-                let parsed = Lyrics::from_yrc(yrc, ytr.or(tr));
+                let parsed = Lyrics::from_yrc(yrc, ytr.or(tr)).with_romaji(yrm.or(rm));
                 if !parsed.is_empty() {
                     return Ok(parsed);
                 }
             }
             let lrc = v["lrc"]["lyric"].as_str().unwrap_or_default();
             if !lrc.trim().is_empty() {
-                return Ok(Lyrics::from_lrc(lrc, tr));
+                return Ok(Lyrics::from_lrc(lrc, tr).with_romaji(rm));
             }
         }
 
         let resp = self
             .http
             .get(format!(
-                "https://music.163.com/api/song/lyric?id={track_id}&lv=-1&tv=-1&kv=-1"
+                "https://music.163.com/api/song/lyric?id={track_id}&lv=-1&tv=-1&rv=-1&kv=-1"
             ))
             .header(header::USER_AGENT, WEB_UA)
             .header(header::REFERER, "https://music.163.com")
@@ -915,7 +998,10 @@ impl MusicProvider for NetEaseProvider {
         let tr = v["tlyric"]["lyric"]
             .as_str()
             .filter(|s| !s.trim().is_empty());
-        Ok(Lyrics::from_lrc(lrc, tr))
+        let rm = v["romalrc"]["lyric"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty());
+        Ok(Lyrics::from_lrc(lrc, tr).with_romaji(rm))
     }
 
     async fn liked_track_ids(&self, user_id: &str) -> Result<Vec<String>> {

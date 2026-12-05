@@ -30,6 +30,8 @@ failed_code = "%{msg}（%{code}）"
 daily_title = "每日推荐"
 daily_subtitle = "根据你的音乐口味生成，每天 6:00 更新"
 recommended_playlists = "推荐歌单"
+cloud_disk = "音乐云盘"
+cloud_disk_desc = "你上传到网易云音乐云盘的私人曲目"
 
 [fallback]
 unknown_artist = "未知歌手"
