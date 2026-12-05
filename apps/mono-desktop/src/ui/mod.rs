@@ -545,7 +545,11 @@ impl MonoApp {
         this
     }
 
-    fn reclaim_root_focus_if_unfocused(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reclaim_root_focus_if_unfocused(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.defer_in(window, |this, window, cx| {
             if window.focused(cx).is_none() {
                 this.focus.focus(window, cx);

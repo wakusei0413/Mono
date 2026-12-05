@@ -22,7 +22,8 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::widgets::{
-    cover, cover_round, own_icon, provider_icon, source_label, source_pill, sz,
+    cover, cover_round, own_icon, provider_icon, source_label, source_pill, suppress_autoscroll,
+    sz,
 };
 use crate::assets::own;
 use crate::state::{AppState, ArtistTab, Load, Route, TrackPage};
@@ -106,9 +107,11 @@ impl TrackListState {
                 let st = cx.new(|cx| {
                     InputState::new(window, cx).placeholder(t!("tracks.filter_placeholder"))
                 });
-                let sub = cx.subscribe_in(&st, window, |_, _, ev: &InputEvent, _, cx| {
-                    if matches!(ev, InputEvent::Change) {
-                        cx.notify();
+                let sub = cx.subscribe_in(&st, window, |this, _, ev: &InputEvent, window, cx| {
+                    match ev {
+                        InputEvent::Change => cx.notify(),
+                        InputEvent::Blur => this.reclaim_root_focus_if_unfocused(window, cx),
+                        _ => {}
                     }
                 });
                 self.filter_input = Some(st.clone());
@@ -703,20 +706,18 @@ fn header(
                                                     )
                                                 })
                                                 .child(
-                                                    div()
-                                                        .w(sz(210.))
-                                                        .child(
-                                                            Input::new(filter_input)
-                                                                .small()
-                                                                .prefix(
-                                                                    Icon::new(IconName::Search)
-                                                                        .xsmall()
-                                                                        .text_color(
-                                                                            theme.muted_foreground,
-                                                                        ),
-                                                                )
-                                                                .cleanable(true),
-                                                        ),
+                                                    div().w(sz(210.)).child(suppress_autoscroll(
+                                                        Input::new(filter_input)
+                                                            .small()
+                                                            .prefix(
+                                                                Icon::new(IconName::Search)
+                                                                    .xsmall()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    ),
+                                                            )
+                                                            .cleanable(true),
+                                                    )),
                                                 ),
                                         )
                                 }),
@@ -1147,7 +1148,7 @@ fn track_row_inner(
         _ => None,
     };
     let accent = theme.primary;
-    let row_id = SharedString::from(format!("row-{}-{}", ix, track.id()));
+    let row_id = SharedString::from(format!("row-{}-{}-{}", pid.key(), ix, track.id()));
 
     let play = {
         let state = state.clone();
@@ -1368,7 +1369,8 @@ fn track_row_inner(
                         })
                         .child(
                             Button::new(SharedString::from(format!(
-                                "row-more-{ix}-{}",
+                                "row-more-{}-{ix}-{}",
+                                pid.key(),
                                 track.id()
                             )))
                             .ghost()

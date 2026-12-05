@@ -373,3 +373,76 @@ pub fn source_pill(
         .when_some(icon, |d, pid| d.child(provider_icon(pid).size(sz(14.))))
         .child(label.into())
 }
+
+/// Wraps an element and discards any `window.request_autoscroll(...)` call
+/// emitted during its `prepaint` pass.
+///
+/// Workaround for a bug in `gpui-pre 0.3.14`: when a child inside a `gpui::list`
+/// item (such as `Input`'s focus-reveal handler) requests autoscroll,
+/// `List::prepaint` retries `prepaint_items` inside `Window::transact`. That
+/// rollback truncates hitboxes and dispatch nodes, but does not roll back
+/// `window.a11y`, so re-prepainting the same list item hits
+/// `Duplicate a11y node id` and panics in debug builds whenever Accessibility is
+/// active.
+pub struct SuppressAutoscroll {
+    child: AnyElement,
+}
+
+pub fn suppress_autoscroll(child: impl IntoElement) -> SuppressAutoscroll {
+    SuppressAutoscroll {
+        child: child.into_any_element(),
+    }
+}
+
+impl Element for SuppressAutoscroll {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let prev = window.take_autoscroll();
+        self.child.prepaint(window, cx);
+        let _ = window.take_autoscroll();
+        if let Some(bounds) = prev {
+            window.request_autoscroll(bounds);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
