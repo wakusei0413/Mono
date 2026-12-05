@@ -24,7 +24,6 @@ on:
         type: choice
         options:
           - nightly
-          - beta
           - stable
       tag:
         description: "Optional custom tag (leave blank to auto-generate v<base>-<channel>.<YYYYMMDD>.<run>; required for stable e.g. v0.0.1)"
@@ -37,7 +36,7 @@ permissions:
 # Coalesce rapid pushes to `main` into one nightly build while keeping manual
 # dispatches and stable tag releases serialized without cancellation.
 concurrency:
-  group: release-${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.channel == 'nightly' || inputs.channel == 'beta') && 'nightly' || 'stable' }}
+  group: release-${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main') || inputs.channel == 'nightly') && 'nightly' || 'stable' }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
@@ -227,7 +226,7 @@ jobs:
             if (-not $channel) { $channel = "nightly" }
             if ($customTag) {
               $tag = $customTag
-            } elseif ($channel -eq "nightly" -or $channel -eq "beta") {
+            } elseif ($channel -eq "nightly") {
               if ($nightlyBase -ne $baseVersion) {
                 Write-Warning "Stable tag v$baseVersion already exists; using $nightlyBase for $channel. Consider bumping Cargo.toml."
               }
@@ -257,12 +256,9 @@ jobs:
           if ($suffix -match '^-nightly') {
             $track = "nightly"
             $releaseName = "Mono Nightly $appVersion ($shortSha)"
-          } elseif ($suffix -match '^-beta') {
-            $track = "beta"
-            $releaseName = "Mono Beta $appVersion ($shortSha)"
           } elseif ($isPrerelease -eq "true") {
-            $track = "beta"
-            $releaseName = "Mono $appVersion ($shortSha)"
+            $track = "nightly"
+            $releaseName = "Mono Nightly $appVersion ($shortSha)"
           } else {
             $track = "stable"
             $releaseName = "Mono v$appVersion"

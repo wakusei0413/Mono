@@ -1,0 +1,336 @@
+//! Multi-platform search, suggestions, hot searches, and pagination.
+
+use gpui_kit::*;
+use mono_core::{ProviderId, SearchKind, SearchPage, SearchResults, is_unsupported};
+
+use super::{AppEvent, AppState, Load, Route};
+
+impl AppState {
+    // ----------------------------------------------------------------- search
+
+    pub fn search_result(&self, keyword: &str, kind: SearchKind) -> Load<SearchPage> {
+        self.search_result_for(self.search_provider, keyword, kind)
+    }
+
+    pub fn search_result_for(
+        &self,
+        pid: ProviderId,
+        keyword: &str,
+        kind: SearchKind,
+    ) -> Load<SearchPage> {
+        self.searches
+            .get(&(pid, keyword.to_string(), kind))
+            .cloned()
+            .unwrap_or(Load::Idle)
+    }
+
+    /// Platforms searched by the all-platforms view, one section each: the
+    /// primary platform, then signed-in platforms, then the local library.
+    /// Platforms the user hasn't signed in to are never queried there.
+    pub fn search_platforms(&self) -> Vec<ProviderId> {
+        let primary = self.primary();
+        let mut list = Vec::new();
+        if self.accounts.contains_key(&primary) {
+            list.push(primary);
+        }
+        for (pid, _) in self.signed_in() {
+            if pid != primary {
+                list.push(pid);
+            }
+        }
+        if primary != ProviderId::Local && self.accounts.contains_key(&ProviderId::Local) {
+            list.push(ProviderId::Local);
+        }
+        list
+    }
+
+    /// Whether the search page currently shows the all-platforms view.
+    pub fn searching_all(&self) -> bool {
+        self.search_all && self.search_platforms().len() > 1
+    }
+
+    /// Search-box dropdown entries for `keyword` (hot searches when empty),
+    /// always from the primary platform.
+    pub fn suggestions(&self, keyword: &str) -> Load<Vec<String>> {
+        self.suggestions
+            .get(keyword.trim())
+            .cloned()
+            .unwrap_or(Load::Idle)
+    }
+
+    pub fn request_suggestions(&mut self, keyword: &str, cx: &mut Context<Self>) {
+        let keyword = keyword.trim().to_string();
+        if let Some(Load::Ready(_) | Load::Loading) = self.suggestions.get(&keyword) {
+            return;
+        }
+        let Some(p) = self.provider(self.primary()) else {
+            return;
+        };
+        // Typed keywords are many and short-lived; hot searches are kept.
+        if self.suggestions.len() > 200 {
+            self.suggestions.retain(|k, _| k.is_empty());
+        }
+        self.suggestions.insert(keyword.clone(), Load::Loading);
+        let kw = keyword.clone();
+        self.io(
+            cx,
+            async move {
+                if kw.is_empty() {
+                    p.hot_searches().await
+                } else {
+                    p.search_suggestions(&kw).await
+                }
+            },
+            move |this, res, _| {
+                let value = match res {
+                    Ok(list) => Load::Ready(list),
+                    // A platform without the endpoint just shows nothing.
+                    Err(e) if is_unsupported(&e) => Load::Ready(Vec::new()),
+                    Err(e) => {
+                        log::debug!("search suggestions for {keyword:?} failed: {e}");
+                        Load::Failed(e.to_string())
+                    }
+                };
+                this.suggestions.insert(keyword, value);
+            },
+        );
+    }
+
+    pub fn set_search_kind(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
+        self.search_kind = kind;
+        if let Route::Search(keyword) = self.route.clone() {
+            self.load_search(keyword, kind, false, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_search_provider(&mut self, pid: ProviderId, cx: &mut Context<Self>) {
+        if !self.accounts.contains_key(&pid) || (!self.search_all && self.search_provider == pid) {
+            return;
+        }
+        self.search_all = false;
+        self.search_provider = pid;
+        let kind = self.search_kind;
+        if let Route::Search(keyword) = self.route.clone() {
+            self.load_search(keyword, kind, false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Switch the search page to one section per platform. Only the first
+    /// (primary) platform is queried right away; the other sections load as
+    /// they scroll into view (`load_search_from` from the page).
+    pub fn set_search_all(&mut self, cx: &mut Context<Self>) {
+        if self.search_all {
+            return;
+        }
+        self.search_all = true;
+        if let Some(&first) = self.search_platforms().first() {
+            self.search_provider = first;
+        }
+        let kind = self.search_kind;
+        if let Route::Search(keyword) = self.route.clone() {
+            self.load_search(keyword, kind, false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn load_search(
+        &mut self,
+        keyword: String,
+        kind: SearchKind,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.searching_all() {
+            let platforms = self.search_platforms();
+            if let Some(&first) = platforms.first() {
+                self.search_provider = first;
+            }
+            // A refresh re-runs the sections that already ran; the rest
+            // still wait until they are shown.
+            for (i, pid) in platforms.into_iter().enumerate() {
+                let started = self.searches.contains_key(&(pid, keyword.clone(), kind));
+                if i == 0 || (force && started) {
+                    self.load_search_from(pid, keyword.clone(), kind, force, cx);
+                }
+            }
+            return;
+        }
+        let pid = self.search_provider;
+        self.load_search_from(pid, keyword, kind, force, cx);
+    }
+
+    /// Run one platform's search unless it already ran (or `force`).
+    pub fn load_search_from(
+        &mut self,
+        pid: ProviderId,
+        keyword: String,
+        kind: SearchKind,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (pid, keyword.clone(), kind);
+        if !force
+            && matches!(
+                self.searches.get(&key),
+                Some(Load::Ready(_) | Load::Loading)
+            )
+        {
+            return;
+        }
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        self.searches.insert(key.clone(), Load::Loading);
+        self.search_loading_more.remove(&key);
+        self.search_exhausted.remove(&key);
+        let limit = if pid == ProviderId::Bilibili {
+            50
+        } else if kind == SearchKind::Tracks {
+            100
+        } else {
+            60
+        };
+        self.io(
+            cx,
+            async move { p.search(&keyword, kind, 0, limit).await },
+            move |this, res, cx| {
+                let autoplay = kind == SearchKind::Tracks
+                    && pid == this.search_provider
+                    && this.autoplay_route == Some(Route::Search(key.1.clone()));
+                if let (
+                    true,
+                    Ok(SearchPage {
+                        results: SearchResults::Tracks(tracks),
+                        ..
+                    }),
+                ) = (autoplay, &res)
+                {
+                    this.autoplay_route = None;
+                    let tracks = tracks.clone();
+                    this.play_list(&tracks, 0, cx);
+                }
+                this.searches.insert(
+                    key,
+                    match res {
+                        Ok(page) => Load::Ready(page),
+                        // A platform without this kind of search has no results.
+                        Err(e) if is_unsupported(&e) => Load::Ready(SearchPage {
+                            total: 0,
+                            results: SearchResults::empty(kind),
+                        }),
+                        Err(e) => Load::Failed(e.to_string()),
+                    },
+                );
+            },
+        );
+    }
+
+    pub fn can_load_more_search(&self, pid: ProviderId, keyword: &str, kind: SearchKind) -> bool {
+        let key = (pid, keyword.to_string(), kind);
+        if self.search_exhausted.contains(&key) {
+            return false;
+        }
+        matches!(
+            self.searches.get(&key),
+            Some(Load::Ready(page)) if !page.is_empty() && (page.len() as u64) < page.total
+        )
+    }
+
+    pub fn is_loading_more_search(&self, pid: ProviderId, keyword: &str, kind: SearchKind) -> bool {
+        self.search_loading_more
+            .contains(&(pid, keyword.to_string(), kind))
+    }
+
+    pub fn load_more_search(
+        &mut self,
+        pid: ProviderId,
+        keyword: String,
+        kind: SearchKind,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_load_more_search(pid, &keyword, kind) {
+            return;
+        }
+        let key = (pid, keyword.clone(), kind);
+        if !self.search_loading_more.insert(key.clone()) {
+            return;
+        }
+        let offset = match self.searches.get(&key) {
+            Some(Load::Ready(page)) => page.len() as u32,
+            _ => {
+                self.search_loading_more.remove(&key);
+                return;
+            }
+        };
+        let Some(p) = self.provider(pid) else {
+            self.search_loading_more.remove(&key);
+            return;
+        };
+        let limit = if pid == ProviderId::Bilibili {
+            50
+        } else if kind == SearchKind::Tracks {
+            100
+        } else {
+            60
+        };
+        cx.notify();
+        self.io(
+            cx,
+            async move { p.search(&keyword, kind, offset, limit).await },
+            move |this, res, cx| {
+                this.search_loading_more.remove(&key);
+                match res {
+                    Ok(next) => {
+                        let mut added = 0usize;
+                        if let Some(Load::Ready(page)) = this.searches.get_mut(&key) {
+                            page.total = page.total.max(next.total);
+                            match (&mut page.results, next.results) {
+                                (SearchResults::Tracks(dst), SearchResults::Tracks(src)) => {
+                                    for item in src {
+                                        if !dst.iter().any(|old| old.key == item.key) {
+                                            dst.push(item);
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                (SearchResults::Playlists(dst), SearchResults::Playlists(src)) => {
+                                    for item in src {
+                                        if !dst.iter().any(|old| old.id == item.id) {
+                                            dst.push(item);
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                (SearchResults::Albums(dst), SearchResults::Albums(src)) => {
+                                    for item in src {
+                                        if !dst.iter().any(|old| old.id == item.id) {
+                                            dst.push(item);
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                (SearchResults::Artists(dst), SearchResults::Artists(src)) => {
+                                    for item in src {
+                                        if !dst.iter().any(|old| old.id == item.id) {
+                                            dst.push(item);
+                                            added += 1;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if added == 0 {
+                            this.search_exhausted.insert(key);
+                        }
+                    }
+                    Err(e) => {
+                        cx.emit(AppEvent::Error(e.to_string()));
+                    }
+                }
+            },
+        );
+    }
+}

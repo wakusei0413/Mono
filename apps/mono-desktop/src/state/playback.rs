@@ -1,0 +1,1120 @@
+//! Playback control, queue management, radio/autoplay, stream loading, substitute fallback, and ticker.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::*;
+use mono_audio::{
+    CachedAudioMeta, DEFAULT_PREFETCH_BYTES, LoadRequest, PlaybackBackend, PlaybackEvent,
+    PlaybackState, PrefetchRequest, Status,
+};
+use mono_core::{
+    BackendKind, Capability, DelegatedPlayback, MusicProvider, PlayMode, PlaybackRoute, ProviderId,
+    SearchKind, SearchPage, SearchResults, StreamSource, Track, TrackKey,
+};
+use rust_i18n::t;
+
+use super::matching::{SUBSTITUTE_ORDER, find_substitute};
+use super::{
+    AppEvent, AppState, CommentView, Load, LoadKind, NowTab, PLAYBACK_SAVE_INTERVAL,
+    PREFETCH_REMAINING, PrefetchedStream, RADIO_RETRY, RESUME_DONE_PERCENT, RESUME_MIN_MS,
+    RadioSession, Route, SleepTimer,
+};
+
+impl AppState {
+    /// Save or clear the current track's resume position according to rule B:
+    /// remember positions >= 5s and < 95% (and > 3s before end); clear otherwise.
+    fn record_current_position(&mut self) {
+        let Some(track) = self.queue.current() else {
+            return;
+        };
+        let key = track.key.clone();
+        let pos_ms = self.status.position.as_millis() as u64;
+        let dur_ms = (self.status.duration.as_millis() as u64).max(track.duration_ms);
+        let finished = dur_ms > 0
+            && (pos_ms.saturating_mul(100) >= dur_ms.saturating_mul(RESUME_DONE_PERCENT)
+                || dur_ms.saturating_sub(pos_ms) <= 3_000);
+        if pos_ms < RESUME_MIN_MS || finished {
+            if self.track_positions.remove(&key).is_some() {
+                let _ = self.db.clear_track_position(key.provider, &key.id);
+            }
+        } else {
+            self.track_positions.insert(key.clone(), (pos_ms, dur_ms));
+            let _ = self
+                .db
+                .save_track_position(key.provider, &key.id, pos_ms, dur_ms);
+        }
+    }
+
+    fn clear_current_position(&mut self) {
+        let Some(track) = self.queue.current() else {
+            return;
+        };
+        let key = track.key.clone();
+        if self.track_positions.remove(&key).is_some() {
+            let _ = self.db.clear_track_position(key.provider, &key.id);
+        }
+    }
+
+    fn saved_resume_position(&self, track: &Track) -> Duration {
+        let Some(&(pos_ms, saved_dur)) = self.track_positions.get(&track.key) else {
+            return Duration::ZERO;
+        };
+        let dur_ms = saved_dur.max(track.duration_ms);
+        if pos_ms < RESUME_MIN_MS {
+            return Duration::ZERO;
+        }
+        if dur_ms > 0
+            && (pos_ms.saturating_mul(100) >= dur_ms.saturating_mul(RESUME_DONE_PERCENT)
+                || dur_ms.saturating_sub(pos_ms) <= 3_000)
+        {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(pos_ms)
+    }
+
+    /// Saved listening progress for `key` as an integer percentage `1..=94`,
+    /// when the track has an unfinished resume point.
+    pub fn track_progress_pct(&self, key: &TrackKey) -> Option<u8> {
+        let &(pos_ms, dur_ms) = self.track_positions.get(key)?;
+        if pos_ms < RESUME_MIN_MS || dur_ms == 0 {
+            return None;
+        }
+        let pct = (pos_ms.saturating_mul(100) / dur_ms).min(100);
+        if pct == 0 || pct >= RESUME_DONE_PERCENT {
+            None
+        } else {
+            Some(pct as u8)
+        }
+    }
+
+    /// Persist both the full playback queue and progress (call when queue
+    /// contents, order, cursor, or mode change).
+    fn save_playback_queue(&mut self) {
+        self.last_playback_save = Instant::now();
+        self.queue_dirty = false;
+        if self.queue.is_empty() {
+            let _ = self.db.clear_playback();
+            return;
+        }
+        self.record_current_position();
+        let pos_ms = self.status.position.as_millis() as u64;
+        let dur_ms = self.status.duration.as_millis() as u64;
+        let _ = self.db.save_playback_full(&self.queue, pos_ms, dur_ms);
+    }
+
+    /// Persist playback progress so restarting resumes right where the listener
+    /// left off. Uses a fast single-row SQLite update unless the queue changed.
+    pub fn save_playback(&mut self) {
+        self.last_playback_save = Instant::now();
+        if self.queue.is_empty() {
+            self.queue_dirty = false;
+            let _ = self.db.clear_playback();
+            return;
+        }
+        if self.queue_dirty {
+            self.save_playback_queue();
+            return;
+        }
+        self.record_current_position();
+        let pos_ms = self.status.position.as_millis() as u64;
+        let dur_ms = self.status.duration.as_millis() as u64;
+        if !self
+            .db
+            .save_playback_position(pos_ms, dur_ms)
+            .unwrap_or(false)
+        {
+            self.save_playback_queue();
+        }
+    }
+
+    pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.set_volume(self.settings.volume + delta, cx);
+    }
+
+    // --------------------------------------------------------------- playback
+
+    pub fn current_track(&self) -> Option<&Track> {
+        self.queue.current()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        matches!(
+            self.status.state,
+            PlaybackState::Playing | PlaybackState::Loading
+        )
+    }
+
+    /// Play a route's tracks now, or as soon as they finish loading.
+    pub fn play_route_when_ready(&mut self, route: Route, cx: &mut Context<Self>) {
+        if let Route::Search(keyword) = &route {
+            if let Load::Ready(SearchPage {
+                results: SearchResults::Tracks(tracks),
+                ..
+            }) = self.search_result(keyword, SearchKind::Tracks)
+            {
+                self.play_list(&tracks, 0, cx);
+            } else {
+                self.autoplay_route = Some(route.clone());
+            }
+            return;
+        }
+        if let Some(Load::Ready(page)) = self.pages.get(&route).cloned() {
+            self.play_list(&page.tracks, 0, cx);
+        } else {
+            self.autoplay_route = Some(route.clone());
+            self.ensure_loaded(&route, false, cx);
+        }
+    }
+
+    pub fn play_list(&mut self, tracks: &[Track], start: usize, cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
+        }
+        // Clicking the track that is already playing just resumes it.
+        if let Some(cur) = self.current_track()
+            && tracks.get(start).is_some_and(|t| t.key == cur.key)
+            && self.queue.len() == tracks.len()
+        {
+            if !self.is_playing() {
+                self.toggle_play(cx);
+            }
+            return;
+        }
+        self.record_current_position();
+        self.queue
+            .replace(tracks.to_vec(), start.min(tracks.len() - 1));
+        self.radio = self.radio_for_list(tracks);
+        self.failures = 0;
+        self.start_current(cx);
+    }
+
+    /// Playing a radio page's tracks keeps the station going.
+    fn radio_for_list(&self, tracks: &[Track]) -> Option<RadioSession> {
+        let Route::Radio(pid) = self.route else {
+            return None;
+        };
+        let page = self.pages.get(&self.route)?.ready()?;
+        (page.tracks.first().map(|t| &t.key) == tracks.first().map(|t| &t.key)).then_some(
+            RadioSession {
+                provider: pid,
+                seed: None,
+            },
+        )
+    }
+
+    /// Start a station of songs similar to `track` (its own platform).
+    pub fn start_similar_radio(&mut self, track: Track, cx: &mut Context<Self>) {
+        let pid = track.key.provider;
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        let id = track.id().to_string();
+        self.io(
+            cx,
+            async move { p.radio(Some(&id)).await },
+            move |this, res, cx| match res {
+                Ok(similar) if !similar.is_empty() => {
+                    let mut list = vec![track.clone()];
+                    list.extend(similar.into_iter().filter(|t| t.key != track.key));
+                    this.play_list(&list, 0, cx);
+                    this.radio = Some(RadioSession {
+                        provider: pid,
+                        seed: Some(track.id().to_string()),
+                    });
+                    cx.emit(AppEvent::Notify(
+                        t!("state.radio_started", name = track.name).into_owned(),
+                    ));
+                }
+                Ok(_) => cx.emit(AppEvent::Notify(t!("state.radio_empty").into_owned())),
+                Err(e) => cx.emit(AppEvent::Error(e.to_string())),
+            },
+        );
+    }
+
+    pub fn set_autoplay(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.autoplay = on;
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Keep a station going, or continue a finished queue with similar songs
+    /// (when autoplay is on): fetch the next batch shortly before the end.
+    fn maybe_extend_queue(&mut self, cx: &mut Context<Self>) {
+        if self.radio_fetching
+            || self.radio_retry_at.is_some_and(|t| t > Instant::now())
+            || self.queue.mode() == PlayMode::RepeatOne
+        {
+            return;
+        }
+        let (Some(pos), Some(current)) = (self.queue.cursor(), self.queue.current().cloned())
+        else {
+            return;
+        };
+        let remaining = self.queue.order().len().saturating_sub(pos + 1);
+        let (pid, seed) = match &self.radio {
+            Some(r) if remaining <= 1 => {
+                // Similar-song stations re-seed from the newest track of
+                // their platform so they drift instead of repeating.
+                let seed = r.seed.as_ref().map(|s| {
+                    self.queue
+                        .tracks()
+                        .iter()
+                        .rev()
+                        .find(|t| t.key.provider == r.provider)
+                        .map(|t| t.id().to_string())
+                        .unwrap_or_else(|| s.clone())
+                });
+                (r.provider, seed)
+            }
+            None if self.settings.autoplay
+                && remaining == 0
+                && self
+                    .provider_caps(current.key.provider)
+                    .has(Capability::Radio) =>
+            {
+                (current.key.provider, Some(current.id().to_string()))
+            }
+            _ => return,
+        };
+        let Some(p) = self.provider(pid) else {
+            return;
+        };
+        self.radio_fetching = true;
+        let continuing = self.radio.is_none();
+        self.io(
+            cx,
+            async move { p.radio(seed.as_deref()).await.map(|t| (t, seed)) },
+            move |this, res, cx| {
+                this.radio_fetching = false;
+                let added = match res {
+                    Ok((tracks, seed)) => {
+                        let added = this.queue.append(tracks);
+                        if added > 0 && continuing {
+                            this.radio = Some(RadioSession {
+                                provider: pid,
+                                seed,
+                            });
+                        }
+                        added
+                    }
+                    Err(e) => {
+                        log::warn!("radio batch from {} failed: {e}", pid.name());
+                        0
+                    }
+                };
+                if added == 0 {
+                    this.radio_retry_at = Some(Instant::now() + RADIO_RETRY);
+                } else {
+                    this.radio_retry_at = None;
+                    this.clear_prefetch();
+                    this.save_playback_queue();
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub fn play_shuffled(&mut self, tracks: &[Track], cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.set_mode(PlayMode::Shuffle, cx);
+        let start = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as usize)
+            .unwrap_or(0))
+            % tracks.len();
+        self.record_current_position();
+        self.queue.replace(tracks.to_vec(), start);
+        self.radio = self.radio_for_list(tracks);
+        self.failures = 0;
+        self.start_current(cx);
+    }
+
+    pub fn play_queue_index(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.record_current_position();
+        if self.queue.jump_to(index).is_some() {
+            self.failures = 0;
+            self.start_current(cx);
+        }
+    }
+
+    /// Insert `track` right after the current song (or start playing it if the
+    /// queue is empty).
+    pub fn play_next(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            self.play_list(&[track], 0, cx);
+            return;
+        }
+        self.queue.enqueue_next(track);
+        self.clear_prefetch();
+        self.save_playback_queue();
+        cx.emit(AppEvent::Notify(t!("state.play_next_added").into_owned()));
+        cx.notify();
+    }
+
+    pub fn remove_from_queue(&mut self, index: usize, cx: &mut Context<Self>) {
+        let was_current = self.queue.current_index() == Some(index);
+        self.queue.remove(index);
+        self.clear_prefetch();
+        if was_current {
+            if self.queue.current().is_some() {
+                self.start_current(cx);
+            } else {
+                self.stop_playback();
+                self.save_playback_queue();
+            }
+        } else {
+            self.save_playback_queue();
+        }
+        cx.notify();
+    }
+
+    /// Drag-and-drop reordering in the queue card.
+    pub fn move_in_queue(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to {
+            return;
+        }
+        self.queue.move_track(from, to);
+        self.clear_prefetch();
+        self.save_playback_queue();
+        cx.notify();
+    }
+
+    pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        self.queue.clear();
+        self.radio = None;
+        self.clear_prefetch();
+        self.stop_playback();
+        self.save_playback_queue();
+        cx.notify();
+    }
+
+    /// The engine playing the current track.
+    pub(super) fn backend(&self) -> &dyn PlaybackBackend {
+        self.backends
+            .iter()
+            .find(|b| b.kind() == self.active_backend)
+            .unwrap_or(&self.backends[0])
+            .as_ref()
+    }
+
+    /// The current track plays in an official player (Spotify), not Mono's engine.
+    pub fn on_official_player(&self) -> bool {
+        self.current_track()
+            .is_some_and(|t| t.key.provider.official_player())
+    }
+
+    fn backend_for(&self, kind: BackendKind) -> Option<Arc<dyn PlaybackBackend>> {
+        self.backends.iter().find(|b| b.kind() == kind).cloned()
+    }
+
+    fn stop_playback(&mut self) {
+        self.record_current_position();
+        self.backend().stop();
+        self.current_stream = None;
+        self.play_token += 1;
+        self.loaded_generation = None;
+        self.status = Status::default();
+        self.lyrics = Load::Idle;
+        self.chapters.clear();
+    }
+
+    pub fn next(&mut self, cx: &mut Context<Self>) {
+        self.record_current_position();
+        if self.queue.advance(false).is_some() {
+            self.start_current(cx);
+        }
+    }
+
+    pub fn previous(&mut self, cx: &mut Context<Self>) {
+        // Like most players: restart the song if we are a few seconds in.
+        if self.status.position > Duration::from_secs(5) {
+            self.seek(Duration::ZERO, cx);
+            return;
+        }
+        self.record_current_position();
+        if self.queue.back().is_some() {
+            self.start_current(cx);
+        }
+    }
+
+    pub fn play(&mut self, cx: &mut Context<Self>) {
+        if !self.is_playing() {
+            self.toggle_play(cx);
+        }
+    }
+
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        if self.is_playing() {
+            self.toggle_play(cx);
+        }
+    }
+
+    pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        match self.status.state {
+            PlaybackState::Playing | PlaybackState::Loading => {
+                self.backend().pause();
+                self.status.state = PlaybackState::Paused;
+                self.save_playback();
+            }
+            PlaybackState::Paused => {
+                // Restored session (not yet loaded into the audio engine): load at saved position.
+                if self.loaded_generation.is_none() && self.queue.current().is_some() {
+                    let at = self.status.position;
+                    self.load_current(at, true, LoadKind::Resume, cx);
+                } else if self.status.buffered < 0.999
+                    && self
+                        .current_stream
+                        .as_ref()
+                        .is_some_and(|st| st.expires_within(60_000))
+                {
+                    // After a long pause the signed URL may be dead before the
+                    // download finished: fetch a fresh one and resume in place.
+                    let at = self.status.position;
+                    self.load_current(at, true, LoadKind::Refresh, cx);
+                } else {
+                    self.backend().play();
+                    self.status.state = PlaybackState::Playing;
+                }
+            }
+            PlaybackState::Idle | PlaybackState::Ended | PlaybackState::Error(_) => {
+                if self.queue.current().is_some() {
+                    self.start_current(cx);
+                } else if let Some(Load::Ready(page)) = self.pages.get(&self.route).cloned() {
+                    self.play_list(&page.tracks, 0, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
+        if self.loaded_generation.is_some() {
+            self.backend().seek(to);
+        }
+        self.status.position = to;
+        self.save_playback();
+        cx.notify();
+    }
+
+    pub fn skip_by(&mut self, delta_secs: i64, cx: &mut Context<Self>) {
+        if self.queue.current().is_none() {
+            return;
+        }
+        let cur = self.status.position.as_millis() as i64;
+        let max = self.status.duration.as_millis() as i64;
+        let next = (cur + delta_secs * 1000).max(0);
+        let clamped = if max > 0 { next.min(max) } else { next };
+        self.seek(Duration::from_millis(clamped as u64), cx);
+    }
+
+    pub fn set_volume(&mut self, v: f32, cx: &mut Context<Self>) {
+        self.settings.volume = v.clamp(0.0, 1.0);
+        for b in &self.backends {
+            b.set_volume(self.settings.volume);
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_mode(&mut self, mode: PlayMode, cx: &mut Context<Self>) {
+        self.settings.mode = mode;
+        self.queue.set_mode(mode);
+        self.clear_prefetch();
+        self.save_settings();
+        self.save_playback_queue();
+        cx.notify();
+    }
+
+    pub fn cycle_mode(&mut self, cx: &mut Context<Self>) {
+        let next = self.settings.mode.next();
+        self.set_mode(next, cx);
+        cx.emit(AppEvent::Notify(next.label().into()));
+    }
+
+    pub(super) fn clear_prefetch(&mut self) {
+        self.prefetched = None;
+        self.prefetching = None;
+        for b in &self.backends {
+            b.cancel_prefetch();
+        }
+    }
+
+    fn start_current(&mut self, cx: &mut Context<Self>) {
+        let resume = self
+            .queue
+            .current()
+            .map(|t| self.saved_resume_position(t))
+            .unwrap_or(Duration::ZERO);
+        self.load_current(resume, true, LoadKind::Fresh, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_into_engine(
+        &mut self,
+        track: &Track,
+        info: StreamSource,
+        start_at: Duration,
+        autoplay: bool,
+        kind: LoadKind,
+        cache_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if info.trial && !matches!(kind, LoadKind::Refresh | LoadKind::Resume) {
+            cx.emit(AppEvent::Notify(t!("state.trial_only").into_owned()));
+        }
+        let wanted = self.settings.quality;
+        self.stream_quality = info.quality;
+        if kind == LoadKind::QualitySwitch {
+            match info.quality {
+                Some(got) if got != wanted => cx.emit(AppEvent::Notify(
+                    t!(
+                        "state.quality_unavailable",
+                        quality = wanted.label(),
+                        used = got.label()
+                    )
+                    .into_owned(),
+                )),
+                _ => cx.emit(AppEvent::Notify(
+                    t!("state.quality_switched", quality = wanted.label()).into_owned(),
+                )),
+            }
+        }
+        let Some(backend) = self.backend_for(BackendKind::Engine) else {
+            return;
+        };
+        if self.active_backend != BackendKind::Engine {
+            self.backend().stop();
+            self.active_backend = BackendKind::Engine;
+        }
+        let dur_ms = if track.duration_ms > 0 {
+            track.duration_ms
+        } else {
+            info.duration_ms.unwrap_or(0)
+        };
+        let duration = Duration::from_millis(dur_ms);
+        if self.status.duration.is_zero() && !duration.is_zero() {
+            self.status.duration = duration;
+        }
+        let cache_meta = cache_key.as_ref().map(|_| CachedAudioMeta {
+            format: info.format.clone(),
+            quality: info.quality,
+            bitrate: info.bitrate,
+            size: info.size,
+            duration_ms: (dur_ms > 0).then_some(dur_ms),
+            gain_mb: info.gain_mb,
+        });
+        let gain = self.track_gain(info.gain_mb);
+        log::debug!(
+            "{}: loudness gain {:?} mB -> x{gain:.2}",
+            track.name,
+            info.gain_mb
+        );
+        let generation = backend.load(LoadRequest {
+            url: info.url.clone(),
+            size: (info.size > 0).then_some(info.size),
+            format: Some(info.format.clone()),
+            duration,
+            autoplay,
+            start_at,
+            headers: info.headers.clone(),
+            range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
+            range_end: info.range_end_ms.map(Duration::from_millis),
+            cache_key,
+            cache_meta,
+            gain,
+        });
+        self.current_stream = Some(info);
+        self.loaded_generation = Some(generation);
+        self.failures = 0;
+    }
+
+    /// Hand the track to an official player (Spotify's embed player).
+    fn load_delegated(
+        &mut self,
+        track: &Track,
+        d: DelegatedPlayback,
+        start_at: Duration,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend_for(d.backend) else {
+            let msg = t!("state.playback_unsupported", provider = d.backend.name()).into_owned();
+            self.status.state = PlaybackState::Error(msg.clone());
+            cx.emit(AppEvent::Error(
+                t!("state.track_play_failed", name = track.name, error = msg).into_owned(),
+            ));
+            return;
+        };
+        if self.active_backend != d.backend {
+            self.backend().stop();
+            self.active_backend = d.backend;
+        }
+        self.stream_quality = None;
+        let generation = backend.load(LoadRequest {
+            url: d.uri,
+            size: None,
+            format: None,
+            duration: Duration::from_millis(track.duration_ms),
+            autoplay,
+            start_at,
+            headers: Vec::new(),
+            range_start: Duration::ZERO,
+            range_end: None,
+            cache_key: None,
+            cache_meta: None,
+            gain: 1.0,
+        });
+        self.current_stream = None;
+        self.loaded_generation = Some(generation);
+        self.failures = 0;
+    }
+
+    /// Resolve and load the current track. `QualitySwitch`, `Refresh`, and
+    /// `Resume` keep lyrics / comments and continue from `start_at`.
+    pub(super) fn load_current(
+        &mut self,
+        start_at: Duration,
+        autoplay: bool,
+        kind: LoadKind,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track) = self.queue.current().cloned() else {
+            return;
+        };
+        self.play_token += 1;
+        let token = self.play_token;
+        self.loaded_generation = None;
+        self.prefetching = None;
+        // Optimistic: show the new track immediately.
+        self.status = Status {
+            state: PlaybackState::Loading,
+            position: start_at,
+            duration: Duration::from_millis(track.duration_ms),
+            ..Default::default()
+        };
+        if kind == LoadKind::Fresh {
+            self.stream_refreshed = false;
+            self.lyrics = Load::Loading;
+            self.chapters.clear();
+            if self.now_tab == NowTab::Chapters {
+                self.now_tab = NowTab::Lyrics;
+            }
+            self.stream_quality = None;
+            self.track_qualities = None;
+            self.record_recent(&track);
+            self.comment_view = CommentView::Hot;
+            self.load_track_social(token, &track, cx);
+            self.save_playback_queue();
+        } else {
+            self.save_playback();
+        }
+        cx.notify();
+
+        let quality = self.settings.quality;
+        let cache_key = (track.key.provider != ProviderId::Local)
+            .then(|| mono_audio::cache_key(track.key.provider, track.id(), quality));
+
+        // Fast path 1: completed audio file already on disk (instant replay).
+        if kind != LoadKind::Refresh
+            && let Some(key) = &cache_key
+            && let Some(hit) = self.audio_cache.lookup(key)
+        {
+            log::debug!("playing from disk cache: {}", track.name);
+            let info = StreamSource {
+                url: hit.path.to_string_lossy().into_owned(),
+                headers: Vec::new(),
+                expires_at: None,
+                bitrate: hit.meta.bitrate,
+                size: hit.meta.size,
+                format: hit.meta.format,
+                trial: false,
+                quality: hit.meta.quality,
+                range_start_ms: None,
+                range_end_ms: None,
+                duration_ms: hit.meta.duration_ms,
+                gain_mb: hit.meta.gain_mb,
+            };
+            self.load_into_engine(&track, info, start_at, autoplay, kind, None, cx);
+            if kind == LoadKind::Fresh {
+                self.load_track_aux(token, &track, cx);
+            }
+            return;
+        }
+
+        // Fast path 2: next-track prefetch already resolved URL & buffered opening bytes.
+        let matching_prefetch = (kind != LoadKind::Refresh)
+            .then(|| {
+                if self.prefetched.as_ref().is_some_and(|p| {
+                    p.key == (track.key.clone(), quality) && !p.source.expires_within(30_000)
+                }) {
+                    self.prefetched.take()
+                } else {
+                    None
+                }
+            })
+            .flatten();
+        if let Some(pre) = matching_prefetch {
+            log::debug!("promoting prefetched track: {}", track.name);
+            let ck = (!pre.source.trial).then_some(pre.cache_key);
+            self.load_into_engine(&track, pre.source, start_at, autoplay, kind, ck, cx);
+            if kind == LoadKind::Fresh {
+                self.load_track_aux(token, &track, cx);
+            }
+            return;
+        }
+
+        // Any other prefetch is now stale.
+        self.clear_prefetch();
+
+        let Some(p) = self.provider(track.key.provider) else {
+            self.status.state = PlaybackState::Error(t!("state.source_unavailable").into_owned());
+            cx.emit(AppEvent::Error(
+                t!(
+                    "state.play_unsupported",
+                    provider = track.key.provider.name()
+                )
+                .into_owned(),
+            ));
+            return;
+        };
+        let id = track.id().to_string();
+        let track_meta = track.clone();
+        let p2 = p.clone();
+        self.io(
+            cx,
+            async move { p2.stream(&id, quality).await },
+            move |this, res, cx| {
+                let track = track_meta;
+                if this.play_token != token {
+                    return;
+                }
+                let info = match res {
+                    // A preview clip or no copyright here: look for the same
+                    // recording on another platform before settling.
+                    Ok(PlaybackRoute::Stream(info)) if info.trial && kind == LoadKind::Fresh => {
+                        this.play_substitute(token, track, Ok(info), start_at, autoplay, cx);
+                        return;
+                    }
+                    Ok(PlaybackRoute::Stream(info)) => info,
+                    Ok(PlaybackRoute::Delegated(d)) => {
+                        this.load_delegated(&track, d, start_at, autoplay, cx);
+                        return;
+                    }
+                    Err(e) if kind == LoadKind::Fresh && !mono_core::is_session_expired(&e) => {
+                        this.play_substitute(
+                            token,
+                            track,
+                            Err(e.to_string()),
+                            start_at,
+                            autoplay,
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        this.on_stream_failed(&track, e.to_string(), kind, cx);
+                        return;
+                    }
+                };
+                let ck = if info.trial { None } else { cache_key };
+                this.load_into_engine(&track, info, start_at, autoplay, kind, ck, cx);
+            },
+        );
+
+        if kind == LoadKind::Fresh {
+            self.load_track_aux(token, &track, cx);
+        }
+    }
+
+    fn on_stream_failed(
+        &mut self,
+        track: &Track,
+        error: String,
+        kind: LoadKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.status.state = PlaybackState::Error(error.clone());
+        cx.emit(AppEvent::Error(
+            t!("state.track_play_failed", name = track.name, error = error).into_owned(),
+        ));
+        self.failures += 1;
+        if kind == LoadKind::Fresh && self.failures < 3 && self.queue.len() > 1 {
+            self.next(cx);
+        }
+    }
+
+    /// The track can't be played in full on its own platform (no copyright,
+    /// or only a VIP preview): play the same recording from another signed-in
+    /// platform instead. `fallback` is the preview stream, or the error, to
+    /// use when no platform has it.
+    fn play_substitute(
+        &mut self,
+        token: u64,
+        track: Track,
+        fallback: Result<StreamSource, String>,
+        start_at: Duration,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let candidates: Vec<(ProviderId, Arc<dyn MusicProvider>)> = SUBSTITUTE_ORDER
+            .into_iter()
+            .filter(|pid| *pid != track.key.provider)
+            .filter_map(|pid| {
+                let a = self.accounts.get(&pid)?;
+                (a.user.is_some() && !a.expired).then(|| (pid, a.provider.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            self.settle_without_substitute(track, fallback, start_at, autoplay, cx);
+            return;
+        }
+        let quality = self.settings.quality;
+        let target = track.clone();
+        self.io(
+            cx,
+            async move { anyhow::Ok(find_substitute(&target, candidates, quality).await) },
+            move |this, found, cx| {
+                if this.play_token != token {
+                    return;
+                }
+                let Some((alt, route)) = found.ok().flatten() else {
+                    this.settle_without_substitute(track, fallback, start_at, autoplay, cx);
+                    return;
+                };
+                log::info!(
+                    "playing {} from {} instead of {}",
+                    track.name,
+                    alt.key.provider.name(),
+                    track.key.provider.name()
+                );
+                cx.emit(AppEvent::Notify(
+                    t!("state.substituted", provider = alt.key.provider.name()).into_owned(),
+                ));
+                match route {
+                    // No disk cache: the cache key names the original platform.
+                    PlaybackRoute::Stream(info) => this.load_into_engine(
+                        &track,
+                        info,
+                        start_at,
+                        autoplay,
+                        LoadKind::Fresh,
+                        None,
+                        cx,
+                    ),
+                    PlaybackRoute::Delegated(d) => {
+                        this.load_delegated(&track, d, start_at, autoplay, cx)
+                    }
+                }
+            },
+        );
+    }
+
+    fn settle_without_substitute(
+        &mut self,
+        track: Track,
+        fallback: Result<StreamSource, String>,
+        start_at: Duration,
+        autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match fallback {
+            Ok(preview) => self.load_into_engine(
+                &track,
+                preview,
+                start_at,
+                autoplay,
+                LoadKind::Fresh,
+                None,
+                cx,
+            ),
+            Err(e) => self.on_stream_failed(&track, e, LoadKind::Fresh, cx),
+        }
+    }
+
+    fn maybe_prefetch_next(&mut self, cx: &mut Context<Self>) {
+        if self.status.state != PlaybackState::Playing {
+            return;
+        }
+        let dur = self.status.duration;
+        if dur < Duration::from_secs(12) {
+            return;
+        }
+        let rem = dur.saturating_sub(self.status.position);
+        let past_three_quarters = self.status.position >= dur.mul_f32(0.75);
+        if rem > PREFETCH_REMAINING && !past_three_quarters {
+            return;
+        }
+        let Some(next) = self.queue.peek_next(true).cloned() else {
+            return;
+        };
+        if next.key.provider == ProviderId::Local {
+            return;
+        }
+        if self.current_track().is_some_and(|c| c.key == next.key) {
+            return;
+        }
+        let quality = self.settings.quality;
+        let key = (next.key.clone(), quality);
+        let ck = mono_audio::cache_key(next.key.provider, next.id(), quality);
+        if self.audio_cache.lookup(&ck).is_some() {
+            return;
+        }
+        if self
+            .prefetched
+            .as_ref()
+            .is_some_and(|p| p.key == key && !p.source.expires_within(60_000))
+        {
+            return;
+        }
+        if self.prefetching.as_ref() == Some(&key) {
+            return;
+        }
+        let Some(p) = self.provider(next.key.provider) else {
+            return;
+        };
+
+        self.prefetching = Some(key.clone());
+        let id = next.id().to_string();
+        let next_dur = next.duration_ms;
+        self.io(
+            cx,
+            async move { p.stream(&id, quality).await },
+            move |this, res, _| {
+                if this.prefetching.as_ref() != Some(&key) {
+                    return;
+                }
+                this.prefetching = None;
+                let Ok(PlaybackRoute::Stream(info)) = res else {
+                    return;
+                };
+                if info.trial {
+                    return;
+                }
+                let dur_ms = if next_dur > 0 {
+                    next_dur
+                } else {
+                    info.duration_ms.unwrap_or(0)
+                };
+                let cache_meta = Some(CachedAudioMeta {
+                    format: info.format.clone(),
+                    quality: info.quality,
+                    bitrate: info.bitrate,
+                    size: info.size,
+                    duration_ms: (dur_ms > 0).then_some(dur_ms),
+                    gain_mb: info.gain_mb,
+                });
+                if let Some(backend) = this.backend_for(BackendKind::Engine) {
+                    backend.prefetch(PrefetchRequest {
+                        cache_key: ck.clone(),
+                        url: info.url.clone(),
+                        size: (info.size > 0).then_some(info.size),
+                        headers: info.headers.clone(),
+                        cache_meta,
+                        limit_bytes: DEFAULT_PREFETCH_BYTES,
+                    });
+                }
+                this.prefetched = Some(PrefetchedStream {
+                    key,
+                    cache_key: ck,
+                    source: info,
+                });
+                log::debug!("prefetched next track stream: {}", next.name);
+            },
+        );
+    }
+
+    pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
+        self.check_sleep_timer(cx);
+        let Some(generation) = self.loaded_generation else {
+            let dev = self.backend().status().output_device;
+            if dev != self.status.output_device {
+                self.status.output_device = dev;
+                cx.notify();
+            }
+            return;
+        };
+        // Events first: they decide auto-advance and URL refresh.
+        let mut ended = false;
+        for event in self.backend().drain_events() {
+            match event {
+                PlaybackEvent::Ended(g) if g == generation => ended = true,
+                PlaybackEvent::Failed {
+                    generation: g,
+                    error,
+                    expired,
+                } if g == generation => {
+                    let stale = expired
+                        || self
+                            .current_stream
+                            .as_ref()
+                            .is_some_and(|st| st.expires_within(0));
+                    if stale && !self.stream_refreshed {
+                        // Signed URL expired: get a new one, keep the position.
+                        log::info!("stream URL expired, refreshing: {error}");
+                        self.stream_refreshed = true;
+                        let at = self.status.position;
+                        let autoplay = self.status.state != PlaybackState::Paused;
+                        self.load_current(at, autoplay, LoadKind::Refresh, cx);
+                        return;
+                    }
+                    self.status.state = PlaybackState::Error(error.clone());
+                    self.loaded_generation = None;
+                    cx.emit(AppEvent::Error(error));
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if ended && self.sleep == SleepTimer::AfterTrack {
+            // Sleep timer "after this track": stop instead of advancing.
+            self.clear_current_position();
+            self.sleep = SleepTimer::Off;
+            self.status.state = PlaybackState::Ended;
+            self.save_playback();
+            cx.emit(AppEvent::Notify(t!("sleep.done").into_owned()));
+            cx.notify();
+            return;
+        }
+        if ended {
+            self.clear_current_position();
+            if self.queue.advance(true).is_some() {
+                self.start_current(cx);
+            } else {
+                self.status.state = PlaybackState::Ended;
+                self.save_playback();
+            }
+            cx.notify();
+            return;
+        }
+
+        let s = self.backend().status();
+        if s.generation != generation {
+            return;
+        }
+        let changed = s.state != self.status.state
+            || s.output_device != self.status.output_device
+            || s.position.as_millis() / 100 != self.status.position.as_millis() / 100
+            || (s.buffered - self.status.buffered).abs() > 0.01;
+        if !changed {
+            return;
+        }
+        // Keep the metadata duration if the decoder doesn't know it.
+        let duration = self.status.duration;
+        self.status = s;
+        if self.status.duration.is_zero() {
+            self.status.duration = duration;
+        }
+        if self.status.state == PlaybackState::Playing {
+            self.maybe_extend_queue(cx);
+            self.maybe_prefetch_next(cx);
+            if self.last_playback_save.elapsed() >= PLAYBACK_SAVE_INTERVAL {
+                self.save_playback();
+            }
+        }
+        cx.notify();
+    }
+}

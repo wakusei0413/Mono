@@ -254,6 +254,134 @@ impl MonoApp {
                 )
         });
     }
+
+    pub(super) fn open_create_hybrid_playlist(
+        &mut self,
+        initial_track: Option<mono_core::Track>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.clone();
+        let placeholder = if initial_track.is_some() {
+            t!("settings.playlist_name_placeholder_add")
+        } else {
+            t!("settings.playlist_name_placeholder")
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        input.update(cx, |st, cx| st.focus(window, cx));
+        let sub_state = state.clone();
+        let sub_track = initial_track.clone();
+        let enter_sub = cx.subscribe_in(
+            &input,
+            window,
+            move |_, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let name = input.read(cx).value().to_string();
+                    let track = sub_track.clone();
+                    let ok = sub_state
+                        .update(cx, |s, cx| s.create_hybrid_playlist(name, track, cx));
+                    if ok {
+                        window.close_dialog(cx);
+                    }
+                }
+            },
+        );
+        enter_sub.detach();
+        let input_ok = input.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let state = state.clone();
+            let input_ok = input_ok.clone();
+            let track = initial_track.clone();
+            dialog
+                .title(t!("settings.new_hybrid_playlist"))
+                .w(sz(400.))
+                .child(
+                    v_flex().gap_4().pt_2().child(Input::new(&input)).child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("create-hybrid-cancel")
+                                    .label(t!("common.cancel"))
+                                    .outline()
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("create-hybrid-ok")
+                                    .label(if track.is_some() {
+                                        t!("common.create_and_add")
+                                    } else {
+                                        t!("common.create")
+                                    })
+                                    .primary()
+                                    .on_click(move |_, window, cx| {
+                                        let name = input_ok.read(cx).value().to_string();
+                                        let track = track.clone();
+                                        let ok = state.update(cx, |s, cx| {
+                                            s.create_hybrid_playlist(name, track, cx)
+                                        });
+                                        if ok {
+                                            window.close_dialog(cx);
+                                        }
+                                    }),
+                            ),
+                    ),
+                )
+        });
+    }
+
+    pub(super) fn open_rename_hybrid_playlist(
+        &mut self,
+        id: String,
+        current_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let state = self.state.clone();
+        let input = cx.new(|cx| {
+            let mut st =
+                InputState::new(window, cx).placeholder(t!("settings.new_name_placeholder"));
+            st.set_value(current_name, window, cx);
+            st
+        });
+        let input_ok = input.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let state = state.clone();
+            let input_ok = input_ok.clone();
+            let id = id.clone();
+            dialog
+                .title(t!("settings.rename_hybrid_playlist"))
+                .w(sz(380.))
+                .child(
+                    v_flex().gap_4().pt_2().child(Input::new(&input)).child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("rename-hybrid-cancel")
+                                    .label(t!("common.cancel"))
+                                    .outline()
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("rename-hybrid-ok")
+                                    .label(t!("common.save"))
+                                    .primary()
+                                    .on_click(move |_, window, cx| {
+                                        let name = input_ok.read(cx).value().to_string();
+                                        let id = id.clone();
+                                        if !name.trim().is_empty() {
+                                            state.update(cx, |s, cx| {
+                                                s.rename_hybrid_playlist(id, name, cx)
+                                            });
+                                            window.close_dialog(cx);
+                                        }
+                                    }),
+                            ),
+                    ),
+                )
+        });
+    }
 }
 
 /// Standalone settings window sharing `AppState` and `LruImageCache` with the main window.
@@ -323,9 +451,7 @@ impl SettingsWindow {
 
         let update_channel_label = |ch: UpdateChannel| -> String {
             match ch {
-                UpdateChannel::Auto => t!("updater.channel_auto").into_owned(),
                 UpdateChannel::Stable => t!("updater.channel_stable").into_owned(),
-                UpdateChannel::Beta => t!("updater.channel_beta").into_owned(),
                 UpdateChannel::Nightly => t!("updater.channel_nightly").into_owned(),
             }
         };
@@ -532,9 +658,12 @@ impl SettingsWindow {
         });
 
         let track_badge = match crate::updater::track_from_channel(&update_effective_channel) {
-            "nightly" => Tag::secondary().small().child("Nightly"),
-            "beta" => Tag::secondary().small().child("Beta"),
-            _ => Tag::secondary().small().child("Stable"),
+            "nightly" => Tag::secondary()
+                .small()
+                .child(t!("updater.channel_nightly").into_owned()),
+            _ => Tag::secondary()
+                .small()
+                .child(t!("updater.channel_stable").into_owned()),
         };
 
         let about_update_card = v_flex()

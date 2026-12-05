@@ -1,0 +1,499 @@
+//! Shared data types, routes, settings, and page models owned by [super::AppState].
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use mono_audio::DEFAULT_CACHE_LIMIT_MB;
+use mono_core::{
+    AlbumSummary, ArtistSummary, Capability, MusicProvider, PlayMode, PlaylistSummary, ProviderId,
+    Quality, StreamSource, Track, TrackKey, UserProfile,
+};
+use rust_i18n::t;
+use serde::{Deserialize, Serialize};
+
+pub(super) fn session_file(id: ProviderId) -> String {
+    format!("{}-session.json", id.key())
+}
+
+pub(super) fn route_cache_key(route: &Route) -> Option<(ProviderId, String)> {
+    match route {
+        Route::Daily(p) => Some((*p, format!("daily:{}", p.key()))),
+        Route::Playlist(p, id) if *p != ProviderId::Local => {
+            Some((*p, format!("playlist:{}:{}", p.key(), id)))
+        }
+        Route::Album(p, id) if *p != ProviderId::Local => {
+            Some((*p, format!("album:{}:{}", p.key(), id)))
+        }
+        Route::Artist(p, id) if *p != ProviderId::Local => {
+            Some((*p, format!("artist:{}:{}", p.key(), id)))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Route {
+    Home,
+    Daily(ProviderId),
+    /// A platform's personal radio (私人 FM).
+    Radio(ProviderId),
+    Playlist(ProviderId, String),
+    /// Multi-platform official song popularity / heat charts (发现 -> 排行榜).
+    Charts,
+    Search(String),
+    Album(ProviderId, String),
+    Artist(ProviderId, String),
+    /// The user's playlists / saved albums / followed artists, merged across
+    /// every signed-in platform (filtered by `library_source`).
+    Playlists,
+    SavedAlbums,
+    FollowedArtists,
+    /// Mono's own cross-platform hybrid playlist (stored locally in SQLite).
+    HybridPlaylist(String),
+    /// Locally recorded play history.
+    Recent,
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum Load<T> {
+    #[default]
+    Idle,
+    Loading,
+    Ready(T),
+    Failed(String),
+}
+
+impl<T> Load<T> {
+    pub fn ready(&self) -> Option<&T> {
+        match self {
+            Load::Ready(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+/// A page that shows a list of tracks (playlist, daily, search results).
+#[derive(Debug, Clone)]
+pub struct TrackPage {
+    pub title: PageTitle,
+    pub subtitle: PageSubtitle,
+    pub cover_url: Option<String>,
+    pub is_liked_list: bool,
+    /// Draw the cover as a circle (artist pages).
+    pub round_cover: bool,
+    pub tracks: Arc<Vec<Track>>,
+}
+
+/// Serializable snapshot of a [`TrackPage`] for SQLite `page_cache`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CachedTrackPage {
+    title: PageTitle,
+    subtitle: PageSubtitle,
+    cover_url: Option<String>,
+    is_liked_list: bool,
+    round_cover: bool,
+    tracks: Vec<Track>,
+}
+
+impl From<&TrackPage> for CachedTrackPage {
+    fn from(p: &TrackPage) -> Self {
+        Self {
+            title: p.title.clone(),
+            subtitle: p.subtitle.clone(),
+            cover_url: p.cover_url.clone(),
+            is_liked_list: p.is_liked_list,
+            round_cover: p.round_cover,
+            tracks: (*p.tracks).clone(),
+        }
+    }
+}
+
+impl From<CachedTrackPage> for TrackPage {
+    fn from(c: CachedTrackPage) -> Self {
+        Self {
+            title: c.title,
+            subtitle: c.subtitle,
+            cover_url: c.cover_url,
+            is_liked_list: c.is_liked_list,
+            round_cover: c.round_cover,
+            tracks: Arc::new(c.tracks),
+        }
+    }
+}
+
+/// Page heading that may be platform content or a Mono label.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PageTitle {
+    /// Platform-supplied title (playlist / album / artist name).
+    Text(String),
+    Daily,
+    Radio,
+    Recent,
+    Liked,
+}
+
+impl PageTitle {
+    pub fn display(&self) -> String {
+        match self {
+            PageTitle::Text(text) => text.clone(),
+            PageTitle::Daily => t!("page.daily").into_owned(),
+            PageTitle::Radio => t!("page.radio").into_owned(),
+            PageTitle::Recent => t!("page.recent").into_owned(),
+            PageTitle::Liked => t!("sidebar.liked").into_owned(),
+        }
+    }
+
+    /// The raw provider name, when this page has one.
+    pub fn raw(&self) -> Option<&str> {
+        match self {
+            PageTitle::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// Track-page subtitle assembled from provider data at render time, so a
+/// language switch does not require reloading the page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PageSubtitle {
+    Daily {
+        count: usize,
+    },
+    Radio {
+        count: usize,
+    },
+    Playlist {
+        creator: Option<String>,
+        count: usize,
+        plays: u64,
+    },
+    Album {
+        artist: String,
+        count: usize,
+    },
+    Artist {
+        count: usize,
+        albums: u64,
+    },
+    Recent {
+        count: usize,
+    },
+    Hybrid {
+        count: usize,
+    },
+}
+
+impl PageSubtitle {
+    pub fn display(&self) -> String {
+        match self {
+            PageSubtitle::Daily { count } => {
+                t!("page.daily_subtitle", count = track_count(*count)).into_owned()
+            }
+            PageSubtitle::Radio { count } => {
+                t!("page.radio_subtitle", count = track_count(*count)).into_owned()
+            }
+            PageSubtitle::Playlist {
+                creator,
+                count,
+                plays,
+            } => {
+                let mut text = track_count(*count);
+                if let Some(creator) = creator {
+                    text = format!("{creator} · {text}");
+                }
+                if *plays > 0 {
+                    text = format!(
+                        "{text} · {}",
+                        t!("page.plays", count = mono_core::format_count(*plays))
+                    );
+                }
+                text
+            }
+            PageSubtitle::Album { artist, count } => t!(
+                "page.album_subtitle",
+                artist = artist,
+                count = track_count(*count)
+            )
+            .into_owned(),
+            PageSubtitle::Artist { count, albums } => {
+                t!("page.artist_subtitle", count = count, albums = albums).into_owned()
+            }
+            PageSubtitle::Recent { count } => {
+                t!("page.recent_subtitle", count = track_count(*count)).into_owned()
+            }
+            PageSubtitle::Hybrid { count } => {
+                t!("page.hybrid_subtitle", count = track_count(*count)).into_owned()
+            }
+        }
+    }
+}
+
+/// "N 首" / "N songs" / "1 song".
+fn track_count(n: usize) -> String {
+    if n == 1 {
+        t!("common.track_count_one", count = n).into_owned()
+    } else {
+        t!("common.track_count", count = n).into_owned()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// When the queue runs out, keep playing similar songs.
+    pub autoplay: bool,
+    /// Loudness normalization from the platforms' gain data.
+    pub normalize: bool,
+    pub volume: f32,
+    pub quality: Quality,
+    pub mode: PlayMode,
+    /// Optional whole-UI zoom (1.0 = 100%), from Settings → 界面大小.
+    #[serde(rename = "zoom")]
+    pub ui_scale: f32,
+    /// Platform used for the home page and search.
+    pub primary: ProviderId,
+    /// Sidebar nodes whose open state differs from their default.
+    pub sidebar_toggled: BTreeSet<String>,
+    /// Hide the window to the system tray when clicking close instead of exiting.
+    pub close_to_tray: bool,
+    /// Register system-wide global media hotkeys (`Ctrl+Alt+...`).
+    pub global_hotkeys: bool,
+    /// Disk budget for cached audio streams in MiB (0 disables caching).
+    pub audio_cache_mb: u64,
+    /// UI language; `Auto` follows the system language.
+    pub language: crate::i18n::Language,
+    /// Preferred Velopack release channel (`Stable` or `Nightly`).
+    pub update_channel: crate::updater::UpdateChannel,
+    /// Check GitHub Releases automatically on startup and periodically in the background.
+    pub auto_check_updates: bool,
+    /// Show the translation / secondary line in desktop lyrics.
+    pub desktop_lyrics_translation: bool,
+    /// Show lyric translations on the full now-playing page.
+    pub show_lyric_translation: bool,
+    /// Show romanization / transliteration (romaji) on the now-playing page.
+    pub show_lyric_romaji: bool,
+    /// Font size (logical px) of the active line in desktop lyrics.
+    pub desktop_lyrics_font_size: f32,
+    /// Playback speed multiplier (1.0 = normal, pitch-preserving).
+    pub speed: f32,
+    /// Render subtitles/lyrics as a readable transcript instead of centered scrolling lyrics.
+    pub transcript_mode: bool,
+    /// Preferred audio output device name (`None` = follow system default).
+    pub output_device: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            autoplay: true,
+            normalize: true,
+            volume: 0.8,
+            quality: Quality::Higher,
+            mode: PlayMode::RepeatAll,
+            ui_scale: 1.0,
+            primary: ProviderId::NetEase,
+            sidebar_toggled: BTreeSet::new(),
+            close_to_tray: true,
+            global_hotkeys: true,
+            audio_cache_mb: DEFAULT_CACHE_LIMIT_MB,
+            language: crate::i18n::Language::Auto,
+            update_channel: crate::updater::UpdateChannel::default(),
+            auto_check_updates: true,
+            desktop_lyrics_translation: true,
+            show_lyric_translation: true,
+            show_lyric_romaji: true,
+            desktop_lyrics_font_size: 24.0,
+            speed: 1.0,
+            transcript_mode: false,
+            output_device: None,
+        }
+    }
+}
+
+pub(super) struct PrefetchedStream {
+    pub(super) key: (TrackKey, Quality),
+    pub(super) cache_key: String,
+    pub(super) source: StreamSource,
+}
+
+/// A sidebar entry backed by one page per platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Feed {
+    /// 我喜欢的音乐.
+    Liked,
+    /// 每日推荐.
+    Daily,
+    /// 私人 FM.
+    Radio,
+}
+
+impl Feed {
+    pub(super) fn capability(self) -> Capability {
+        match self {
+            Feed::Liked => Capability::LikedTracks,
+            Feed::Daily => Capability::Daily,
+            Feed::Radio => Capability::Radio,
+        }
+    }
+}
+
+/// Right-hand column of the now-playing page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NowTab {
+    #[default]
+    Lyrics,
+    Chapters,
+    Comments,
+}
+
+/// Which comments the now-playing page lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommentView {
+    /// Highlighted ("精彩") comments.
+    #[default]
+    Hot,
+    Latest,
+}
+
+/// Sub-page of the merged 歌单 page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistTab {
+    /// Created by the user (excluding the liked list).
+    #[default]
+    Created,
+    /// Collected from other users.
+    Collected,
+}
+
+/// When playback should stop by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SleepTimer {
+    #[default]
+    Off,
+    At(Instant),
+    /// When the current track ends.
+    AfterTrack,
+}
+
+/// A station that keeps the queue going (私人 FM, similar songs, autoplay).
+#[derive(Debug, Clone)]
+pub struct RadioSession {
+    pub provider: ProviderId,
+    /// `None` for the personal station, else the track it started from.
+    pub seed: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArtistTab {
+    #[default]
+    Songs,
+    Albums,
+}
+
+pub enum AppEvent {
+    Notify(String),
+    Error(String),
+    /// The route changed; views reset scroll positions.
+    Navigated,
+    /// The UI language changed; views refresh cached labels and placeholders.
+    LanguageChanged,
+    /// A platform's session was rejected: offer to sign in again.
+    SessionExpired(ProviderId),
+    /// Velopack staged an update; exit cleanly so `Update.exe` can apply and relaunch.
+    QuitForUpdate,
+}
+
+/// One connected music platform and the user's data on it.
+pub struct Account {
+    pub provider: Arc<dyn MusicProvider>,
+    pub user: Option<UserProfile>,
+    pub playlists: Vec<PlaylistSummary>,
+    pub liked: HashSet<String>,
+    pub saved_albums: Vec<AlbumSummary>,
+    pub followed_artists: Vec<ArtistSummary>,
+    /// A saved session is being verified on startup.
+    pub restoring: bool,
+    /// The platform rejected the session; the user was asked to sign in again.
+    pub expired: bool,
+}
+
+impl Account {
+    pub(super) fn new(provider: Arc<dyn MusicProvider>) -> Self {
+        Self {
+            provider,
+            user: None,
+            playlists: Vec::new(),
+            liked: HashSet::new(),
+            saved_albums: Vec::new(),
+            followed_artists: Vec::new(),
+            restoring: false,
+            expired: false,
+        }
+    }
+
+    pub fn liked_playlist(&self) -> Option<&PlaylistSummary> {
+        self.playlists.iter().find(|p| p.is_liked)
+    }
+
+    /// Playlist created by this user (cannot be subscribed to).
+    pub fn owns_playlist(&self, id: &str) -> bool {
+        let uid = self.user.as_ref().map(|u| u.id.as_str());
+        self.playlists
+            .iter()
+            .any(|p| p.id == id && (p.is_liked || p.creator.as_ref().map(|c| c.id.as_str()) == uid))
+    }
+
+    pub fn has_playlist(&self, id: &str) -> bool {
+        self.playlists.iter().any(|p| p.id == id)
+    }
+
+    pub fn has_album(&self, id: &str) -> bool {
+        self.saved_albums.iter().any(|a| a.id == id)
+    }
+
+    pub fn follows(&self, id: &str) -> bool {
+        self.followed_artists.iter().any(|a| a.id == id)
+    }
+
+    /// Playlists created by the user (excluding "liked") and ones they subscribed to.
+    pub fn split_playlists(&self) -> (Vec<&PlaylistSummary>, Vec<&PlaylistSummary>) {
+        let uid = self.user.as_ref().map(|u| u.id.as_str());
+        self.playlists
+            .iter()
+            .filter(|p| !p.is_liked)
+            .partition(|p| p.creator.as_ref().map(|c| c.id.as_str()) == uid)
+    }
+}
+
+/// Why the current track is being (re)loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadKind {
+    /// A new track: reset lyrics, qualities, comments.
+    Fresh,
+    /// Resuming a session-restored track at its saved position (metadata already loaded).
+    Resume,
+    /// Same track at another quality.
+    QualitySwitch,
+    /// Same track and quality with a fresh URL (the old one expired).
+    Refresh,
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::Settings;
+
+    #[test]
+    fn missing_language_defaults_to_auto() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.language, crate::i18n::Language::Auto);
+    }
+
+    #[test]
+    fn language_round_trips_through_settings() {
+        let settings: Settings = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
+        assert_eq!(settings.language, crate::i18n::Language::En);
+        let text = serde_json::to_string(&settings).unwrap();
+        assert!(text.contains(r#""language":"en""#));
+    }
+}

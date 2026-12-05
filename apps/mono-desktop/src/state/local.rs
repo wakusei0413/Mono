@@ -1,0 +1,317 @@
+//! Local music folders, incremental scanning, online cover/lyrics enrichment, and local playlists.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::*;
+use mono_core::{MusicProvider, ProviderId, SearchKind, SearchResults};
+use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID};
+use rust_i18n::t;
+
+use super::matching::{pick_best_online_match, serialize_lyrics_lrc};
+use super::{AppEvent, AppState, Route};
+
+impl AppState {
+    // ---------------------------------------------------------- local library
+
+    pub fn add_local_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if folders.is_empty() {
+            return;
+        }
+        self.local_folders = self.local.add_folders(folders);
+        cx.emit(AppEvent::Notify(
+            t!("state.local_folder_added").into_owned(),
+        ));
+        self.rescan_local(cx);
+        cx.notify();
+    }
+
+    pub fn remove_local_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        self.local_folders = self.local.remove_folder(&folder);
+        cx.emit(AppEvent::Notify(
+            t!("state.local_folder_removed").into_owned(),
+        ));
+        self.rescan_local(cx);
+        cx.notify();
+    }
+
+    pub fn rescan_local(&mut self, cx: &mut Context<Self>) {
+        if self.local_scanning {
+            return;
+        }
+        self.local_scanning = true;
+        let local = self.local.clone();
+        self.io(
+            cx,
+            async move {
+                let count = tokio::task::spawn_blocking(move || local.rescan_blocking()).await?;
+                Ok(count)
+            },
+            |this, res, cx| {
+                this.local_scanning = false;
+                match res {
+                    Ok(count) => {
+                        this.local_track_count = count;
+                        this.invalidate_local_pages(cx);
+                        this.sync_local_account(cx);
+                        if this.loaded_generation.is_none()
+                            && this
+                                .current_track()
+                                .is_some_and(|t| t.key.provider == ProviderId::Local)
+                        {
+                            this.restore_track_metadata(cx);
+                        }
+                        this.start_local_enrichment(cx);
+                    }
+                    Err(e) => cx.emit(AppEvent::Error(
+                        t!("state.local_scan_failed", error = e).into_owned(),
+                    )),
+                }
+            },
+        );
+        cx.notify();
+    }
+
+    fn invalidate_local_pages(&mut self, cx: &mut Context<Self>) {
+        self.pages.retain(|r, _| {
+            !matches!(
+                r,
+                Route::Playlist(ProviderId::Local, _)
+                    | Route::Album(ProviderId::Local, _)
+                    | Route::Artist(ProviderId::Local, _)
+            )
+        });
+        self.searches
+            .retain(|(pid, _, _), _| *pid != ProviderId::Local);
+        self.artist_albums
+            .retain(|(pid, _), _| *pid != ProviderId::Local);
+        let cur = self.route.clone();
+        if matches!(
+            cur,
+            Route::Playlist(ProviderId::Local, _)
+                | Route::Album(ProviderId::Local, _)
+                | Route::Artist(ProviderId::Local, _)
+        ) {
+            self.ensure_loaded(&cur, true, cx);
+        }
+    }
+
+    pub(super) fn sync_local_account(&mut self, cx: &mut Context<Self>) {
+        self.local_playlists = self.local.custom_playlists();
+        let Some(p) = self.provider(ProviderId::Local) else {
+            return;
+        };
+        let p2 = p.clone();
+        self.io(
+            cx,
+            async move { p2.user_playlists("local").await },
+            |this, res, _| {
+                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&ProviderId::Local)) {
+                    a.playlists = list;
+                }
+            },
+        );
+        let p3 = p.clone();
+        self.io(
+            cx,
+            async move { p3.liked_track_ids("local").await },
+            |this, res, _| {
+                if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&ProviderId::Local)) {
+                    a.liked = ids.into_iter().collect();
+                }
+            },
+        );
+        self.reload_collections(ProviderId::Local, p, cx);
+    }
+
+    /// Background online enrichment for local tracks missing cover or lyrics.
+    /// Results are cached in Mono's data directory; user music files are never modified.
+    fn start_local_enrichment(&mut self, cx: &mut Context<Self>) {
+        if self.local_enriching {
+            return;
+        }
+        let missing = self.local.tracks_needing_enrichment();
+        if missing.is_empty() {
+            return;
+        }
+        // Order online providers: primary online provider first, then others.
+        let mut online: Vec<Arc<dyn MusicProvider>> = Vec::new();
+        if let Some(p) = self.provider(self.primary())
+            && p.capabilities().requires_login
+        {
+            online.push(p);
+        }
+        for (&pid, acc) in &self.accounts {
+            if pid != self.primary() && acc.provider.capabilities().requires_login {
+                online.push(acc.provider.clone());
+            }
+        }
+        if online.is_empty() {
+            return;
+        }
+
+        self.local_enriching = true;
+        let local = self.local.clone();
+        self.io(
+            cx,
+            async move {
+                let mut enriched_count = 0usize;
+                for (track, need_cover, need_lyrics) in missing {
+                    let artist = track.artist_names();
+                    let query = if artist.is_empty() || artist == "未知歌手" {
+                        track.name.clone()
+                    } else {
+                        format!("{} {}", track.name, artist)
+                    };
+                    let mut matched_cover: Option<String> = None;
+                    let mut matched_lrc: Option<String> = None;
+                    let mut matched_tr: Option<String> = None;
+
+                    for provider in &online {
+                        let Ok(page) = provider.search(&query, SearchKind::Tracks, 0, 5).await
+                        else {
+                            continue;
+                        };
+                        let SearchResults::Tracks(candidates) = page.results else {
+                            continue;
+                        };
+                        let Some(best) = pick_best_online_match(&track, &candidates) else {
+                            continue;
+                        };
+                        if need_cover && matched_cover.is_none() {
+                            matched_cover = best.album.cover_url.clone();
+                        }
+                        if need_lyrics
+                            && matched_lrc.is_none()
+                            && let Ok(lyrics) = provider.lyrics(best.id()).await
+                            && !lyrics.is_empty()
+                        {
+                            let (lrc, tr) = serialize_lyrics_lrc(&lyrics);
+                            matched_lrc = Some(lrc);
+                            matched_tr = tr;
+                        }
+                        if (!need_cover || matched_cover.is_some())
+                            && (!need_lyrics || matched_lrc.is_some())
+                        {
+                            break;
+                        }
+                    }
+
+                    if matched_cover.is_some() || matched_lrc.is_some() {
+                        enriched_count += 1;
+                    }
+                    local.save_enrichment(track.id(), matched_cover, matched_lrc, matched_tr);
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Ok(enriched_count)
+            },
+            |this, res, cx| {
+                this.local_enriching = false;
+                if let Ok(n) = res
+                    && n > 0
+                {
+                    this.invalidate_local_pages(cx);
+                    this.sync_local_account(cx);
+                    cx.emit(AppEvent::Notify(
+                        t!("state.local_enriched", count = n).into_owned(),
+                    ));
+                }
+            },
+        );
+    }
+
+    pub fn rename_local_playlist(
+        &mut self,
+        id: String,
+        new_name: String,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.local.rename_playlist(&id, &new_name)?;
+        self.invalidate_local_pages(cx);
+        self.sync_local_account(cx);
+        cx.emit(AppEvent::Notify(
+            t!("state.playlist_renamed", name = new_name.trim()).into_owned(),
+        ));
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn delete_local_playlist(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Err(e) = self.local.delete_playlist(&id) {
+            cx.emit(AppEvent::Error(
+                t!("state.delete_failed", error = e).into_owned(),
+            ));
+            return;
+        }
+        if self.route == Route::Playlist(ProviderId::Local, id.clone()) {
+            self.route = Route::Playlist(ProviderId::Local, LOCAL_ALL_ID.into());
+            self.ensure_loaded(&self.route.clone(), true, cx);
+            cx.emit(AppEvent::Navigated);
+        }
+        self.invalidate_local_pages(cx);
+        self.sync_local_account(cx);
+        cx.emit(AppEvent::Notify(
+            t!("state.local_playlist_deleted").into_owned(),
+        ));
+        cx.notify();
+    }
+
+    pub fn add_track_to_local_playlist(
+        &mut self,
+        playlist_id: &str,
+        track_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let pl_name = self
+            .local_playlists
+            .iter()
+            .find(|p| p.id == playlist_id)
+            .map(|p| p.name.clone());
+        match self.local.add_track_to_playlist(playlist_id, track_id) {
+            Ok(true) => {
+                self.invalidate_local_pages(cx);
+                self.sync_local_account(cx);
+                let msg = match pl_name {
+                    Some(name) => t!("state.added_to_playlist", name = name).into_owned(),
+                    None => t!("state.added_to_local_playlist").into_owned(),
+                };
+                cx.emit(AppEvent::Notify(msg));
+            }
+            Ok(false) => {
+                cx.emit(AppEvent::Notify(
+                    t!("state.already_in_playlist").into_owned(),
+                ));
+            }
+            Err(e) => cx.emit(AppEvent::Error(
+                t!("state.add_failed", error = e).into_owned(),
+            )),
+        }
+        cx.notify();
+    }
+
+    pub fn remove_track_from_local_playlist(
+        &mut self,
+        playlist_id: &str,
+        track_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match self.local.remove_track_from_playlist(playlist_id, track_id) {
+            Ok(()) => {
+                self.invalidate_local_pages(cx);
+                self.sync_local_account(cx);
+                cx.emit(AppEvent::Notify(
+                    t!("state.removed_from_local_playlist").into_owned(),
+                ));
+            }
+            Err(e) => cx.emit(AppEvent::Error(
+                t!("state.remove_failed", error = e).into_owned(),
+            )),
+        }
+        cx.notify();
+    }
+
+    pub fn is_custom_local_playlist(id: &str) -> bool {
+        id != LOCAL_ALL_ID && id != LOCAL_LIKED_ID
+    }
+}

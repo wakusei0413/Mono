@@ -36,42 +36,57 @@ pub const AUMID: &str = "Mono.Desktop";
 const MAX_FEED_RELEASES: usize = 5;
 
 /// User-selectable update channel preference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
-    /// Follow the channel embedded in the installed package (or inferred from
-    /// `APP_VERSION` in development builds).
-    #[default]
-    Auto,
     Stable,
-    Beta,
     Nightly,
 }
 
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        Self::for_current_build()
+    }
+}
+
+impl<'de> Deserialize<'de> for UpdateChannel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "stable" => UpdateChannel::Stable,
+            "nightly" | "beta" => UpdateChannel::Nightly,
+            // Migrate legacy `"auto"` (or any unknown value) to the current build's track.
+            _ => UpdateChannel::for_current_build(),
+        })
+    }
+}
+
 impl UpdateChannel {
-    pub const ALL: [UpdateChannel; 4] = [
-        UpdateChannel::Auto,
-        UpdateChannel::Stable,
-        UpdateChannel::Beta,
-        UpdateChannel::Nightly,
-    ];
+    pub const ALL: [UpdateChannel; 2] = [UpdateChannel::Stable, UpdateChannel::Nightly];
+
+    pub fn for_current_build() -> Self {
+        if is_unversioned_local_build() || infer_track_from_version(APP_VERSION) == "nightly" {
+            UpdateChannel::Nightly
+        } else {
+            UpdateChannel::Stable
+        }
+    }
 
     pub fn key(self) -> &'static str {
         match self {
-            UpdateChannel::Auto => "auto",
             UpdateChannel::Stable => "stable",
-            UpdateChannel::Beta => "beta",
             UpdateChannel::Nightly => "nightly",
         }
     }
 
     /// Track suffix used in Velopack channel names (`<os>-<arch>-<track>`).
-    fn track_suffix(self) -> Option<&'static str> {
+    fn track_suffix(self) -> &'static str {
         match self {
-            UpdateChannel::Auto => None,
-            UpdateChannel::Stable => Some("stable"),
-            UpdateChannel::Beta => Some("beta"),
-            UpdateChannel::Nightly => Some("nightly"),
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Nightly => "nightly",
         }
     }
 }
@@ -117,22 +132,22 @@ pub fn platform_prefix() -> &'static str {
 
 pub fn infer_track_from_version(ver: &str) -> &'static str {
     let lower = ver.to_ascii_lowercase();
-    if lower.contains("-nightly") {
+    if lower.contains("-nightly") || lower.contains("-beta") {
         "nightly"
-    } else if lower.contains("-beta") {
-        "beta"
     } else {
         "stable"
     }
 }
 
-/// Extract a human-friendly track name (`"stable"`, `"beta"`, `"nightly"`)
+/// Extract a human-friendly track name (`"stable"` or `"nightly"`)
 /// from a full Velopack channel like `"win-x64-nightly"`.
 pub fn track_from_channel(channel: &str) -> &'static str {
-    if channel.ends_with("-nightly") || channel == "nightly" {
+    if channel.ends_with("-nightly")
+        || channel == "nightly"
+        || channel.ends_with("-beta")
+        || channel == "beta"
+    {
         "nightly"
-    } else if channel.ends_with("-beta") || channel == "beta" {
-        "beta"
     } else {
         "stable"
     }
@@ -146,29 +161,13 @@ fn is_unversioned_local_build() -> bool {
 /// Resolve the target Velopack channel name and whether it explicitly differs
 /// from the currently installed package's channel.
 pub fn resolve_channel(pref: UpdateChannel, installed_channel: Option<&str>) -> (String, bool) {
-    match pref.track_suffix() {
-        None => {
-            if let Some(ch) = installed_channel.filter(|c| !c.is_empty()) {
-                (ch.to_string(), false)
-            } else {
-                let track = if is_unversioned_local_build() {
-                    "nightly"
-                } else {
-                    infer_track_from_version(APP_VERSION)
-                };
-                (format!("{}-{track}", platform_prefix()), false)
-            }
-        }
-        Some(track) => {
-            let target = format!("{}-{track}", platform_prefix());
-            let explicit_switch = installed_channel.is_some_and(|c| !c.is_empty() && c != target);
-            (target, explicit_switch)
-        }
-    }
+    let target = format!("{}-{}", platform_prefix(), pref.track_suffix());
+    let explicit_switch = installed_channel.is_some_and(|c| !c.is_empty() && c != target);
+    (target, explicit_switch)
 }
 
 fn channel_includes_prerelease(vpk_channel: &str) -> bool {
-    matches!(track_from_channel(vpk_channel), "beta" | "nightly")
+    track_from_channel(vpk_channel) == "nightly"
 }
 
 pub fn github_repo() -> String {
@@ -507,7 +506,6 @@ impl ReqwestGithubSource {
                 .any(|a| a.name.eq_ignore_ascii_case(&feed_name));
             let matches_track = match track_from_channel(channel) {
                 "nightly" => rel.tag_name.contains("-nightly"),
-                "beta" => rel.tag_name.contains("-beta"),
                 _ => !rel.prerelease,
             };
             if !has_matching_feed && !matches_track {
@@ -761,7 +759,7 @@ mod tests {
     #[test]
     fn infer_track_matches_release_tags() {
         assert_eq!(infer_track_from_version("0.0.1"), "stable");
-        assert_eq!(infer_track_from_version("0.0.1-beta.20261201.3"), "beta");
+        assert_eq!(infer_track_from_version("0.0.1-beta.20261201.3"), "nightly");
         assert_eq!(
             infer_track_from_version("0.0.1-nightly.20261201.12"),
             "nightly"
@@ -769,13 +767,34 @@ mod tests {
     }
 
     #[test]
-    fn resolve_channel_respects_auto_and_explicit_override() {
-        let (ch, explicit) = resolve_channel(UpdateChannel::Auto, Some("win-x64-nightly"));
-        assert_eq!(ch, "win-x64-nightly");
+    fn resolve_channel_detects_explicit_switch() {
+        let nightly = format!("{}-nightly", platform_prefix());
+        let (ch, explicit) = resolve_channel(UpdateChannel::Nightly, Some(&nightly));
+        assert_eq!(ch, nightly);
         assert!(!explicit);
 
-        let (ch, explicit) = resolve_channel(UpdateChannel::Stable, Some("win-x64-nightly"));
+        let (ch, explicit) = resolve_channel(UpdateChannel::Stable, Some(&nightly));
         assert_eq!(ch, format!("{}-stable", platform_prefix()));
         assert!(explicit);
+    }
+
+    #[test]
+    fn deserialize_migrates_legacy_channels() {
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"stable\"").unwrap(),
+            UpdateChannel::Stable
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"nightly\"").unwrap(),
+            UpdateChannel::Nightly
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"beta\"").unwrap(),
+            UpdateChannel::Nightly
+        );
+        assert_eq!(
+            serde_json::from_str::<UpdateChannel>("\"auto\"").unwrap(),
+            UpdateChannel::for_current_build()
+        );
     }
 }
