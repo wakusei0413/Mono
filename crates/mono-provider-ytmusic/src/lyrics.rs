@@ -24,6 +24,7 @@ fn plain_to_lyrics(text: &str) -> Lyrics {
             text: s.to_string(),
             words: Vec::new(),
             translation: None,
+            romaji: None,
         })
         .collect();
     Lyrics { lines }
@@ -90,6 +91,7 @@ async fn fetch_ytm_lyrics(it: &InnerTube, track_id: &str) -> Result<Option<Lyric
                     text: text.to_string(),
                     words: Vec::new(),
                     translation: None,
+                    romaji: None,
                 });
             }
         }

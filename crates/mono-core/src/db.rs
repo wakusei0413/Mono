@@ -15,11 +15,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Lyrics, PlayMode, PlayQueue, ProviderId, Quality, Track, UserProfile, now_ms, storage,
+    Lyrics, PlayMode, PlayQueue, ProviderId, Quality, Track, TrackKey, UserProfile, now_ms,
+    storage,
 };
 
 const DB_FILE: &str = "mono.db";
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const PAGE_CACHE_MAX: usize = 200;
 const LYRICS_CACHE_MAX: usize = 2000;
 const TRACK_POSITIONS_MAX: usize = 2000;
@@ -69,6 +70,17 @@ pub struct LocalPlaylistRecord {
     pub name: String,
     #[serde(default)]
     pub track_ids: Vec<String>,
+}
+
+/// Persisted cross-platform Mono hybrid playlist (may mix tracks from any provider).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HybridPlaylistRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 /// Persisted online-matched cover/lyrics metadata for a local track.
@@ -174,6 +186,9 @@ impl Database {
         }
         if version < 2 {
             tx.execute_batch(SCHEMA_V2)?;
+        }
+        if version < 3 {
+            tx.execute_batch(SCHEMA_V3)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -1013,6 +1028,171 @@ impl Database {
         Ok(())
     }
 
+    // ---------------------------------------------------------- lyric offsets
+
+    /// Load a track's persisted lyric timing offset in milliseconds (`0` when unset).
+    pub fn load_lyric_offset(&self, key: &TrackKey) -> i64 {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT offset_ms FROM lyric_offsets WHERE provider = ?1 AND track_id = ?2",
+            params![key.provider.key(), key.id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    /// Persist a track's lyric timing offset (`0` deletes the row).
+    pub fn save_lyric_offset(&self, key: &TrackKey, offset_ms: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        if offset_ms == 0 {
+            conn.execute(
+                "DELETE FROM lyric_offsets WHERE provider = ?1 AND track_id = ?2",
+                params![key.provider.key(), key.id],
+            )?;
+            return Ok(());
+        }
+        let ts = now_ms() as i64;
+        conn.execute(
+            "INSERT INTO lyric_offsets (provider, track_id, offset_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider, track_id) DO UPDATE SET
+                offset_ms = excluded.offset_ms,
+                updated_at_ms = excluded.updated_at_ms",
+            params![key.provider.key(), key.id, offset_ms, ts],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------- hybrid playlists
+
+    /// Load all Mono cross-platform hybrid playlists, newest updated first.
+    pub fn hybrid_playlists(&self) -> Vec<HybridPlaylistRecord> {
+        let conn = self.conn.lock();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, updated_at_ms FROM hybrid_playlists ORDER BY updated_at_ms DESC, created_at_ms DESC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+            ))
+        }) else {
+            return Vec::new();
+        };
+        let mut playlists = Vec::new();
+        for (id, name, updated_at_ms) in rows.flatten() {
+            let tracks = conn
+                .prepare(
+                    "SELECT track_json FROM hybrid_playlist_tracks
+                     WHERE playlist_id = ?1
+                     ORDER BY position ASC, added_at_ms ASC",
+                )
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map([&id], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|it| {
+                            it.flatten()
+                                .filter_map(|raw| serde_json::from_str::<Track>(&raw).ok())
+                                .collect::<Vec<_>>()
+                        })
+                })
+                .unwrap_or_default();
+            playlists.push(HybridPlaylistRecord {
+                id,
+                name,
+                tracks,
+                updated_at_ms,
+            });
+        }
+        playlists
+    }
+
+    pub fn hybrid_create_playlist(&self, id: &str, name: &str) -> Result<()> {
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO hybrid_playlists (id, name, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, ts, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn hybrid_rename_playlist(&self, id: &str, name: &str) -> Result<()> {
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE hybrid_playlists SET name = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![name, ts, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn hybrid_delete_playlist(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM hybrid_playlists WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Append a track (from any platform) to a hybrid playlist.
+    /// Returns `Ok(false)` when the track is already in the playlist.
+    pub fn hybrid_add_track(&self, playlist_id: &str, track: &Track) -> Result<bool> {
+        let json = serde_json::to_string(track)?;
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        let next_pos: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(position) + 1, 0) FROM hybrid_playlist_tracks WHERE playlist_id = ?1",
+                [playlist_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let inserted = conn.execute(
+            "INSERT OR IGNORE INTO hybrid_playlist_tracks
+                (playlist_id, position, provider, track_id, track_json, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                playlist_id,
+                next_pos,
+                track.key.provider.key(),
+                track.key.id,
+                json,
+                ts,
+            ],
+        )?;
+        if inserted > 0 {
+            conn.execute(
+                "UPDATE hybrid_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+                params![ts, playlist_id],
+            )?;
+        }
+        Ok(inserted > 0)
+    }
+
+    pub fn hybrid_remove_track(&self, playlist_id: &str, key: &TrackKey) -> Result<bool> {
+        let ts = now_ms() as i64;
+        let conn = self.conn.lock();
+        let deleted = conn.execute(
+            "DELETE FROM hybrid_playlist_tracks
+             WHERE playlist_id = ?1 AND provider = ?2 AND track_id = ?3",
+            params![playlist_id, key.provider.key(), key.id],
+        )?;
+        if deleted > 0 {
+            conn.execute(
+                "UPDATE hybrid_playlists SET updated_at_ms = ?1 WHERE id = ?2",
+                params![ts, playlist_id],
+            )?;
+        }
+        Ok(deleted > 0)
+    }
+
     // --------------------------------------------------- legacy JSON migration
 
     fn migrate_legacy_json(&self, dir: &Path) {
@@ -1405,6 +1585,36 @@ CREATE INDEX IF NOT EXISTS idx_track_positions_updated
     ON track_positions(updated_at_ms DESC);
 "#;
 
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS lyric_offsets (
+    provider TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    offset_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (provider, track_id)
+);
+
+CREATE TABLE IF NOT EXISTS hybrid_playlists (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hybrid_playlist_tracks (
+    playlist_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    provider TEXT NOT NULL,
+    track_id TEXT NOT NULL,
+    track_json TEXT NOT NULL,
+    added_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (playlist_id, provider, track_id),
+    FOREIGN KEY (playlist_id) REFERENCES hybrid_playlists(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_hybrid_playlist_tracks_pos
+    ON hybrid_playlist_tracks(playlist_id, position ASC);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,6 +1770,7 @@ mod tests {
                     text: "hello".into(),
                 }],
                 translation: Some("你好".into()),
+                romaji: Some("ni hao".into()),
             }],
         };
         db.save_lyrics(ProviderId::Spotify, "sp1", &lyrics).unwrap();
@@ -1720,5 +1931,42 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyric_offsets_and_hybrid_playlists_round_trip() {
+        let db = Database::open_in_memory().unwrap();
+        let t1 = sample_track(ProviderId::NetEase, "n1");
+        let t2 = sample_track(ProviderId::Bilibili, "BV1xx");
+        let t3 = sample_track(ProviderId::Local, "loc1");
+
+        // Lyric offsets
+        assert_eq!(db.load_lyric_offset(&t1.key), 0);
+        db.save_lyric_offset(&t1.key, -1500).unwrap();
+        assert_eq!(db.load_lyric_offset(&t1.key), -1500);
+        db.save_lyric_offset(&t1.key, 0).unwrap();
+        assert_eq!(db.load_lyric_offset(&t1.key), 0);
+
+        // Hybrid cross-platform playlists
+        db.hybrid_create_playlist("hyb-1", "跨平台精选").unwrap();
+        assert!(db.hybrid_add_track("hyb-1", &t1).unwrap());
+        assert!(!db.hybrid_add_track("hyb-1", &t1).unwrap());
+        assert!(db.hybrid_add_track("hyb-1", &t2).unwrap());
+        assert!(db.hybrid_add_track("hyb-1", &t3).unwrap());
+
+        db.hybrid_rename_playlist("hyb-1", "我的聚合歌单").unwrap();
+        let list = db.hybrid_playlists();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "我的聚合歌单");
+        assert_eq!(list[0].tracks.len(), 3);
+        assert_eq!(list[0].tracks[0].key, t1.key);
+        assert_eq!(list[0].tracks[1].key, t2.key);
+        assert_eq!(list[0].tracks[2].key, t3.key);
+
+        assert!(db.hybrid_remove_track("hyb-1", &t2.key).unwrap());
+        assert_eq!(db.hybrid_playlists()[0].tracks.len(), 2);
+
+        db.hybrid_delete_playlist("hyb-1").unwrap();
+        assert!(db.hybrid_playlists().is_empty());
     }
 }

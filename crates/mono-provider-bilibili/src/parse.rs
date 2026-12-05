@@ -393,6 +393,7 @@ pub fn subtitle(v: &Value) -> Lyrics {
                 text,
                 words: Vec::new(),
                 translation: None,
+                romaji: None,
             })
         })
         .collect();

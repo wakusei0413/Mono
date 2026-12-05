@@ -21,6 +21,9 @@ pub struct LyricLine {
     #[serde(default)]
     pub words: Vec<LyricWord>,
     pub translation: Option<String>,
+    /// Optional romanization / transliteration (e.g. NetEase `romalrc` / QQ `roma`).
+    #[serde(default)]
+    pub romaji: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -39,6 +42,7 @@ impl Lyrics {
                 text,
                 words: Vec::new(),
                 translation: None,
+                romaji: None,
             })
             .collect();
 
@@ -85,6 +89,7 @@ impl Lyrics {
                 text,
                 words,
                 translation: None,
+                romaji: None,
             });
         }
         lines.sort_by_key(|l| l.time_ms);
@@ -135,6 +140,7 @@ impl Lyrics {
                 text,
                 words,
                 translation: None,
+                romaji: None,
             });
         }
         if lines.is_empty() {
@@ -160,6 +166,29 @@ impl Lyrics {
         self.lines.iter().any(|l| !l.words.is_empty())
     }
 
+    /// Whether any line carries a translation.
+    pub fn has_translation(&self) -> bool {
+        self.lines.iter().any(|l| l.translation.is_some())
+    }
+
+    /// Whether any line carries romanization / transliteration.
+    pub fn has_romaji(&self) -> bool {
+        self.lines.iter().any(|l| l.romaji.is_some())
+    }
+
+    /// Attach romanization / transliteration lines (LRC, NetEase YRC, or QQ QRC).
+    pub fn with_romaji(mut self, roma: Option<&str>) -> Self {
+        let Some(raw) = roma.filter(|s| !s.trim().is_empty()) else {
+            return self;
+        };
+        if self.lines.is_empty() {
+            return self;
+        }
+        let parsed = parse_aux_lines(raw);
+        merge_romaji(&mut self.lines, &parsed, 400);
+        self
+    }
+
     /// Index of the line active at `position_ms`.
     pub fn line_at(&self, position_ms: u64) -> Option<usize> {
         match self.lines.partition_point(|l| l.time_ms <= position_ms) {
@@ -168,20 +197,69 @@ impl Lyrics {
         }
     }
 
-    /// Fill missing line translations from `fallback` (e.g. when upgrading
-    /// line-level LRC lyrics with cross-platform word-by-word QRC/YRC lyrics
-    /// that lack a translation track).
+    /// Fill missing line translations and romaji from `fallback` (e.g. when
+    /// upgrading line-level LRC lyrics with cross-platform word-by-word
+    /// QRC/YRC lyrics that lack a translation or romaji track).
     pub fn fill_missing_translations(&mut self, fallback: &Lyrics) {
-        if self.lines.is_empty() || self.lines.iter().any(|l| l.translation.is_some()) {
+        if self.lines.is_empty() {
             return;
         }
-        let tr: Vec<(u64, String)> = fallback
+        if !self.has_translation() {
+            let tr: Vec<(u64, String)> = fallback
+                .lines
+                .iter()
+                .filter_map(|l| l.translation.as_ref().map(|t| (l.time_ms, t.clone())))
+                .collect();
+            if !tr.is_empty() {
+                merge_translations(&mut self.lines, &tr, 600);
+            }
+        }
+        if !self.has_romaji() {
+            let rm: Vec<(u64, String)> = fallback
+                .lines
+                .iter()
+                .filter_map(|l| l.romaji.as_ref().map(|r| (l.time_ms, r.clone())))
+                .collect();
+            if !rm.is_empty() {
+                merge_romaji(&mut self.lines, &rm, 600);
+            }
+        }
+    }
+}
+
+/// Parse an auxiliary lyric track (translation or romaji) in LRC, YRC, or QRC format.
+fn parse_aux_lines(raw: &str) -> Vec<(u64, String)> {
+    let lrc = parse_lrc(raw);
+    if !lrc.is_empty() {
+        return lrc;
+    }
+    let yrc = Lyrics::from_yrc(raw, None);
+    if !yrc.is_empty() {
+        return yrc
             .lines
-            .iter()
-            .filter_map(|l| l.translation.as_ref().map(|t| (l.time_ms, t.clone())))
+            .into_iter()
+            .map(|l| (l.time_ms, l.text))
             .collect();
-        if !tr.is_empty() {
-            merge_translations(&mut self.lines, &tr, 600);
+    }
+    let qrc = Lyrics::from_qrc(raw, None);
+    qrc.lines
+        .into_iter()
+        .map(|l| (l.time_ms, l.text))
+        .collect()
+}
+
+fn merge_romaji(lines: &mut [LyricLine], rm: &[(u64, String)], max_drift_ms: u64) {
+    if rm.is_empty() || lines.is_empty() {
+        return;
+    }
+    for line in lines.iter_mut() {
+        if let Some((_, r)) = rm
+            .iter()
+            .filter(|(ms, _)| ms.abs_diff(line.time_ms) <= max_drift_ms)
+            .min_by_key(|(ms, _)| ms.abs_diff(line.time_ms))
+            && !is_placeholder_translation(r, &line.text)
+        {
+            line.romaji = Some(r.trim().to_string());
         }
     }
 }
@@ -213,6 +291,13 @@ impl Lyrics {
                 .is_some_and(|t| is_placeholder_translation(t, &line.text))
             {
                 line.translation = None;
+            }
+            if line
+                .romaji
+                .as_deref()
+                .is_some_and(|r| is_placeholder_translation(r, &line.text))
+            {
+                line.romaji = None;
             }
         }
     }
@@ -463,5 +548,24 @@ mod tests {
         assert_eq!(l.lines[0].translation, None);
         assert_eq!(l.lines[1].translation.as_deref(), Some("你好"));
         assert_eq!(l.lines[2].translation, None);
+    }
+
+    #[test]
+    fn merges_lrc_and_qrc_romaji_and_preserves_on_upgrade() {
+        let lrc = "[00:01.00]風が吹く\n[00:04.00]空を見る";
+        let tr = "[00:01.00]风在吹\n[00:04.00]仰望天空";
+        let rm = "[00:01.00]ka ze ga fu ku\n[00:04.00]so ra wo mi ru";
+        let l = Lyrics::from_lrc(lrc, Some(tr)).with_romaji(Some(rm));
+        assert!(l.has_romaji());
+        assert_eq!(l.lines[0].romaji.as_deref(), Some("ka ze ga fu ku"));
+        assert_eq!(l.lines[1].romaji.as_deref(), Some("so ra wo mi ru"));
+
+        let mut word = Lyrics::from_qrc(
+            "[1050,1500]風(1050,500)が(1550,500)吹(2050,500)く(2550,200)",
+            None,
+        );
+        word.fill_missing_translations(&l);
+        assert_eq!(word.lines[0].translation.as_deref(), Some("风在吹"));
+        assert_eq!(word.lines[0].romaji.as_deref(), Some("ka ze ga fu ku"));
     }
 }

@@ -14,7 +14,7 @@ pub mod storage;
 rust_i18n::i18n!("locales", fallback = "en");
 
 pub use cookies::parse_cookie_input;
-pub use db::Database;
+pub use db::{Database, HybridPlaylistRecord};
 pub use lyrics::{LyricLine, LyricWord, Lyrics};
 pub use model::*;
 pub use provider::{
