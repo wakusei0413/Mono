@@ -182,6 +182,20 @@ pub fn github_repo() -> String {
 /// single-instance lock or creating any window. Handles Velopack install /
 /// update / uninstall hooks and auto-applies staged updates on startup.
 pub fn init_velopack() {
+    // Only invoke `VelopackApp::run()` when running from a Velopack installation or
+    // during Velopack's install/update/uninstall CLI hook invocations. Otherwise
+    // unpacked dev builds (`cargo run`) log a noisy `NotInstalled` error on every launch.
+    let has_hook_arg = std::env::args().nth(1).is_some_and(|arg| {
+        let low = arg.to_ascii_lowercase();
+        low.starts_with("--veloapp-") || low.starts_with("--squirrel-")
+    });
+    if !has_hook_arg
+        && locator::auto_locate_app_manifest(LocationContext::FromCurrentExe).is_err()
+    {
+        log::debug!("updater: running unpacked (no Velopack manifest); skipping VelopackApp hooks");
+        return;
+    }
+
     let builder = VelopackApp::build()
         .set_auto_apply_on_startup(true)
         .on_first_run(|ver| {
