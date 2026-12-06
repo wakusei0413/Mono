@@ -16,9 +16,9 @@ use rust_i18n::t;
 
 use super::matching::{SUBSTITUTE_ORDER, find_substitute};
 use super::{
-    AppEvent, AppState, CommentView, Load, LoadKind, NowTab, PLAYBACK_SAVE_INTERVAL,
-    PREFETCH_REMAINING, PrefetchedStream, RADIO_RETRY, RESUME_DONE_PERCENT, RESUME_MIN_MS,
-    RadioSession, Route, SleepTimer,
+    AppEvent, AppState, CommentView, Load, LoadKind, LocalTakeoverInfo, NowTab,
+    PLAYBACK_SAVE_INTERVAL, PREFETCH_REMAINING, PrefetchedStream, QueuedNextTrack, RADIO_RETRY,
+    RESUME_DONE_PERCENT, RESUME_MIN_MS, RadioSession, Route, SleepTimer,
 };
 
 impl AppState {
@@ -136,6 +136,10 @@ impl AppState {
 
     pub fn current_track(&self) -> Option<&Track> {
         self.queue.current()
+    }
+
+    pub fn current_stream_telemetry(&self) -> Option<&StreamSource> {
+        self.current_stream.as_ref()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -412,8 +416,11 @@ impl AppState {
 
     fn stop_playback(&mut self) {
         self.record_current_position();
+        self.clear_prefetch();
         self.backend().stop();
         self.current_stream = None;
+        self.current_takeover = None;
+        self.bypass_local_takeover = None;
         self.play_token += 1;
         self.loaded_generation = None;
         self.status = Status::default();
@@ -537,9 +544,124 @@ impl AppState {
     pub(super) fn clear_prefetch(&mut self) {
         self.prefetched = None;
         self.prefetching = None;
+        self.queued_next = None;
         for b in &self.backends {
             b.cancel_prefetch();
+            b.clear_next();
         }
+    }
+
+    /// Bypass local lossless auto-takeover for the currently playing online track
+    /// and reload its original online stream at the current position.
+    pub fn play_original_online_stream(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.queue.current().cloned() else {
+            return;
+        };
+        if self.current_takeover.is_none() {
+            return;
+        }
+        self.bypass_local_takeover = Some(track.key.clone());
+        self.current_takeover = None;
+        let at = self.status.position;
+        let autoplay = self.is_playing();
+        self.load_current(at, autoplay, LoadKind::Refresh, cx);
+    }
+
+    fn build_load_request(
+        &self,
+        track: &Track,
+        info: &StreamSource,
+        start_at: Duration,
+        autoplay: bool,
+        cache_key: Option<String>,
+    ) -> LoadRequest {
+        let dur_ms = if track.duration_ms > 0 {
+            track.duration_ms
+        } else {
+            info.duration_ms.unwrap_or(0)
+        };
+        let duration = Duration::from_millis(dur_ms);
+        let cache_meta = cache_key.as_ref().map(|_| CachedAudioMeta {
+            format: info.format.clone(),
+            quality: info.quality,
+            bitrate: info.bitrate,
+            size: info.size,
+            duration_ms: (dur_ms > 0).then_some(dur_ms),
+            gain_mb: info.gain_mb,
+        });
+        let (gain, replay_gain_db) = self.track_gain_pair(Some(info));
+        log::debug!(
+            "{}: loudness mode {:?}, gain {:?} / {:?} mB -> x{gain:.2}",
+            track.name,
+            self.settings.replay_gain_mode,
+            info.gain_mb,
+            info.album_gain_mb
+        );
+        let bitrate_kbps = (info.bitrate > 0).then_some(if info.bitrate >= 10_000 {
+            (info.bitrate / 1000) as u32
+        } else {
+            info.bitrate as u32
+        });
+        LoadRequest {
+            url: info.url.clone(),
+            size: (info.size > 0).then_some(info.size),
+            format: Some(info.format.clone()),
+            duration,
+            autoplay,
+            start_at,
+            headers: info.headers.clone(),
+            range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
+            range_end: info.range_end_ms.map(Duration::from_millis),
+            cache_key,
+            cache_meta,
+            gain,
+            replay_gain_db,
+            bit_depth: info.bit_depth,
+            bitrate_kbps,
+        }
+    }
+
+    fn queue_next_into_engine(
+        &mut self,
+        next: Track,
+        info: StreamSource,
+        takeover: Option<LocalTakeoverInfo>,
+        cache_key: Option<String>,
+    ) {
+        if self.active_backend != BackendKind::Engine || self.sleep == SleepTimer::AfterTrack {
+            return;
+        }
+        let Some(backend) = self.backend_for(BackendKind::Engine) else {
+            return;
+        };
+        let req = self.build_load_request(&next, &info, Duration::ZERO, true, cache_key);
+        if let Some(generation) = backend.queue_next(req) {
+            log::debug!("pre-queued next track into engine (gen {generation}): {}", next.name);
+            self.queued_next = Some(QueuedNextTrack {
+                track: next,
+                generation,
+                source: info,
+                takeover,
+            });
+        }
+    }
+
+    fn try_local_takeover(&self, track: &Track) -> Option<(StreamSource, LocalTakeoverInfo)> {
+        if !self.settings.prefer_local_lossless || track.key.provider == ProviderId::Local {
+            return None;
+        }
+        let matched = self.local.find_local_takeover(track, true)?;
+        let takeover = LocalTakeoverInfo {
+            local_track_id: matched.local_track_id,
+            file_path: matched.path,
+            format: matched.format,
+            quality: matched.quality,
+            bitrate: matched.bitrate,
+            sample_rate: matched.sample_rate,
+            bit_depth: matched.bit_depth,
+            channels: matched.channels,
+        };
+        Some((matched.stream, takeover))
     }
 
     fn start_current(&mut self, cx: &mut Context<Self>) {
@@ -589,43 +711,11 @@ impl AppState {
             self.backend().stop();
             self.active_backend = BackendKind::Engine;
         }
-        let dur_ms = if track.duration_ms > 0 {
-            track.duration_ms
-        } else {
-            info.duration_ms.unwrap_or(0)
-        };
-        let duration = Duration::from_millis(dur_ms);
-        if self.status.duration.is_zero() && !duration.is_zero() {
-            self.status.duration = duration;
+        let req = self.build_load_request(track, &info, start_at, autoplay, cache_key);
+        if self.status.duration.is_zero() && !req.duration.is_zero() {
+            self.status.duration = req.duration;
         }
-        let cache_meta = cache_key.as_ref().map(|_| CachedAudioMeta {
-            format: info.format.clone(),
-            quality: info.quality,
-            bitrate: info.bitrate,
-            size: info.size,
-            duration_ms: (dur_ms > 0).then_some(dur_ms),
-            gain_mb: info.gain_mb,
-        });
-        let gain = self.track_gain(info.gain_mb);
-        log::debug!(
-            "{}: loudness gain {:?} mB -> x{gain:.2}",
-            track.name,
-            info.gain_mb
-        );
-        let generation = backend.load(LoadRequest {
-            url: info.url.clone(),
-            size: (info.size > 0).then_some(info.size),
-            format: Some(info.format.clone()),
-            duration,
-            autoplay,
-            start_at,
-            headers: info.headers.clone(),
-            range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
-            range_end: info.range_end_ms.map(Duration::from_millis),
-            cache_key,
-            cache_meta,
-            gain,
-        });
+        let generation = backend.load(req);
         self.current_stream = Some(info);
         self.loaded_generation = Some(generation);
         self.failures = 0;
@@ -666,6 +756,9 @@ impl AppState {
             cache_key: None,
             cache_meta: None,
             gain: 1.0,
+            replay_gain_db: None,
+            bit_depth: None,
+            bitrate_kbps: None,
         });
         self.current_stream = None;
         self.loaded_generation = Some(generation);
@@ -688,15 +781,23 @@ impl AppState {
         let token = self.play_token;
         self.loaded_generation = None;
         self.prefetching = None;
+        self.queued_next = None;
+        for b in &self.backends {
+            b.clear_next();
+        }
         // Optimistic: show the new track immediately.
         self.status = Status {
             state: PlaybackState::Loading,
             position: start_at,
             duration: Duration::from_millis(track.duration_ms),
+            output_device: self.status.output_device.clone(),
+            signal_path: self.status.signal_path.clone(),
             ..Default::default()
         };
         if kind == LoadKind::Fresh {
             self.stream_refreshed = false;
+            self.current_takeover = None;
+            self.bypass_local_takeover = None;
             self.lyrics = Load::Loading;
             self.chapters.clear();
             if self.now_tab == NowTab::Chapters {
@@ -717,6 +818,25 @@ impl AppState {
         let cache_key = (track.key.provider != ProviderId::Local)
             .then(|| mono_audio::cache_key(track.key.provider, track.id(), quality));
 
+        // Fast path 0: transparent local lossless auto-takeover for online tracks.
+        if kind != LoadKind::QualitySwitch
+            && self.bypass_local_takeover.as_ref() != Some(&track.key)
+            && let Some((local_source, takeover)) = self.try_local_takeover(&track)
+        {
+            log::info!(
+                "local lossless takeover for '{}' -> {}",
+                track.name,
+                takeover.file_path.display()
+            );
+            self.current_takeover = Some(takeover);
+            self.load_into_engine(&track, local_source, start_at, autoplay, kind, None, cx);
+            if kind == LoadKind::Fresh {
+                self.load_track_aux(token, &track, cx);
+            }
+            return;
+        }
+        self.current_takeover = None;
+
         // Fast path 1: completed audio file already on disk (instant replay).
         if kind != LoadKind::Refresh
             && let Some(key) = &cache_key
@@ -736,6 +856,7 @@ impl AppState {
                 range_end_ms: None,
                 duration_ms: hit.meta.duration_ms,
                 gain_mb: hit.meta.gain_mb,
+                ..Default::default()
             };
             self.load_into_engine(&track, info, start_at, autoplay, kind, None, cx);
             if kind == LoadKind::Fresh {
@@ -935,40 +1056,104 @@ impl AppState {
     }
 
     fn maybe_prefetch_next(&mut self, cx: &mut Context<Self>) {
-        if self.status.state != PlaybackState::Playing {
+        if self.status.state != PlaybackState::Playing
+            || self.active_backend != BackendKind::Engine
+            || self.sleep == SleepTimer::AfterTrack
+        {
             return;
         }
         let dur = self.status.duration;
-        if dur < Duration::from_secs(12) {
+        if dur < Duration::from_secs(6) {
             return;
         }
         let rem = dur.saturating_sub(self.status.position);
+        let window = PREFETCH_REMAINING.max(Duration::from_millis(
+            u64::from(self.settings.crossfade_ms).saturating_add(6_000),
+        ));
         let past_three_quarters = self.status.position >= dur.mul_f32(0.75);
-        if rem > PREFETCH_REMAINING && !past_three_quarters {
+        if rem > window && !past_three_quarters {
             return;
         }
         let Some(next) = self.queue.peek_next(true).cloned() else {
             return;
         };
-        if next.key.provider == ProviderId::Local {
-            return;
-        }
-        if self.current_track().is_some_and(|c| c.key == next.key) {
+        if self
+            .queued_next
+            .as_ref()
+            .is_some_and(|q| q.track.key == next.key)
+        {
             return;
         }
         let quality = self.settings.quality;
         let key = (next.key.clone(), quality);
-        let ck = mono_audio::cache_key(next.key.provider, next.id(), quality);
-        if self.audio_cache.lookup(&ck).is_some() {
+
+        // Fast path A: online track eligible for local lossless auto-takeover.
+        if let Some((local_source, takeover)) = self.try_local_takeover(&next) {
+            self.queue_next_into_engine(next, local_source, Some(takeover), None);
             return;
         }
-        if self
+
+        // Fast path B: local track (resolve and hand straight to engine for true gapless/crossfade).
+        if next.key.provider == ProviderId::Local {
+            if self.prefetching.as_ref() == Some(&key) {
+                return;
+            }
+            let Some(p) = self.provider(ProviderId::Local) else {
+                return;
+            };
+            self.prefetching = Some(key.clone());
+            let id = next.id().to_string();
+            let next_track = next.clone();
+            self.io(
+                cx,
+                async move { p.stream(&id, quality).await },
+                move |this, res, _| {
+                    if this.prefetching.as_ref() != Some(&key) {
+                        return;
+                    }
+                    this.prefetching = None;
+                    if let Ok(PlaybackRoute::Stream(info)) = res {
+                        this.queue_next_into_engine(next_track, info, None, None);
+                    }
+                },
+            );
+            return;
+        }
+
+        // Fast path C: online track already cached on disk.
+        let ck = mono_audio::cache_key(next.key.provider, next.id(), quality);
+        if let Some(hit) = self.audio_cache.lookup(&ck) {
+            let info = StreamSource {
+                url: hit.path.to_string_lossy().into_owned(),
+                headers: Vec::new(),
+                expires_at: None,
+                bitrate: hit.meta.bitrate,
+                size: hit.meta.size,
+                format: hit.meta.format,
+                trial: false,
+                quality: hit.meta.quality,
+                range_start_ms: None,
+                range_end_ms: None,
+                duration_ms: hit.meta.duration_ms,
+                gain_mb: hit.meta.gain_mb,
+                ..Default::default()
+            };
+            self.queue_next_into_engine(next, info, None, None);
+            return;
+        }
+
+        // Fast path D: already resolved & prefetched URL -> queue it into engine now.
+        if let Some(pre) = self
             .prefetched
             .as_ref()
-            .is_some_and(|p| p.key == key && !p.source.expires_within(60_000))
+            .filter(|p| p.key == key && !p.source.expires_within(60_000))
         {
+            let source = pre.source.clone();
+            let ck = (!source.trial).then(|| pre.cache_key.clone());
+            self.queue_next_into_engine(next, source, None, ck);
             return;
         }
+
         if self.prefetching.as_ref() == Some(&key) {
             return;
         }
@@ -979,6 +1164,7 @@ impl AppState {
         self.prefetching = Some(key.clone());
         let id = next.id().to_string();
         let next_dur = next.duration_ms;
+        let next_track = next.clone();
         self.io(
             cx,
             async move { p.stream(&id, quality).await },
@@ -1016,12 +1202,14 @@ impl AppState {
                         limit_bytes: DEFAULT_PREFETCH_BYTES,
                     });
                 }
+                let ck_opt = Some(ck.clone());
                 this.prefetched = Some(PrefetchedStream {
                     key,
                     cache_key: ck,
-                    source: info,
+                    source: info.clone(),
                 });
-                log::debug!("prefetched next track stream: {}", next.name);
+                this.queue_next_into_engine(next_track, info, None, ck_opt);
+                log::debug!("prefetched & pre-queued next track stream: {}", next.name);
             },
         );
     }
@@ -1029,17 +1217,28 @@ impl AppState {
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.check_sleep_timer(cx);
         let Some(generation) = self.loaded_generation else {
-            let dev = self.backend().status().output_device;
-            if dev != self.status.output_device {
-                self.status.output_device = dev;
+            let st = self.backend().status();
+            let dev_changed = st.output_device != self.status.output_device;
+            let sp_changed = st.signal_path != self.status.signal_path;
+            if dev_changed || sp_changed {
+                let new_dev = st.output_device.clone();
+                self.status.output_device = st.output_device;
+                self.status.signal_path = st.signal_path;
+                if dev_changed {
+                    self.on_active_output_device_changed(new_dev, cx);
+                }
                 cx.notify();
             }
             return;
         };
-        // Events first: they decide auto-advance and URL refresh.
+        // Events first: they decide seamless transitions, auto-advance, and URL refresh.
         let mut ended = false;
+        let mut transitioned_to: Option<u64> = None;
         for event in self.backend().drain_events() {
             match event {
+                PlaybackEvent::Transitioned { from, to } if from == generation => {
+                    transitioned_to = Some(to);
+                }
                 PlaybackEvent::Ended(g) if g == generation => ended = true,
                 PlaybackEvent::Failed {
                     generation: g,
@@ -1069,6 +1268,48 @@ impl AppState {
                 _ => {}
             }
         }
+        if let Some(next_gen) = transitioned_to
+            && self
+                .queued_next
+                .as_ref()
+                .is_some_and(|q| q.generation == next_gen)
+        {
+            let queued = self.queued_next.take().unwrap();
+            self.clear_current_position();
+            self.queue.advance(true);
+            self.play_token += 1;
+            let token = self.play_token;
+            self.loaded_generation = Some(next_gen);
+            self.stream_refreshed = false;
+            self.stream_quality = queued.source.quality;
+            self.current_stream = Some(queued.source);
+            self.current_takeover = queued.takeover;
+            self.bypass_local_takeover = None;
+            self.prefetched = None;
+            self.prefetching = None;
+            self.lyrics = Load::Loading;
+            self.chapters.clear();
+            if self.now_tab == NowTab::Chapters {
+                self.now_tab = NowTab::Lyrics;
+            }
+            self.track_qualities = None;
+            self.comment_view = CommentView::Hot;
+            self.record_recent(&queued.track);
+            self.load_track_social(token, &queued.track, cx);
+            self.load_track_aux(token, &queued.track, cx);
+            self.save_playback_queue();
+            let s = self.backend().status();
+            let prev_dev = self.status.output_device.clone();
+            self.status = s;
+            if self.status.duration.is_zero() && queued.track.duration_ms > 0 {
+                self.status.duration = Duration::from_millis(queued.track.duration_ms);
+            }
+            if self.status.output_device != prev_dev {
+                self.on_active_output_device_changed(self.status.output_device.clone(), cx);
+            }
+            cx.notify();
+            return;
+        }
         if ended && self.sleep == SleepTimer::AfterTrack {
             // Sleep timer "after this track": stop instead of advancing.
             self.clear_current_position();
@@ -1095,8 +1336,10 @@ impl AppState {
         if s.generation != generation {
             return;
         }
+        let dev_changed = s.output_device != self.status.output_device;
         let changed = s.state != self.status.state
-            || s.output_device != self.status.output_device
+            || dev_changed
+            || s.signal_path != self.status.signal_path
             || s.position.as_millis() / 100 != self.status.position.as_millis() / 100
             || (s.buffered - self.status.buffered).abs() > 0.01;
         if !changed {
@@ -1107,6 +1350,9 @@ impl AppState {
         self.status = s;
         if self.status.duration.is_zero() {
             self.status.duration = duration;
+        }
+        if dev_changed {
+            self.on_active_output_device_changed(self.status.output_device.clone(), cx);
         }
         if self.status.state == PlaybackState::Playing {
             self.maybe_extend_queue(cx);

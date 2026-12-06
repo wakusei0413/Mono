@@ -15,6 +15,7 @@ mod search_box;
 mod settings;
 mod sidebar;
 mod title_bar;
+mod track_properties;
 mod tracks;
 pub mod widgets;
 

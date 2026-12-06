@@ -1,13 +1,14 @@
 //! Shared data types, routes, settings, and page models owned by [super::AppState].
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mono_audio::DEFAULT_CACHE_LIMIT_MB;
+use mono_audio::{DEFAULT_CACHE_LIMIT_MB, EqConfig};
 use mono_core::{
     AlbumSummary, ArtistSummary, Capability, MusicProvider, PlayMode, PlaylistSummary, ProviderId,
-    Quality, StreamSource, Track, TrackKey, UserProfile,
+    Quality, ReplayGainMode, StreamSource, Track, TrackKey, UserProfile,
 };
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -281,6 +282,20 @@ pub struct Settings {
     pub transcript_mode: bool,
     /// Preferred audio output device name (`None` = follow system default).
     pub output_device: Option<String>,
+    /// Use native Windows WASAPI Exclusive (Bit-Perfect) output when available.
+    pub wasapi_exclusive: bool,
+    /// Crossfade duration in milliseconds (`0` = sample-accurate gapless playback).
+    pub crossfade_ms: u32,
+    /// ReplayGain loudness mode (`Off`, `Track`, `Album`).
+    pub replay_gain_mode: ReplayGainMode,
+    /// Automatically substitute a local lossless file when playing an online track.
+    pub prefer_local_lossless: bool,
+    /// Active 10-band Parametric EQ configuration.
+    pub eq: EqConfig,
+    /// Per-output-device saved EQ profiles (keyed by device name).
+    pub device_eq_profiles: BTreeMap<String, EqConfig>,
+    /// Automatically switch EQ profile when the active output device changes.
+    pub auto_switch_device_eq: bool,
 }
 
 impl Default for Settings {
@@ -307,8 +322,44 @@ impl Default for Settings {
             speed: 1.0,
             transcript_mode: false,
             output_device: None,
+            wasapi_exclusive: false,
+            crossfade_ms: 0,
+            replay_gain_mode: ReplayGainMode::Track,
+            prefer_local_lossless: true,
+            eq: EqConfig::flat(),
+            device_eq_profiles: BTreeMap::new(),
+            auto_switch_device_eq: true,
         }
     }
+}
+
+/// Active local lossless file transparently substituted for an online track.
+#[derive(Debug, Clone)]
+pub struct LocalTakeoverInfo {
+    pub local_track_id: String,
+    pub file_path: PathBuf,
+    pub format: String,
+    pub quality: Quality,
+    pub bitrate: u64,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+}
+
+/// Next track already pre-loaded into the audio engine for gapless/crossfade handoff.
+pub(super) struct QueuedNextTrack {
+    pub(super) track: Track,
+    pub(super) generation: u64,
+    pub(super) source: StreamSource,
+    pub(super) takeover: Option<LocalTakeoverInfo>,
+}
+
+/// View mode on the Local Music "All Songs" page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalLibraryView {
+    #[default]
+    All,
+    Folders,
 }
 
 pub(super) struct PrefetchedStream {

@@ -98,6 +98,14 @@ pub struct AppState {
     prefetched: Option<PrefetchedStream>,
     /// Upcoming `(track, quality)` whose `stream()` call is currently in flight.
     prefetching: Option<(TrackKey, Quality)>,
+    /// Next track already pre-loaded into the audio engine for gapless/crossfade handoff.
+    queued_next: Option<QueuedNextTrack>,
+    /// Active local lossless file transparently substituted for the current online track.
+    pub current_takeover: Option<LocalTakeoverInfo>,
+    /// If set to the current track key, skip local lossless auto-takeover for this play.
+    bypass_local_takeover: Option<TrackKey>,
+    /// Last output device name seen by per-device EQ auto-switching.
+    last_eq_device: Option<String>,
     /// Last time playback position was written to SQLite (throttles periodic saves).
     last_playback_save: Instant,
     /// Queue structure/cursor/mode changed since last full `playback_queue` write.
@@ -290,6 +298,18 @@ impl AppState {
         if settings.output_device.is_some() {
             engine.set_output_device(settings.output_device.clone());
         }
+        engine.set_exclusive_mode(settings.wasapi_exclusive);
+        settings.crossfade_ms = settings.crossfade_ms.min(12_000);
+        engine.set_crossfade_ms(settings.crossfade_ms);
+        let initial_status = engine.status();
+        let initial_device = initial_status.output_device.clone();
+        if settings.auto_switch_device_eq
+            && let Some(dev) = initial_device.as_deref()
+            && let Some(saved_eq) = settings.device_eq_profiles.get(dev).cloned()
+        {
+            settings.eq = saved_eq;
+        }
+        engine.set_eq(settings.eq.clone());
         let spotify_player = Arc::new(SpotifyPlayer::new(Arc::new(move || spotify.web_cookies())));
         spotify_player.set_volume(settings.volume);
 
@@ -316,7 +336,8 @@ impl AppState {
                         duration: Duration::from_millis(dur_ms),
                         buffered: 0.0,
                         generation: 0,
-                        output_device: engine.status().output_device,
+                        output_device: initial_status.output_device.clone(),
+                        signal_path: initial_status.signal_path.clone(),
                     };
                     (snap.queue, st, true, dirty)
                 } else {
@@ -438,6 +459,10 @@ impl AppState {
             stream_refreshed: false,
             prefetched: None,
             prefetching: None,
+            queued_next: None,
+            current_takeover: None,
+            bypass_local_takeover: None,
+            last_eq_device: initial_device,
             last_playback_save: Instant::now(),
             queue_dirty,
             home: cached_home,

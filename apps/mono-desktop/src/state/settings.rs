@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
-use mono_audio::{CacheStats, PlaybackState};
-use mono_core::Quality;
+use mono_audio::{CacheStats, EqConfig, PlaybackState};
+use mono_core::{Quality, ReplayGainMode, StreamSource};
 use rust_i18n::t;
 
 use super::{
@@ -131,6 +131,9 @@ impl AppState {
             b.set_output_device(normalized.clone());
         }
         self.save_settings();
+        if let Some(dev) = normalized {
+            self.on_active_output_device_changed(Some(dev), cx);
+        }
         cx.notify();
     }
 
@@ -141,30 +144,248 @@ impl AppState {
             .or_else(|| self.backend().status().output_device)
     }
 
+    pub fn set_wasapi_exclusive(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.wasapi_exclusive == on {
+            return;
+        }
+        self.settings.wasapi_exclusive = on;
+        for b in &self.backends {
+            b.set_exclusive_mode(on);
+        }
+        self.save_settings();
+        let msg = if on {
+            t!("settings.wasapi_enabled_toast")
+        } else {
+            t!("settings.wasapi_disabled_toast")
+        };
+        cx.emit(AppEvent::Notify(msg.into_owned()));
+        cx.notify();
+    }
+
+    /// One-click direct audiophile chain: enables WASAPI Exclusive (on Windows)
+    /// and bypasses ReplayGain, PEQ, crossfade, and speed changes without
+    /// altering user volume.
+    pub fn enable_direct_chain(&mut self, cx: &mut Context<Self>) {
+        if mono_audio::supports_wasapi_exclusive() {
+            self.settings.wasapi_exclusive = true;
+        }
+        self.settings.replay_gain_mode = ReplayGainMode::Off;
+        self.settings.normalize = false;
+        self.settings.eq.enabled = false;
+        self.settings.speed = 1.0;
+        self.settings.crossfade_ms = 0;
+        if self.settings.auto_switch_device_eq
+            && let Some(dev) = self.active_output_device()
+        {
+            self.settings
+                .device_eq_profiles
+                .insert(dev, self.settings.eq.clone());
+        }
+        for b in &self.backends {
+            b.set_exclusive_mode(self.settings.wasapi_exclusive);
+            b.set_gain_with_db(1.0, None);
+            b.set_eq(self.settings.eq.clone());
+            b.set_speed(1.0);
+            b.set_crossfade_ms(0);
+        }
+        self.save_settings();
+        cx.emit(AppEvent::Notify(
+            t!("signal_path.direct_chain_toast").into_owned(),
+        ));
+        cx.notify();
+    }
+
+    pub fn set_crossfade_ms(&mut self, ms: u32, cx: &mut Context<Self>) {
+        let clamped = ms.min(12_000);
+        if self.settings.crossfade_ms == clamped {
+            return;
+        }
+        self.settings.crossfade_ms = clamped;
+        for b in &self.backends {
+            b.set_crossfade_ms(clamped);
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_prefer_local_lossless(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.prefer_local_lossless == on {
+            return;
+        }
+        self.settings.prefer_local_lossless = on;
+        self.clear_prefetch();
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Amplitude factor and dB delta for a stream's loudness gain under the current ReplayGain mode.
+    pub(super) fn track_gain_pair(&self, stream: Option<&StreamSource>) -> (f32, Option<f32>) {
+        let Some(stream) = stream else {
+            return (1.0, None);
+        };
+        let mb = mono_core::select_replay_gain_mb(
+            self.settings.replay_gain_mode,
+            stream.gain_mb,
+            stream.album_gain_mb,
+        );
+        match mb {
+            Some(v) => (mono_core::gain_factor(Some(v)), Some(v as f32 / 100.0)),
+            None => (1.0, None),
+        }
+    }
+
+    pub fn set_replay_gain_mode(&mut self, mode: ReplayGainMode, cx: &mut Context<Self>) {
+        self.settings.replay_gain_mode = mode;
+        self.settings.normalize = mode != ReplayGainMode::Off;
+        self.save_settings();
+        let (gain, db) = self.track_gain_pair(self.current_stream.as_ref());
+        self.backend().set_gain_with_db(gain, db);
+        cx.notify();
+    }
+
+    pub fn set_eq(&mut self, mut cfg: EqConfig, cx: &mut Context<Self>) {
+        cfg.preamp_db = cfg.preamp_db.clamp(-12.0, 12.0);
+        for b in &mut cfg.bands {
+            b.gain_db = b.gain_db.clamp(-12.0, 12.0);
+            b.freq_hz = b.freq_hz.clamp(20.0, 20_000.0);
+            b.q = b.q.clamp(0.1, 18.0);
+        }
+        self.settings.eq = cfg.clone();
+        for b in &self.backends {
+            b.set_eq(cfg.clone());
+        }
+        if self.settings.auto_switch_device_eq
+            && let Some(dev) = self.active_output_device()
+        {
+            self.settings.device_eq_profiles.insert(dev.clone(), cfg);
+            self.last_eq_device = Some(dev);
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn set_eq_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut cfg = self.settings.eq.clone();
+        cfg.enabled = enabled;
+        self.set_eq(cfg, cx);
+    }
+
+    pub fn set_eq_preamp(&mut self, preamp_db: f32, cx: &mut Context<Self>) {
+        let mut cfg = self.settings.eq.clone();
+        cfg.preamp_db = preamp_db.clamp(-12.0, 12.0);
+        self.set_eq(cfg, cx);
+    }
+
+    pub fn set_eq_band_gain(&mut self, idx: usize, gain_db: f32, cx: &mut Context<Self>) {
+        let mut cfg = self.settings.eq.clone();
+        if let Some(band) = cfg.bands.get_mut(idx) {
+            band.gain_db = gain_db.clamp(-12.0, 12.0);
+            cfg.preset = None;
+            cfg.enabled = true;
+            self.set_eq(cfg, cx);
+        }
+    }
+
+    pub fn apply_eq_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) {
+        let Some(mut cfg) = EqConfig::from_preset(preset_id) else {
+            return;
+        };
+        if preset_id == "flat" {
+            cfg.enabled = self.settings.eq.enabled;
+        }
+        self.set_eq(cfg, cx);
+    }
+
+    pub fn reset_eq(&mut self, cx: &mut Context<Self>) {
+        self.set_eq(EqConfig::flat(), cx);
+    }
+
+    pub fn import_autoeq(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let cfg = EqConfig::parse_autoeq(text)?;
+        let bands = cfg.bands.len();
+        self.set_eq(cfg, cx);
+        cx.emit(AppEvent::Notify(
+            t!("settings.eq_autoeq_imported", count = bands).into_owned(),
+        ));
+        Ok(())
+    }
+
+    pub fn set_auto_switch_device_eq(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.auto_switch_device_eq == on {
+            return;
+        }
+        self.settings.auto_switch_device_eq = on;
+        if on && let Some(dev) = self.active_output_device() {
+            self.last_eq_device = Some(dev.clone());
+            if let Some(saved) = self.settings.device_eq_profiles.get(&dev).cloned() {
+                self.settings.eq = saved.clone();
+                for b in &self.backends {
+                    b.set_eq(saved.clone());
+                }
+            } else {
+                self.settings
+                    .device_eq_profiles
+                    .insert(dev, self.settings.eq.clone());
+            }
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn delete_device_eq_profile(&mut self, device: &str, cx: &mut Context<Self>) {
+        if self.settings.device_eq_profiles.remove(device).is_some() {
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    /// React to an audio output device switch (manual or hardware hotplug) by
+    /// loading the saved per-device EQ profile when enabled.
+    pub(super) fn on_active_output_device_changed(
+        &mut self,
+        new_device: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if new_device == self.last_eq_device {
+            return;
+        }
+        self.last_eq_device = new_device.clone();
+        if !self.settings.auto_switch_device_eq {
+            return;
+        }
+        let Some(dev) = new_device else {
+            return;
+        };
+        if let Some(profile) = self.settings.device_eq_profiles.get(&dev).cloned() {
+            if self.settings.eq != profile {
+                self.settings.eq = profile.clone();
+                for b in &self.backends {
+                    b.set_eq(profile.clone());
+                }
+                self.save_settings();
+                cx.emit(AppEvent::Notify(
+                    t!("settings.eq_device_switched", device = dev).into_owned(),
+                ));
+            }
+        } else if self.settings.eq.is_active() {
+            let flat = EqConfig::flat();
+            self.settings.eq = flat.clone();
+            for b in &self.backends {
+                b.set_eq(flat.clone());
+            }
+            self.save_settings();
+            cx.emit(AppEvent::Notify(
+                t!("settings.eq_device_flat", device = dev).into_owned(),
+            ));
+        }
+    }
+
     pub fn set_transcript_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.settings.transcript_mode == on {
             return;
         }
         self.settings.transcript_mode = on;
         self.save_settings();
-        cx.notify();
-    }
-
-    /// Amplitude factor for a stream's loudness gain (1.0 when off).
-    pub(super) fn track_gain(&self, gain_mb: Option<i32>) -> f32 {
-        if self.settings.normalize {
-            mono_core::gain_factor(gain_mb)
-        } else {
-            1.0
-        }
-    }
-
-    pub fn set_normalize(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.settings.normalize = on;
-        self.save_settings();
-        // Apply to the playing track right away.
-        let gain = self.track_gain(self.current_stream.as_ref().and_then(|s| s.gain_mb));
-        self.backend().set_gain(gain);
         cx.notify();
     }
 
@@ -188,6 +409,9 @@ impl AppState {
     pub fn set_sleep_timer(&mut self, timer: SleepTimer, cx: &mut Context<Self>) {
         self.restore_sleep_fade();
         self.sleep = timer;
+        if timer == SleepTimer::AfterTrack {
+            self.clear_prefetch();
+        }
         let msg = match timer {
             SleepTimer::Off => t!("sleep.cancelled"),
             SleepTimer::At(at) => {

@@ -7,8 +7,8 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_audio::PlaybackState;
-use mono_core::{PlayMode, Quality, format_duration};
+use mono_audio::{OutputMode, PlaybackState};
+use mono_core::{PlayMode, Quality, ReplayGainMode, format_duration};
 use rust_i18n::t;
 
 /// An icon button with a small counter at its top-right, like "100w+".
@@ -89,7 +89,9 @@ impl MonoApp {
         let official = s.on_official_player();
         let sleep = s.sleep;
         let sleep_left = s.sleep_remaining();
-        let normalize = s.settings.normalize;
+        let rg_mode = s.settings.replay_gain_mode;
+        let signal_path = status.signal_path.clone();
+        let takeover = s.current_takeover.clone();
         let mini_open = self.is_mini_open();
         let desktop_lyrics_open = self.is_desktop_lyrics_open();
         let desktop_lyrics_locked = self.is_desktop_lyrics_locked();
@@ -403,6 +405,7 @@ impl MonoApp {
                                         .first()
                                         .filter(|a| !a.id.is_empty())
                                         .cloned();
+                                    let has_takeover = takeover.is_some();
                                     Button::new("more-now")
                                         .ghost()
                                         .small()
@@ -426,6 +429,51 @@ impl MonoApp {
                                                                 this.open_add_to_playlist(
                                                                     track, window, cx,
                                                                 )
+                                                            });
+                                                        }),
+                                                    );
+                                                }
+                                                menu = menu.item(PopupMenuItem::separator());
+                                                if !official {
+                                                    let app = app_more.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(t!("signal_path.title"))
+                                                            .icon(lucide("activity"))
+                                                            .on_click(move |_, window, cx| {
+                                                                app.update(cx, |this, cx| {
+                                                                    this.open_signal_path_dialog(
+                                                                        window, cx,
+                                                                    )
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                {
+                                                    let app = app_more.clone();
+                                                    let track = t_more.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(t!("properties.title"))
+                                                            .icon(lucide("info"))
+                                                            .on_click(move |_, window, cx| {
+                                                                let track = track.clone();
+                                                                app.update(cx, |this, cx| {
+                                                                    this.open_track_properties(
+                                                                        track, window, cx,
+                                                                    )
+                                                                });
+                                                            }),
+                                                    );
+                                                }
+                                                if has_takeover {
+                                                    let state = state_more.clone();
+                                                    menu = menu.item(
+                                                        PopupMenuItem::new(t!(
+                                                            "signal_path.use_online"
+                                                        ))
+                                                        .icon(lucide("refresh-cw"))
+                                                        .on_click(move |_, _, cx| {
+                                                            state.update(cx, |s, cx| {
+                                                                s.play_original_online_stream(cx)
                                                             });
                                                         }),
                                                     );
@@ -599,19 +647,60 @@ impl MonoApp {
                                     }),
                             ),
                     )
-                    // Right: time, speed, quality, lyrics, volume
+                    // Right: time, signal path, speed, quality, lyrics, volume
                     .child(
                         h_flex()
-                            .w(sz(370.))
+                            .w(sz(410.))
                             .flex_none()
                             .justify_end()
-                            .gap_2()
+                            .gap_1p5()
                             .items_center()
                             .child(div().text_xs().text_color(muted).child(format!(
                                 "{} / {}",
                                 format_duration(status.position.as_millis() as u64),
                                 format_duration(status.duration.as_millis() as u64)
                             )))
+                            .when(!official && has_track, |d| {
+                                let badge_text = super::track_properties::signal_path_short_badge(
+                                    &signal_path,
+                                    takeover.as_ref(),
+                                );
+                                let highlight = if signal_path.bit_perfect || takeover.is_some() {
+                                    Some(theme.success)
+                                } else if signal_path.output_mode == OutputMode::WasapiExclusive
+                                    || signal_path.eq_active
+                                {
+                                    Some(hsla(211. / 360., 0.85, 0.52, 1.0))
+                                } else {
+                                    None
+                                };
+                                let tip = if signal_path.bit_perfect {
+                                    t!("signal_path.bar_tip_bit_perfect").into_owned()
+                                } else if takeover.is_some() {
+                                    t!("signal_path.bar_tip_takeover").into_owned()
+                                } else {
+                                    t!("signal_path.bar_tip").into_owned()
+                                };
+                                d.child(
+                                    Button::new("signal-path")
+                                        .outline()
+                                        .xsmall()
+                                        .icon(lucide("activity"))
+                                        .label(badge_text)
+                                        .text_color(highlight.unwrap_or(muted))
+                                        .when(p > 0.0, |b| {
+                                            b.bg(transparent_black()).border_color(
+                                                highlight
+                                                    .map(|c| c.opacity(0.8))
+                                                    .unwrap_or_else(|| muted.opacity(0.6)),
+                                            )
+                                        })
+                                        .tooltip(tip)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_signal_path_dialog(window, cx);
+                                        })),
+                                )
+                            })
                             .when(!official, |d| {
                                 let state = state.clone();
                                 let active_speed = (speed - 1.0).abs() >= 0.01;
@@ -736,22 +825,31 @@ impl MonoApp {
                                                     Some(m),
                                                 ));
                                             }
-                                            let normalize_state = state.clone();
-                                            menu.item(item(
-                                                t!("sleep.after_track").into_owned(),
-                                                sleep == SleepTimer::AfterTrack,
-                                                None,
-                                            ))
-                                            .separator()
-                                            .item(
-                                                PopupMenuItem::new(t!("sleep.normalize"))
-                                                    .checked(normalize)
-                                                    .on_click(move |_, _, cx| {
-                                                        normalize_state.update(cx, |s, cx| {
-                                                            s.set_normalize(!normalize, cx)
-                                                        })
-                                                    }),
-                                            )
+                                            let mut menu = menu
+                                                .item(item(
+                                                    t!("sleep.after_track").into_owned(),
+                                                    sleep == SleepTimer::AfterTrack,
+                                                    None,
+                                                ))
+                                                .separator()
+                                                .label(t!("settings.replay_gain"));
+                                            for mode in ReplayGainMode::ALL {
+                                                let rg_state = state.clone();
+                                                let label =
+                                                    super::track_properties::replay_gain_mode_label(
+                                                        mode,
+                                                    );
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label)
+                                                        .checked(rg_mode == mode)
+                                                        .on_click(move |_, _, cx| {
+                                                            rg_state.update(cx, |s, cx| {
+                                                                s.set_replay_gain_mode(mode, cx)
+                                                            })
+                                                        }),
+                                                );
+                                            }
+                                            menu
                                         },
                                     )
                             })

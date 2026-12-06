@@ -2,7 +2,7 @@
 
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tag::Tag;
@@ -12,7 +12,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{ProviderId, Quality};
+use mono_audio::{EQ_PRESETS, OutputMode};
+use mono_core::{ProviderId, Quality, ReplayGainMode};
 use rust_i18n::t;
 
 use crate::assets::own;
@@ -101,6 +102,85 @@ fn badge(id: ProviderId) -> impl IntoElement {
         .justify_center()
         .text_color(white())
         .child(icon.size(sz(24.)))
+}
+
+fn open_autoeq_import_dialog(state: Entity<AppState>, window: &mut Window, cx: &mut App) {
+    let input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .rows(8)
+            .placeholder(t!("settings.eq_autoeq_placeholder"))
+    });
+    input.update(cx, |st, cx| st.focus(window, cx));
+    let input_ok = input.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let state = state.clone();
+        let input_ok = input_ok.clone();
+        let muted = cx.theme().muted_foreground;
+        dialog
+            .title(t!("settings.eq_autoeq_title"))
+            .w(sz(520.))
+            .child(
+                v_flex()
+                    .gap_3()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("settings.eq_autoeq_hint")),
+                    )
+                    .child(div().h(sz(210.)).child(Textarea::new(&input).h_full()))
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("autoeq-cancel")
+                                    .label(t!("common.cancel"))
+                                    .outline()
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("autoeq-import-ok")
+                                    .label(t!("settings.eq_autoeq_apply"))
+                                    .primary()
+                                    .on_click(move |_, window, cx| {
+                                        let text = input_ok.read(cx).value().to_string();
+                                        let res =
+                                            state.update(cx, |s, cx| s.import_autoeq(&text, cx));
+                                        match res {
+                                            Ok(()) => window.close_dialog(cx),
+                                            Err(err) => {
+                                                window.push_notification(
+                                                    Notification::error(
+                                                        t!(
+                                                            "settings.eq_autoeq_failed",
+                                                            error = err
+                                                        )
+                                                        .into_owned(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+    });
+}
+
+fn format_eq_freq(hz: f32) -> String {
+    if hz >= 1000.0 {
+        let khz = hz / 1000.0;
+        if (khz - khz.round()).abs() < 0.05 {
+            format!("{}k", khz.round() as u32)
+        } else {
+            format!("{khz:.1}k")
+        }
+    } else {
+        format!("{}", hz.round() as u32)
+    }
 }
 
 fn pick_local_folders_for(state: Entity<AppState>, cx: &mut App) {
@@ -753,6 +833,411 @@ impl SettingsWindow {
             ))
             .into_any_element()
     }
+
+    #[inline(never)]
+    fn render_peq_section(&self, cx: &App) -> AnyElement {
+        let state = self.state.clone();
+        let s = self.state.read(cx);
+        let eq = s.settings.eq.clone();
+        let auto_dev = s.settings.auto_switch_device_eq;
+        let active_dev = s.active_output_device();
+        let saved_devices: Vec<String> = s.settings.device_eq_profiles.keys().cloned().collect();
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let primary = theme.primary;
+        let warning = theme.warning;
+
+        let eq_toggle = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("eq-on")
+                    .label(t!("common.on"))
+                    .selected(eq.enabled)
+                    .when(eq.enabled, |b| b.primary())
+                    .when(!eq.enabled, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_eq_enabled(true, cx)))
+            })
+            .child({
+                let state = state.clone();
+                Button::new("eq-off")
+                    .label(t!("settings.eq_bypass"))
+                    .selected(!eq.enabled)
+                    .when(!eq.enabled, |b| b.primary())
+                    .when(eq.enabled, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_eq_enabled(false, cx)))
+            });
+
+        let auto_dev_toggle = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("eq-dev-auto-on")
+                    .label(t!("common.on"))
+                    .selected(auto_dev)
+                    .when(auto_dev, |b| b.primary())
+                    .when(!auto_dev, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_auto_switch_device_eq(true, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("eq-dev-auto-off")
+                    .label(t!("common.off"))
+                    .selected(!auto_dev)
+                    .when(!auto_dev, |b| b.primary())
+                    .when(auto_dev, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_auto_switch_device_eq(false, cx))
+                    })
+            });
+
+        let device_hint = match &active_dev {
+            Some(dev) => t!(
+                "settings.eq_auto_device_hint_active",
+                device = dev,
+                count = saved_devices.len()
+            )
+            .into_owned(),
+            None => t!("settings.eq_auto_device_hint").into_owned(),
+        };
+
+        // Preset row + Import AutoEQ + Reset
+        let presets_row = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_2()
+            .items_center()
+            .children(EQ_PRESETS.iter().map(|preset| {
+                let state = state.clone();
+                let id = preset.id;
+                let selected = eq.preset.as_deref() == Some(id);
+                Button::new(SharedString::from(format!("eq-preset-{id}")))
+                    .small()
+                    .label(super::track_properties::eq_preset_label(id))
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.apply_eq_preset(id, cx));
+                    })
+            }))
+            .child({
+                let state = state.clone();
+                Button::new("eq-import-autoeq")
+                    .small()
+                    .outline()
+                    .icon(lucide("file-text"))
+                    .label(t!("settings.eq_import_autoeq"))
+                    .on_click(move |_, window, cx| {
+                        open_autoeq_import_dialog(state.clone(), window, cx);
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("eq-reset")
+                    .small()
+                    .outline()
+                    .label(t!("settings.eq_reset"))
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.reset_eq(cx)))
+            });
+
+        // Preamp control
+        let preamp = eq.preamp_db;
+        let preamp_controls = h_flex()
+            .gap_1p5()
+            .items_center()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(t!("settings.eq_preamp")),
+            )
+            .child({
+                let state = state.clone();
+                Button::new("eq-preamp-m1")
+                    .xsmall()
+                    .outline()
+                    .label("-1")
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_eq_preamp(preamp - 1.0, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("eq-preamp-m05")
+                    .xsmall()
+                    .outline()
+                    .label("-0.5")
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_eq_preamp(preamp - 0.5, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("eq-preamp-val")
+                    .xsmall()
+                    .ghost()
+                    .label(format!("{preamp:+.1} dB"))
+                    .tooltip(t!("settings.eq_click_reset_zero"))
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_eq_preamp(0.0, cx)))
+            })
+            .child({
+                let state = state.clone();
+                Button::new("eq-preamp-p05")
+                    .xsmall()
+                    .outline()
+                    .label("+0.5")
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_eq_preamp(preamp + 0.5, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("eq-preamp-p1")
+                    .xsmall()
+                    .outline()
+                    .label("+1")
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_eq_preamp(preamp + 1.0, cx))
+                    })
+            });
+
+        // Visual 10-band (or imported N-band) equalizer strip
+        let half_h = 46.0_f32;
+        let band_cols = h_flex()
+            .w_full()
+            .flex_wrap()
+            .justify_between()
+            .gap_1p5()
+            .children(eq.bands.iter().enumerate().map(|(idx, band)| {
+                let state_up = state.clone();
+                let state_dn = state.clone();
+                let state_zero = state.clone();
+                let gain = band.gain_db;
+                let frac = (gain.abs() / 12.0).clamp(0.0, 1.0);
+                let bar_px = (frac * half_h).max(if gain.abs() > 0.05 { 2.0 } else { 0.0 });
+                let pos_h = if gain > 0.0 { bar_px } else { 0.0 };
+                let neg_h = if gain < 0.0 { bar_px } else { 0.0 };
+                let bar_color = if !eq.enabled {
+                    muted.opacity(0.45)
+                } else if gain >= 0.0 {
+                    primary
+                } else {
+                    warning
+                };
+
+                v_flex()
+                    .w(sz(58.))
+                    .items_center()
+                    .gap_1()
+                    .py_2()
+                    .px_1()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary.opacity(0.45))
+                    .child(
+                        Button::new(SharedString::from(format!("eq-b-up-{idx}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(lucide("plus"))
+                            .on_click(move |_, _, cx| {
+                                state_up.update(cx, |s, cx| s.set_eq_band_gain(idx, gain + 1.0, cx))
+                            }),
+                    )
+                    // Vertical bipolar meter
+                    .child(
+                        v_flex()
+                            .w(sz(10.))
+                            .h(sz(half_h * 2.0 + 2.0))
+                            .rounded_full()
+                            .bg(theme.border.opacity(0.65))
+                            .overflow_hidden()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(sz(half_h))
+                                    .flex()
+                                    .items_end()
+                                    .child(div().w_full().h(sz(pos_h)).bg(bar_color)),
+                            )
+                            .child(div().w_full().h(sz(2.)).bg(theme.muted_foreground.opacity(0.5)))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(sz(half_h))
+                                    .flex()
+                                    .items_start()
+                                    .child(div().w_full().h(sz(neg_h)).bg(bar_color)),
+                            ),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("eq-b-dn-{idx}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(lucide("minus"))
+                            .on_click(move |_, _, cx| {
+                                state_dn.update(cx, |s, cx| s.set_eq_band_gain(idx, gain - 1.0, cx))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("eq-b-val-{idx}")))
+                            .text_size(sz(11.))
+                            .font_semibold()
+                            .text_color(if gain.abs() > 0.05 && eq.enabled {
+                                theme.foreground
+                            } else {
+                                muted
+                            })
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                state_zero.update(cx, |s, cx| s.set_eq_band_gain(idx, 0.0, cx))
+                            })
+                            .child(format!("{gain:+.1}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(sz(11.))
+                            .text_color(muted)
+                            .child(format_eq_freq(band.freq_hz)),
+                    )
+                    .child(
+                        div()
+                            .text_size(sz(10.))
+                            .text_color(muted.opacity(0.75))
+                            .child(format!("Q{:.1}", band.q)),
+                    )
+            }));
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .child(settings_row(
+                t!("settings.eq_enable").as_ref(),
+                t!("settings.eq_enable_hint").as_ref(),
+                eq_toggle.into_any_element(),
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .px_5()
+                    .py_4()
+                    .gap_3()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .justify_between()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(sz(200.))
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .font_semibold()
+                                            .child(t!("settings.eq_auto_device")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(muted)
+                                            .child(device_hint),
+                                    ),
+                            )
+                            .child(div().flex_none().child(auto_dev_toggle)),
+                    )
+                    .when(!saved_devices.is_empty(), |v| {
+                        v.child(
+                            h_flex()
+                                .w_full()
+                                .flex_wrap()
+                                .gap_2()
+                                .items_center()
+                                .children(saved_devices.iter().enumerate().map(|(i, dev)| {
+                                    let state = state.clone();
+                                    let dev_del = dev.clone();
+                                    let is_active = active_dev.as_deref() == Some(dev.as_str());
+                                    h_flex()
+                                        .gap_1()
+                                        .pl_2p5()
+                                        .pr_1()
+                                        .py_1()
+                                        .items_center()
+                                        .rounded(theme.radius)
+                                        .border_1()
+                                        .border_color(if is_active {
+                                            primary.opacity(0.6)
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(theme.secondary)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .max_w(sz(220.))
+                                                .truncate()
+                                                .child(dev.clone()),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "eq-rm-dev-{i}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(lucide("x"))
+                                            .on_click(move |_, _, cx| {
+                                                let d = dev_del.clone();
+                                                state.update(cx, |s, cx| {
+                                                    s.delete_device_eq_profile(&d, cx)
+                                                });
+                                            }),
+                                        )
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .px_5()
+                    .py_4()
+                    .gap_4()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .justify_between()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .child(t!("settings.eq_bands_title")),
+                            )
+                            .child(preamp_controls),
+                    )
+                    .child(presets_row)
+                    .child(band_cols),
+            )
+            .into_any_element()
+    }
 }
 
 impl Focusable for SettingsWindow {
@@ -773,6 +1258,11 @@ impl Render for SettingsWindow {
         let quality = s.settings.quality;
         let output_device = s.settings.output_device.clone();
         let active_output_device = s.active_output_device();
+        let wasapi_exclusive = s.settings.wasapi_exclusive;
+        let crossfade_ms = s.settings.crossfade_ms;
+        let rg_mode = s.settings.replay_gain_mode;
+        let prefer_local_lossless = s.settings.prefer_local_lossless;
+        let signal_path = s.status.signal_path.clone();
         let ui_scale = s.settings.ui_scale;
         let language = s.settings.language;
         let close_to_tray = s.settings.close_to_tray;
@@ -1084,6 +1574,124 @@ impl Render for SettingsWindow {
                 })
         };
 
+        let wasapi_supported = mono_audio::supports_wasapi_exclusive();
+        let wasapi_hint = if !wasapi_supported {
+            t!("settings.wasapi_unsupported_hint").into_owned()
+        } else if let Some(reason) = &signal_path.exclusive_fallback {
+            t!("signal_path.fallback_reason", reason = reason).into_owned()
+        } else if signal_path.bit_perfect {
+            t!(
+                "settings.wasapi_active_bp_hint",
+                rate = super::track_properties::format_sample_rate(
+                    signal_path.output_sample_rate.unwrap_or(0)
+                ),
+                fmt = signal_path
+                    .output_sample_format
+                    .as_deref()
+                    .unwrap_or("PCM")
+            )
+            .into_owned()
+        } else if signal_path.output_mode == OutputMode::WasapiExclusive {
+            t!("settings.wasapi_active_dsp_hint").into_owned()
+        } else {
+            t!("settings.wasapi_hint").into_owned()
+        };
+        let wasapi_toggle = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("wasapi-on")
+                    .label(t!("common.on"))
+                    .disabled(!wasapi_supported)
+                    .selected(wasapi_exclusive)
+                    .when(wasapi_exclusive, |b| b.primary())
+                    .when(!wasapi_exclusive, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_wasapi_exclusive(true, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("wasapi-off")
+                    .label(t!("common.off"))
+                    .selected(!wasapi_exclusive)
+                    .when(!wasapi_exclusive, |b| b.primary())
+                    .when(wasapi_exclusive, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_wasapi_exclusive(false, cx))
+                    })
+            });
+
+        let crossfade_presets: [(u32, String); 6] = [
+            (0, t!("settings.gapless_0s").into_owned()),
+            (2_000, "2s".into()),
+            (4_000, "4s".into()),
+            (6_000, "6s".into()),
+            (8_000, "8s".into()),
+            (12_000, "12s".into()),
+        ];
+        let crossfade_row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(crossfade_presets.iter().map(|(ms, label)| {
+                let state = state.clone();
+                let ms = *ms;
+                let selected = crossfade_ms == ms;
+                Button::new(SharedString::from(format!("xfade-{ms}")))
+                    .small()
+                    .label(label.clone())
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_crossfade_ms(ms, cx)))
+            }));
+
+        let replay_gain_row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(ReplayGainMode::ALL.iter().map(|&mode| {
+                let state = state.clone();
+                let selected = rg_mode == mode;
+                let key = match mode {
+                    ReplayGainMode::Off => "off",
+                    ReplayGainMode::Track => "track",
+                    ReplayGainMode::Album => "album",
+                };
+                Button::new(SharedString::from(format!("rg-{key}")))
+                    .label(super::track_properties::replay_gain_mode_label(mode))
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_replay_gain_mode(mode, cx))
+                    })
+            }));
+
+        let local_takeover_toggle = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("takeover-on")
+                    .label(t!("common.on"))
+                    .selected(prefer_local_lossless)
+                    .when(prefer_local_lossless, |b| b.primary())
+                    .when(!prefer_local_lossless, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_prefer_local_lossless(true, cx))
+                    })
+            })
+            .child({
+                let state = state.clone();
+                Button::new("takeover-off")
+                    .label(t!("common.off"))
+                    .selected(!prefer_local_lossless)
+                    .when(!prefer_local_lossless, |b| b.primary())
+                    .when(prefer_local_lossless, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_prefer_local_lossless(false, cx))
+                    })
+            });
+
         let quality_row = h_flex()
             .flex_wrap()
             .gap_2()
@@ -1267,6 +1875,26 @@ impl Render for SettingsWindow {
                         output_device_control.into_any_element(),
                     ))
                     .child(row(
+                        t!("settings.wasapi_exclusive").as_ref(),
+                        &wasapi_hint,
+                        wasapi_toggle.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.gapless_crossfade").as_ref(),
+                        t!("settings.gapless_crossfade_hint").as_ref(),
+                        crossfade_row.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.replay_gain").as_ref(),
+                        t!("settings.replay_gain_hint").as_ref(),
+                        replay_gain_row.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.local_takeover").as_ref(),
+                        t!("settings.local_takeover_hint").as_ref(),
+                        local_takeover_toggle.into_any_element(),
+                    ))
+                    .child(row(
                         t!("settings.quality").as_ref(),
                         t!("settings.quality_hint").as_ref(),
                         quality_row.into_any_element(),
@@ -1277,6 +1905,12 @@ impl Render for SettingsWindow {
                         cache_controls.into_any_element(),
                     )),
             )
+            .child(section(
+                t!("settings.eq_section").as_ref(),
+                Some(t!("settings.eq_section_hint").as_ref()),
+                cx,
+            ))
+            .child(self.render_peq_section(cx))
             .child(section(t!("settings.desktop").as_ref(), None, cx))
             .child(
                 v_flex()

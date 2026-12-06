@@ -367,6 +367,7 @@ impl PlaybackBackend for SpotifyPlayer {
             buffered: 1.0,
             generation: s.generation,
             output_device: None,
+            signal_path: Default::default(),
         }
     }
 

@@ -1,5 +1,7 @@
 //! Track list page (playlist / daily / search / local), virtualized with `gpui::list`.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::widgets::lucide;
@@ -26,7 +28,7 @@ use super::widgets::{
     sz,
 };
 use crate::assets::own;
-use crate::state::{AppState, ArtistTab, Load, Route, TrackPage};
+use crate::state::{AppState, ArtistTab, Load, LocalLibraryView, Route, TrackPage};
 
 const ROW_HEIGHT: f32 = 64.;
 
@@ -70,11 +72,16 @@ impl TrackSort {
 
 pub struct TrackListState {
     list: ListState,
-    key: Option<(Route, usize)>,
+    key: Option<(Route, LocalLibraryView, Option<PathBuf>, bool, usize)>,
     filter_route: Option<Route>,
     filter_input: Option<Entity<InputState>>,
     _filter_sub: Option<Subscription>,
     sort: TrackSort,
+    local_view: LocalLibraryView,
+    selected_folder: Option<PathBuf>,
+    folder_recursive: bool,
+    collapsed_folders: HashSet<PathBuf>,
+    folder_tree_scroll: ScrollHandle,
 }
 
 impl Default for TrackListState {
@@ -86,6 +93,11 @@ impl Default for TrackListState {
             filter_input: None,
             _filter_sub: None,
             sort: TrackSort::default(),
+            local_view: LocalLibraryView::All,
+            selected_folder: None,
+            folder_recursive: true,
+            collapsed_folders: HashSet::new(),
+            folder_tree_scroll: ScrollHandle::new(),
         }
     }
 }
@@ -129,17 +141,26 @@ impl TrackListState {
         input
     }
 
-    fn sync(&mut self, route: &Route, len: usize) {
+    fn sync(
+        &mut self,
+        route: &Route,
+        view: LocalLibraryView,
+        folder: &Option<PathBuf>,
+        recursive: bool,
+        len: usize,
+    ) {
         let items = len + 1; // + header
         match &self.key {
-            Some((r, old)) if r == route => {
+            Some((r, v, f, rec, old))
+                if r == route && *v == view && f == folder && *rec == recursive =>
+            {
                 if *old != len {
                     self.list.splice(1..old + 1, len);
                 }
             }
             _ => self.list.reset(items),
         }
-        self.key = Some((route.clone(), len));
+        self.key = Some((route.clone(), view, folder.clone(), recursive, len));
     }
 }
 
@@ -287,9 +308,35 @@ impl MonoApp {
             )),
             _ => None,
         };
+        let is_local_all =
+            matches!(&route, Route::Playlist(ProviderId::Local, id) if id == LOCAL_ALL_ID);
+        let local_view = if is_local_all && !s.local_folders.is_empty() {
+            self.track_list.local_view
+        } else {
+            LocalLibraryView::All
+        };
+        let selected_folder = if local_view == LocalLibraryView::Folders {
+            self.track_list.selected_folder.clone()
+        } else {
+            None
+        };
+        let folder_recursive = self.track_list.folder_recursive;
+        let folder_tree_nodes = if local_view == LocalLibraryView::Folders {
+            s.local_folder_tree()
+        } else {
+            Vec::new()
+        };
+        let folder_tracks = match (&selected_folder, local_view) {
+            (Some(dir), LocalLibraryView::Folders) => {
+                Some(Arc::new(s.local_tracks_in_folder(dir, folder_recursive)))
+            }
+            _ => None,
+        };
         match s.page(&route) {
             Load::Ready(page) => {
-                let displayed_tracks = filter_and_sort_tracks(&page.tracks, &filter_query, sort);
+                let source_tracks = folder_tracks.as_ref().unwrap_or(&page.tracks);
+                let displayed_tracks =
+                    filter_and_sort_tracks(source_tracks, &filter_query, sort);
                 let filtering = !filter_query.trim().is_empty();
                 let show_artist_more = !filtering && artist_more.is_some();
                 let body_items = match &albums {
@@ -297,11 +344,19 @@ impl MonoApp {
                     Some(_) => 1,
                     None => displayed_tracks.len() + usize::from(show_artist_more),
                 };
-                self.track_list.sync(&route, body_items);
+                self.track_list.sync(
+                    &route,
+                    local_view,
+                    &selected_folder,
+                    folder_recursive,
+                    body_items,
+                );
+                let total_local_tracks = page.tracks.len();
                 let page = Arc::new(page);
                 let page_route = route.clone();
                 let albums = albums.map(Arc::new);
-                list(self.track_list.list.clone(), move |ix, _, cx| {
+                let selected_folder_hdr = selected_folder.clone();
+                let track_list_el = list(self.track_list.list.clone(), move |ix, _, cx| {
                     if ix == 0 {
                         return header(
                             &app,
@@ -312,6 +367,8 @@ impl MonoApp {
                             &filter_input,
                             &filter_query,
                             sort,
+                            local_view,
+                            selected_folder_hdr.as_deref(),
                             cx,
                         )
                         .into_any_element();
@@ -376,8 +433,23 @@ impl MonoApp {
                         }
                     }
                 })
-                .size_full()
-                .into_any_element()
+                .size_full();
+
+                if local_view == LocalLibraryView::Folders {
+                    let sidebar = self.render_local_folder_tree(
+                        &folder_tree_nodes,
+                        total_local_tracks,
+                        cx,
+                    );
+                    h_flex()
+                        .size_full()
+                        .min_w_0()
+                        .child(sidebar)
+                        .child(div().flex_1().min_w_0().h_full().child(track_list_el))
+                        .into_any_element()
+                } else {
+                    track_list_el.into_any_element()
+                }
             }
             Load::Failed(err) => super::home::page_error(&state, err, cx).into_any_element(),
             Load::Idle | Load::Loading => div()
@@ -387,6 +459,222 @@ impl MonoApp {
                 .justify_center()
                 .child(Spinner::new().large())
                 .into_any_element(),
+        }
+    }
+
+    fn render_local_folder_tree(
+        &self,
+        roots: &[mono_provider_local::LocalFolderNode],
+        total_tracks: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let accent = theme.primary;
+        let selected = self.track_list.selected_folder.clone();
+        let recursive = self.track_list.folder_recursive;
+        let collapsed = &self.track_list.collapsed_folders;
+
+        let mut flat: Vec<(&mono_provider_local::LocalFolderNode, usize)> = Vec::new();
+        flatten_folder_tree(roots, 0, collapsed, &mut flat);
+
+        let all_selected = selected.is_none();
+        v_flex()
+            .w(sz(268.))
+            .flex_none()
+            .h_full()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.sidebar.opacity(0.45))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .justify_between()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(lucide("folder-tree").xsmall().text_color(muted))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(t!("tracks.folder_tree")),
+                            ),
+                    )
+                    .child(
+                        Button::new("folder-recursive-toggle")
+                            .xsmall()
+                            .label(t!("tracks.include_subfolders"))
+                            .when(recursive, |b| b.primary())
+                            .when(!recursive, |b| b.outline())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.track_list.folder_recursive =
+                                    !this.track_list.folder_recursive;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("local-folder-tree-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.track_list.folder_tree_scroll)
+                    .p_2()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .id("folder-node-all")
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(theme.radius)
+                                    .cursor_pointer()
+                                    .when(all_selected, |d| {
+                                        d.bg(theme.list_active)
+                                            .text_color(accent)
+                                            .font_medium()
+                                    })
+                                    .hover(|d| d.bg(theme.list_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.track_list.selected_folder = None;
+                                        cx.notify();
+                                    }))
+                                    .child(lucide("hard-drive").xsmall())
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .truncate()
+                                            .child(t!("tracks.all_folders")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(total_tracks.to_string()),
+                                    ),
+                            )
+                            .children(flat.into_iter().enumerate().map(|(idx, (node, depth))| {
+                                let path = node.path.clone();
+                                let toggle_path = node.path.clone();
+                                let is_sel = selected.as_ref() == Some(&path);
+                                let has_children = !node.children.is_empty();
+                                let is_collapsed = collapsed.contains(&path);
+                                let count = if recursive {
+                                    node.total_tracks
+                                } else {
+                                    node.direct_tracks
+                                };
+                                let indent = sz(6. + (depth.min(8) as f32) * 14.);
+                                h_flex()
+                                    .id(SharedString::from(format!("folder-node-{idx}")))
+                                    .w_full()
+                                    .pl(indent)
+                                    .pr_2()
+                                    .py_1p5()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(theme.radius)
+                                    .cursor_pointer()
+                                    .when(is_sel, |d| {
+                                        d.bg(theme.list_active)
+                                            .text_color(accent)
+                                            .font_medium()
+                                    })
+                                    .hover(|d| d.bg(theme.list_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.track_list.selected_folder = Some(path.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(if has_children {
+                                        div()
+                                            .id(SharedString::from(format!("folder-exp-{idx}")))
+                                            .size(sz(16.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(muted)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if !this
+                                                    .track_list
+                                                    .collapsed_folders
+                                                    .remove(&toggle_path)
+                                                {
+                                                    this.track_list
+                                                        .collapsed_folders
+                                                        .insert(toggle_path.clone());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                lucide(if is_collapsed {
+                                                    "chevron-right"
+                                                } else {
+                                                    "chevron-down"
+                                                })
+                                                .size(sz(12.)),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div().w(sz(16.)).flex_none().into_any_element()
+                                    })
+                                    .child(
+                                        lucide(if is_sel || (has_children && !is_collapsed) {
+                                            "folder-open"
+                                        } else {
+                                            "folder"
+                                        })
+                                        .xsmall()
+                                        .text_color(if is_sel { accent } else { muted }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .truncate()
+                                            .child(node.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(count.to_string()),
+                                    )
+                            })),
+                    ),
+            )
+    }
+}
+
+fn flatten_folder_tree<'a>(
+    nodes: &'a [mono_provider_local::LocalFolderNode],
+    depth: usize,
+    collapsed: &HashSet<PathBuf>,
+    out: &mut Vec<(&'a mono_provider_local::LocalFolderNode, usize)>,
+) {
+    for node in nodes {
+        out.push((node, depth));
+        if !node.children.is_empty() && !collapsed.contains(&node.path) {
+            flatten_folder_tree(&node.children, depth + 1, collapsed, out);
         }
     }
 }
@@ -401,6 +689,8 @@ fn header(
     filter_input: &Entity<InputState>,
     filter_query: &str,
     sort: TrackSort,
+    local_view: LocalLibraryView,
+    selected_folder: Option<&std::path::Path>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -441,6 +731,25 @@ fn header(
                 .into_any_element(),
         );
         if has_local_folders {
+            let app_view = app.clone();
+            let in_folders = local_view == LocalLibraryView::Folders;
+            local_actions.push(
+                Button::new("local-header-folder-tree")
+                    .icon(lucide("folder-tree"))
+                    .label(t!("tracks.folder_tree"))
+                    .when(in_folders, |b| b.primary())
+                    .when(!in_folders, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        app_view.update(cx, |this, cx| {
+                            this.track_list.local_view = match this.track_list.local_view {
+                                LocalLibraryView::All => LocalLibraryView::Folders,
+                                LocalLibraryView::Folders => LocalLibraryView::All,
+                            };
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element(),
+            );
             let state_scan = state.clone();
             local_actions.push(
                 Button::new("local-header-scan")
@@ -651,13 +960,26 @@ fn header(
                                 .text_3xl()
                                 .font_bold()
                                 .line_clamp(2)
-                                .child(page.title.display()),
+                                .child(
+                                    selected_folder
+                                        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| page.title.display()),
+                                ),
                         )
                         .child(
                             div()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child(page.subtitle.display()),
+                                .truncate()
+                                .child(match selected_folder {
+                                    Some(dir) => format!(
+                                        "{} · {}",
+                                        dir.display(),
+                                        t!("common.track_count", count = displayed_tracks.len())
+                                    ),
+                                    None => page.subtitle.display(),
+                                }),
                         )
                         .child(
                             h_flex()
@@ -1101,6 +1423,32 @@ pub(super) fn build_track_menu(
                     }),
             );
         }
+    }
+    menu = menu.item(PopupMenuItem::separator());
+    {
+        let app = app.clone();
+        let t = track.clone();
+        menu = menu.item(
+            PopupMenuItem::new(t!("properties.title"))
+                .icon(lucide("info"))
+                .on_click(move |_, window, cx| {
+                    let t = t.clone();
+                    app.update(cx, |this, cx| this.open_track_properties(t, window, cx));
+                }),
+        );
+    }
+    if pid == ProviderId::Local {
+        let state = state.clone();
+        let id = track.id().to_string();
+        menu = menu.item(
+            PopupMenuItem::new(t!("properties.reveal_in_folder"))
+                .icon(lucide("folder-open"))
+                .on_click(move |_, _, cx| {
+                    if let Some(details) = state.read(cx).local_track_details(&id) {
+                        AppState::reveal_in_file_manager(&details.path);
+                    }
+                }),
+        );
     }
     menu
 }

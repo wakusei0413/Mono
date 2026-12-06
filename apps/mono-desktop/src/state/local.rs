@@ -314,4 +314,47 @@ impl AppState {
     pub fn is_custom_local_playlist(id: &str) -> bool {
         id != LOCAL_ALL_ID && id != LOCAL_LIKED_ID
     }
+
+    /// Build the hierarchical folder tree of all scanned local audio files.
+    pub fn local_folder_tree(&self) -> Vec<mono_provider_local::LocalFolderNode> {
+        self.local.folder_tree()
+    }
+
+    /// List local tracks inside `dir` (optionally including nested subfolders).
+    pub fn local_tracks_in_folder(
+        &self,
+        dir: &std::path::Path,
+        recursive: bool,
+    ) -> Vec<mono_core::Track> {
+        self.local.tracks_in_folder(dir, recursive)
+    }
+
+    /// Detailed audio & file metadata for a local track.
+    pub fn local_track_details(
+        &self,
+        track_id: &str,
+    ) -> Option<mono_provider_local::LocalTrackDetails> {
+        self.local.track_details(track_id)
+    }
+
+    /// Reveal a local file or folder in the OS file manager.
+    pub fn reveal_in_file_manager(path: &std::path::Path) {
+        #[cfg(target_os = "windows")]
+        {
+            let arg = format!("/select,{}", path.display());
+            let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let target = path.parent().unwrap_or(path);
+            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        }
+    }
 }
