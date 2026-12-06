@@ -64,3 +64,10 @@ lto = "thin"
 codegen-units = 16
 strip = true
 
+# Decoupled Windows 7 SP1 compatibility patch for GPUI's Windows backend.
+# On Windows 10/11, 100% of the modern upstream DirectComposition / DirectWrite 1.5
+# code path runs untouched. To drop Windows 7 support in the future, remove this
+# `[patch.crates-io]` section along with `compat/win7/` and `apps/mono-desktop/src/win7_compat.rs`.
+[patch.crates-io]
+gpui-pre-windows = { path = "compat/win7/gpui-pre-windows" }
+

@@ -158,6 +158,7 @@ jobs:
               return (
                 filename.startsWith('apps/') ||
                 filename.startsWith('crates/') ||
+                filename.startsWith('compat/') ||
                 filename === 'Cargo.toml' ||
                 filename === 'Cargo.lock' ||
                 filename === 'rust-toolchain.toml' ||
@@ -346,8 +347,18 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "mono-release-win-x64"
+          shared-key: "mono-release-win-x64-crt-static"
           cache-on-failure: true
+
+      - name: Cache YY-Thunks (Windows 7 SP1 compat)
+        uses: actions/cache@v4
+        with:
+          path: compat/win7/cache
+          key: yy-thunks-win7-v1.2.3-x64
+
+      - name: Ensure YY-Thunks Win7 thunk object
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File compat/win7/fetch_yy_thunks.ps1
 
       - name: Run workspace tests (release)
         env:

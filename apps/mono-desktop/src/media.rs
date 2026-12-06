@@ -25,6 +25,12 @@ pub struct MediaKeys {
 
 impl MediaKeys {
     pub fn new(window: &Window) -> Option<Self> {
+        // Windows SMTC (`souvlaki`) relies on WinRT APIs introduced in Windows 10;
+        // on Windows 7/8 skip SMTC cleanly while keeping Win32 global hotkeys active.
+        if crate::win7_compat::is_legacy_windows() {
+            log::info!("skipping WinRT SMTC on legacy Windows; Win32 media hotkeys remain active");
+            return None;
+        }
         #[cfg(target_os = "windows")]
         let hwnd = match HasWindowHandle::window_handle(window).ok()?.as_raw() {
             RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),

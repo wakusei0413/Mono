@@ -21,6 +21,7 @@ mod tray;
 mod ui;
 mod updater;
 mod webview_login;
+mod win7_compat;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -35,6 +36,7 @@ pub const APP_VERSION: &str = match option_env!("MONO_VERSION") {
 
 fn main() {
     logging::init();
+    win7_compat::init();
 
     // Must run before single-instance locking or window creation: Velopack
     // invokes the binary with internal lifecycle hook flags during install,

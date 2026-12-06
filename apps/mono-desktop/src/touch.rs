@@ -107,6 +107,7 @@ fn normalize_pressure(pressure: u32) -> f32 {
 #[cfg(target_os = "windows")]
 mod win {
     use std::collections::HashMap;
+    use std::sync::OnceLock;
 
     use gpui_kit::{App, InputEvent as _, Task, TouchPhase, Window};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -114,8 +115,8 @@ mod win {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::Input::Pointer::{
-        GetPointerInfo, GetPointerTouchInfo, GetPointerType, POINTER_FLAG_CANCELED,
-        POINTER_FLAG_CONFIDENCE, POINTER_FLAG_INCONTACT, POINTER_INFO, POINTER_TOUCH_INFO,
+        POINTER_FLAG_CANCELED, POINTER_FLAG_CONFIDENCE, POINTER_FLAG_INCONTACT, POINTER_INFO,
+        POINTER_TOUCH_INFO,
     };
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -123,8 +124,48 @@ mod win {
         WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
         WM_POINTERUPDATE,
     };
+    use windows::core::{BOOL, w};
 
     use super::{RawTouchEvent, TouchIdMap, coalesce_batch, normalize_pressure};
+
+    type GetPointerTypeFn = unsafe extern "system" fn(u32, *mut POINTER_INPUT_TYPE) -> BOOL;
+    type GetPointerInfoFn = unsafe extern "system" fn(u32, *mut POINTER_INFO) -> BOOL;
+    type GetPointerTouchInfoFn = unsafe extern "system" fn(u32, *mut POINTER_TOUCH_INFO) -> BOOL;
+
+    /// Dynamically resolved Win8+ `WM_POINTER*` APIs so `mono.exe` has zero static
+    /// dependency on `user32!GetPointer*` (missing on Windows 7).
+    struct PointerApi {
+        get_pointer_type: GetPointerTypeFn,
+        get_pointer_info: GetPointerInfoFn,
+        get_pointer_touch_info: GetPointerTouchInfoFn,
+    }
+
+    static POINTER_API: OnceLock<Option<PointerApi>> = OnceLock::new();
+
+    fn pointer_api() -> Option<&'static PointerApi> {
+        POINTER_API
+            .get_or_init(|| unsafe {
+                let get_pointer_type =
+                    crate::win7_compat::get_proc(w!("user32.dll"), c"GetPointerType")?;
+                let get_pointer_info =
+                    crate::win7_compat::get_proc(w!("user32.dll"), c"GetPointerInfo")?;
+                let get_pointer_touch_info =
+                    crate::win7_compat::get_proc(w!("user32.dll"), c"GetPointerTouchInfo")?;
+                Some(PointerApi {
+                    get_pointer_type: std::mem::transmute::<*const std::ffi::c_void, GetPointerTypeFn>(
+                        get_pointer_type,
+                    ),
+                    get_pointer_info: std::mem::transmute::<*const std::ffi::c_void, GetPointerInfoFn>(
+                        get_pointer_info,
+                    ),
+                    get_pointer_touch_info: std::mem::transmute::<
+                        *const std::ffi::c_void,
+                        GetPointerTouchInfoFn,
+                    >(get_pointer_touch_info),
+                })
+            })
+            .as_ref()
+    }
 
     /// `TOUCH_MASK_PRESSURE` from `winuser.h`.
     const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
@@ -169,6 +210,8 @@ mod win {
 
     impl WindowsTouch {
         pub fn install(window: &mut Window, cx: &mut App) -> Option<Self> {
+            // `WM_POINTER*` was introduced in Windows 8; skip cleanly on Windows 7.
+            pointer_api()?;
             let hwnd = match HasWindowHandle::window_handle(window).ok()?.as_raw() {
                 RawWindowHandle::Win32(h) => HWND(h.hwnd.get() as *mut _),
                 _ => return None,
@@ -229,8 +272,11 @@ mod win {
     }
 
     fn is_touch_pointer(pointer_id: u32) -> bool {
+        let Some(api) = pointer_api() else {
+            return false;
+        };
         let mut ptype = POINTER_INPUT_TYPE::default();
-        unsafe { GetPointerType(pointer_id, &mut ptype).is_ok() && ptype == PT_TOUCH }
+        unsafe { (api.get_pointer_type)(pointer_id, &mut ptype).as_bool() && ptype == PT_TOUCH }
     }
 
     fn screen_to_client(hwnd: HWND, mut pt: POINT) -> (i32, i32) {
@@ -253,47 +299,49 @@ mod win {
         lparam: LPARAM,
         include_prediction: bool,
     ) -> TouchSample {
-        let mut touch_info = POINTER_TOUCH_INFO::default();
-        if unsafe { GetPointerTouchInfo(pointer_id, &mut touch_info).is_ok() } {
-            let pi = touch_info.pointerInfo;
-            let raw_pt = if pi.ptPixelLocationRaw.x != 0 || pi.ptPixelLocationRaw.y != 0 {
-                pi.ptPixelLocationRaw
-            } else {
-                pi.ptPixelLocation
-            };
-            let pos_px = screen_to_client(hwnd, raw_pt);
-            let predicted_px = (include_prediction
-                && (pi.ptPixelLocation.x != 0 || pi.ptPixelLocation.y != 0)
-                && (pi.ptPixelLocation.x != raw_pt.x || pi.ptPixelLocation.y != raw_pt.y))
-                .then(|| screen_to_client(hwnd, pi.ptPixelLocation));
-            let force = ((touch_info.touchMask & TOUCH_MASK_PRESSURE) != 0)
-                .then(|| normalize_pressure(touch_info.pressure));
-            return TouchSample {
-                pos_px,
-                predicted_px,
-                force,
-                in_contact: pi.pointerFlags.contains(POINTER_FLAG_INCONTACT),
-                confident: pi.pointerFlags.contains(POINTER_FLAG_CONFIDENCE),
-                canceled: pi.pointerFlags.contains(POINTER_FLAG_CANCELED),
-            };
-        }
+        if let Some(api) = pointer_api() {
+            let mut touch_info = POINTER_TOUCH_INFO::default();
+            if unsafe { (api.get_pointer_touch_info)(pointer_id, &mut touch_info).as_bool() } {
+                let pi = touch_info.pointerInfo;
+                let raw_pt = if pi.ptPixelLocationRaw.x != 0 || pi.ptPixelLocationRaw.y != 0 {
+                    pi.ptPixelLocationRaw
+                } else {
+                    pi.ptPixelLocation
+                };
+                let pos_px = screen_to_client(hwnd, raw_pt);
+                let predicted_px = (include_prediction
+                    && (pi.ptPixelLocation.x != 0 || pi.ptPixelLocation.y != 0)
+                    && (pi.ptPixelLocation.x != raw_pt.x || pi.ptPixelLocation.y != raw_pt.y))
+                    .then(|| screen_to_client(hwnd, pi.ptPixelLocation));
+                let force = ((touch_info.touchMask & TOUCH_MASK_PRESSURE) != 0)
+                    .then(|| normalize_pressure(touch_info.pressure));
+                return TouchSample {
+                    pos_px,
+                    predicted_px,
+                    force,
+                    in_contact: pi.pointerFlags.contains(POINTER_FLAG_INCONTACT),
+                    confident: pi.pointerFlags.contains(POINTER_FLAG_CONFIDENCE),
+                    canceled: pi.pointerFlags.contains(POINTER_FLAG_CANCELED),
+                };
+            }
 
-        let mut pi = POINTER_INFO::default();
-        if unsafe { GetPointerInfo(pointer_id, &mut pi).is_ok() } {
-            let raw_pt = if pi.ptPixelLocationRaw.x != 0 || pi.ptPixelLocationRaw.y != 0 {
-                pi.ptPixelLocationRaw
-            } else {
-                pi.ptPixelLocation
-            };
-            let pos_px = screen_to_client(hwnd, raw_pt);
-            return TouchSample {
-                pos_px,
-                predicted_px: None,
-                force: None,
-                in_contact: pi.pointerFlags.contains(POINTER_FLAG_INCONTACT),
-                confident: pi.pointerFlags.contains(POINTER_FLAG_CONFIDENCE),
-                canceled: pi.pointerFlags.contains(POINTER_FLAG_CANCELED),
-            };
+            let mut pi = POINTER_INFO::default();
+            if unsafe { (api.get_pointer_info)(pointer_id, &mut pi).as_bool() } {
+                let raw_pt = if pi.ptPixelLocationRaw.x != 0 || pi.ptPixelLocationRaw.y != 0 {
+                    pi.ptPixelLocationRaw
+                } else {
+                    pi.ptPixelLocation
+                };
+                let pos_px = screen_to_client(hwnd, raw_pt);
+                return TouchSample {
+                    pos_px,
+                    predicted_px: None,
+                    force: None,
+                    in_contact: pi.pointerFlags.contains(POINTER_FLAG_INCONTACT),
+                    confident: pi.pointerFlags.contains(POINTER_FLAG_CONFIDENCE),
+                    canceled: pi.pointerFlags.contains(POINTER_FLAG_CANCELED),
+                };
+            }
         }
 
         let pos_px = screen_to_client(hwnd, lparam_screen_point(lparam));
