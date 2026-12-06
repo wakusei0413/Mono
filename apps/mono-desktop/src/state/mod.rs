@@ -609,7 +609,11 @@ impl AppState {
         cx.spawn(async move |this, cx| {
             let res = handle.await.unwrap_or_else(|e| Err(anyhow!(e)));
             if let Err(e) = &res {
-                log::warn!("{e:#}");
+                if mono_core::is_unsupported(e) {
+                    log::debug!("{e:#}");
+                } else {
+                    log::warn!("{e:#}");
+                }
             }
             let _ = this.update(cx, |this, cx| {
                 done(this, res, cx);

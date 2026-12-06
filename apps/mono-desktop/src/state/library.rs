@@ -22,31 +22,36 @@ impl AppState {
         p: Arc<dyn MusicProvider>,
         cx: &mut Context<Self>,
     ) {
-        let p2 = p.clone();
-        self.io(
-            cx,
-            async move { p2.saved_albums().await },
-            move |this, res, _| {
-                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
-                    if id != ProviderId::Local {
-                        let _ = this.db.save_collection(id, "saved_albums", &list);
+        let caps = p.capabilities();
+        if caps.has(Capability::SavedAlbums) {
+            let p2 = p.clone();
+            self.io(
+                cx,
+                async move { p2.saved_albums().await },
+                move |this, res, _| {
+                    if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                        if id != ProviderId::Local {
+                            let _ = this.db.save_collection(id, "saved_albums", &list);
+                        }
+                        a.saved_albums = list;
                     }
-                    a.saved_albums = list;
-                }
-            },
-        );
-        self.io(
-            cx,
-            async move { p.followed_artists().await },
-            move |this, res, _| {
-                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
-                    if id != ProviderId::Local {
-                        let _ = this.db.save_collection(id, "followed_artists", &list);
+                },
+            );
+        }
+        if caps.has(Capability::FollowedArtists) {
+            self.io(
+                cx,
+                async move { p.followed_artists().await },
+                move |this, res, _| {
+                    if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
+                        if id != ProviderId::Local {
+                            let _ = this.db.save_collection(id, "followed_artists", &list);
+                        }
+                        a.followed_artists = list;
                     }
-                    a.followed_artists = list;
-                }
-            },
-        );
+                },
+            );
+        }
     }
 
     fn reload_playlists(&mut self, id: ProviderId, cx: &mut Context<Self>) {
