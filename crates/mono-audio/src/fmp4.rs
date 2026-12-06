@@ -590,8 +590,10 @@ impl<R: Read + Seek> Fmp4Source<R> {
 
     /// Decode packets until there are samples to hand out.
     fn refill(&mut self) {
+        const MAX_CONSECUTIVE_ERRORS: usize = 16;
         self.buf.clear();
         self.buf_pos = 0;
+        let mut consecutive_errors = 0usize;
         while self.buf.is_empty() && !self.ended {
             let sample = match self.next_packet() {
                 Ok(Some(s)) => s,
@@ -618,6 +620,7 @@ impl<R: Read + Seek> Fmp4Source<R> {
             let packet = Packet::new_from_boxed_slice(0, sample.ts, sample.dur as u64, data.into());
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
+                    consecutive_errors = 0;
                     let spec = *decoded.spec();
                     let mut sb = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
                     sb.copy_interleaved_ref(decoded);
@@ -632,6 +635,23 @@ impl<R: Read + Seek> Fmp4Source<R> {
                 }
                 Err(symphonia::core::errors::Error::DecodeError(e)) => {
                     log::debug!("fmp4: skipping bad packet: {e}");
+                    self.decoder.reset();
+                    consecutive_errors += 1;
+                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                        log::warn!("fmp4: too many consecutive decode errors, stopping: {e}");
+                        self.ended = true;
+                    }
+                }
+                Err(symphonia::core::errors::Error::Unsupported(e)) => {
+                    // A single corrupt/misaligned AAC frame can misread an element ID as PCE
+                    // (`aac: program config`); reset and try subsequent packets before giving up.
+                    log::debug!("fmp4: skipping unsupported/corrupt packet: {e}");
+                    self.decoder.reset();
+                    consecutive_errors += 1;
+                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                        log::warn!("fmp4: decode failed: unsupported feature: {e}");
+                        self.ended = true;
+                    }
                 }
                 Err(e) => {
                     log::warn!("fmp4: decode failed: {e}");
