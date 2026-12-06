@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use mono_audio::{DEFAULT_CACHE_LIMIT_MB, EqConfig};
+use mono_audio::{DEFAULT_CACHE_LIMIT_MB, EqConfig, OutputMode};
 use mono_core::{
     AlbumSummary, ArtistSummary, Capability, MusicProvider, PlayMode, PlaylistSummary, ProviderId,
     Quality, ReplayGainMode, StreamSource, Track, TrackKey, UserProfile,
@@ -280,9 +280,13 @@ pub struct Settings {
     pub speed: f32,
     /// Render subtitles/lyrics as a readable transcript instead of centered scrolling lyrics.
     pub transcript_mode: bool,
-    /// Preferred audio output device name (`None` = follow system default).
+    /// Preferred WASAPI/Shared audio output device name (`None` = follow system default).
     pub output_device: Option<String>,
-    /// Use native Windows WASAPI Exclusive (Bit-Perfect) output when available.
+    /// Preferred ASIO driver name (`None` = first installed ASIO driver).
+    pub asio_device: Option<String>,
+    /// Active audio driver delivery mode (`Shared`, `WasapiExclusive`, `Asio`).
+    pub output_mode: OutputMode,
+    /// Legacy flag kept for backwards-compatible deserialization of older settings.
     pub wasapi_exclusive: bool,
     /// Crossfade duration in milliseconds (`0` = sample-accurate gapless playback).
     pub crossfade_ms: u32,
@@ -322,6 +326,8 @@ impl Default for Settings {
             speed: 1.0,
             transcript_mode: false,
             output_device: None,
+            asio_device: None,
+            output_mode: OutputMode::Shared,
             wasapi_exclusive: false,
             crossfade_ms: 0,
             replay_gain_mode: ReplayGainMode::Track,

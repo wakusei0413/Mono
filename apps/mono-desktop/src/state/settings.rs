@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
-use mono_audio::{CacheStats, EqConfig, PlaybackState};
+use mono_audio::{CacheStats, EqConfig, OutputMode, PlaybackState};
 use mono_core::{Quality, ReplayGainMode, StreamSource};
 use rust_i18n::t;
 
@@ -127,14 +127,40 @@ impl AppState {
             return;
         }
         self.settings.output_device = normalized.clone();
-        for b in &self.backends {
-            b.set_output_device(normalized.clone());
+        if self.settings.output_mode != OutputMode::Asio {
+            for b in &self.backends {
+                b.set_output_device(normalized.clone());
+            }
+            if let Some(dev) = normalized {
+                self.on_active_output_device_changed(Some(dev), cx);
+            }
         }
         self.save_settings();
-        if let Some(dev) = normalized {
-            self.on_active_output_device_changed(Some(dev), cx);
-        }
         cx.notify();
+    }
+
+    pub fn set_asio_device(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        let normalized = name.filter(|s| !s.is_empty());
+        if self.settings.asio_device == normalized {
+            return;
+        }
+        self.settings.asio_device = normalized.clone();
+        if self.settings.output_mode == OutputMode::Asio {
+            for b in &self.backends {
+                b.set_output_device(normalized.clone());
+            }
+            if let Some(dev) = normalized {
+                self.on_active_output_device_changed(Some(dev), cx);
+            }
+        }
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn open_asio_control_panel(&self) {
+        for b in &self.backends {
+            b.open_asio_control_panel();
+        }
     }
 
     pub fn active_output_device(&self) -> Option<String> {
@@ -144,31 +170,44 @@ impl AppState {
             .or_else(|| self.backend().status().output_device)
     }
 
-    pub fn set_wasapi_exclusive(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.settings.wasapi_exclusive == on {
+    pub fn set_output_mode(&mut self, mode: OutputMode, cx: &mut Context<Self>) {
+        if self.settings.output_mode == mode
+            && self.status.signal_path.output_mode == mode
+            && self.status.signal_path.exclusive_fallback.is_none()
+        {
             return;
         }
-        self.settings.wasapi_exclusive = on;
+        self.settings.output_mode = mode;
+        self.settings.wasapi_exclusive = mode == OutputMode::WasapiExclusive;
+        let target_dev = if mode == OutputMode::Asio {
+            self.settings.asio_device.clone()
+        } else {
+            self.settings.output_device.clone()
+        };
         for b in &self.backends {
-            b.set_exclusive_mode(on);
+            b.set_output_mode_and_device(mode, target_dev.clone());
         }
         self.save_settings();
-        let msg = if on {
-            t!("settings.wasapi_enabled_toast")
-        } else {
-            t!("settings.wasapi_disabled_toast")
+        let msg = match mode {
+            OutputMode::Shared => t!("settings.wasapi_disabled_toast"),
+            OutputMode::WasapiExclusive => t!("settings.wasapi_enabled_toast"),
+            OutputMode::Asio => t!("settings.asio_enabled_toast"),
         };
         cx.emit(AppEvent::Notify(msg.into_owned()));
         cx.notify();
     }
 
-    /// One-click direct audiophile chain: enables WASAPI Exclusive (on Windows)
-    /// and bypasses ReplayGain, PEQ, crossfade, and speed changes without
-    /// altering user volume.
+    /// One-click direct audiophile chain: keeps ASIO if active or enables
+    /// WASAPI Exclusive (on Windows), and bypasses ReplayGain, PEQ, crossfade,
+    /// and speed changes without altering user volume.
     pub fn enable_direct_chain(&mut self, cx: &mut Context<Self>) {
-        if mono_audio::supports_wasapi_exclusive() {
-            self.settings.wasapi_exclusive = true;
+        if self.settings.output_mode != OutputMode::Asio
+            && mono_audio::supports_wasapi_exclusive()
+        {
+            self.settings.output_mode = OutputMode::WasapiExclusive;
         }
+        self.settings.wasapi_exclusive =
+            self.settings.output_mode == OutputMode::WasapiExclusive;
         self.settings.replay_gain_mode = ReplayGainMode::Off;
         self.settings.normalize = false;
         self.settings.eq.enabled = false;
@@ -181,8 +220,13 @@ impl AppState {
                 .device_eq_profiles
                 .insert(dev, self.settings.eq.clone());
         }
+        let target_dev = if self.settings.output_mode == OutputMode::Asio {
+            self.settings.asio_device.clone()
+        } else {
+            self.settings.output_device.clone()
+        };
         for b in &self.backends {
-            b.set_exclusive_mode(self.settings.wasapi_exclusive);
+            b.set_output_mode_and_device(self.settings.output_mode, target_dev.clone());
             b.set_gain_with_db(1.0, None);
             b.set_eq(self.settings.eq.clone());
             b.set_speed(1.0);

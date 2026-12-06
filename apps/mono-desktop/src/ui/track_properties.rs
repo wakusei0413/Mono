@@ -5,7 +5,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -108,7 +109,14 @@ pub(super) fn signal_path_short_badge(
     takeover: Option<&LocalTakeoverInfo>,
 ) -> String {
     if sp.bit_perfect {
-        return "BP".into();
+        return if sp.output_mode == OutputMode::Asio {
+            "ASIO BP".into()
+        } else {
+            "BP".into()
+        };
+    }
+    if sp.output_mode == OutputMode::Asio {
+        return "ASIO".into();
     }
     if let Some(sr) = sp.source_sample_rate {
         let rate = format_sample_rate_short(sr);
@@ -291,10 +299,12 @@ impl Render for SignalPathView {
         let eq_cfg = s.settings.eq.clone();
         let speed = s.settings.speed;
         let crossfade_ms = s.settings.crossfade_ms;
-        let wasapi_req = s.settings.wasapi_exclusive;
+        let output_mode_req = s.settings.output_mode;
         let wasapi_supported = mono_audio::supports_wasapi_exclusive();
+        let asio_supported = mono_audio::supports_asio();
         let volume = s.settings.volume;
         let output_choice = s.settings.output_device.clone();
+        let asio_choice = s.settings.asio_device.clone();
         let active_device = s.active_output_device();
 
         // Semantic audiophile palette (calm studio blue for active DSP, never red!)
@@ -303,7 +313,7 @@ impl Render for SignalPathView {
         let amber = theme.warning;
         let muted = theme.muted_foreground;
 
-        let is_exclusive = sp.output_mode == OutputMode::WasapiExclusive;
+        let is_exclusive = sp.output_mode.is_exclusive();
         let speed_active = (speed - 1.0).abs() >= 0.01;
         let volume_attenuated = is_exclusive
             && !sp.bit_perfect
@@ -315,7 +325,8 @@ impl Render for SignalPathView {
             && sp.crossfade_ms == 0
             && volume < 0.995;
 
-        let already_direct = (!wasapi_supported || wasapi_req)
+        let already_direct = (!(wasapi_supported || asio_supported)
+            || output_mode_req.is_exclusive())
             && rg_mode == ReplayGainMode::Off
             && !eq_cfg.enabled
             && !speed_active
@@ -323,19 +334,19 @@ impl Render for SignalPathView {
 
         // Top verdict & colors
         let (verdict_dot, verdict_title, hero_bg, hero_border) = if sp.bit_perfect {
-            (
-                emerald,
-                t!("signal_path.verdict_bit_perfect").into_owned(),
-                emerald.opacity(0.08),
-                emerald.opacity(0.32),
-            )
+            let title = if sp.output_mode == OutputMode::Asio {
+                t!("signal_path.verdict_asio_bit_perfect").into_owned()
+            } else {
+                t!("signal_path.verdict_bit_perfect").into_owned()
+            };
+            (emerald, title, emerald.opacity(0.08), emerald.opacity(0.32))
         } else if is_exclusive {
-            (
-                dsp_blue,
-                t!("signal_path.verdict_exclusive_dsp").into_owned(),
-                dsp_blue.opacity(0.08),
-                dsp_blue.opacity(0.30),
-            )
+            let title = if sp.output_mode == OutputMode::Asio {
+                t!("signal_path.verdict_asio_dsp").into_owned()
+            } else {
+                t!("signal_path.verdict_exclusive_dsp").into_owned()
+            };
+            (dsp_blue, title, dsp_blue.opacity(0.08), dsp_blue.opacity(0.30))
         } else if sp.resampled {
             (
                 amber,
@@ -621,6 +632,7 @@ impl Render for SignalPathView {
 
         // ---- Row 5: Hardware Output & Device Picker (interactive) ----
         let out_title = match sp.output_mode {
+            OutputMode::Asio => t!("signal_path.mode_asio").into_owned(),
             OutputMode::WasapiExclusive => t!("signal_path.mode_exclusive").into_owned(),
             OutputMode::Shared => t!("signal_path.mode_shared").into_owned(),
         };
@@ -640,11 +652,84 @@ impl Render for SignalPathView {
         } else {
             out_flow.clone()
         };
-        let device_btn_label = active_device
-            .clone()
-            .or_else(|| output_choice.clone())
-            .unwrap_or_else(|| t!("settings.output_device_system").into_owned());
-        let output_control = {
+        let output_control: AnyElement = if output_mode_req == OutputMode::Asio {
+            let state_dev = self.state.clone();
+            let state_panel = self.state.clone();
+            let current_asio = asio_choice.clone();
+            let asio_btn_label = if sp.output_mode == OutputMode::Asio {
+                active_device
+                    .clone()
+                    .or_else(|| asio_choice.clone())
+                    .unwrap_or_else(|| t!("settings.asio_device_auto").into_owned())
+            } else {
+                asio_choice
+                    .clone()
+                    .unwrap_or_else(|| t!("settings.asio_device_auto").into_owned())
+            };
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .when(sp.output_mode == OutputMode::Asio, |h| {
+                    h.child(
+                        Button::new("sp-asio-panel")
+                            .xsmall()
+                            .ghost()
+                            .icon(lucide("sliders-horizontal"))
+                            .tooltip(t!("settings.asio_control_panel"))
+                            .on_click(move |_, _, cx| {
+                                state_panel.read(cx).open_asio_control_panel();
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("sp-asio-picker")
+                        .xsmall()
+                        .outline()
+                        .icon(lucide("volume-2"))
+                        .label(asio_btn_label)
+                        .max_w(sz(178.))
+                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                            let drivers = mono_audio::list_asio_devices();
+                            let st_auto = state_dev.clone();
+                            let mut menu = menu.item(
+                                PopupMenuItem::new(t!("settings.asio_device_auto"))
+                                    .checked(current_asio.is_none())
+                                    .on_click(move |_, _, cx| {
+                                        st_auto.update(cx, |s, cx| s.set_asio_device(None, cx));
+                                    }),
+                            );
+                            menu = menu.separator();
+                            if drivers.is_empty() {
+                                menu = menu.item(
+                                    PopupMenuItem::new(t!("settings.asio_no_drivers"))
+                                        .disabled(true),
+                                );
+                            } else {
+                                for drv in drivers {
+                                    let st = state_dev.clone();
+                                    let name = drv.name.clone();
+                                    let checked = current_asio.as_deref() == Some(name.as_str());
+                                    menu = menu.item(
+                                        PopupMenuItem::new(drv.name).checked(checked).on_click(
+                                            move |_, _, cx| {
+                                                let name = name.clone();
+                                                st.update(cx, |s, cx| {
+                                                    s.set_asio_device(Some(name), cx)
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                            }
+                            menu
+                        }),
+                )
+                .into_any_element()
+        } else {
+            let device_btn_label = active_device
+                .clone()
+                .or_else(|| output_choice.clone())
+                .unwrap_or_else(|| t!("settings.output_device_system").into_owned());
             let state_dev = self.state.clone();
             let current_choice = output_choice.clone();
             Button::new("sp-device-picker")
@@ -687,7 +772,7 @@ impl Render for SignalPathView {
                 .into_any_element()
         };
 
-        let state_wasapi = self.state.clone();
+        let state_mode = self.state.clone();
         let state_direct = self.state.clone();
         let state_online = self.state.clone();
         let app_settings = self.app.clone();
@@ -769,27 +854,57 @@ impl Render for SignalPathView {
                                     }),
                             ),
                     )
-                    .when(wasapi_supported, |h| {
+                    .when(wasapi_supported || asio_supported, |h| {
+                        let modes = [
+                            (
+                                OutputMode::Shared,
+                                "shared",
+                                t!("signal_path.mode_short_shared"),
+                                true,
+                            ),
+                            (
+                                OutputMode::WasapiExclusive,
+                                "wasapi",
+                                t!("signal_path.mode_short_wasapi"),
+                                wasapi_supported,
+                            ),
+                            (
+                                OutputMode::Asio,
+                                "asio",
+                                t!("signal_path.mode_short_asio"),
+                                asio_supported,
+                            ),
+                        ];
                         h.child(
-                            Button::new("sp-wasapi-toggle")
-                                .small()
-                                .label(if wasapi_req {
-                                    t!("signal_path.wasapi_btn_on")
-                                } else {
-                                    t!("signal_path.wasapi_btn_off")
-                                })
-                                .when(wasapi_req, |b| {
+                            h_flex()
+                                .flex_none()
+                                .p(sz(2.))
+                                .gap(sz(2.))
+                                .rounded(theme.radius)
+                                .bg(theme.secondary.opacity(0.75))
+                                .children(modes.into_iter().map(|(mode, key, label, supported)| {
+                                    let st = state_mode.clone();
+                                    let selected = output_mode_req == mode;
                                     let active_c = if sp.bit_perfect { emerald } else { dsp_blue };
-                                    b.outline()
-                                        .bg(active_c.opacity(0.14))
-                                        .border_color(active_c.opacity(0.55))
-                                        .text_color(active_c)
-                                })
-                                .when(!wasapi_req, |b| b.outline())
-                                .on_click(move |_, _, cx| {
-                                    state_wasapi
-                                        .update(cx, |s, cx| s.set_wasapi_exclusive(!wasapi_req, cx));
-                                }),
+                                    Button::new(SharedString::from(format!("sp-mode-{key}")))
+                                        .xsmall()
+                                        .label(label)
+                                        .disabled(!supported)
+                                        .selected(selected)
+                                        .when(selected && mode.is_exclusive(), |b| {
+                                            b.outline()
+                                                .bg(theme.background)
+                                                .border_color(active_c.opacity(0.55))
+                                                .text_color(active_c)
+                                        })
+                                        .when(selected && !mode.is_exclusive(), |b| {
+                                            b.outline().bg(theme.background)
+                                        })
+                                        .when(!selected, |b| b.ghost().text_color(muted))
+                                        .on_click(move |_, _, cx| {
+                                            st.update(cx, |s, cx| s.set_output_mode(mode, cx));
+                                        })
+                                })),
                         )
                     }),
             )
@@ -922,8 +1037,13 @@ impl Render for SignalPathView {
                         .child(t!("signal_path.volume_attenuated_hint", pct = pct).into_owned()),
                 )
             })
-            // Exclusive fallback warning (if any)
+            // Exclusive / ASIO fallback warning (if any)
             .when_some(sp.exclusive_fallback.clone(), |v, reason| {
+                let text = if output_mode_req == OutputMode::Asio {
+                    t!("signal_path.asio_fallback_reason", reason = reason).into_owned()
+                } else {
+                    t!("signal_path.fallback_reason", reason = reason).into_owned()
+                };
                 v.child(
                     div()
                         .w_full()
@@ -935,7 +1055,7 @@ impl Render for SignalPathView {
                         .border_color(amber.opacity(0.35))
                         .text_xs()
                         .text_color(theme.foreground)
-                        .child(t!("signal_path.fallback_reason", reason = reason).into_owned()),
+                        .child(text),
                 )
             })
             // Practical footer: One-click direct chain + full EQ/audio settings
@@ -945,7 +1065,7 @@ impl Render for SignalPathView {
                     .justify_between()
                     .items_center()
                     .pt_1()
-                    .child(if wasapi_supported && !already_direct {
+                    .child(if (wasapi_supported || asio_supported) && !already_direct {
                         Button::new("sp-direct-chain")
                             .small()
                             .ghost()

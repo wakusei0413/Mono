@@ -7,7 +7,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _};
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_audio::{OutputMode, PlaybackState};
+use mono_audio::PlaybackState;
 use mono_core::{PlayMode, Quality, ReplayGainMode, format_duration};
 use rust_i18n::t;
 
@@ -667,7 +667,7 @@ impl MonoApp {
                                 );
                                 let highlight = if signal_path.bit_perfect || takeover.is_some() {
                                     Some(theme.success)
-                                } else if signal_path.output_mode == OutputMode::WasapiExclusive
+                                } else if signal_path.output_mode.is_exclusive()
                                     || signal_path.eq_active
                                 {
                                     Some(hsla(211. / 360., 0.85, 0.52, 1.0))

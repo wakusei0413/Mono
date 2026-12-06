@@ -1263,8 +1263,9 @@ impl Render for SettingsWindow {
         let available = s.available_providers();
         let quality = s.settings.quality;
         let output_device = s.settings.output_device.clone();
+        let asio_device = s.settings.asio_device.clone();
         let active_output_device = s.active_output_device();
-        let wasapi_exclusive = s.settings.wasapi_exclusive;
+        let output_mode = s.settings.output_mode;
         let crossfade_ms = s.settings.crossfade_ms;
         let rg_mode = s.settings.replay_gain_mode;
         let prefer_local_lossless = s.settings.prefer_local_lossless;
@@ -1526,20 +1527,113 @@ impl Render for SettingsWindow {
         }
 
         // ---- Playback
-        let output_device_hint = match (&output_device, &active_output_device) {
-            (None, Some(active)) => {
-                t!("settings.output_device_follow_hint", device = active).into_owned()
-            }
-            (None, None) => t!("settings.output_device_follow_empty_hint").into_owned(),
-            (Some(selected), Some(active)) if selected != active => {
-                t!("settings.output_device_fallback_hint", device = active).into_owned()
-            }
-            (Some(_), _) => t!("settings.output_device_pinned_hint").into_owned(),
+        let is_asio_mode = output_mode == OutputMode::Asio;
+        let asio_drivers = if is_asio_mode {
+            mono_audio::list_asio_devices()
+        } else {
+            Vec::new()
         };
-        let output_device_label = output_device
-            .clone()
-            .unwrap_or_else(|| t!("settings.output_device_system").into_owned());
-        let output_device_control = {
+        let output_device_title = if is_asio_mode {
+            t!("settings.asio_driver")
+        } else {
+            t!("settings.output_device")
+        };
+        let output_device_hint = if is_asio_mode {
+            if signal_path.output_mode == OutputMode::Asio {
+                let dev = active_output_device
+                    .as_deref()
+                    .or(asio_device.as_deref())
+                    .unwrap_or("ASIO");
+                t!("settings.asio_device_active_hint", device = dev).into_owned()
+            } else if asio_drivers.is_empty() {
+                t!("settings.asio_no_drivers_hint").into_owned()
+            } else {
+                t!("settings.asio_device_hint").into_owned()
+            }
+        } else {
+            match (&output_device, &active_output_device) {
+                (None, Some(active)) => {
+                    t!("settings.output_device_follow_hint", device = active).into_owned()
+                }
+                (None, None) => t!("settings.output_device_follow_empty_hint").into_owned(),
+                (Some(selected), Some(active)) if selected != active => {
+                    t!("settings.output_device_fallback_hint", device = active).into_owned()
+                }
+                (Some(_), _) => t!("settings.output_device_pinned_hint").into_owned(),
+            }
+        };
+        let output_device_control: AnyElement = if is_asio_mode {
+            let state_pick = state.clone();
+            let state_panel = state.clone();
+            let current_asio = asio_device.clone();
+            let asio_label = asio_device.clone().unwrap_or_else(|| {
+                if asio_drivers.is_empty() {
+                    t!("settings.asio_no_drivers").into_owned()
+                } else {
+                    t!("settings.asio_device_auto").into_owned()
+                }
+            });
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new("asio-device-picker")
+                        .outline()
+                        .icon(lucide("volume-2"))
+                        .label(asio_label)
+                        .max_w(sz(260.))
+                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                            let drivers = mono_audio::list_asio_devices();
+                            let state_auto = state_pick.clone();
+                            let mut menu = menu.item(
+                                PopupMenuItem::new(t!("settings.asio_device_auto"))
+                                    .checked(current_asio.is_none())
+                                    .on_click(move |_, _, cx| {
+                                        state_auto.update(cx, |s, cx| s.set_asio_device(None, cx))
+                                    }),
+                            );
+                            menu = menu.separator();
+                            if drivers.is_empty() {
+                                menu = menu.item(
+                                    PopupMenuItem::new(t!("settings.asio_no_drivers"))
+                                        .disabled(true),
+                                );
+                            } else {
+                                for drv in drivers {
+                                    let st = state_pick.clone();
+                                    let name = drv.name.clone();
+                                    let checked = current_asio.as_deref() == Some(name.as_str());
+                                    menu = menu.item(
+                                        PopupMenuItem::new(drv.name).checked(checked).on_click(
+                                            move |_, _, cx| {
+                                                let name = name.clone();
+                                                st.update(cx, |s, cx| {
+                                                    s.set_asio_device(Some(name), cx)
+                                                })
+                                            },
+                                        ),
+                                    );
+                                }
+                            }
+                            menu
+                        }),
+                )
+                .when(signal_path.output_mode == OutputMode::Asio, |h| {
+                    h.child(
+                        Button::new("asio-control-panel")
+                            .outline()
+                            .icon(lucide("sliders-horizontal"))
+                            .label(t!("settings.asio_control_panel"))
+                            .on_click(move |_, _, cx| {
+                                state_panel.read(cx).open_asio_control_panel();
+                            }),
+                    )
+                })
+                .into_any_element()
+        } else {
+            let output_device_label = output_device
+                .clone()
+                .unwrap_or_else(|| t!("settings.output_device_system").into_owned());
             let state = state.clone();
             let current_choice = output_device.clone();
             Button::new("output-device-picker")
@@ -1578,13 +1672,19 @@ impl Render for SettingsWindow {
                     }
                     menu
                 })
+                .into_any_element()
         };
 
         let wasapi_supported = mono_audio::supports_wasapi_exclusive();
-        let wasapi_hint = if !wasapi_supported {
+        let asio_supported = mono_audio::supports_asio();
+        let output_mode_hint = if !wasapi_supported && !asio_supported {
             t!("settings.wasapi_unsupported_hint").into_owned()
         } else if let Some(reason) = &signal_path.exclusive_fallback {
-            t!("signal_path.fallback_reason", reason = reason).into_owned()
+            if output_mode == OutputMode::Asio {
+                t!("signal_path.asio_fallback_reason", reason = reason).into_owned()
+            } else {
+                t!("signal_path.fallback_reason", reason = reason).into_owned()
+            }
         } else if signal_path.bit_perfect {
             t!(
                 "settings.wasapi_active_bp_hint",
@@ -1597,36 +1697,45 @@ impl Render for SettingsWindow {
                     .unwrap_or("PCM")
             )
             .into_owned()
+        } else if signal_path.output_mode == OutputMode::Asio {
+            t!("settings.asio_active_dsp_hint").into_owned()
         } else if signal_path.output_mode == OutputMode::WasapiExclusive {
             t!("settings.wasapi_active_dsp_hint").into_owned()
+        } else if output_mode == OutputMode::Asio {
+            t!("settings.asio_hint").into_owned()
         } else {
-            t!("settings.wasapi_hint").into_owned()
+            t!("settings.output_mode_hint").into_owned()
         };
-        let wasapi_toggle = h_flex()
-            .gap_2()
-            .child({
+        let output_mode_modes = [
+            (OutputMode::Shared, "shared", t!("settings.mode_shared"), true),
+            (
+                OutputMode::WasapiExclusive,
+                "wasapi",
+                t!("settings.mode_wasapi"),
+                wasapi_supported,
+            ),
+            (
+                OutputMode::Asio,
+                "asio",
+                t!("settings.mode_asio"),
+                asio_supported,
+            ),
+        ];
+        let output_mode_toggle = h_flex().flex_wrap().gap_2().children(
+            output_mode_modes.into_iter().map(|(mode, key, label, supported)| {
                 let state = state.clone();
-                Button::new("wasapi-on")
-                    .label(t!("common.on"))
-                    .disabled(!wasapi_supported)
-                    .selected(wasapi_exclusive)
-                    .when(wasapi_exclusive, |b| b.primary())
-                    .when(!wasapi_exclusive, |b| b.outline())
+                let selected = output_mode == mode;
+                Button::new(SharedString::from(format!("output-mode-{key}")))
+                    .label(label)
+                    .disabled(!supported)
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
                     .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_wasapi_exclusive(true, cx))
+                        state.update(cx, |s, cx| s.set_output_mode(mode, cx))
                     })
-            })
-            .child({
-                let state = state.clone();
-                Button::new("wasapi-off")
-                    .label(t!("common.off"))
-                    .selected(!wasapi_exclusive)
-                    .when(!wasapi_exclusive, |b| b.primary())
-                    .when(wasapi_exclusive, |b| b.outline())
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_wasapi_exclusive(false, cx))
-                    })
-            });
+            }),
+        );
 
         let crossfade_presets: [(u32, String); 6] = [
             (0, t!("settings.gapless_0s").into_owned()),
@@ -1876,14 +1985,14 @@ impl Render for SettingsWindow {
                 v_flex()
                     .gap_3()
                     .child(row(
-                        t!("settings.output_device").as_ref(),
-                        &output_device_hint,
-                        output_device_control.into_any_element(),
+                        t!("settings.output_mode").as_ref(),
+                        &output_mode_hint,
+                        output_mode_toggle.into_any_element(),
                     ))
                     .child(row(
-                        t!("settings.wasapi_exclusive").as_ref(),
-                        &wasapi_hint,
-                        wasapi_toggle.into_any_element(),
+                        output_device_title.as_ref(),
+                        &output_device_hint,
+                        output_device_control,
                     ))
                     .child(row(
                         t!("settings.gapless_crossfade").as_ref(),

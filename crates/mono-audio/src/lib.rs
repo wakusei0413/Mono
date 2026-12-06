@@ -9,9 +9,11 @@
 //! (Spotify, Apple Music) slot in via their own [`PlaybackBackend`]s.
 //!
 //! A dedicated audio thread owns the output device (`rodio::OutputStream` /
-//! native Windows WASAPI Exclusive stream); [`Player`] is a cheap, cloneable
-//! handle to it.
+//! native Windows WASAPI Exclusive / ASIO stream); [`Player`] is a cheap,
+//! cloneable handle to it.
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod asio;
 pub mod cache;
 pub mod eq;
 mod fmp4;
@@ -28,7 +30,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
@@ -68,6 +70,30 @@ pub enum OutputMode {
     #[default]
     Shared,
     WasapiExclusive,
+    Asio,
+}
+
+impl OutputMode {
+    /// Whether this mode bypasses the OS mixer for direct hardware / Bit-Perfect delivery.
+    pub fn is_exclusive(self) -> bool {
+        matches!(self, Self::WasapiExclusive | Self::Asio)
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Shared => 0,
+            Self::WasapiExclusive => 1,
+            Self::Asio => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::WasapiExclusive,
+            2 => Self::Asio,
+            _ => Self::Shared,
+        }
+    }
 }
 
 /// Live audio signal path telemetry (for the audiophile Signal Path Inspector).
@@ -138,6 +164,30 @@ pub fn list_output_devices() -> Vec<OutputDevice> {
 /// Whether this platform supports native WASAPI Exclusive (Bit-Perfect) output.
 pub fn supports_wasapi_exclusive() -> bool {
     cfg!(target_os = "windows")
+}
+
+/// Whether this platform supports native ASIO (Audio Stream Input/Output) output.
+pub fn supports_asio() -> bool {
+    cfg!(all(target_os = "windows", target_arch = "x86_64"))
+}
+
+/// Installed ASIO drivers on this machine (Windows x64 only).
+pub fn list_asio_devices() -> Vec<OutputDevice> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        asio::list_drivers()
+            .into_iter()
+            .enumerate()
+            .map(|(i, d)| OutputDevice {
+                name: d.name,
+                is_default: i == 0,
+            })
+            .collect()
+    }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -215,11 +265,23 @@ pub trait PlaybackBackend: Send + Sync {
     /// Playback speed multiplier (1.0 = normal, pitch-preserving).
     /// Backends that can't change it ignore this.
     fn set_speed(&self, _speed: f32) {}
-    /// Switch audio output device (`None` = follow system default).
+    /// Switch audio output device (`None` = follow system default / first ASIO driver).
     /// Backends that don't own audio output ignore this.
     fn set_output_device(&self, _name: Option<String>) {}
+    /// Switch audio driver delivery mode (`Shared`, `WasapiExclusive`, or `Asio`).
+    fn set_output_mode(&self, mode: OutputMode) {
+        self.set_exclusive_mode(mode == OutputMode::WasapiExclusive);
+    }
+    /// Atomically switch both output mode and target device (avoids double reopen
+    /// when toggling between WASAPI/Shared devices and ASIO drivers).
+    fn set_output_mode_and_device(&self, mode: OutputMode, device: Option<String>) {
+        self.set_output_device(device);
+        self.set_output_mode(mode);
+    }
     /// Toggle native WASAPI Exclusive (Bit-Perfect) output mode.
     fn set_exclusive_mode(&self, _exclusive: bool) {}
+    /// Open the active ASIO driver's native control panel dialog, if available.
+    fn open_asio_control_panel(&self) {}
     /// Set crossfade duration in milliseconds (`0` = true Gapless).
     fn set_crossfade_ms(&self, _ms: u32) {}
     /// Update the live Parametric EQ configuration.
@@ -324,12 +386,17 @@ enum Command {
     Gain(f32, Option<f32>),
     Speed(f32),
     SetOutputDevice(Option<String>),
-    SetExclusiveMode(bool),
+    SetOutputMode(OutputMode),
+    SetOutputTarget {
+        mode: OutputMode,
+        device: Option<String>,
+    },
+    OpenAsioControlPanel,
     SetCrossfadeMs(u32),
     Stop,
 }
 
-/// The rodio/symphonia + optional WASAPI Exclusive backend.
+/// The rodio/symphonia + optional WASAPI Exclusive / ASIO backend.
 #[derive(Clone)]
 pub struct Player {
     tx: Sender<Command>,
@@ -339,7 +406,7 @@ pub struct Player {
     speed_bits: Arc<AtomicU32>,
     eq: Arc<SharedEq>,
     crossfade_ms: Arc<AtomicU32>,
-    exclusive_requested: Arc<AtomicBool>,
+    output_mode_requested: Arc<AtomicU8>,
     cache: Arc<AudioCache>,
 }
 
@@ -355,20 +422,20 @@ impl Player {
         let speed_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let eq = Arc::new(SharedEq::default());
         let crossfade_ms = Arc::new(AtomicU32::new(0));
-        let exclusive_requested = Arc::new(AtomicBool::new(false));
-        let (s, e, sp, eq_ref, cf, ex, c) = (
+        let output_mode_requested = Arc::new(AtomicU8::new(OutputMode::Shared.to_u8()));
+        let (s, e, sp, eq_ref, cf, om, c) = (
             status.clone(),
             events.clone(),
             speed_bits.clone(),
             eq.clone(),
             crossfade_ms.clone(),
-            exclusive_requested.clone(),
+            output_mode_requested.clone(),
             cache.clone(),
         );
         let loop_tx = tx.clone();
         std::thread::Builder::new()
             .name("mono-audio".into())
-            .spawn(move || audio_thread(rx, loop_tx, s, e, sp, eq_ref, cf, ex, c))
+            .spawn(move || audio_thread(rx, loop_tx, s, e, sp, eq_ref, cf, om, c))
             .expect("spawn audio thread");
         Self {
             tx,
@@ -378,7 +445,7 @@ impl Player {
             speed_bits,
             eq,
             crossfade_ms,
-            exclusive_requested,
+            output_mode_requested,
             cache,
         }
     }
@@ -478,9 +545,29 @@ impl Player {
         let _ = self.tx.send(Command::SetOutputDevice(name));
     }
 
+    pub fn set_output_mode(&self, mode: OutputMode) {
+        self.output_mode_requested
+            .store(mode.to_u8(), Ordering::Relaxed);
+        let _ = self.tx.send(Command::SetOutputMode(mode));
+    }
+
+    pub fn set_output_mode_and_device(&self, mode: OutputMode, device: Option<String>) {
+        self.output_mode_requested
+            .store(mode.to_u8(), Ordering::Relaxed);
+        let _ = self.tx.send(Command::SetOutputTarget { mode, device });
+    }
+
     pub fn set_exclusive_mode(&self, exclusive: bool) {
-        self.exclusive_requested.store(exclusive, Ordering::Relaxed);
-        let _ = self.tx.send(Command::SetExclusiveMode(exclusive));
+        let mode = if exclusive {
+            OutputMode::WasapiExclusive
+        } else {
+            OutputMode::Shared
+        };
+        self.set_output_mode(mode);
+    }
+
+    pub fn open_asio_control_panel(&self) {
+        let _ = self.tx.send(Command::OpenAsioControlPanel);
     }
 
     pub fn set_crossfade_ms(&self, ms: u32) {
@@ -547,8 +634,17 @@ impl PlaybackBackend for Player {
     fn set_output_device(&self, name: Option<String>) {
         Player::set_output_device(self, name)
     }
+    fn set_output_mode(&self, mode: OutputMode) {
+        Player::set_output_mode(self, mode)
+    }
+    fn set_output_mode_and_device(&self, mode: OutputMode, device: Option<String>) {
+        Player::set_output_mode_and_device(self, mode, device)
+    }
     fn set_exclusive_mode(&self, exclusive: bool) {
         Player::set_exclusive_mode(self, exclusive)
+    }
+    fn open_asio_control_panel(&self) {
+        Player::open_asio_control_panel(self)
     }
     fn set_crossfade_ms(&self, ms: u32) {
         Player::set_crossfade_ms(self, ms)
@@ -573,6 +669,8 @@ enum ActiveOutput {
     Shared(OutputStream),
     #[cfg(target_os = "windows")]
     WasapiExclusive(wasapi_exclusive::WasapiExclusiveStream),
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    Asio(asio::AsioStream),
 }
 
 impl ActiveOutput {
@@ -581,6 +679,8 @@ impl ActiveOutput {
             ActiveOutput::Shared(s) => s.mixer(),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.mixer(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            ActiveOutput::Asio(s) => s.mixer(),
         }
     }
 
@@ -589,6 +689,8 @@ impl ActiveOutput {
             ActiveOutput::Shared(_) => OutputMode::Shared,
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(_) => OutputMode::WasapiExclusive,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            ActiveOutput::Asio(_) => OutputMode::Asio,
         }
     }
 
@@ -597,6 +699,8 @@ impl ActiveOutput {
             ActiveOutput::Shared(s) => s.config().sample_rate(),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.sample_rate,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            ActiveOutput::Asio(s) => s.sample_rate,
         }
     }
 
@@ -605,6 +709,8 @@ impl ActiveOutput {
             ActiveOutput::Shared(s) => s.config().channel_count(),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.channels,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            ActiveOutput::Asio(s) => s.channels,
         }
     }
 
@@ -613,6 +719,8 @@ impl ActiveOutput {
             ActiveOutput::Shared(s) => sample_format_bits(s.config().sample_format()),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.wire_format.bit_depth(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            ActiveOutput::Asio(s) => s.sample_type.bit_depth(),
         }
     }
 
@@ -621,6 +729,8 @@ impl ActiveOutput {
             ActiveOutput::Shared(s) => sample_format_label(s.config().sample_format()).to_string(),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.wire_format.label().to_string(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            ActiveOutput::Asio(s) => s.sample_type.label().to_string(),
         }
     }
 }
@@ -671,34 +781,88 @@ fn open_shared_stream(wanted: Option<&str>) -> Result<(ActiveOutput, Option<Stri
 
 fn open_output(
     wanted: Option<&str>,
-    exclusive: bool,
+    mode: OutputMode,
     preferred_format: Option<(u32, u16)>,
 ) -> Result<(ActiveOutput, Option<String>, Option<String>), String> {
-    #[cfg(target_os = "windows")]
-    if exclusive {
-        let (rate, ch) = preferred_format.unwrap_or((44_100, 2));
-        match wasapi_exclusive::WasapiExclusiveStream::open(wanted, rate, ch) {
-            Ok(stream) => {
-                let name = stream.device_name.clone();
-                log::info!(
-                    "opened WASAPI Exclusive output: {} ({} Hz / {}ch / {})",
-                    name,
-                    stream.sample_rate,
-                    stream.channels,
-                    stream.wire_format.label()
-                );
-                return Ok((ActiveOutput::WasapiExclusive(stream), Some(name), None));
+    match mode {
+        OutputMode::WasapiExclusive => {
+            #[cfg(target_os = "windows")]
+            {
+                let (rate, ch) = preferred_format.unwrap_or((44_100, 2));
+                match wasapi_exclusive::WasapiExclusiveStream::open(wanted, rate, ch) {
+                    Ok(stream) => {
+                        let name = stream.device_name.clone();
+                        log::info!(
+                            "opened WASAPI Exclusive output: {} ({} Hz / {}ch / {})",
+                            name,
+                            stream.sample_rate,
+                            stream.channels,
+                            stream.wire_format.label()
+                        );
+                        Ok((ActiveOutput::WasapiExclusive(stream), Some(name), None))
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "WASAPI Exclusive open failed ({err}); falling back to Shared mode"
+                        );
+                        let (shared, name) = open_shared_stream(wanted)?;
+                        Ok((shared, name, Some(err)))
+                    }
+                }
             }
-            Err(err) => {
-                log::warn!("WASAPI Exclusive open failed ({err}); falling back to Shared mode");
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = preferred_format;
                 let (shared, name) = open_shared_stream(wanted)?;
-                return Ok((shared, name, Some(err)));
+                Ok((
+                    shared,
+                    name,
+                    Some("WASAPI Exclusive is only supported on Windows".to_string()),
+                ))
             }
         }
+        OutputMode::Asio => {
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            {
+                let (rate, ch) = preferred_format.unwrap_or((44_100, 2));
+                match asio::AsioStream::open(wanted, rate, ch) {
+                    Ok(stream) => {
+                        let name = stream.device_name.clone();
+                        log::info!(
+                            "opened ASIO output: {} ({} Hz / {}ch / {}, buffer={} frames)",
+                            name,
+                            stream.sample_rate,
+                            stream.channels,
+                            stream.sample_type.label(),
+                            stream.buffer_size
+                        );
+                        Ok((ActiveOutput::Asio(stream), Some(name), None))
+                    }
+                    Err(err) => {
+                        log::warn!("ASIO open failed ({err}); falling back to Shared mode");
+                        // Pass `None` because `wanted` is an ASIO driver name, not a WASAPI device.
+                        let (shared, name) = open_shared_stream(None)?;
+                        Ok((shared, name, Some(err)))
+                    }
+                }
+            }
+            #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+            {
+                let _ = preferred_format;
+                let (shared, name) = open_shared_stream(None)?;
+                Ok((
+                    shared,
+                    name,
+                    Some("ASIO is only supported on Windows x64".to_string()),
+                ))
+            }
+        }
+        OutputMode::Shared => {
+            let _ = preferred_format;
+            let (shared, name) = open_shared_stream(wanted)?;
+            Ok((shared, name, None))
+        }
     }
-    let _ = (exclusive, preferred_format);
-    let (shared, name) = open_shared_stream(wanted)?;
-    Ok((shared, name, None))
 }
 
 /// Decide whether the audio thread should reopen its output stream given the
@@ -981,7 +1145,7 @@ fn build_signal_path(
     };
     let speed_active = (speed - 1.0).abs() >= 0.01;
     let replay_gain_db = meta.and_then(|m| m.replay_gain_db);
-    let bit_perfect = output_mode == OutputMode::WasapiExclusive
+    let bit_perfect = output_mode.is_exclusive()
         && source_rate.is_some()
         && !resampled
         && !eq_active
@@ -1021,14 +1185,15 @@ fn audio_thread(
     speed_bits: Arc<AtomicU32>,
     eq: Arc<SharedEq>,
     crossfade_ms_atomic: Arc<AtomicU32>,
-    exclusive_atomic: Arc<AtomicBool>,
+    output_mode_atomic: Arc<AtomicU8>,
     cache: Arc<AudioCache>,
 ) {
     let mut selected_device: Option<String> = None;
     let mut active_device: Option<String> = None;
-    let mut exclusive_requested = exclusive_atomic.load(Ordering::Relaxed);
+    let mut output_mode_requested = OutputMode::from_u8(output_mode_atomic.load(Ordering::Relaxed));
     let mut exclusive_fallback: Option<String> = None;
-    let mut output: Option<(ActiveOutput, Sink)> = match open_output(None, false, None) {
+    let mut output: Option<(ActiveOutput, Sink)> = match open_output(None, OutputMode::Shared, None)
+    {
         Ok((out, name, fb)) => {
             let sink = Sink::connect_new(out.mixer());
             active_device = name.clone();
@@ -1068,10 +1233,14 @@ fn audio_thread(
             } else {
                 pending_seek.unwrap_or_else(|| status.lock().position)
             };
-            // Drop old stream before opening the new one so WASAPI exclusive drivers release cleanly.
+            // Drop old stream before opening the new one so WASAPI exclusive / ASIO drivers release cleanly.
             output = None;
             seamless_ctrl = None;
-            match open_output(selected_device.as_deref(), exclusive_requested, $preferred_fmt) {
+            match open_output(
+                selected_device.as_deref(),
+                output_mode_requested,
+                $preferred_fmt,
+            ) {
                 Ok((out, name, fb)) => {
                     let sink = Sink::connect_new(out.mixer());
                     sink.set_volume(volume * volume);
@@ -1080,10 +1249,10 @@ fn audio_thread(
                     exclusive_fallback = fb;
                     status.lock().output_device = name.clone();
                     log::info!(
-                        "audio output switched -> {:?} (selected: {:?}, exclusive: {})",
+                        "audio output switched -> {:?} (selected: {:?}, mode: {:?})",
                         name,
                         selected_device,
-                        exclusive_requested
+                        output_mode_requested
                     );
 
                     if let Some((req, load_gen)) = last_load.clone()
@@ -1205,7 +1374,7 @@ fn audio_thread(
                     last_load = Some((req.clone(), generation));
 
                     if output.is_none() {
-                        match open_output(selected_device.as_deref(), exclusive_requested, None) {
+                        match open_output(selected_device.as_deref(), output_mode_requested, None) {
                             Ok((out, name, fb)) => {
                                 let sink = Sink::connect_new(out.mixer());
                                 active_device = name.clone();
@@ -1249,10 +1418,10 @@ fn audio_thread(
                     if generation != active_gen {
                         continue;
                     }
-                    // In WASAPI Exclusive mode, match hardware sample rate & channels to the track!
-                    let need_exclusive_reopen = exclusive_requested
+                    // In direct hardware modes (WASAPI Exclusive / ASIO), match hardware sample rate & channels to the track!
+                    let need_exclusive_reopen = output_mode_requested.is_exclusive()
                         && output.as_ref().is_none_or(|(out, _)| {
-                            out.mode() != OutputMode::WasapiExclusive
+                            out.mode() != output_mode_requested
                                 || out.sample_rate() != meta.sample_rate
                                 || out.channels() != meta.channels
                         });
@@ -1260,7 +1429,7 @@ fn audio_thread(
                         output = None;
                         match open_output(
                             selected_device.as_deref(),
-                            true,
+                            output_mode_requested,
                             Some((meta.sample_rate, meta.channels)),
                         ) {
                             Ok((out, name, fb)) => {
@@ -1307,7 +1476,7 @@ fn audio_thread(
                         clock,
                         source: stretched,
                     };
-                    let lock_fmt = out.mode() == OutputMode::WasapiExclusive;
+                    let lock_fmt = out.mode().is_exclusive();
                     let cf_ms = crossfade_ms_atomic.load(Ordering::Relaxed);
                     let shared_ctrl = Arc::new(SeamlessShared::new(&prepared, cf_ms, lock_fmt));
                     let seamless_src = SeamlessSource::new(prepared, shared_ctrl.clone());
@@ -1425,8 +1594,13 @@ fn audio_thread(
                     let need_reopen = match selected_device.as_deref() {
                         Some(want) => output.is_none() || active_device.as_deref() != Some(want),
                         None => {
-                            let def = default_output_device_name();
-                            output.is_none() || active_device != def
+                            if output_mode_requested == OutputMode::Asio {
+                                let first = list_asio_devices().into_iter().next().map(|d| d.name);
+                                output.is_none() || active_device != first
+                            } else {
+                                let def = default_output_device_name();
+                                output.is_none() || active_device != def
+                            }
                         }
                     };
                     if target_changed || need_reopen {
@@ -1437,14 +1611,37 @@ fn audio_thread(
                         reopen_output!(fmt);
                     }
                 }
-                Command::SetExclusiveMode(ex) => {
-                    if exclusive_requested != ex {
-                        exclusive_requested = ex;
+                Command::SetOutputMode(mode) => {
+                    let mode_changed = output_mode_requested != mode;
+                    let needs_retry = output.as_ref().is_none_or(|(o, _)| o.mode() != mode);
+                    if mode_changed || needs_retry {
+                        output_mode_requested = mode;
                         let fmt = seamless_ctrl.as_ref().map(|c| {
                             let m = c.current_meta();
                             (m.sample_rate, m.channels)
                         });
                         reopen_output!(fmt);
+                    }
+                }
+                Command::SetOutputTarget { mode, device } => {
+                    let normalized = device.filter(|s| !s.is_empty());
+                    let mode_changed = output_mode_requested != mode;
+                    let dev_changed = selected_device != normalized;
+                    let needs_retry = output.as_ref().is_none_or(|(o, _)| o.mode() != mode);
+                    output_mode_requested = mode;
+                    selected_device = normalized;
+                    if mode_changed || dev_changed || needs_retry {
+                        let fmt = seamless_ctrl.as_ref().map(|c| {
+                            let m = c.current_meta();
+                            (m.sample_rate, m.channels)
+                        });
+                        reopen_output!(fmt);
+                    }
+                }
+                Command::OpenAsioControlPanel => {
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    if let Some((ActiveOutput::Asio(stream), _)) = &output {
+                        stream.open_control_panel();
                     }
                 }
                 Command::SetCrossfadeMs(ms) => {
@@ -1510,26 +1707,42 @@ fn audio_thread(
             }
         }
 
+        // Honor ASIO driver reset requests (e.g. buffer size or clock changed in driver control panel).
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let Some((ActiveOutput::Asio(stream), _)) = &output
+            && stream.take_reset_request()
+        {
+            log::info!("ASIO driver requested reset; reopening stream");
+            let fmt = seamless_ctrl.as_ref().map(|c| {
+                let m = c.current_meta();
+                (m.sample_rate, m.channels)
+            });
+            reopen_output!(fmt);
+        }
+
         // Poll periodically for hot-plugged or default-changed audio output devices.
+        // Skip WASAPI hotplug polling when ASIO mode is requested so we don't fight the ASIO driver.
         hotplug_ticks = hotplug_ticks.wrapping_add(1);
         if hotplug_ticks >= HOTPLUG_POLL_TICKS {
             hotplug_ticks = 0;
-            let sys_default = default_output_device_name();
-            let avail_names: Option<Vec<String>> = selected_device
-                .as_ref()
-                .map(|_| list_output_devices().into_iter().map(|d| d.name).collect());
-            if should_reopen_device(
-                output.is_some(),
-                selected_device.as_deref(),
-                active_device.as_deref(),
-                sys_default.as_deref(),
-                avail_names.as_deref(),
-            ) {
-                let fmt = seamless_ctrl.as_ref().map(|c| {
-                    let m = c.current_meta();
-                    (m.sample_rate, m.channels)
-                });
-                reopen_output!(fmt);
+            if output_mode_requested != OutputMode::Asio {
+                let sys_default = default_output_device_name();
+                let avail_names: Option<Vec<String>> = selected_device
+                    .as_ref()
+                    .map(|_| list_output_devices().into_iter().map(|d| d.name).collect());
+                if should_reopen_device(
+                    output.is_some(),
+                    selected_device.as_deref(),
+                    active_device.as_deref(),
+                    sys_default.as_deref(),
+                    avail_names.as_deref(),
+                ) {
+                    let fmt = seamless_ctrl.as_ref().map(|c| {
+                        let m = c.current_meta();
+                        (m.sample_rate, m.channels)
+                    });
+                    reopen_output!(fmt);
+                }
             }
         }
 

@@ -295,10 +295,19 @@ impl AppState {
             .speed
             .clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED);
         engine.set_speed(settings.speed);
-        if settings.output_device.is_some() {
-            engine.set_output_device(settings.output_device.clone());
+        if settings.output_mode == mono_audio::OutputMode::Shared && settings.wasapi_exclusive {
+            settings.output_mode = mono_audio::OutputMode::WasapiExclusive;
         }
-        engine.set_exclusive_mode(settings.wasapi_exclusive);
+        settings.wasapi_exclusive =
+            settings.output_mode == mono_audio::OutputMode::WasapiExclusive;
+        let startup_device = if settings.output_mode == mono_audio::OutputMode::Asio {
+            settings.asio_device.clone()
+        } else {
+            settings.output_device.clone()
+        };
+        if settings.output_mode != mono_audio::OutputMode::Shared || startup_device.is_some() {
+            engine.set_output_mode_and_device(settings.output_mode, startup_device);
+        }
         settings.crossfade_ms = settings.crossfade_ms.min(12_000);
         engine.set_crossfade_ms(settings.crossfade_ms);
         let initial_status = engine.status();
