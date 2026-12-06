@@ -47,7 +47,7 @@ impl Lyrics {
             .collect();
 
         if let Some(tr) = translation {
-            merge_translations(&mut lines, &parse_lrc(tr), 10);
+            merge_translations(&mut lines, &parse_aux_lines(tr), 10);
         }
 
         Self { lines }
@@ -95,7 +95,7 @@ impl Lyrics {
         lines.sort_by_key(|l| l.time_ms);
 
         if let Some(tr) = translation {
-            let parsed_tr = parse_lrc(tr);
+            let parsed_tr = parse_aux_lines(tr);
             merge_translations(&mut lines, &parsed_tr, 400);
         }
 
@@ -103,7 +103,7 @@ impl Lyrics {
     }
 
     /// Build lyrics from QQ Music QRC (word-by-word XML or raw QRC) and an
-    /// optional LRC translation.
+    /// optional LRC/QRC translation.
     ///
     /// Format per line:
     /// `[line_start_ms,line_dur_ms]word(word_start_ms,word_dur_ms)...`
@@ -127,7 +127,7 @@ impl Lyrics {
             let body = &rest[close + 1..];
             let words = parse_qrc_words(body);
             let text: String = if words.is_empty() {
-                body.trim().to_string()
+                strip_inline_word_timings(body)
             } else {
                 words.iter().map(|w| w.text.as_str()).collect()
             };
@@ -150,7 +150,7 @@ impl Lyrics {
         lines.sort_by_key(|l| l.time_ms);
 
         if let Some(tr) = translation {
-            let parsed_tr = parse_lrc(tr);
+            let parsed_tr = parse_aux_lines(tr);
             merge_translations(&mut lines, &parsed_tr, 400);
         }
 
@@ -227,25 +227,122 @@ impl Lyrics {
     }
 }
 
-/// Parse an auxiliary lyric track (translation or romaji) in LRC, YRC, or QRC format.
+/// Parse an auxiliary lyric track (translation or romaji) in LRC, YRC, or QRC
+/// (XML or raw) format, stripping any per-word timing markers `(start,dur)` or
+/// `(start,dur,flag)` so clean readable text is always returned.
 fn parse_aux_lines(raw: &str) -> Vec<(u64, String)> {
-    let lrc = parse_lrc(raw);
+    let content = extract_qrc_xml_content(raw).unwrap_or_else(|| raw.to_string());
+
+    let lrc: Vec<(u64, String)> = parse_lrc(&content)
+        .into_iter()
+        .filter_map(|(ms, text)| {
+            let cleaned = strip_inline_word_timings(&text);
+            (!cleaned.is_empty()).then_some((ms, cleaned))
+        })
+        .collect();
     if !lrc.is_empty() {
         return lrc;
     }
-    let yrc = Lyrics::from_yrc(raw, None);
-    if !yrc.is_empty() {
-        return yrc
-            .lines
-            .into_iter()
-            .map(|l| (l.time_ms, l.text))
-            .collect();
+
+    // Both NetEase YRC and QQ Music QRC use `[line_start_ms,line_dur_ms]body`.
+    // Check YRC 3-tuple word spans first, then QRC 2-tuple word spans, and fall
+    // back to stripping inline timing tuples so QRC `(start,dur)` markers are
+    // never leaked verbatim into romaji/translation lines.
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('{') {
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix('[') else {
+            continue;
+        };
+        let Some(close) = rest.find(']') else {
+            continue;
+        };
+        let Some((line_start, _line_dur)) = parse_pair_ms(&rest[..close]) else {
+            continue;
+        };
+        let body = &rest[close + 1..];
+        let yrc_words = parse_yrc_words(body);
+        let text = if !yrc_words.is_empty() {
+            yrc_words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        } else {
+            let qrc_words = parse_qrc_words(body);
+            if !qrc_words.is_empty() {
+                qrc_words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            } else {
+                strip_inline_word_timings(body)
+            }
+        };
+        if !text.is_empty() {
+            out.push((line_start, text));
+        }
     }
-    let qrc = Lyrics::from_qrc(raw, None);
-    qrc.lines
-        .into_iter()
-        .map(|l| (l.time_ms, l.text))
-        .collect()
+    out.sort_by_key(|(ms, _)| *ms);
+    out
+}
+
+/// Remove inline QRC `(start,dur)` and YRC `(start,dur,flag)` word-timing tags
+/// from a lyric line while preserving normal parenthetical text like `(Live)`.
+fn strip_inline_word_timings(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'('
+            && let Some(rel_end) = body[i + 1..].find(')')
+        {
+            let inner = &body[i + 1..i + 1 + rel_end];
+            if is_strict_word_timing_tag(inner) {
+                out.push_str(&body[last..i]);
+                i = i + 1 + rel_end + 1;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&body[last..]);
+    out.trim().to_string()
+}
+
+/// Matches strict `(digits,digits)` (QRC) or `(digits,digits,int)` (YRC) with no
+/// internal whitespace so normal prose parentheses are left untouched.
+fn is_strict_word_timing_tag(inner: &str) -> bool {
+    let mut parts = inner.split(',');
+    let Some(a) = parts.next() else {
+        return false;
+    };
+    let Some(b) = parts.next() else {
+        return false;
+    };
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    if !is_digits(a) || !is_digits(b) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(c) => {
+            if parts.next().is_some() {
+                return false;
+            }
+            let c_digits = c.strip_prefix('-').unwrap_or(c);
+            is_digits(c_digits)
+        }
+    }
 }
 
 fn merge_romaji(lines: &mut [LyricLine], rm: &[(u64, String)], max_drift_ms: u64) {
@@ -282,15 +379,28 @@ fn merge_translations(lines: &mut [LyricLine], tr: &[(u64, String)], max_drift_m
 }
 
 impl Lyrics {
-    /// Clear translations that carry nothing (see [`is_placeholder_translation`]).
+    /// Clear placeholder translations/romaji and strip any leaked QRC/YRC
+    /// inline word-timing tags (including from previously cached SQLite rows).
     pub fn drop_placeholder_translations(&mut self) {
         for line in &mut self.lines {
+            if let Some(tr) = line.translation.as_mut() {
+                let cleaned = strip_inline_word_timings(tr);
+                if cleaned != *tr {
+                    *tr = cleaned;
+                }
+            }
             if line
                 .translation
                 .as_deref()
                 .is_some_and(|t| is_placeholder_translation(t, &line.text))
             {
                 line.translation = None;
+            }
+            if let Some(rm) = line.romaji.as_mut() {
+                let cleaned = strip_inline_word_timings(rm);
+                if cleaned != *rm {
+                    *rm = cleaned;
+                }
             }
             if line
                 .romaji
@@ -567,5 +677,46 @@ mod tests {
         word.fill_missing_translations(&l);
         assert_eq!(word.lines[0].translation.as_deref(), Some("风在吹"));
         assert_eq!(word.lines[0].romaji.as_deref(), Some("ka ze ga fu ku"));
+    }
+
+    #[test]
+    fn strips_qrc_and_yrc_word_timings_from_romaji_and_cached_lines() {
+        let qrc = "[22018,4381]息(22018,487)を(22770,192)吸(22962,368)う(23330,368)音(23698,192)だ(24106,471)け(24577,185)聞(24763,239)こ(25003,246)え(25249,470)て(25719,239)る(25959,440)";
+        let qrc_roma_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<QrcInfos><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[22018,4381]i (22018,487)ki (22506,263)wo (22770,192)su (22962,368)u (23330,368)o (23698,192)to (23891,215)da (24106,471)ke (24577,185)ki (24763,239)ko (25003,246)e (25249,470)te (25719,239)ru (25959,440)"/></LyricInfo></QrcInfos>"#;
+        let qrc_roma_raw = "[22018,4381]i (22018,487)ki (22506,263)wo (22770,192)su (22962,368)u (23330,368)o (23698,192)to (23891,215)da (24106,471)ke (24577,185)ki (24763,239)ko (25003,246)e (25249,470)te (25719,239)ru (25959,440)";
+        let tr = "[00:22.01]耳边只有呼吸声浅浅";
+
+        for roma in [qrc_roma_xml, qrc_roma_raw] {
+            let l = Lyrics::from_qrc(qrc, Some(tr)).with_romaji(Some(roma));
+            assert_eq!(
+                l.lines[0].romaji.as_deref(),
+                Some("i ki wo su u o to da ke ki ko e te ru")
+            );
+            assert_eq!(l.lines[0].translation.as_deref(), Some("耳边只有呼吸声浅浅"));
+        }
+
+        // YRC 3-tuple romaji must also parse cleanly.
+        let yrc_roma = "[22018,4381](22018,487,0)i (22506,263,0)ki (22770,192,0)wo";
+        let l = Lyrics::from_qrc(qrc, None).with_romaji(Some(yrc_roma));
+        assert_eq!(l.lines[0].romaji.as_deref(), Some("i ki wo"));
+
+        // Previously cached corrupted romaji is cleaned automatically on load.
+        let mut cached = Lyrics {
+            lines: vec![LyricLine {
+                time_ms: 22018,
+                duration_ms: 4381,
+                text: "息を吸う音だけ聞こえてる".into(),
+                words: Vec::new(),
+                translation: Some("耳边只有呼吸声浅浅 (Live)".into()),
+                romaji: Some("i (22018,487)ki (22506,263)wo (22770,192)".into()),
+            }],
+        };
+        cached.drop_placeholder_translations();
+        assert_eq!(cached.lines[0].romaji.as_deref(), Some("i ki wo"));
+        assert_eq!(
+            cached.lines[0].translation.as_deref(),
+            Some("耳边只有呼吸声浅浅 (Live)")
+        );
     }
 }
