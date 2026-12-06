@@ -50,6 +50,58 @@ use watcher::FolderWatcher;
 pub const LOCAL_ALL_ID: &str = "local-all";
 pub const LOCAL_LIKED_ID: &str = "local-liked";
 
+/// One node in the local library's directory tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFolderNode {
+    pub path: PathBuf,
+    pub name: String,
+    /// Tracks residing directly in `path` (not counting subdirectories).
+    pub direct_tracks: usize,
+    /// Tracks residing in `path` and all subdirectories.
+    pub total_tracks: usize,
+    pub children: Vec<LocalFolderNode>,
+}
+
+/// Full technical & file metadata for a local track (used by Track Properties).
+#[derive(Debug, Clone)]
+pub struct LocalTrackDetails {
+    pub track: Track,
+    pub path: PathBuf,
+    pub cue_path: Option<PathBuf>,
+    pub range_start_ms: Option<u64>,
+    pub range_end_ms: Option<u64>,
+    pub format: String,
+    pub quality: Quality,
+    pub bitrate: u64,
+    pub file_size: u64,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+    /// Raw ReplayGain track gain in dB (relative to -18 LUFS).
+    pub rg_track_gain_db: Option<f32>,
+    pub rg_track_peak: Option<f32>,
+    /// Raw ReplayGain album gain in dB (relative to -18 LUFS).
+    pub rg_album_gain_db: Option<f32>,
+    pub rg_album_peak: Option<f32>,
+    pub has_local_cover: bool,
+    pub has_local_lyrics: bool,
+    pub sidecar_lrc: Option<PathBuf>,
+}
+
+/// A local file matched to take over playback of an online track.
+#[derive(Debug, Clone)]
+pub struct LocalTakeoverMatch {
+    pub local_track_id: String,
+    pub path: PathBuf,
+    pub format: String,
+    pub quality: Quality,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+    pub bitrate: u64,
+    pub stream: StreamSource,
+}
+
 struct Inner {
     store: LibraryStore,
     tracks: Vec<ScannedTrack>,
@@ -288,6 +340,206 @@ impl LocalProvider {
             .iter()
             .map(|st| Self::resolved_track(&inner, st))
             .collect()
+    }
+
+    /// Build a hierarchical folder tree rooted at each configured local folder,
+    /// with per-folder direct and recursive track counts.
+    pub fn folder_tree(&self) -> Vec<LocalFolderNode> {
+        let inner = self.inner.read();
+        let mut dir_counts: HashMap<PathBuf, usize> = HashMap::new();
+        for st in &inner.tracks {
+            if let Some(parent) = st.path.parent() {
+                *dir_counts.entry(normalize_path_key(parent)).or_default() += 1;
+            }
+        }
+
+        let mut roots = Vec::new();
+        for root in &inner.store.folders {
+            let root_norm = normalize_path_key(root);
+            // Collect every directory under `root` that contains at least one track.
+            let mut subdirs: Vec<(PathBuf, usize)> = Vec::new();
+            for st in &inner.tracks {
+                let Some(parent) = st.path.parent() else {
+                    continue;
+                };
+                let parent_norm = normalize_path_key(parent);
+                if (parent_norm == root_norm || parent_norm.starts_with(&root_norm))
+                    && !subdirs.iter().any(|(p, _)| normalize_path_key(p) == parent_norm)
+                {
+                    let direct = dir_counts.get(&parent_norm).copied().unwrap_or(0);
+                    subdirs.push((parent.to_path_buf(), direct));
+                }
+            }
+            let root_direct = dir_counts.get(&root_norm).copied().unwrap_or(0);
+            let mut node = LocalFolderNode {
+                path: root.clone(),
+                name: folder_display_name(root),
+                direct_tracks: root_direct,
+                total_tracks: 0,
+                children: Vec::new(),
+            };
+            for (dir_path, direct) in subdirs {
+                let dir_norm = normalize_path_key(&dir_path);
+                if dir_norm == root_norm {
+                    continue;
+                }
+                if let Ok(rel) = dir_path.strip_prefix(root) {
+                    insert_folder_path(&mut node, root, rel, direct);
+                } else if let Ok(rel) = dir_norm.strip_prefix(&root_norm) {
+                    insert_folder_path(&mut node, root, rel, direct);
+                }
+            }
+            finalize_folder_node(&mut node);
+            roots.push(node);
+        }
+        roots
+    }
+
+    /// Return all local tracks inside `dir` (and optionally its subdirectories).
+    pub fn tracks_in_folder(&self, dir: &Path, recursive: bool) -> Vec<Track> {
+        let inner = self.inner.read();
+        let target = normalize_path_key(dir);
+        inner
+            .tracks
+            .iter()
+            .filter(|st| {
+                let Some(parent) = st.path.parent() else {
+                    return false;
+                };
+                let parent_norm = normalize_path_key(parent);
+                if recursive {
+                    parent_norm == target || parent_norm.starts_with(&target)
+                } else {
+                    parent_norm == target
+                }
+            })
+            .map(|st| Self::resolved_track(&inner, st))
+            .collect()
+    }
+
+    /// Full technical & file properties for a local track.
+    pub fn track_details(&self, track_id: &str) -> Option<LocalTrackDetails> {
+        let inner = self.inner.read();
+        let &ix = inner.by_id.get(track_id)?;
+        let st = &inner.tracks[ix];
+        let mut sample_rate = st.sample_rate;
+        let mut bit_depth = st.bit_depth;
+        let mut channels = st.channels;
+        let mut rg_track_gain_mb = st.rg_track_gain_mb;
+        let mut rg_track_peak_ppm = st.rg_track_peak_ppm;
+        let mut rg_album_gain_mb = st.rg_album_gain_mb;
+        let mut rg_album_peak_ppm = st.rg_album_peak_ppm;
+
+        // Backfill live for rows cached before Schema v4.
+        if sample_rate.is_none()
+            && st.path.is_file()
+            && let Some(probed) = scanner::probe_audio_props(&st.path)
+        {
+            sample_rate = probed.sample_rate;
+            bit_depth = probed.bit_depth;
+            channels = probed.channels;
+            rg_track_gain_mb = rg_track_gain_mb.or(probed.replay_gain.track_gain_mb);
+            rg_track_peak_ppm = rg_track_peak_ppm.or(probed.replay_gain.track_peak_ppm);
+            rg_album_gain_mb = rg_album_gain_mb.or(probed.replay_gain.album_gain_mb);
+            rg_album_peak_ppm = rg_album_peak_ppm.or(probed.replay_gain.album_peak_ppm);
+        }
+
+        Some(LocalTrackDetails {
+            track: Self::resolved_track(&inner, st),
+            path: st.path.clone(),
+            cue_path: st.cue_path.clone(),
+            range_start_ms: st.range_start_ms,
+            range_end_ms: st.range_end_ms,
+            format: st.format.clone(),
+            quality: st.quality,
+            bitrate: st.bitrate,
+            file_size: st.file_size,
+            sample_rate,
+            bit_depth,
+            channels,
+            rg_track_gain_db: rg_track_gain_mb.map(|mb| mb as f32 / 100.0),
+            rg_track_peak: rg_track_peak_ppm.map(|p| p as f32 / 1_000_000.0),
+            rg_album_gain_db: rg_album_gain_mb.map(|mb| mb as f32 / 100.0),
+            rg_album_peak: rg_album_peak_ppm.map(|p| p as f32 / 1_000_000.0),
+            has_local_cover: st.has_local_cover,
+            has_local_lyrics: st.has_local_lyrics,
+            sidecar_lrc: st.sidecar_lrc.clone(),
+        })
+    }
+
+    /// Find the highest-quality local recording matching an online `target` track
+    /// (same normalized title, version flags, artist, and duration within ±5s).
+    /// When `lossless_only` is true, only `Quality::Lossless` / `Quality::HiRes` files match.
+    pub fn find_local_takeover(
+        &self,
+        target: &Track,
+        lossless_only: bool,
+    ) -> Option<LocalTakeoverMatch> {
+        let inner = self.inner.read();
+        let target_name = norm_match_text(&target.name);
+        if target_name.is_empty() {
+            return None;
+        }
+        let target_flags = version_flags(&target.name);
+        let target_artist = norm_match_text(&target.artist_names());
+
+        let best = inner
+            .tracks
+            .iter()
+            .filter(|st| st.path.is_file())
+            .filter(|st| !lossless_only || st.quality.is_lossless())
+            .filter(|st| {
+                let cname = norm_match_text(&st.track.name);
+                if !(cname == target_name
+                    || cname.starts_with(&target_name)
+                    || target_name.starts_with(&cname))
+                {
+                    return false;
+                }
+                if version_flags(&st.track.name) != target_flags {
+                    return false;
+                }
+                if target.duration_ms > 0
+                    && st.track.duration_ms > 0
+                    && target.duration_ms.abs_diff(st.track.duration_ms) > 5_000
+                {
+                    return false;
+                }
+                if !target_artist.is_empty() && target_artist != "未知歌手" {
+                    let cand_artist = norm_match_text(&st.track.artist_names());
+                    let any_artist_match = target.artists.iter().any(|ta| {
+                        let tn = norm_match_text(&ta.name);
+                        !tn.is_empty() && (cand_artist.contains(&tn) || tn.contains(&cand_artist))
+                    });
+                    if !any_artist_match {
+                        return false;
+                    }
+                }
+                true
+            })
+            .max_by_key(|st| {
+                let exact = i32::from(norm_match_text(&st.track.name) == target_name);
+                (
+                    exact,
+                    st.quality.rank(),
+                    st.sample_rate.unwrap_or(0),
+                    st.bit_depth.unwrap_or(0),
+                    st.bitrate,
+                )
+            })?;
+
+        let stream = build_stream_source(best);
+        Some(LocalTakeoverMatch {
+            local_track_id: best.track.id().to_string(),
+            path: best.path.clone(),
+            format: best.format.clone(),
+            quality: best.quality,
+            sample_rate: stream.sample_rate,
+            bit_depth: stream.bit_depth,
+            channels: stream.channels,
+            bitrate: best.bitrate,
+            stream,
+        })
     }
 
     fn build_albums(inner: &Inner) -> Vec<AlbumSummary> {
@@ -703,20 +955,7 @@ impl MusicProvider for LocalProvider {
         if !st.path.is_file() {
             bail!(t!("error.file_missing", path = st.path.display()).into_owned());
         }
-        Ok(PlaybackRoute::Stream(StreamSource {
-            url: st.path.to_string_lossy().into_owned(),
-            expires_at: None,
-            bitrate: st.bitrate,
-            size: st.size,
-            format: st.format.clone(),
-            trial: false,
-            quality: Some(st.quality),
-            headers: Vec::new(),
-            range_start_ms: st.range_start_ms,
-            range_end_ms: st.range_end_ms,
-            duration_ms: None,
-            gain_mb: replay_gain_tag(&st.path),
-        }))
+        Ok(PlaybackRoute::Stream(build_stream_source(st)))
     }
 
     async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>> {
@@ -815,6 +1054,149 @@ impl MusicProvider for LocalProvider {
     }
 }
 
+fn build_stream_source(st: &ScannedTrack) -> StreamSource {
+    let mut sample_rate = st.sample_rate;
+    let mut bit_depth = st.bit_depth;
+    let mut channels = st.channels;
+    let mut rg_track_gain = st.rg_track_gain_mb;
+    let mut rg_track_peak = st.rg_track_peak_ppm;
+    let mut rg_album_gain = st.rg_album_gain_mb;
+    let mut rg_album_peak = st.rg_album_peak_ppm;
+
+    if sample_rate.is_none()
+        && let Some(probed) = scanner::probe_audio_props(&st.path)
+    {
+        sample_rate = probed.sample_rate;
+        bit_depth = probed.bit_depth;
+        channels = probed.channels;
+        rg_track_gain = rg_track_gain.or(probed.replay_gain.track_gain_mb);
+        rg_track_peak = rg_track_peak.or(probed.replay_gain.track_peak_ppm);
+        rg_album_gain = rg_album_gain.or(probed.replay_gain.album_gain_mb);
+        rg_album_peak = rg_album_peak.or(probed.replay_gain.album_peak_ppm);
+    }
+
+    let gain_mb = rg_track_gain.and_then(|mb| {
+        mono_core::replay_gain_mb(
+            mb as f32 / 100.0,
+            rg_track_peak.map(|p| p as f32 / 1_000_000.0),
+        )
+    });
+    let album_gain_mb = rg_album_gain.and_then(|mb| {
+        mono_core::replay_gain_mb(
+            mb as f32 / 100.0,
+            rg_album_peak.map(|p| p as f32 / 1_000_000.0),
+        )
+    });
+
+    StreamSource {
+        url: st.path.to_string_lossy().into_owned(),
+        expires_at: None,
+        bitrate: st.bitrate,
+        size: st.size,
+        format: st.format.clone(),
+        trial: false,
+        quality: Some(st.quality),
+        headers: Vec::new(),
+        range_start_ms: st.range_start_ms,
+        range_end_ms: st.range_end_ms,
+        duration_ms: (st.track.duration_ms > 0).then_some(st.track.duration_ms),
+        gain_mb,
+        album_gain_mb,
+        sample_rate,
+        bit_depth,
+        channels,
+    }
+}
+
+fn normalize_path_key(path: &Path) -> PathBuf {
+    let raw = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        let s = raw.to_string_lossy();
+        let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        raw
+    }
+}
+
+fn folder_display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn insert_folder_path(node: &mut LocalFolderNode, root: &Path, rel: &Path, direct_tracks: usize) {
+    let mut cur = node;
+    let mut acc = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        acc.push(comp);
+        let name = comp.as_os_str().to_string_lossy().into_owned();
+        let next_pos = if let Some(pos) = cur
+            .children
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(&name))
+        {
+            pos
+        } else {
+            cur.children.push(LocalFolderNode {
+                path: acc.clone(),
+                name,
+                direct_tracks: 0,
+                total_tracks: 0,
+                children: Vec::new(),
+            });
+            cur.children.len() - 1
+        };
+        cur = &mut cur.children[next_pos];
+        if idx + 1 == comps.len() {
+            cur.direct_tracks = direct_tracks;
+        }
+    }
+}
+
+fn finalize_folder_node(node: &mut LocalFolderNode) -> usize {
+    node.children
+        .sort_by_key(|c| c.name.to_ascii_lowercase());
+    let mut total = node.direct_tracks;
+    for child in &mut node.children {
+        total += finalize_folder_node(child);
+    }
+    node.total_tracks = total;
+    total
+}
+
+fn norm_match_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn version_flags(s: &str) -> u8 {
+    let low = s.to_lowercase();
+    let mut bits = 0u8;
+    if low.contains("live") || low.contains("现场") {
+        bits |= 1;
+    }
+    if low.contains("伴奏") || low.contains("instrumental") || low.contains("off vocal") {
+        bits |= 2;
+    }
+    if low.contains("remix")
+        || low.contains("dj")
+        || low.contains("翻唱")
+        || low.contains("cover")
+    {
+        bits |= 4;
+    }
+    bits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,7 +1226,7 @@ mod tests {
 
         // Incremental scan with no filesystem changes should reuse cached entry.
         let cached = provider.inner.read().tracks.clone();
-        let outcome = scanner::scan_folders_incremental(&[root.clone()], &cached);
+        let outcome = scanner::scan_folders_incremental(std::slice::from_ref(&root), &cached);
         assert_eq!(outcome.tracks.len(), 1);
         assert_eq!(outcome.reused, 1);
         assert_eq!(outcome.reparsed, 0);
@@ -877,7 +1259,7 @@ mod tests {
         let song_b = root.join("Artist B - Song Two.flac");
         std::fs::write(&song_b, b"dummy").unwrap();
         let cached = reloaded.inner.read().tracks.clone();
-        let outcome2 = scanner::scan_folders_incremental(&[root.clone()], &cached);
+        let outcome2 = scanner::scan_folders_incremental(std::slice::from_ref(&root), &cached);
         assert_eq!(outcome2.tracks.len(), 2);
         assert_eq!(outcome2.reused, 1);
         assert_eq!(outcome2.reparsed, 1);
@@ -885,22 +1267,107 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
-}
 
-/// `REPLAYGAIN_TRACK_GAIN` / `_PEAK` of a file, as [`StreamSource::gain_mb`].
-fn replay_gain_tag(path: &std::path::Path) -> Option<i32> {
-    use lofty::file::TaggedFileExt as _;
-    use lofty::tag::ItemKey;
-    let file = lofty::read_from_path(path).ok()?;
-    let tag = file.primary_tag().or_else(|| file.first_tag())?;
-    let num = |key: &ItemKey| -> Option<f32> {
-        let raw = tag.get_string(key)?;
-        raw.trim()
-            .trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace())
-            .trim()
-            .parse::<f32>()
-            .ok()
-    };
-    let gain = num(&ItemKey::ReplayGainTrackGain)?;
-    mono_core::replay_gain_mb(gain, num(&ItemKey::ReplayGainTrackPeak))
+    #[test]
+    fn folder_tree_and_local_lossless_takeover() {
+        use mono_core::{Album, Artist, TrackKey};
+
+        let root = std::env::temp_dir().join(format!(
+            "mono-local-tree-test-{}-{}",
+            std::process::id(),
+            mono_core::now_ms()
+        ));
+        let sub_a = root.join("Jay Chou").join("Fantasy");
+        let sub_b = root.join("Misc");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+
+        std::fs::write(sub_a.join("周杰伦 - 晴天.flac"), b"dummy-flac").unwrap();
+        std::fs::write(sub_a.join("周杰伦 - 晴天 (Live).flac"), b"dummy-live").unwrap();
+        std::fs::write(sub_b.join("周杰伦 - 晴天.mp3"), b"dummy-mp3").unwrap();
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let provider = LocalProvider::with_db(db);
+        provider.add_folders(vec![root.clone()]);
+        assert_eq!(provider.rescan_blocking(), 3);
+
+        // Folder tree structure & counts
+        let tree = provider.folder_tree();
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].total_tracks, 3);
+        assert_eq!(tree[0].direct_tracks, 0);
+        assert_eq!(tree[0].children.len(), 2);
+        assert_eq!(provider.tracks_in_folder(&sub_a, false).len(), 2);
+        assert_eq!(provider.tracks_in_folder(&root, true).len(), 3);
+        assert_eq!(provider.tracks_in_folder(&root, false).len(), 0);
+
+        // Lossless takeover selects FLAC over MP3 and ignores Live version
+        let online = Track {
+            key: TrackKey {
+                provider: ProviderId::NetEase,
+                id: "186016".into(),
+            },
+            name: "晴天".into(),
+            alias: None,
+            artists: vec![Artist {
+                id: "6452".into(),
+                name: "周杰伦".into(),
+            }],
+            album: Album {
+                id: "18905".into(),
+                name: "叶惠美".into(),
+                cover_url: None,
+            },
+            duration_ms: 0,
+            vip: false,
+        };
+        let matched = provider.find_local_takeover(&online, true).unwrap();
+        assert_eq!(matched.format, "flac");
+        assert!(matched.quality.is_lossless());
+        assert!(matched.path.ends_with("周杰伦 - 晴天.flac"));
+
+        // Online Live track should NOT match studio FLAC; matches Live FLAC instead
+        let online_live = Track {
+            name: "晴天 (Live)".into(),
+            ..online.clone()
+        };
+        let matched_live = provider.find_local_takeover(&online_live, true).unwrap();
+        assert!(matched_live.path.ends_with("周杰伦 - 晴天 (Live).flac"));
+
+        // Non-existent artist should not match
+        let other = Track {
+            artists: vec![Artist {
+                id: "999".into(),
+                name: "其他歌手".into(),
+            }],
+            ..online
+        };
+        assert!(provider.find_local_takeover(&other, true).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replay_gain_extracts_standard_and_r128_tags() {
+        use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
+
+        let mut tag = Tag::new(TagType::VorbisComments);
+        tag.insert_text(ItemKey::ReplayGainTrackGain, "-7.45 dB".into());
+        tag.insert_text(ItemKey::ReplayGainTrackPeak, "0.988123".into());
+        tag.insert_text(ItemKey::ReplayGainAlbumGain, "-6.20 dB".into());
+        let rg = scanner::extract_replay_gain(&tag);
+        assert_eq!(rg.track_gain_mb, Some(-745));
+        assert_eq!(rg.track_peak_ppm, Some(988_123));
+        assert_eq!(rg.album_gain_mb, Some(-620));
+
+        // Opus / Vorbis R128 Q7.8 (-1280 = -5.0 dB relative to -23 LUFS => 0.0 dB RG)
+        let mut r128 = Tag::new(TagType::VorbisComments);
+        r128.push_unchecked(TagItem::new(
+            ItemKey::Unknown("R128_TRACK_GAIN".into()),
+            ItemValue::Text("-1280".into()),
+        ));
+        let rg2 = scanner::extract_replay_gain(&r128);
+        assert_eq!(rg2.track_gain_mb, Some(0));
+    }
 }

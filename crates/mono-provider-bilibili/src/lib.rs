@@ -1277,6 +1277,7 @@ impl MusicProvider for BilibiliProvider {
             range_end_ms: None,
             duration_ms: Some(if part_ms > 0 { part_ms } else { duration_ms }).filter(|d| *d > 0),
             gain_mb: None,
+            ..Default::default()
         }))
     }
 

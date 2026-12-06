@@ -41,6 +41,13 @@ pub struct ScannedTrack {
     pub sidecar_lrc_mtime_ms: Option<u64>,
     pub has_local_cover: bool,
     pub has_local_lyrics: bool,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+    pub rg_track_gain_mb: Option<i32>,
+    pub rg_track_peak_ppm: Option<u32>,
+    pub rg_album_gain_mb: Option<i32>,
+    pub rg_album_peak_ppm: Option<u32>,
 }
 
 impl From<LocalTrackRecord> for ScannedTrack {
@@ -63,6 +70,13 @@ impl From<LocalTrackRecord> for ScannedTrack {
             sidecar_lrc_mtime_ms: r.sidecar_lrc_mtime_ms,
             has_local_cover: r.has_local_cover,
             has_local_lyrics: r.has_local_lyrics,
+            sample_rate: r.sample_rate,
+            bit_depth: r.bit_depth,
+            channels: r.channels,
+            rg_track_gain_mb: r.rg_track_gain_mb,
+            rg_track_peak_ppm: r.rg_track_peak_ppm,
+            rg_album_gain_mb: r.rg_album_gain_mb,
+            rg_album_peak_ppm: r.rg_album_peak_ppm,
         }
     }
 }
@@ -87,6 +101,13 @@ impl ScannedTrack {
             sidecar_lrc_mtime_ms: self.sidecar_lrc_mtime_ms,
             has_local_cover: self.has_local_cover,
             has_local_lyrics: self.has_local_lyrics,
+            sample_rate: self.sample_rate,
+            bit_depth: self.bit_depth,
+            channels: self.channels,
+            rg_track_gain_mb: self.rg_track_gain_mb,
+            rg_track_peak_ppm: self.rg_track_peak_ppm,
+            rg_album_gain_mb: self.rg_album_gain_mb,
+            rg_album_peak_ppm: self.rg_album_peak_ppm,
         }
     }
 }
@@ -98,7 +119,28 @@ pub struct ScanOutcome {
     pub reparsed: usize,
 }
 
-type BackingInfo = (u64, u64, u64, u64, String, Quality, Option<String>);
+#[derive(Debug, Clone, Default)]
+pub struct ReplayGainTags {
+    pub track_gain_mb: Option<i32>,
+    pub track_peak_ppm: Option<u32>,
+    pub album_gain_mb: Option<i32>,
+    pub album_peak_ppm: Option<u32>,
+}
+
+#[derive(Clone)]
+struct BackingInfo {
+    total_ms: u64,
+    bitrate: u64,
+    size: u64,
+    file_mtime_ms: u64,
+    format: String,
+    quality: Quality,
+    cover_url: Option<String>,
+    sample_rate: Option<u32>,
+    bit_depth: Option<u8>,
+    channels: Option<u8>,
+    rg: ReplayGainTags,
+}
 
 pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) -> ScanOutcome {
     let cover_dir = storage::data_dir().join("local-covers");
@@ -161,22 +203,19 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
             let canonical = canonical_key(&ct.audio_path);
             cue_claimed.insert(canonical);
 
-            let (total_ms, bitrate, size, file_mtime_ms, format, quality, cover_url) =
-                backing_cache
-                    .entry(ct.audio_path.clone())
-                    .or_insert_with(|| {
-                        probe_backing(&ct.audio_path, &cover_dir, &mut folder_covers)
-                    })
-                    .clone();
+            let backing = backing_cache
+                .entry(ct.audio_path.clone())
+                .or_insert_with(|| probe_backing(&ct.audio_path, &cover_dir, &mut folder_covers))
+                .clone();
 
             let end_ms = ct
                 .end_ms
-                .or_else(|| (total_ms > ct.start_ms).then_some(total_ms));
+                .or_else(|| (backing.total_ms > ct.start_ms).then_some(backing.total_ms));
             let duration_ms = end_ms.map(|e| e.saturating_sub(ct.start_ms)).unwrap_or(0);
             let id = track_id(&ct.audio_path, Some(ct.track_no));
             let artists = split_artists(&ct.performer);
             let album_id = slug_id("alb", &format!("{}::{}", ct.album_artist, ct.album));
-            let has_local_cover = cover_url.is_some();
+            let has_local_cover = backing.cover_url.is_some();
 
             results.push(ScannedTrack {
                 track: Track {
@@ -190,20 +229,20 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
                     album: Album {
                         id: album_id,
                         name: ct.album,
-                        cover_url,
+                        cover_url: backing.cover_url,
                     },
                     duration_ms,
                     vip: false,
                 },
                 path: ct.audio_path,
-                file_mtime_ms,
-                file_size: size,
+                file_mtime_ms: backing.file_mtime_ms,
+                file_size: backing.size,
                 cue_path: Some(cue_path.clone()),
                 cue_mtime_ms: Some(cue_mtime),
-                format,
-                bitrate,
-                size,
-                quality,
+                format: backing.format,
+                bitrate: backing.bitrate,
+                size: backing.size,
+                quality: backing.quality,
                 range_start_ms: Some(ct.start_ms),
                 range_end_ms: end_ms,
                 embedded_lyrics: None,
@@ -211,6 +250,13 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
                 sidecar_lrc_mtime_ms: None,
                 has_local_cover,
                 has_local_lyrics: false,
+                sample_rate: backing.sample_rate,
+                bit_depth: backing.bit_depth,
+                channels: backing.channels,
+                rg_track_gain_mb: backing.rg.track_gain_mb,
+                rg_track_peak_ppm: backing.rg.track_peak_ppm,
+                rg_album_gain_mb: backing.rg.album_gain_mb,
+                rg_album_peak_ppm: backing.rg.album_peak_ppm,
             });
             reparsed += 1;
         }
@@ -353,39 +399,48 @@ fn probe_backing(
 ) -> BackingInfo {
     let (file_mtime_ms, size) = file_mtime_and_size(path).unwrap_or((0, 0));
     let format = ext_format(path);
-    let mut duration_ms = 0u64;
+    let mut total_ms = 0u64;
     let mut bitrate = 0u64;
     let mut bit_depth = None;
     let mut sample_rate = None;
-    let mut cover = None;
+    let mut channels = None;
+    let mut cover_url = None;
+    let mut rg = ReplayGainTags::default();
 
     if let Ok(probe) = Probe::open(path)
         && let Ok(tagged) = probe.options(ParseOptions::new()).read()
     {
         let props = tagged.properties();
-        duration_ms = props.duration().as_millis() as u64;
+        total_ms = props.duration().as_millis() as u64;
         bitrate = props.audio_bitrate().unwrap_or(0) as u64 * 1000;
         bit_depth = props.bit_depth();
         sample_rate = props.sample_rate();
-        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag())
-            && let Some(pic) = tag.pictures().first()
-        {
-            cover = save_embedded_cover(pic.data(), pic.mime_type().map(|m| m.as_str()), cover_dir);
+        channels = props.channels();
+        if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            rg = extract_replay_gain(tag);
+            if let Some(pic) = tag.pictures().first() {
+                cover_url =
+                    save_embedded_cover(pic.data(), pic.mime_type().map(|m| m.as_str()), cover_dir);
+            }
         }
     }
-    if cover.is_none() {
-        cover = find_folder_cover(path.parent(), folder_covers);
+    if cover_url.is_none() {
+        cover_url = find_folder_cover(path.parent(), folder_covers);
     }
     let quality = infer_quality(&format, bitrate, bit_depth, sample_rate);
-    (
-        duration_ms,
+    BackingInfo {
+        total_ms,
         bitrate,
         size,
         file_mtime_ms,
         format,
         quality,
-        cover,
-    )
+        cover_url,
+        sample_rate,
+        bit_depth,
+        channels,
+        rg,
+    }
 }
 
 fn scan_single_file(
@@ -402,8 +457,10 @@ fn scan_single_file(
     let mut bitrate = 0u64;
     let mut bit_depth = None;
     let mut sample_rate = None;
+    let mut channels = None;
     let mut cover: Option<String> = None;
     let mut embedded_lyrics: Option<String> = None;
+    let mut rg = ReplayGainTags::default();
 
     if let Ok(probe) = Probe::open(path)
         && let Ok(tagged) = probe.options(ParseOptions::new()).read()
@@ -413,8 +470,10 @@ fn scan_single_file(
         bitrate = props.audio_bitrate().unwrap_or(0) as u64 * 1000;
         bit_depth = props.bit_depth();
         sample_rate = props.sample_rate();
+        channels = props.channels();
 
         if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+            rg = extract_replay_gain(tag);
             title = tag
                 .get_string(&ItemKey::TrackTitle)
                 .map(str::trim)
@@ -519,6 +578,117 @@ fn scan_single_file(
         sidecar_lrc_mtime_ms,
         has_local_cover,
         has_local_lyrics,
+        sample_rate,
+        bit_depth,
+        channels,
+        rg_track_gain_mb: rg.track_gain_mb,
+        rg_track_peak_ppm: rg.track_peak_ppm,
+        rg_album_gain_mb: rg.album_gain_mb,
+        rg_album_peak_ppm: rg.album_peak_ppm,
+    })
+}
+
+/// Extract ReplayGain (standard dB + Opus/Vorbis R128 Q7.8) tags from a lofty `Tag`.
+pub(crate) fn extract_replay_gain(tag: &lofty::tag::Tag) -> ReplayGainTags {
+    let parse_db = |raw: &str| -> Option<f32> {
+        raw.trim()
+            .trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace())
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+    };
+    let parse_peak = |raw: &str| -> Option<u32> {
+        let p = raw.trim().parse::<f32>().ok()?;
+        if p.is_finite() && p > 0.0 {
+            Some((p * 1_000_000.0).round().clamp(1.0, u32::MAX as f32) as u32)
+        } else {
+            None
+        }
+    };
+    let db_to_mb = |db: f32| -> i32 { (db.clamp(-40.0, 20.0) * 100.0).round() as i32 };
+
+    let mut out = ReplayGainTags {
+        track_gain_mb: tag
+            .get_string(&ItemKey::ReplayGainTrackGain)
+            .and_then(parse_db)
+            .map(db_to_mb),
+        track_peak_ppm: tag
+            .get_string(&ItemKey::ReplayGainTrackPeak)
+            .and_then(parse_peak),
+        album_gain_mb: tag
+            .get_string(&ItemKey::ReplayGainAlbumGain)
+            .and_then(parse_db)
+            .map(db_to_mb),
+        album_peak_ppm: tag
+            .get_string(&ItemKey::ReplayGainAlbumPeak)
+            .and_then(parse_peak),
+    };
+
+    // Fallback: case-insensitive Unknown/custom tags + R128_TRACK_GAIN / R128_ALBUM_GAIN
+    // (RFC 7845 Q7.8 fixed-point dB relative to -23 LUFS -> +5 dB relative to -18 LUFS ReplayGain).
+    for item in tag.items() {
+        let Some(val) = item.value().text() else {
+            continue;
+        };
+        let ItemKey::Unknown(raw_key) = item.key() else {
+            continue;
+        };
+        let k = raw_key.trim().to_ascii_uppercase();
+        match k.as_str() {
+            "REPLAYGAIN_TRACK_GAIN" if out.track_gain_mb.is_none() => {
+                out.track_gain_mb = parse_db(val).map(db_to_mb);
+            }
+            "REPLAYGAIN_TRACK_PEAK" if out.track_peak_ppm.is_none() => {
+                out.track_peak_ppm = parse_peak(val);
+            }
+            "REPLAYGAIN_ALBUM_GAIN" if out.album_gain_mb.is_none() => {
+                out.album_gain_mb = parse_db(val).map(db_to_mb);
+            }
+            "REPLAYGAIN_ALBUM_PEAK" if out.album_peak_ppm.is_none() => {
+                out.album_peak_ppm = parse_peak(val);
+            }
+            "R128_TRACK_GAIN" if out.track_gain_mb.is_none() => {
+                if let Ok(q78) = val.trim().parse::<i32>() {
+                    let rg_db = (q78 as f32 / 256.0) + 5.0;
+                    out.track_gain_mb = Some(db_to_mb(rg_db));
+                }
+            }
+            "R128_ALBUM_GAIN" if out.album_gain_mb.is_none() => {
+                if let Ok(q78) = val.trim().parse::<i32>() {
+                    let rg_db = (q78 as f32 / 256.0) + 5.0;
+                    out.album_gain_mb = Some(db_to_mb(rg_db));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Live-probed technical audio specs and ReplayGain tags for a local file.
+pub(crate) struct ProbedAudioProps {
+    pub(crate) sample_rate: Option<u32>,
+    pub(crate) bit_depth: Option<u8>,
+    pub(crate) channels: Option<u8>,
+    pub(crate) replay_gain: ReplayGainTags,
+}
+
+/// Live-probe audio properties & ReplayGain tags for a file when needed.
+pub(crate) fn probe_audio_props(path: &Path) -> Option<ProbedAudioProps> {
+    let probe = Probe::open(path).ok()?;
+    let tagged = probe.options(ParseOptions::new()).read().ok()?;
+    let props = tagged.properties();
+    let replay_gain = tagged
+        .primary_tag()
+        .or_else(|| tagged.first_tag())
+        .map(extract_replay_gain)
+        .unwrap_or_default();
+    Some(ProbedAudioProps {
+        sample_rate: props.sample_rate(),
+        bit_depth: props.bit_depth(),
+        channels: props.channels(),
+        replay_gain,
     })
 }
 

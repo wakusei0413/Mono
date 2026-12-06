@@ -1373,6 +1373,7 @@ impl MusicProvider for QqMusicProvider {
                     range_end_ms: None,
                     duration_ms: None,
                     gain_mb,
+                    ..Default::default()
                 }));
             }
         }
@@ -1406,6 +1407,7 @@ impl MusicProvider for QqMusicProvider {
                     range_end_ms: None,
                     duration_ms: None,
                     gain_mb,
+                    ..Default::default()
                 }));
             }
         }

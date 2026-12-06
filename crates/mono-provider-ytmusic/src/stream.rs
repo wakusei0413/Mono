@@ -249,6 +249,7 @@ pub async fn resolve_stream(
                             gain_mb: v["playerConfig"]["audioConfig"]["loudnessDb"]
                                 .as_f64()
                                 .and_then(|l| mono_core::loudness_db_gain_mb(l as f32)),
+                            ..Default::default()
                         });
                     }
                     last_reason = Some(t!("stream.no_m4a").into_owned());

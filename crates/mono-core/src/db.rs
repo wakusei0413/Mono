@@ -20,7 +20,7 @@ use crate::{
 };
 
 const DB_FILE: &str = "mono.db";
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const PAGE_CACHE_MAX: usize = 200;
 const LYRICS_CACHE_MAX: usize = 2000;
 const TRACK_POSITIONS_MAX: usize = 2000;
@@ -61,6 +61,17 @@ pub struct LocalTrackRecord {
     pub sidecar_lrc_mtime_ms: Option<u64>,
     pub has_local_cover: bool,
     pub has_local_lyrics: bool,
+    pub sample_rate: Option<u32>,
+    pub bit_depth: Option<u8>,
+    pub channels: Option<u8>,
+    /// ReplayGain track gain in hundredths of a dB (raw tag value, before reference shift).
+    pub rg_track_gain_mb: Option<i32>,
+    /// ReplayGain track peak scaled by 1_000_000 (1_000_000 = 1.0 full scale).
+    pub rg_track_peak_ppm: Option<u32>,
+    /// ReplayGain album gain in hundredths of a dB (raw tag value, before reference shift).
+    pub rg_album_gain_mb: Option<i32>,
+    /// ReplayGain album peak scaled by 1_000_000 (1_000_000 = 1.0 full scale).
+    pub rg_album_peak_ppm: Option<u32>,
 }
 
 /// Persisted custom local playlist.
@@ -189,6 +200,9 @@ impl Database {
         }
         if version < 3 {
             tx.execute_batch(SCHEMA_V3)?;
+        }
+        if version < 4 {
+            tx.execute_batch(SCHEMA_V4)?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -713,60 +727,59 @@ impl Database {
             "SELECT path, file_mtime_ms, file_size, cue_path, cue_mtime_ms,
                     track_json, format, bitrate, size, quality,
                     range_start_ms, range_end_ms, embedded_lyrics,
-                    sidecar_lrc, sidecar_lrc_mtime_ms, has_local_cover, has_local_lyrics
+                    sidecar_lrc, sidecar_lrc_mtime_ms, has_local_cover, has_local_lyrics,
+                    sample_rate, bit_depth, channels,
+                    rg_track_gain_mb, rg_track_peak_ppm, rg_album_gain_mb, rg_album_peak_ppm
              FROM local_tracks",
         ) else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, i64>(8)?,
-                r.get::<_, String>(9)?,
-                r.get::<_, Option<i64>>(10)?,
-                r.get::<_, Option<i64>>(11)?,
-                r.get::<_, Option<String>>(12)?,
-                r.get::<_, Option<String>>(13)?,
-                r.get::<_, Option<i64>>(14)?,
-                r.get::<_, i64>(15)?,
-                r.get::<_, i64>(16)?,
-            ))
+            let track_json = r.get::<_, String>(5)?;
+            let Ok(track) = serde_json::from_str::<Track>(&track_json) else {
+                return Ok(None);
+            };
+            Ok(Some(LocalTrackRecord {
+                track,
+                path: PathBuf::from(r.get::<_, String>(0)?),
+                file_mtime_ms: r.get::<_, i64>(1)?.max(0) as u64,
+                file_size: r.get::<_, i64>(2)?.max(0) as u64,
+                cue_path: r.get::<_, Option<String>>(3)?.map(PathBuf::from),
+                cue_mtime_ms: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
+                format: r.get::<_, String>(6)?,
+                bitrate: r.get::<_, i64>(7)?.max(0) as u64,
+                size: r.get::<_, i64>(8)?.max(0) as u64,
+                quality: decode_quality(&r.get::<_, String>(9)?),
+                range_start_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+                range_end_ms: r.get::<_, Option<i64>>(11)?.map(|v| v.max(0) as u64),
+                embedded_lyrics: r.get::<_, Option<String>>(12)?,
+                sidecar_lrc: r.get::<_, Option<String>>(13)?.map(PathBuf::from),
+                sidecar_lrc_mtime_ms: r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64),
+                has_local_cover: r.get::<_, i64>(15)? != 0,
+                has_local_lyrics: r.get::<_, i64>(16)? != 0,
+                sample_rate: r
+                    .get::<_, Option<i64>>(17)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                bit_depth: r
+                    .get::<_, Option<i64>>(18)?
+                    .and_then(|v| u8::try_from(v).ok()),
+                channels: r
+                    .get::<_, Option<i64>>(19)?
+                    .and_then(|v| u8::try_from(v).ok()),
+                rg_track_gain_mb: r.get::<_, Option<i64>>(20)?.map(|v| v as i32),
+                rg_track_peak_ppm: r
+                    .get::<_, Option<i64>>(21)?
+                    .and_then(|v| u32::try_from(v).ok()),
+                rg_album_gain_mb: r.get::<_, Option<i64>>(22)?.map(|v| v as i32),
+                rg_album_peak_ppm: r
+                    .get::<_, Option<i64>>(23)?
+                    .and_then(|v| u32::try_from(v).ok()),
+            }))
         }) else {
             return Vec::new();
         };
 
-        let mut out = Vec::new();
-        for row in rows.flatten() {
-            let Ok(track) = serde_json::from_str::<Track>(&row.5) else {
-                continue;
-            };
-            out.push(LocalTrackRecord {
-                track,
-                path: PathBuf::from(row.0),
-                file_mtime_ms: row.1.max(0) as u64,
-                file_size: row.2.max(0) as u64,
-                cue_path: row.3.map(PathBuf::from),
-                cue_mtime_ms: row.4.map(|v| v.max(0) as u64),
-                format: row.6,
-                bitrate: row.7.max(0) as u64,
-                size: row.8.max(0) as u64,
-                quality: decode_quality(&row.9),
-                range_start_ms: row.10.map(|v| v.max(0) as u64),
-                range_end_ms: row.11.map(|v| v.max(0) as u64),
-                embedded_lyrics: row.12,
-                sidecar_lrc: row.13.map(PathBuf::from),
-                sidecar_lrc_mtime_ms: row.14.map(|v| v.max(0) as u64),
-                has_local_cover: row.15 != 0,
-                has_local_lyrics: row.16 != 0,
-            });
-        }
+        let mut out: Vec<LocalTrackRecord> = rows.flatten().flatten().collect();
         out.sort_by(|a, b| {
             a.track
                 .album
@@ -791,13 +804,17 @@ impl Database {
                     track_json, format, bitrate, size, quality,
                     range_start_ms, range_end_ms, embedded_lyrics,
                     sidecar_lrc, sidecar_lrc_mtime_ms, has_local_cover, has_local_lyrics,
+                    sample_rate, bit_depth, channels,
+                    rg_track_gain_mb, rg_track_peak_ppm, rg_album_gain_mb, rg_album_peak_ppm,
                     updated_at_ms
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11,
                     ?12, ?13, ?14,
                     ?15, ?16, ?17, ?18,
-                    ?19
+                    ?19, ?20, ?21,
+                    ?22, ?23, ?24, ?25,
+                    ?26
                  )",
             )?;
             for rec in tracks {
@@ -830,6 +847,13 @@ impl Database {
                     rec.sidecar_lrc_mtime_ms.map(|v| v as i64),
                     i64::from(rec.has_local_cover),
                     i64::from(rec.has_local_lyrics),
+                    rec.sample_rate.map(i64::from),
+                    rec.bit_depth.map(i64::from),
+                    rec.channels.map(i64::from),
+                    rec.rg_track_gain_mb.map(i64::from),
+                    rec.rg_track_peak_ppm.map(i64::from),
+                    rec.rg_album_gain_mb.map(i64::from),
+                    rec.rg_album_peak_ppm.map(i64::from),
                     ts,
                 ])?;
             }
@@ -1615,6 +1639,16 @@ CREATE INDEX IF NOT EXISTS idx_hybrid_playlist_tracks_pos
     ON hybrid_playlist_tracks(playlist_id, position ASC);
 "#;
 
+const SCHEMA_V4: &str = r#"
+ALTER TABLE local_tracks ADD COLUMN sample_rate INTEGER;
+ALTER TABLE local_tracks ADD COLUMN bit_depth INTEGER;
+ALTER TABLE local_tracks ADD COLUMN channels INTEGER;
+ALTER TABLE local_tracks ADD COLUMN rg_track_gain_mb INTEGER;
+ALTER TABLE local_tracks ADD COLUMN rg_track_peak_ppm INTEGER;
+ALTER TABLE local_tracks ADD COLUMN rg_album_gain_mb INTEGER;
+ALTER TABLE local_tracks ADD COLUMN rg_album_peak_ppm INTEGER;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1783,7 +1817,7 @@ mod tests {
     fn local_library_crud() {
         let db = Database::open_in_memory().unwrap();
         let folder = PathBuf::from("D:/Music");
-        db.local_add_folders(&[folder.clone()]).unwrap();
+        db.local_add_folders(std::slice::from_ref(&folder)).unwrap();
         assert_eq!(db.local_folders(), vec![folder.clone()]);
 
         let rec = LocalTrackRecord {
@@ -1804,8 +1838,15 @@ mod tests {
             sidecar_lrc_mtime_ms: None,
             has_local_cover: true,
             has_local_lyrics: false,
+            sample_rate: Some(96_000),
+            bit_depth: Some(24),
+            channels: Some(2),
+            rg_track_gain_mb: Some(-720),
+            rg_track_peak_ppm: Some(985_000),
+            rg_album_gain_mb: Some(-680),
+            rg_album_peak_ppm: Some(992_000),
         };
-        db.local_replace_tracks(&[rec.clone()]).unwrap();
+        db.local_replace_tracks(std::slice::from_ref(&rec)).unwrap();
         assert_eq!(db.local_load_tracks(), vec![rec]);
 
         db.local_set_liked("loc1", true).unwrap();

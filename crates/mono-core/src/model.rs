@@ -396,6 +396,37 @@ impl Quality {
             .map_or(0, |i| i + 1);
         Self::ALL[..n].to_vec()
     }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Quality::Standard => 0,
+            Quality::Higher => 1,
+            Quality::Lossless => 2,
+            Quality::HiRes => 3,
+        }
+    }
+
+    pub fn is_lossless(self) -> bool {
+        matches!(self, Quality::Lossless | Quality::HiRes)
+    }
+}
+
+/// ReplayGain loudness normalization mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayGainMode {
+    Off,
+    #[default]
+    Track,
+    Album,
+}
+
+impl ReplayGainMode {
+    pub const ALL: [ReplayGainMode; 3] = [
+        ReplayGainMode::Off,
+        ReplayGainMode::Track,
+        ReplayGainMode::Album,
+    ];
 }
 
 /// Which playback engine plays a track.
@@ -468,6 +499,31 @@ pub struct StreamSource {
     /// reference loudness, in hundredths of a dB (see [`replay_gain_mb`]).
     #[serde(default)]
     pub gain_mb: Option<i32>,
+    /// Optional album-level ReplayGain value in hundredths of a dB.
+    #[serde(default)]
+    pub album_gain_mb: Option<i32>,
+    /// Native sample rate in Hz when already known (e.g. local tracks).
+    #[serde(default)]
+    pub sample_rate: Option<u32>,
+    /// Native bit depth when already known (e.g. 16 / 24 / 32 for lossless).
+    #[serde(default)]
+    pub bit_depth: Option<u8>,
+    /// Channel count when already known.
+    #[serde(default)]
+    pub channels: Option<u8>,
+}
+
+/// Select the effective gain in hundredths of a dB for the active [`ReplayGainMode`].
+pub fn select_replay_gain_mb(
+    mode: ReplayGainMode,
+    track_gain_mb: Option<i32>,
+    album_gain_mb: Option<i32>,
+) -> Option<i32> {
+    match mode {
+        ReplayGainMode::Off => None,
+        ReplayGainMode::Track => track_gain_mb.or(album_gain_mb),
+        ReplayGainMode::Album => album_gain_mb.or(track_gain_mb),
+    }
 }
 
 /// Mono's reference loudness is about -14 LUFS (what streaming services
