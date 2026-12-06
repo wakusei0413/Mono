@@ -152,7 +152,8 @@ fn hide_window_to_tray(window: &mut Window, cx: &mut App) {
         let _ = cx;
         if let Some(hwnd) = win32_hwnd(window) {
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                // Async so Win32 doesn't synchronously re-enter `wnd_proc` while GPUI borrows `App`.
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
                     hwnd,
                     windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
                 );
@@ -176,7 +177,7 @@ fn show_window_from_tray(window: &mut Window, cx: &mut App) {
     {
         if let Some(hwnd) = win32_hwnd(window) {
             use windows::Win32::UI::WindowsAndMessaging::{
-                IsIconic, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+                IsIconic, SW_RESTORE, SW_SHOW, ShowWindowAsync,
             };
             unsafe {
                 let cmd = if IsIconic(hwnd).as_bool() {
@@ -184,8 +185,8 @@ fn show_window_from_tray(window: &mut Window, cx: &mut App) {
                 } else {
                     SW_SHOW
                 };
-                let _ = ShowWindow(hwnd, cmd);
-                let _ = SetForegroundWindow(hwnd);
+                // Async so Win32 doesn't synchronously re-enter `wnd_proc` while GPUI borrows `App`.
+                let _ = ShowWindowAsync(hwnd, cmd);
             }
         }
     }
@@ -330,7 +331,10 @@ impl MonoApp {
                         let _ = handle.update(cx, |_, w, _| w.remove_window());
                     }
                 }
-                true
+                // Let GPUI tear down the window before Win32 destroys `HWND`, avoiding
+                // `ERROR_INVALID_WINDOW_HANDLE` (0x80070578 / 0x80040102) in `WindowsWindow::drop`.
+                window.remove_window();
+                false
             });
         }
 
@@ -588,6 +592,16 @@ impl MonoApp {
     }
 
     pub(super) fn open_settings_window(&self, cx: &mut Context<Self>) {
+        // Schedule onto the next foreground tick (after `dispatch_event` releases its
+        // `App` borrow) so Win32 window creation/activation never re-enters `wnd_proc`
+        // with `RefCell already borrowed`.
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.open_settings_window_now(cx));
+        })
+        .detach();
+    }
+
+    fn open_settings_window_now(&self, cx: &mut Context<Self>) {
         if let Some(handle) = self.settings_window.get() {
             let brought = handle.update(cx, |_, window, cx| {
                 show_window_from_tray(window, cx);
@@ -646,6 +660,13 @@ impl MonoApp {
     }
 
     pub(super) fn toggle_mini_player(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.toggle_mini_player_now(cx));
+        })
+        .detach();
+    }
+
+    fn toggle_mini_player_now(&self, cx: &mut Context<Self>) {
         if let Some(handle) = self.mini_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
             cx.notify();
@@ -712,6 +733,13 @@ impl MonoApp {
     }
 
     pub(super) fn toggle_desktop_lyrics(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.toggle_desktop_lyrics_now(cx));
+        })
+        .detach();
+    }
+
+    fn toggle_desktop_lyrics_now(&self, cx: &mut Context<Self>) {
         if let Some(handle) = self.desktop_lyrics_window.take() {
             self.desktop_lyrics_view.set(None);
             self.desktop_lyrics_open.set(false);

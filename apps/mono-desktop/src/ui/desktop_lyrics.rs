@@ -196,6 +196,10 @@ impl DesktopLyricsWindow {
     ) -> Self {
         super::configure_floating_window(window);
         window.set_window_title("Mono Lyrics");
+        window.on_window_should_close(cx, |window, _| {
+            window.remove_window();
+            false
+        });
         let sub = cx.observe_in(&state, window, |_, _, _, cx| cx.notify());
         let pass = PassThrough::start(window, locked.get());
         Self {
@@ -289,9 +293,15 @@ impl DesktopLyricsWindow {
 
     fn show_main(&self, cx: &mut App) {
         let main = self.main.clone();
-        let _ = self.main_window.update(cx, |_, window, cx| {
-            let _ = main.update(cx, |app, cx| app.show_window(window, cx));
-        });
+        let main_window = self.main_window;
+        cx.spawn(async move |cx| {
+            cx.update(|cx| {
+                let _ = main_window.update(cx, |_, window, cx| {
+                    let _ = main.update(cx, |app, cx| app.show_window(window, cx));
+                });
+            });
+        })
+        .detach();
     }
 
     fn lock_lyrics(&mut self, window: &mut Window, cx: &mut Context<Self>) {

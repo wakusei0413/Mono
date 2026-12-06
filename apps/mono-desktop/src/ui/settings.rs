@@ -482,6 +482,12 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         window.set_window_title(&format!("{} - Mono", t!("settings.title")));
+        // Close via GPUI's `remove_window()` instead of letting Win32 `DefWindowProcW`
+        // destroy `HWND` before `WindowsWindow::drop` cleans up drag-drop & placement.
+        window.on_window_should_close(cx, |window, _| {
+            window.remove_window();
+            false
+        });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 

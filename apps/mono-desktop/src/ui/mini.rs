@@ -42,6 +42,10 @@ impl MiniWindow {
     ) -> Self {
         super::configure_floating_window(window);
         window.set_window_title("Mono Mini");
+        window.on_window_should_close(cx, |window, _| {
+            window.remove_window();
+            false
+        });
         let focus = cx.focus_handle();
         let sub = cx.observe_in(&state, window, |_, _, _, cx| cx.notify());
         Self {
@@ -58,9 +62,15 @@ impl MiniWindow {
 
     fn show_main(&self, cx: &mut App) {
         let main = self.main.clone();
-        let _ = self.main_window.update(cx, |_, window, cx| {
-            let _ = main.update(cx, |app, cx| app.show_window(window, cx));
-        });
+        let main_window = self.main_window;
+        cx.spawn(async move |cx| {
+            cx.update(|cx| {
+                let _ = main_window.update(cx, |_, window, cx| {
+                    let _ = main.update(cx, |app, cx| app.show_window(window, cx));
+                });
+            });
+        })
+        .detach();
     }
 
     fn toggle_desktop_lyrics(&self, cx: &mut App) {
