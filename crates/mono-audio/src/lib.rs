@@ -1,19 +1,25 @@
 //! Mono audio engine.
 //!
 //! [`PlaybackBackend`] is what the UI drives: load / play / pause / seek,
-//! a polled [`Status`], and [`PlaybackEvent`]s for "finished" and "failed".
+//! a polled [`Status`] (including live [`AudioSignalPath`] telemetry), and
+//! [`PlaybackEvent`]s for "ended", "transitioned" (gapless/crossfade), and
+//! "failed".
 //! [`Player`] is the backend for every platform whose audio we can fetch
 //! ourselves (NetEase, QQ Music, Bilibili, local files). DRM platforms
-//! (Spotify, Apple Music) will get their own backends wrapping the official
-//! SDKs.
+//! (Spotify, Apple Music) slot in via their own [`PlaybackBackend`]s.
 //!
-//! A dedicated audio thread owns the output device (`rodio::OutputStream` is
-//! not `Send`); [`Player`] is a cheap, cloneable handle to it.
+//! A dedicated audio thread owns the output device (`rodio::OutputStream` /
+//! native Windows WASAPI Exclusive stream); [`Player`] is a cheap, cloneable
+//! handle to it.
 
 pub mod cache;
+pub mod eq;
 mod fmp4;
+pub mod seamless;
 pub mod speed;
 mod stream;
+#[cfg(target_os = "windows")]
+mod wasapi_exclusive;
 rust_i18n::i18n!("locales", fallback = "en");
 
 use rust_i18n::t;
@@ -22,17 +28,27 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
 
 pub use cache::{
     AudioCache, CacheStats, CachedAudio, CachedAudioMeta, DEFAULT_CACHE_LIMIT_MB, cache_key,
 };
+pub use eq::{
+    DEFAULT_EQ_FREQS, EQ_PRESETS, EqBand, EqConfig, EqFilterKind, EqPresetMeta, MAX_GAIN_DB,
+    MIN_GAIN_DB,
+};
 pub use mono_core::BackendKind;
 use parking_lot::Mutex;
+use rodio::cpal::SampleFormat;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::mixer::Mixer;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+use serde::{Deserialize, Serialize};
 
+use eq::{EqSource, SharedEq};
+use seamless::{PreparedTrack, SeamlessShared, SeamlessSource, TrackAudioMeta};
 pub use speed::{MAX_SPEED, MIN_SPEED};
 use speed::{Clock, Stretch};
 use stream::{CacheTarget, Shared, StreamReader};
@@ -44,6 +60,39 @@ pub const DEFAULT_PREFETCH_BYTES: u64 = 2 * 1024 * 1024;
 
 /// How often (in 50ms ticks) the audio thread polls for default/plugged output device changes.
 const HOTPLUG_POLL_TICKS: u32 = 30;
+
+/// Active audio driver delivery mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputMode {
+    #[default]
+    Shared,
+    WasapiExclusive,
+}
+
+/// Live audio signal path telemetry (for the audiophile Signal Path Inspector).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AudioSignalPath {
+    pub source_format: Option<String>,
+    pub source_sample_rate: Option<u32>,
+    pub source_channels: Option<u16>,
+    pub source_bit_depth: Option<u8>,
+    pub source_bitrate_kbps: Option<u32>,
+    pub output_device: Option<String>,
+    pub output_mode: OutputMode,
+    pub output_sample_rate: Option<u32>,
+    pub output_channels: Option<u16>,
+    pub output_bit_depth: Option<u8>,
+    pub output_sample_format: Option<String>,
+    pub resampled: bool,
+    pub replay_gain_db: Option<f32>,
+    pub eq_active: bool,
+    pub speed_active: bool,
+    pub crossfade_ms: u32,
+    pub bit_perfect: bool,
+    /// Present when WASAPI Exclusive was requested but fell back to Shared mode.
+    pub exclusive_fallback: Option<String>,
+}
 
 /// An audio output device reported by the host audio backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +135,11 @@ pub fn list_output_devices() -> Vec<OutputDevice> {
     devices
 }
 
+/// Whether this platform supports native WASAPI Exclusive (Bit-Perfect) output.
+pub fn supports_wasapi_exclusive() -> bool {
+    cfg!(target_os = "windows")
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum PlaybackState {
     #[default]
@@ -109,6 +163,8 @@ pub struct Status {
     pub generation: u64,
     /// Name of the currently active audio output device, if known.
     pub output_device: Option<String>,
+    /// Live signal path telemetry for the currently playing audio chain.
+    pub signal_path: AudioSignalPath,
 }
 
 /// Something the UI must react to (as opposed to [`Status`], which it polls).
@@ -116,6 +172,8 @@ pub struct Status {
 pub enum PlaybackEvent {
     /// The source of `generation` played to its end.
     Ended(u64),
+    /// The engine seamlessly advanced (gapless or crossfade) from `from` to `to`.
+    Transitioned { from: u64, to: u64 },
     /// The source of `generation` could not be played. `expired` means the
     /// server rejected the URL (403/410): resolve a fresh one and retry.
     Failed {
@@ -131,6 +189,13 @@ pub trait PlaybackBackend: Send + Sync {
     fn kind(&self) -> BackendKind;
     /// Replace the current source. Returns the new generation.
     fn load(&self, req: LoadRequest) -> u64;
+    /// Pre-decode and queue the next track for sample-accurate Gapless or
+    /// Crossfade handoff. Returns the reserved generation if supported.
+    fn queue_next(&self, _req: LoadRequest) -> Option<u64> {
+        None
+    }
+    /// Drop any pre-queued next track.
+    fn clear_next(&self) {}
     /// Warm the opening segment of the upcoming track in the background.
     fn prefetch(&self, _req: PrefetchRequest) {}
     /// Cancel any in-flight next-track prefetch.
@@ -143,12 +208,22 @@ pub trait PlaybackBackend: Send + Sync {
     /// Loudness normalization factor for the loaded track (1.0 = off).
     /// Backends that can't change it ignore this.
     fn set_gain(&self, _gain: f32) {}
+    /// Loudness normalization factor along with display dB for signal-path telemetry.
+    fn set_gain_with_db(&self, gain: f32, _replay_gain_db: Option<f32>) {
+        self.set_gain(gain);
+    }
     /// Playback speed multiplier (1.0 = normal, pitch-preserving).
     /// Backends that can't change it ignore this.
     fn set_speed(&self, _speed: f32) {}
     /// Switch audio output device (`None` = follow system default).
     /// Backends that don't own audio output ignore this.
     fn set_output_device(&self, _name: Option<String>) {}
+    /// Toggle native WASAPI Exclusive (Bit-Perfect) output mode.
+    fn set_exclusive_mode(&self, _exclusive: bool) {}
+    /// Set crossfade duration in milliseconds (`0` = true Gapless).
+    fn set_crossfade_ms(&self, _ms: u32) {}
+    /// Update the live Parametric EQ configuration.
+    fn set_eq(&self, _config: EqConfig) {}
     fn stop(&self);
     fn status(&self) -> Status;
     /// Events since the last call, oldest first.
@@ -178,9 +253,14 @@ pub struct LoadRequest {
     pub cache_key: Option<String>,
     /// Metadata saved alongside the cached audio bytes when download completes.
     pub cache_meta: Option<CachedAudioMeta>,
-    /// Loudness normalization factor for this track (1.0 = unchanged),
-    /// applied on top of the volume.
+    /// Loudness normalization factor for this track (1.0 = unchanged).
     pub gain: f32,
+    /// Optional ReplayGain adjustment in dB for signal-path telemetry.
+    pub replay_gain_db: Option<f32>,
+    /// Optional known bit depth (e.g. 16 / 24) from local file metadata.
+    pub bit_depth: Option<u8>,
+    /// Optional known bitrate in kbps from metadata.
+    pub bitrate_kbps: Option<u32>,
 }
 
 pub struct PrefetchRequest {
@@ -218,13 +298,19 @@ impl Seek for AudioReader {
 
 enum Command {
     Load(LoadRequest, u64),
+    QueueNext(LoadRequest, u64),
+    ClearNext,
     Prefetch(PrefetchRequest),
     CancelPrefetch,
     Ready {
         generation: u64,
         source: BoxedSource,
-        range_start: Duration,
-        range_end: Option<Duration>,
+        meta: TrackAudioMeta,
+    },
+    NextReady {
+        generation: u64,
+        source: BoxedSource,
+        meta: TrackAudioMeta,
     },
     Failed {
         generation: u64,
@@ -235,19 +321,25 @@ enum Command {
     Pause,
     Seek(Duration),
     Volume(f32),
-    Gain(f32),
+    Gain(f32, Option<f32>),
+    Speed(f32),
     SetOutputDevice(Option<String>),
+    SetExclusiveMode(bool),
+    SetCrossfadeMs(u32),
     Stop,
 }
 
-/// The rodio/symphonia backend.
+/// The rodio/symphonia + optional WASAPI Exclusive backend.
 #[derive(Clone)]
 pub struct Player {
     tx: Sender<Command>,
     status: Arc<Mutex<Status>>,
     events: Arc<Mutex<Vec<PlaybackEvent>>>,
     generation: Arc<Mutex<u64>>,
-    clock: Arc<Clock>,
+    speed_bits: Arc<AtomicU32>,
+    eq: Arc<SharedEq>,
+    crossfade_ms: Arc<AtomicU32>,
+    exclusive_requested: Arc<AtomicBool>,
     cache: Arc<AudioCache>,
 }
 
@@ -260,19 +352,33 @@ impl Player {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let clock = Arc::new(Clock::default());
-        let (s, e, cl, c) = (status.clone(), events.clone(), clock.clone(), cache.clone());
+        let speed_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let eq = Arc::new(SharedEq::default());
+        let crossfade_ms = Arc::new(AtomicU32::new(0));
+        let exclusive_requested = Arc::new(AtomicBool::new(false));
+        let (s, e, sp, eq_ref, cf, ex, c) = (
+            status.clone(),
+            events.clone(),
+            speed_bits.clone(),
+            eq.clone(),
+            crossfade_ms.clone(),
+            exclusive_requested.clone(),
+            cache.clone(),
+        );
         let loop_tx = tx.clone();
         std::thread::Builder::new()
             .name("mono-audio".into())
-            .spawn(move || audio_thread(rx, loop_tx, s, e, cl, c))
+            .spawn(move || audio_thread(rx, loop_tx, s, e, sp, eq_ref, cf, ex, c))
             .expect("spawn audio thread");
         Self {
             tx,
             status,
             events,
             generation: Arc::new(Mutex::new(0)),
-            clock,
+            speed_bits,
+            eq,
+            crossfade_ms,
+            exclusive_requested,
             cache,
         }
     }
@@ -285,13 +391,15 @@ impl Player {
         self.status.lock().clone()
     }
 
+    fn next_generation(&self) -> u64 {
+        let mut g = self.generation.lock();
+        *g += 1;
+        *g
+    }
+
     /// Replace the current source. Returns the new generation.
     pub fn load(&self, req: LoadRequest) -> u64 {
-        let generation = {
-            let mut g = self.generation.lock();
-            *g += 1;
-            *g
-        };
+        let generation = self.next_generation();
         let is_local = local_file_path(&req.url).is_some()
             || req
                 .cache_key
@@ -307,6 +415,17 @@ impl Player {
         }
         let _ = self.tx.send(Command::Load(req, generation));
         generation
+    }
+
+    /// Pre-decode and attach the upcoming track for sample-accurate Gapless / Crossfade.
+    pub fn queue_next(&self, req: LoadRequest) -> u64 {
+        let generation = self.next_generation();
+        let _ = self.tx.send(Command::QueueNext(req, generation));
+        generation
+    }
+
+    pub fn clear_next(&self) {
+        let _ = self.tx.send(Command::ClearNext);
     }
 
     pub fn prefetch(&self, req: PrefetchRequest) {
@@ -330,9 +449,14 @@ impl Player {
         let _ = self.tx.send(Command::Seek(to));
     }
 
-    /// 0.0 ..= 1.0
     pub fn set_gain(&self, gain: f32) {
-        let _ = self.tx.send(Command::Gain(gain.clamp(0.0, 4.0)));
+        self.set_gain_with_db(gain, None);
+    }
+
+    pub fn set_gain_with_db(&self, gain: f32, replay_gain_db: Option<f32>) {
+        let _ = self
+            .tx
+            .send(Command::Gain(gain.clamp(0.0, 4.0), replay_gain_db));
     }
 
     pub fn set_volume(&self, v: f32) {
@@ -340,16 +464,33 @@ impl Player {
     }
 
     pub fn set_speed(&self, speed: f32) {
-        self.clock.set_speed(speed);
+        let clamped = speed.clamp(MIN_SPEED, MAX_SPEED);
+        self.speed_bits.store(clamped.to_bits(), Ordering::Relaxed);
+        let _ = self.tx.send(Command::Speed(clamped));
     }
 
     pub fn speed(&self) -> f32 {
-        self.clock.speed()
+        f32::from_bits(self.speed_bits.load(Ordering::Relaxed))
     }
 
     /// Switch audio output device (`None` = follow system default).
     pub fn set_output_device(&self, name: Option<String>) {
         let _ = self.tx.send(Command::SetOutputDevice(name));
+    }
+
+    pub fn set_exclusive_mode(&self, exclusive: bool) {
+        self.exclusive_requested.store(exclusive, Ordering::Relaxed);
+        let _ = self.tx.send(Command::SetExclusiveMode(exclusive));
+    }
+
+    pub fn set_crossfade_ms(&self, ms: u32) {
+        let clamped = ms.min(12_000);
+        self.crossfade_ms.store(clamped, Ordering::Relaxed);
+        let _ = self.tx.send(Command::SetCrossfadeMs(clamped));
+    }
+
+    pub fn set_eq(&self, config: EqConfig) {
+        self.eq.set(config);
     }
 
     pub fn stop(&self) {
@@ -369,6 +510,12 @@ impl PlaybackBackend for Player {
     }
     fn load(&self, req: LoadRequest) -> u64 {
         Player::load(self, req)
+    }
+    fn queue_next(&self, req: LoadRequest) -> Option<u64> {
+        Some(Player::queue_next(self, req))
+    }
+    fn clear_next(&self) {
+        Player::clear_next(self)
     }
     fn prefetch(&self, req: PrefetchRequest) {
         Player::prefetch(self, req)
@@ -391,11 +538,23 @@ impl PlaybackBackend for Player {
     fn set_gain(&self, gain: f32) {
         Player::set_gain(self, gain)
     }
+    fn set_gain_with_db(&self, gain: f32, replay_gain_db: Option<f32>) {
+        Player::set_gain_with_db(self, gain, replay_gain_db)
+    }
     fn set_speed(&self, speed: f32) {
         Player::set_speed(self, speed)
     }
     fn set_output_device(&self, name: Option<String>) {
         Player::set_output_device(self, name)
+    }
+    fn set_exclusive_mode(&self, exclusive: bool) {
+        Player::set_exclusive_mode(self, exclusive)
+    }
+    fn set_crossfade_ms(&self, ms: u32) {
+        Player::set_crossfade_ms(self, ms)
+    }
+    fn set_eq(&self, config: EqConfig) {
+        Player::set_eq(self, config)
     }
     fn stop(&self) {
         Player::stop(self)
@@ -407,6 +566,164 @@ impl PlaybackBackend for Player {
         std::mem::take(&mut *self.events.lock())
     }
 }
+
+// ------------------------------------------------------------------ outputs
+
+enum ActiveOutput {
+    Shared(OutputStream),
+    #[cfg(target_os = "windows")]
+    WasapiExclusive(wasapi_exclusive::WasapiExclusiveStream),
+}
+
+impl ActiveOutput {
+    fn mixer(&self) -> &Mixer {
+        match self {
+            ActiveOutput::Shared(s) => s.mixer(),
+            #[cfg(target_os = "windows")]
+            ActiveOutput::WasapiExclusive(s) => s.mixer(),
+        }
+    }
+
+    fn mode(&self) -> OutputMode {
+        match self {
+            ActiveOutput::Shared(_) => OutputMode::Shared,
+            #[cfg(target_os = "windows")]
+            ActiveOutput::WasapiExclusive(_) => OutputMode::WasapiExclusive,
+        }
+    }
+
+    fn sample_rate(&self) -> u32 {
+        match self {
+            ActiveOutput::Shared(s) => s.config().sample_rate(),
+            #[cfg(target_os = "windows")]
+            ActiveOutput::WasapiExclusive(s) => s.sample_rate,
+        }
+    }
+
+    fn channels(&self) -> u16 {
+        match self {
+            ActiveOutput::Shared(s) => s.config().channel_count(),
+            #[cfg(target_os = "windows")]
+            ActiveOutput::WasapiExclusive(s) => s.channels,
+        }
+    }
+
+    fn bit_depth(&self) -> u8 {
+        match self {
+            ActiveOutput::Shared(s) => sample_format_bits(s.config().sample_format()),
+            #[cfg(target_os = "windows")]
+            ActiveOutput::WasapiExclusive(s) => s.wire_format.bit_depth(),
+        }
+    }
+
+    fn sample_format_label(&self) -> String {
+        match self {
+            ActiveOutput::Shared(s) => sample_format_label(s.config().sample_format()).to_string(),
+            #[cfg(target_os = "windows")]
+            ActiveOutput::WasapiExclusive(s) => s.wire_format.label().to_string(),
+        }
+    }
+}
+
+fn sample_format_bits(fmt: SampleFormat) -> u8 {
+    match fmt {
+        SampleFormat::I8 | SampleFormat::U8 => 8,
+        SampleFormat::I16 | SampleFormat::U16 => 16,
+        SampleFormat::I24 => 24,
+        SampleFormat::I32 | SampleFormat::U32 | SampleFormat::F32 => 32,
+        SampleFormat::I64 | SampleFormat::U64 | SampleFormat::F64 => 64,
+        _ => 32,
+    }
+}
+
+fn sample_format_label(fmt: SampleFormat) -> &'static str {
+    match fmt {
+        SampleFormat::F32 => "Float 32-bit",
+        SampleFormat::F64 => "Float 64-bit",
+        SampleFormat::I32 => "PCM 32-bit",
+        SampleFormat::I24 => "PCM 24-bit",
+        SampleFormat::I16 => "PCM 16-bit",
+        _ => "PCM",
+    }
+}
+
+fn open_shared_stream(wanted: Option<&str>) -> Result<(ActiveOutput, Option<String>), String> {
+    let host = rodio::cpal::default_host();
+    if let Some(target) = wanted
+        && let Ok(iter) = host.output_devices()
+        && let Some(dev) = iter
+            .into_iter()
+            .find(|d| d.name().ok().as_deref() == Some(target))
+    {
+        let mut stream = OutputStreamBuilder::from_device(dev)
+            .and_then(|b| b.open_stream_or_fallback())
+            .map_err(|e| e.to_string())?;
+        stream.log_on_drop(false);
+        return Ok((ActiveOutput::Shared(stream), Some(target.to_string())));
+    }
+    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+    let mut stream = OutputStreamBuilder::from_default_device()
+        .and_then(|b| b.open_stream_or_fallback())
+        .map_err(|e| e.to_string())?;
+    stream.log_on_drop(false);
+    Ok((ActiveOutput::Shared(stream), default_name))
+}
+
+fn open_output(
+    wanted: Option<&str>,
+    exclusive: bool,
+    preferred_format: Option<(u32, u16)>,
+) -> Result<(ActiveOutput, Option<String>, Option<String>), String> {
+    #[cfg(target_os = "windows")]
+    if exclusive {
+        let (rate, ch) = preferred_format.unwrap_or((44_100, 2));
+        match wasapi_exclusive::WasapiExclusiveStream::open(wanted, rate, ch) {
+            Ok(stream) => {
+                let name = stream.device_name.clone();
+                log::info!(
+                    "opened WASAPI Exclusive output: {} ({} Hz / {}ch / {})",
+                    name,
+                    stream.sample_rate,
+                    stream.channels,
+                    stream.wire_format.label()
+                );
+                return Ok((ActiveOutput::WasapiExclusive(stream), Some(name), None));
+            }
+            Err(err) => {
+                log::warn!("WASAPI Exclusive open failed ({err}); falling back to Shared mode");
+                let (shared, name) = open_shared_stream(wanted)?;
+                return Ok((shared, name, Some(err)));
+            }
+        }
+    }
+    let _ = (exclusive, preferred_format);
+    let (shared, name) = open_shared_stream(wanted)?;
+    Ok((shared, name, None))
+}
+
+/// Decide whether the audio thread should reopen its output stream given the
+/// user's selection, the currently open device, and the host's live state.
+fn should_reopen_device(
+    has_stream: bool,
+    selected: Option<&str>,
+    active: Option<&str>,
+    system_default: Option<&str>,
+    available: Option<&[String]>,
+) -> bool {
+    match selected {
+        None => system_default.is_some() && (!has_stream || active != system_default),
+        Some(want) => {
+            let want_present = available.is_some_and(|list| list.iter().any(|n| n == want));
+            if want_present {
+                !has_stream || active != Some(want)
+            } else {
+                system_default.is_some() && (!has_stream || active != system_default)
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ probing
 
 fn local_file_path(url: &str) -> Option<PathBuf> {
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -448,12 +765,36 @@ fn open_source(
         .map_err(|e| e.to_string())
 }
 
+fn build_meta(req: &LoadRequest, generation: u64, source: &BoxedSource) -> TrackAudioMeta {
+    let dur = if !req.duration.is_zero() {
+        req.duration
+    } else if let Some(d) = source.total_duration() {
+        req.range_end
+            .map(|end| end.saturating_sub(req.range_start))
+            .unwrap_or_else(|| d.saturating_sub(req.range_start))
+    } else {
+        Duration::ZERO
+    };
+    TrackAudioMeta {
+        generation,
+        format: req.format.as_ref().map(|f| f.to_ascii_uppercase()),
+        sample_rate: source.sample_rate().max(1),
+        channels: source.channels().max(1),
+        bit_depth: req.bit_depth,
+        bitrate_kbps: req.bitrate_kbps,
+        duration: dur,
+        range_start: req.range_start,
+        range_end: req.range_end,
+        gain: req.gain,
+        replay_gain_db: req.replay_gain_db,
+    }
+}
+
 fn spawn_file_probe(
     path: PathBuf,
-    format: Option<String>,
-    range_start: Duration,
-    range_end: Option<Duration>,
+    req: LoadRequest,
     generation: u64,
+    for_next: bool,
     tx: Sender<Command>,
 ) {
     std::thread::Builder::new()
@@ -462,148 +803,124 @@ fn spawn_file_probe(
             let file = match File::open(&path) {
                 Ok(f) => f,
                 Err(e) => {
-                    let _ = tx.send(Command::Failed {
-                        generation,
-                        error: t!("playback.open_local_failed", error = e).into_owned(),
-                        expired: false,
-                    });
+                    if !for_next {
+                        let _ = tx.send(Command::Failed {
+                            generation,
+                            error: t!("playback.open_local_failed", error = e).into_owned(),
+                            expired: false,
+                        });
+                    }
                     return;
                 }
             };
             let file_len = file.metadata().ok().map(|m| m.len());
             let reader = AudioReader::File(BufReader::new(file));
-            let _ = match open_source(reader, file_len, format.as_deref()) {
-                Ok(source) => tx.send(Command::Ready {
-                    generation,
-                    source,
-                    range_start,
-                    range_end,
-                }),
-                Err(e) => tx.send(Command::Failed {
-                    generation,
-                    error: t!("playback.decode_failed", error = e).into_owned(),
-                    expired: false,
-                }),
-            };
+            match open_source(reader, file_len, req.format.as_deref()) {
+                Ok(source) => {
+                    let meta = build_meta(&req, generation, &source);
+                    let cmd = if for_next {
+                        Command::NextReady {
+                            generation,
+                            source,
+                            meta,
+                        }
+                    } else {
+                        Command::Ready {
+                            generation,
+                            source,
+                            meta,
+                        }
+                    };
+                    let _ = tx.send(cmd);
+                }
+                Err(e) => {
+                    if !for_next {
+                        let _ = tx.send(Command::Failed {
+                            generation,
+                            error: t!("playback.decode_failed", error = e).into_owned(),
+                            expired: false,
+                        });
+                    }
+                }
+            }
         })
         .expect("spawn probe thread");
 }
 
-fn open_output_stream(wanted: Option<&str>) -> Result<(OutputStream, Option<String>), String> {
-    let host = rodio::cpal::default_host();
-    if let Some(target) = wanted
-        && let Ok(iter) = host.output_devices()
-        && let Some(dev) = iter
-            .into_iter()
-            .find(|d| d.name().ok().as_deref() == Some(target))
-    {
-        let mut stream = OutputStreamBuilder::from_device(dev)
-            .and_then(|b| b.open_stream_or_fallback())
-            .map_err(|e| e.to_string())?;
-        stream.log_on_drop(false);
-        return Ok((stream, Some(target.to_string())));
-    }
-    let default_name = host.default_output_device().and_then(|d| d.name().ok());
-    let mut stream = OutputStreamBuilder::from_default_device()
-        .and_then(|b| b.open_stream_or_fallback())
-        .map_err(|e| e.to_string())?;
-    stream.log_on_drop(false);
-    Ok((stream, default_name))
-}
-
-/// Decide whether the audio thread should reopen its output stream given the
-/// user's selection, the currently open device, and the host's live state.
-fn should_reopen_device(
-    has_stream: bool,
-    selected: Option<&str>,
-    active: Option<&str>,
-    system_default: Option<&str>,
-    available: Option<&[String]>,
-) -> bool {
-    match selected {
-        None => system_default.is_some() && (!has_stream || active != system_default),
-        Some(want) => {
-            let want_present = available.is_some_and(|list| list.iter().any(|n| n == want));
-            if want_present {
-                !has_stream || active != Some(want)
-            } else {
-                system_default.is_some() && (!has_stream || active != system_default)
-            }
-        }
-    }
-}
-
 fn spawn_http_probe(
     shared: Arc<Shared>,
-    size: Option<u64>,
-    format: Option<String>,
-    range_start: Duration,
-    range_end: Option<Duration>,
+    req: LoadRequest,
     generation: u64,
+    for_next: bool,
     tx: Sender<Command>,
 ) {
     std::thread::Builder::new()
         .name("mono-audio-probe".into())
         .spawn(move || {
             let reader = AudioReader::Http(StreamReader::new(shared.clone()));
-            let byte_len = size.filter(|&l| l > 0).or_else(|| shared.total());
-            let _ = match open_source(reader, byte_len, format.as_deref()) {
-                Ok(source) => tx.send(Command::Ready {
-                    generation,
-                    source,
-                    range_start,
-                    range_end,
-                }),
-                // A rejected download surfaces here as a decode error;
-                // report the real cause.
-                Err(e) => tx.send(Command::Failed {
-                    generation,
-                    error: match shared.error() {
-                        Some(http) if shared.failed() => {
-                            t!("playback.download_failed", error = http).into_owned()
+            let byte_len = req.size.filter(|&l| l > 0).or_else(|| shared.total());
+            match open_source(reader, byte_len, req.format.as_deref()) {
+                Ok(source) => {
+                    let meta = build_meta(&req, generation, &source);
+                    let cmd = if for_next {
+                        Command::NextReady {
+                            generation,
+                            source,
+                            meta,
                         }
-                        _ => t!("playback.decode_failed", error = e).into_owned(),
-                    },
-                    expired: shared.url_expired(),
-                }),
-            };
+                    } else {
+                        Command::Ready {
+                            generation,
+                            source,
+                            meta,
+                        }
+                    };
+                    let _ = tx.send(cmd);
+                }
+                Err(e) => {
+                    if !for_next {
+                        let _ = tx.send(Command::Failed {
+                            generation,
+                            error: match shared.error() {
+                                Some(http) if shared.failed() => {
+                                    t!("playback.download_failed", error = http).into_owned()
+                                }
+                                _ => t!("playback.decode_failed", error = e).into_owned(),
+                            },
+                            expired: shared.url_expired(),
+                        });
+                    }
+                }
+            }
         })
         .expect("spawn probe thread");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_probe(
     req: &LoadRequest,
     generation: u64,
+    for_next: bool,
     cache: &Arc<AudioCache>,
-    current: &mut Option<Arc<Shared>>,
+    stream_slot: &mut Option<Arc<Shared>>,
     prefetched: &mut Option<(String, Arc<Shared>)>,
-    reuse_current: bool,
+    reuse_slot: bool,
     tx: Sender<Command>,
 ) {
     if let Some(path) = local_file_path(&req.url) {
-        spawn_file_probe(
-            path,
-            req.format.clone(),
-            req.range_start,
-            req.range_end,
-            generation,
-            tx,
-        );
+        spawn_file_probe(path, req.clone(), generation, for_next, tx);
     } else if let Some(key) = req.cache_key.as_deref()
         && let Some(hit) = cache.lookup(key)
     {
         log::debug!("audio cache hit: {key}");
-        spawn_file_probe(
-            hit.path,
-            req.format.clone().or(Some(hit.meta.format)),
-            req.range_start,
-            req.range_end,
-            generation,
-            tx,
-        );
+        let mut req = req.clone();
+        if req.format.is_none() {
+            req.format = Some(hit.meta.format);
+        }
+        spawn_file_probe(hit.path, req, generation, for_next, tx);
     } else {
-        let shared = if reuse_current
-            && let Some(cur) = current.as_ref().filter(|s| s.is_usable())
+        let shared = if reuse_slot
+            && let Some(cur) = stream_slot.as_ref().filter(|s| s.is_usable())
         {
             cur.clone()
         } else {
@@ -637,37 +954,87 @@ fn spawn_probe(
                     target,
                 )
             });
-            *current = Some(shared.clone());
+            *stream_slot = Some(shared.clone());
             shared
         };
-        spawn_http_probe(
-            shared,
-            req.size,
-            req.format.clone(),
-            req.range_start,
-            req.range_end,
-            generation,
-            tx,
-        );
+        spawn_http_probe(shared, req.clone(), generation, for_next, tx);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_signal_path(
+    meta: Option<&TrackAudioMeta>,
+    output: Option<&ActiveOutput>,
+    active_device: Option<&String>,
+    exclusive_fallback: Option<&String>,
+    eq_active: bool,
+    speed: f32,
+    crossfade_ms: u32,
+    volume: f32,
+) -> AudioSignalPath {
+    let source_rate = meta.map(|m| m.sample_rate);
+    let output_rate = output.map(ActiveOutput::sample_rate);
+    let output_mode = output.map(ActiveOutput::mode).unwrap_or(OutputMode::Shared);
+    let resampled = match (source_rate, output_rate) {
+        (Some(sr), Some(or)) => sr != or,
+        _ => false,
+    };
+    let speed_active = (speed - 1.0).abs() >= 0.01;
+    let replay_gain_db = meta.and_then(|m| m.replay_gain_db);
+    let bit_perfect = output_mode == OutputMode::WasapiExclusive
+        && source_rate.is_some()
+        && !resampled
+        && !eq_active
+        && !speed_active
+        && replay_gain_db.is_none()
+        && crossfade_ms == 0
+        && volume >= 0.995;
+
+    AudioSignalPath {
+        source_format: meta.and_then(|m| m.format.clone()),
+        source_sample_rate: source_rate,
+        source_channels: meta.map(|m| m.channels),
+        source_bit_depth: meta.and_then(|m| m.bit_depth),
+        source_bitrate_kbps: meta.and_then(|m| m.bitrate_kbps),
+        output_device: active_device.cloned(),
+        output_mode,
+        output_sample_rate: output_rate,
+        output_channels: output.map(ActiveOutput::channels),
+        output_bit_depth: output.map(ActiveOutput::bit_depth),
+        output_sample_format: output.map(ActiveOutput::sample_format_label),
+        resampled,
+        replay_gain_db,
+        eq_active,
+        speed_active,
+        crossfade_ms,
+        bit_perfect,
+        exclusive_fallback: exclusive_fallback.cloned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn audio_thread(
     rx: Receiver<Command>,
     tx: Sender<Command>,
     status: Arc<Mutex<Status>>,
     events: Arc<Mutex<Vec<PlaybackEvent>>>,
-    clock: Arc<Clock>,
+    speed_bits: Arc<AtomicU32>,
+    eq: Arc<SharedEq>,
+    crossfade_ms_atomic: Arc<AtomicU32>,
+    exclusive_atomic: Arc<AtomicBool>,
     cache: Arc<AudioCache>,
 ) {
     let mut selected_device: Option<String> = None;
     let mut active_device: Option<String> = None;
-    let mut output: Option<(OutputStream, Sink)> = match open_output_stream(None) {
-        Ok((stream, name)) => {
-            let sink = Sink::connect_new(stream.mixer());
+    let mut exclusive_requested = exclusive_atomic.load(Ordering::Relaxed);
+    let mut exclusive_fallback: Option<String> = None;
+    let mut output: Option<(ActiveOutput, Sink)> = match open_output(None, false, None) {
+        Ok((out, name, fb)) => {
+            let sink = Sink::connect_new(out.mixer());
             active_device = name.clone();
+            exclusive_fallback = fb;
             status.lock().output_device = name;
-            Some((stream, sink))
+            Some((out, sink))
         }
         Err(e) => {
             log::warn!("initial audio output open failed: {e}");
@@ -676,45 +1043,47 @@ fn audio_thread(
     };
 
     let mut current: Option<Arc<Shared>> = None;
+    let mut next_stream: Option<Arc<Shared>> = None;
     let mut prefetched: Option<(String, Arc<Shared>)> = None;
     let mut last_load: Option<(LoadRequest, u64)> = None;
+    let mut next_load: Option<(LoadRequest, u64)> = None;
     let mut pending_seek: Option<Duration> = None;
     let mut active_gen = 0u64;
+    let mut seamless_ctrl: Option<Arc<SeamlessShared>> = None;
     let mut source_loaded = false;
     let mut want_playing = false;
     let mut volume: f32 = 1.0;
-    let mut track_gain: f32 = 1.0;
-    let mut range_start = Duration::ZERO;
-    let mut range_end: Option<Duration> = None;
-    // Whether the active generation already reported Ended / Failed.
     let mut reported = false;
     let mut hotplug_ticks = 0u32;
     let emit = |e: PlaybackEvent| events.lock().push(e);
 
-    // Reopen the output device and seamlessly resume any active track at its
-    // current media position without bumping `active_gen` or dropping buffers.
     macro_rules! reopen_output {
-        () => {{
+        ($preferred_fmt:expr) => {{
             let had_output = output.is_some();
             let resume_pos = if source_loaded {
-                clock.position().saturating_sub(range_start)
+                seamless_ctrl
+                    .as_ref()
+                    .map(|c| c.position())
+                    .unwrap_or_else(|| status.lock().position)
             } else {
                 pending_seek.unwrap_or_else(|| status.lock().position)
             };
-            // Drop old stream before opening the new one so exclusive/WASAPI
-            // drivers release cleanly.
+            // Drop old stream before opening the new one so WASAPI exclusive drivers release cleanly.
             output = None;
-            match open_output_stream(selected_device.as_deref()) {
-                Ok((stream, name)) => {
-                    let sink = Sink::connect_new(stream.mixer());
-                    sink.set_volume(volume * volume * track_gain);
-                    output = Some((stream, sink));
+            seamless_ctrl = None;
+            match open_output(selected_device.as_deref(), exclusive_requested, $preferred_fmt) {
+                Ok((out, name, fb)) => {
+                    let sink = Sink::connect_new(out.mixer());
+                    sink.set_volume(volume * volume);
+                    output = Some((out, sink));
                     active_device = name.clone();
+                    exclusive_fallback = fb;
                     status.lock().output_device = name.clone();
                     log::info!(
-                        "audio output switched -> {:?} (selected: {:?})",
+                        "audio output switched -> {:?} (selected: {:?}, exclusive: {})",
                         name,
-                        selected_device
+                        selected_device,
+                        exclusive_requested
                     );
 
                     if let Some((req, load_gen)) = last_load.clone()
@@ -728,6 +1097,7 @@ fn audio_thread(
                             spawn_probe(
                                 &req,
                                 load_gen,
+                                false,
                                 &cache,
                                 &mut current,
                                 &mut prefetched,
@@ -740,6 +1110,7 @@ fn audio_thread(
                 Err(e) => {
                     log::warn!("audio output open failed: {e}");
                     active_device = None;
+                    exclusive_fallback = None;
                     source_loaded = false;
                     let mut s = status.lock();
                     s.output_device = None;
@@ -786,30 +1157,61 @@ fn audio_thread(
                         old.cancel();
                     }
                 }
+                Command::ClearNext => {
+                    next_load = None;
+                    if let Some(old) = next_stream.take() {
+                        old.cancel();
+                    }
+                    if let Some(ctrl) = &seamless_ctrl {
+                        ctrl.set_next(None);
+                    }
+                }
+                Command::QueueNext(req, generation) => {
+                    if let Some(old) = next_stream.take() {
+                        old.cancel();
+                    }
+                    if let Some(ctrl) = &seamless_ctrl {
+                        ctrl.set_next(None);
+                    }
+                    next_load = Some((req.clone(), generation));
+                    spawn_probe(
+                        &req,
+                        generation,
+                        true,
+                        &cache,
+                        &mut next_stream,
+                        &mut prefetched,
+                        false,
+                        tx.clone(),
+                    );
+                }
                 Command::Load(req, generation) => {
                     if let Some(old) = current.take() {
                         old.cancel();
                     }
+                    if let Some(old) = next_stream.take() {
+                        old.cancel();
+                    }
+                    next_load = None;
+                    seamless_ctrl = None;
                     if let Some((_, sink)) = &output {
                         sink.clear();
                     }
-                    track_gain = req.gain;
                     active_gen = generation;
                     source_loaded = false;
                     reported = false;
                     want_playing = req.autoplay;
-                    range_start = req.range_start;
-                    range_end = req.range_end;
                     pending_seek = Some(req.start_at);
                     last_load = Some((req.clone(), generation));
 
                     if output.is_none() {
-                        match open_output_stream(selected_device.as_deref()) {
-                            Ok((stream, name)) => {
-                                let sink = Sink::connect_new(stream.mixer());
+                        match open_output(selected_device.as_deref(), exclusive_requested, None) {
+                            Ok((out, name, fb)) => {
+                                let sink = Sink::connect_new(out.mixer());
                                 active_device = name.clone();
+                                exclusive_fallback = fb;
                                 status.lock().output_device = name;
-                                output = Some((stream, sink));
+                                output = Some((out, sink));
                             }
                             Err(e) => {
                                 let error = t!("playback.device_failed", error = e).into_owned();
@@ -825,12 +1227,13 @@ fn audio_thread(
                         }
                     }
                     if let Some((_, sink)) = &output {
-                        sink.set_volume(volume * volume * track_gain);
+                        sink.set_volume(volume * volume);
                     }
 
                     spawn_probe(
                         &req,
                         generation,
+                        false,
                         &cache,
                         &mut current,
                         &mut prefetched,
@@ -841,31 +1244,80 @@ fn audio_thread(
                 Command::Ready {
                     generation,
                     source,
-                    range_start: rs,
-                    range_end: re,
+                    meta,
                 } => {
                     if generation != active_gen {
                         continue;
                     }
-                    let Some((_, sink)) = &output else {
-                        // Output disappeared while probing; hot-plug will re-probe once back.
-                        continue;
-                    };
-                    range_start = rs;
-                    range_end = re;
-                    if let Some(d) = source.total_duration() {
-                        let mut s = status.lock();
-                        if s.duration.is_zero() {
-                            s.duration = re
-                                .map(|end| end.saturating_sub(rs))
-                                .unwrap_or_else(|| d.saturating_sub(rs));
+                    // In WASAPI Exclusive mode, match hardware sample rate & channels to the track!
+                    let need_exclusive_reopen = exclusive_requested
+                        && output.as_ref().is_none_or(|(out, _)| {
+                            out.mode() != OutputMode::WasapiExclusive
+                                || out.sample_rate() != meta.sample_rate
+                                || out.channels() != meta.channels
+                        });
+                    if need_exclusive_reopen {
+                        output = None;
+                        match open_output(
+                            selected_device.as_deref(),
+                            true,
+                            Some((meta.sample_rate, meta.channels)),
+                        ) {
+                            Ok((out, name, fb)) => {
+                                let sink = Sink::connect_new(out.mixer());
+                                sink.set_volume(volume * volume);
+                                active_device = name.clone();
+                                exclusive_fallback = fb;
+                                status.lock().output_device = name;
+                                output = Some((out, sink));
+                            }
+                            Err(e) => {
+                                let error = t!("playback.device_failed", error = e).into_owned();
+                                reported = true;
+                                status.lock().state = PlaybackState::Error(error.clone());
+                                emit(PlaybackEvent::Failed {
+                                    generation,
+                                    error,
+                                    expired: false,
+                                });
+                                continue;
+                            }
                         }
                     }
+
+                    let Some((out, sink)) = &output else {
+                        continue;
+                    };
+                    sink.clear();
+                    sink.set_volume(volume * volume);
+
+                    {
+                        let mut s = status.lock();
+                        if s.duration.is_zero() && !meta.duration.is_zero() {
+                            s.duration = meta.duration;
+                        }
+                    }
+
+                    let speed = f32::from_bits(speed_bits.load(Ordering::Relaxed));
+                    let clock = Arc::new(Clock::default());
+                    clock.set_speed(speed);
                     let stretched = Stretch::new(source, clock.clone(), Duration::ZERO);
-                    sink.append(stretched);
+                    let prepared = PreparedTrack {
+                        meta: meta.clone(),
+                        clock,
+                        source: stretched,
+                    };
+                    let lock_fmt = out.mode() == OutputMode::WasapiExclusive;
+                    let cf_ms = crossfade_ms_atomic.load(Ordering::Relaxed);
+                    let shared_ctrl = Arc::new(SeamlessShared::new(&prepared, cf_ms, lock_fmt));
+                    let seamless_src = SeamlessSource::new(prepared, shared_ctrl.clone());
+                    let eq_src = EqSource::new(seamless_src, eq.clone());
+                    sink.append(eq_src);
+                    seamless_ctrl = Some(shared_ctrl);
                     source_loaded = true;
+
                     let rel_pos = pending_seek.take().unwrap_or_else(|| status.lock().position);
-                    let abs_pos = range_start + rel_pos;
+                    let abs_pos = meta.range_start + rel_pos;
                     if abs_pos > Duration::from_millis(50)
                         && let Err(e) = sink.try_seek(abs_pos)
                     {
@@ -876,6 +1328,27 @@ fn audio_thread(
                     } else {
                         sink.pause();
                     }
+                }
+                Command::NextReady {
+                    generation,
+                    source,
+                    meta,
+                } => {
+                    if next_load.as_ref().is_none_or(|(_, g)| *g != generation) {
+                        continue;
+                    }
+                    let Some(ctrl) = &seamless_ctrl else {
+                        continue;
+                    };
+                    let speed = f32::from_bits(speed_bits.load(Ordering::Relaxed));
+                    let clock = Arc::new(Clock::default());
+                    clock.set_speed(speed);
+                    let stretched = Stretch::new(source, clock.clone(), Duration::ZERO);
+                    ctrl.set_next(Some(PreparedTrack {
+                        meta,
+                        clock,
+                        source: stretched,
+                    }));
                 }
                 Command::Failed {
                     generation,
@@ -895,7 +1368,13 @@ fn audio_thread(
                 Command::Play => {
                     want_playing = true;
                     if output.is_none() {
-                        reopen_output!();
+                        let fmt = seamless_ctrl
+                            .as_ref()
+                            .map(|c| {
+                                let m = c.current_meta();
+                                (m.sample_rate, m.channels)
+                            });
+                        reopen_output!(fmt);
                     }
                     if let Some((_, sink)) = &output {
                         sink.play();
@@ -909,8 +1388,8 @@ fn audio_thread(
                 }
                 Command::Seek(to) => {
                     if source_loaded {
-                        if let Some((_, sink)) = &output {
-                            let abs = range_start + to;
+                        if let (Some((_, sink)), Some(ctrl)) = (&output, &seamless_ctrl) {
+                            let abs = ctrl.current_meta().range_start + to;
                             if let Err(e) = sink.try_seek(abs) {
                                 log::warn!("seek failed: {e}");
                             }
@@ -922,13 +1401,21 @@ fn audio_thread(
                 Command::Volume(v) => {
                     volume = v;
                     if let Some((_, sink)) = &output {
-                        sink.set_volume(volume * volume * track_gain); // perceptual curve
+                        sink.set_volume(volume * volume); // perceptual curve
                     }
                 }
-                Command::Gain(g) => {
-                    track_gain = g;
-                    if let Some((_, sink)) = &output {
-                        sink.set_volume(volume * volume * track_gain);
+                Command::Gain(g, rg_db) => {
+                    if let Some(ctrl) = &seamless_ctrl {
+                        ctrl.set_current_gain(g, rg_db);
+                    }
+                    if let Some((req, _)) = &mut last_load {
+                        req.gain = g;
+                        req.replay_gain_db = rg_db;
+                    }
+                }
+                Command::Speed(sp) => {
+                    if let Some(ctrl) = &seamless_ctrl {
+                        ctrl.set_speed(sp);
                     }
                 }
                 Command::SetOutputDevice(name) => {
@@ -943,11 +1430,33 @@ fn audio_thread(
                         }
                     };
                     if target_changed || need_reopen {
-                        reopen_output!();
+                        let fmt = seamless_ctrl.as_ref().map(|c| {
+                            let m = c.current_meta();
+                            (m.sample_rate, m.channels)
+                        });
+                        reopen_output!(fmt);
+                    }
+                }
+                Command::SetExclusiveMode(ex) => {
+                    if exclusive_requested != ex {
+                        exclusive_requested = ex;
+                        let fmt = seamless_ctrl.as_ref().map(|c| {
+                            let m = c.current_meta();
+                            (m.sample_rate, m.channels)
+                        });
+                        reopen_output!(fmt);
+                    }
+                }
+                Command::SetCrossfadeMs(ms) => {
+                    if let Some(ctrl) = &seamless_ctrl {
+                        ctrl.set_crossfade_ms(ms);
                     }
                 }
                 Command::Stop => {
                     if let Some(old) = current.take() {
+                        old.cancel();
+                    }
+                    if let Some(old) = next_stream.take() {
                         old.cancel();
                     }
                     if let Some((_, old)) = prefetched.take() {
@@ -956,17 +1465,49 @@ fn audio_thread(
                     if let Some((_, sink)) = &output {
                         sink.clear();
                     }
+                    seamless_ctrl = None;
                     last_load = None;
+                    next_load = None;
                     pending_seek = None;
                     source_loaded = false;
                     want_playing = false;
-                    range_start = Duration::ZERO;
-                    range_end = None;
                     status.lock().state = PlaybackState::Idle;
                 }
             },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+
+        // Handle any sample-accurate gapless / crossfade transitions that occurred inside the audio callback.
+        if let Some(ctrl) = &seamless_ctrl {
+            for tr in ctrl.drain_transitions() {
+                active_gen = tr.to;
+                reported = false;
+                if let Some((next_req, g)) = next_load.take()
+                    && g == tr.to
+                {
+                    last_load = Some((next_req, g));
+                }
+                if let Some(old) = current.take() {
+                    old.cancel();
+                }
+                current = next_stream.take();
+                {
+                    let mut s = status.lock();
+                    s.generation = tr.to;
+                    s.duration = tr.meta.duration;
+                    s.position = ctrl.position();
+                    s.buffered = if current.is_some() {
+                        current.as_ref().map_or(1.0, |c| c.progress())
+                    } else {
+                        1.0
+                    };
+                }
+                emit(PlaybackEvent::Transitioned {
+                    from: tr.from,
+                    to: tr.to,
+                });
+            }
         }
 
         // Poll periodically for hot-plugged or default-changed audio output devices.
@@ -984,15 +1525,32 @@ fn audio_thread(
                 sys_default.as_deref(),
                 avail_names.as_deref(),
             ) {
-                reopen_output!();
+                let fmt = seamless_ctrl.as_ref().map(|c| {
+                    let m = c.current_meta();
+                    (m.sample_rate, m.channels)
+                });
+                reopen_output!(fmt);
             }
         }
 
-        // Publish status.
+        // Publish status + live signal path telemetry.
+        let cur_meta = seamless_ctrl.as_ref().map(|c| c.current_meta());
+        let speed = f32::from_bits(speed_bits.load(Ordering::Relaxed));
+        let signal_path = build_signal_path(
+            cur_meta.as_ref(),
+            output.as_ref().map(|(o, _)| o),
+            active_device.as_ref(),
+            exclusive_fallback.as_ref(),
+            eq.is_active(),
+            speed,
+            crossfade_ms_atomic.load(Ordering::Relaxed),
+            volume,
+        );
+
         let mut s = status.lock();
         s.output_device = active_device.clone();
+        s.signal_path = signal_path;
         if s.generation != active_gen {
-            // A newer load was issued but its command is still queued.
             continue;
         }
         if let Some(cur) = &current {
@@ -1004,26 +1562,12 @@ fn audio_thread(
             continue;
         }
         if source_loaded
-            && let Some((_, sink)) = &output
+            && let (Some((_, sink)), Some(ctrl)) = (&output, &seamless_ctrl)
         {
-            let abs_pos = clock.position();
-            if let Some(end) = range_end
-                && abs_pos >= end
-            {
-                sink.clear();
-                s.position = end.saturating_sub(range_start);
-                s.state = PlaybackState::Ended;
-                if !reported {
-                    reported = true;
-                    emit(PlaybackEvent::Ended(active_gen));
-                }
-                continue;
-            }
-            s.position = abs_pos.saturating_sub(range_start);
-            if sink.empty() && !reported {
+            s.position = ctrl.position();
+            let finished_naturally = ctrl.finished_generation() == active_gen;
+            if (sink.empty() || finished_naturally) && !reported {
                 reported = true;
-                // The decoder also stops when the download breaks off; that
-                // is a failure, not the end of the song.
                 match current.as_ref().filter(|c| c.failed()) {
                     Some(cur) => {
                         let error = t!(
@@ -1042,7 +1586,7 @@ fn audio_thread(
                     None => emit(PlaybackEvent::Ended(active_gen)),
                 }
             }
-            s.state = if sink.empty() {
+            s.state = if sink.empty() || finished_naturally {
                 PlaybackState::Ended
             } else if sink.is_paused() {
                 PlaybackState::Paused
@@ -1062,7 +1606,6 @@ mod tests {
     #[test]
     fn list_output_devices_does_not_panic() {
         let devices = list_output_devices();
-        // Default device, if present, is listed first.
         if let Some(pos) = devices.iter().position(|d| d.is_default) {
             assert_eq!(pos, 0);
         }
@@ -1097,7 +1640,6 @@ mod tests {
     #[test]
     fn hotplug_pinned_device_fallback_and_reconnect() {
         let avail = vec!["Speakers".to_string(), "USB DAC".to_string()];
-        // Already on pinned device.
         assert!(!should_reopen_device(
             true,
             Some("USB DAC"),
@@ -1105,7 +1647,6 @@ mod tests {
             Some("Speakers"),
             Some(&avail),
         ));
-        // Pinned device was unplugged -> fall back to system default.
         let unplugged = vec!["Speakers".to_string()];
         assert!(should_reopen_device(
             true,
@@ -1114,7 +1655,6 @@ mod tests {
             Some("Speakers"),
             Some(&unplugged),
         ));
-        // Already on fallback while pinned device stays unplugged -> no churn.
         assert!(!should_reopen_device(
             true,
             Some("USB DAC"),
@@ -1122,7 +1662,6 @@ mod tests {
             Some("Speakers"),
             Some(&unplugged),
         ));
-        // Pinned device reconnected -> automatically switch back!
         assert!(should_reopen_device(
             true,
             Some("USB DAC"),

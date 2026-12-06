@@ -319,7 +319,7 @@ impl<S: Source<Item = f32>> Iterator for Stretch<S> {
         if self.sample_in_frame >= self.channels {
             self.sample_in_frame = 0;
             self.frames_out += 1;
-            if self.frames_out % 256 == 0 {
+            if self.frames_out.is_multiple_of(256) {
                 self.publish(self.frames_out);
             }
         }

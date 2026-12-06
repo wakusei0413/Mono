@@ -163,6 +163,9 @@ async fn check_playback(s: &mono_core::StreamSource) {
         cache_key: None,
         cache_meta: None,
         gain: 1.0,
+        replay_gain_db: None,
+        bit_depth: None,
+        bitrate_kbps: None,
     });
     for i in 0..16 {
         tokio::time::sleep(Duration::from_millis(500)).await;
