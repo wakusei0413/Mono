@@ -4900,7 +4900,7 @@ dependencies = [
 
 [[package]]
 name = "mono-audio"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "log",
@@ -4917,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "mono-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4933,7 +4933,7 @@ dependencies = [
 
 [[package]]
 name = "mono-desktop"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4972,7 +4972,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-bilibili"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4991,7 +4991,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-local"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5010,7 +5010,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-netease"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "aes",
  "anyhow",
@@ -5035,7 +5035,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-qqmusic"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5058,7 +5058,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-spotify"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5075,7 +5075,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-ytmusic"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
