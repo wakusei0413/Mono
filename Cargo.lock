@@ -4997,6 +4997,7 @@ dependencies = [
  "async-trait",
  "encoding_rs",
  "hex",
+ "image",
  "lofty",
  "log",
  "mono-core",

@@ -726,9 +726,19 @@ fn find_folder_cover(
     found
 }
 
+/// Maximum dimension (px) for cached embedded album art so huge 3000×3000+
+/// covers embedded in FLACs do not allocate 36+ MiB RGBA + GPU atlas textures.
+const MAX_LOCAL_COVER_PX: u32 = 720;
+
 fn save_embedded_cover(data: &[u8], mime: Option<&str>, cover_dir: &Path) -> Option<String> {
     if data.is_empty() {
         return None;
+    }
+    let hash = short_hash(data);
+    // Reuse an already-cached resized or raw cover without re-decoding.
+    let resized_path = cover_dir.join(format!("{hash}_s.jpg"));
+    if resized_path.exists() {
+        return Some(resized_path.to_string_lossy().into_owned());
     }
     let ext = match mime {
         Some(m) if m.contains("png") => "png",
@@ -736,15 +746,34 @@ fn save_embedded_cover(data: &[u8], mime: Option<&str>, cover_dir: &Path) -> Opt
         _ if data.starts_with(&[0x89, b'P', b'N', b'G']) => "png",
         _ => "jpg",
     };
-    let hash = short_hash(data);
-    let out = cover_dir.join(format!("{hash}.{ext}"));
-    if !out.exists()
-        && let Err(e) = std::fs::write(&out, data)
+    let raw_path = cover_dir.join(format!("{hash}.{ext}"));
+    if raw_path.exists() {
+        return Some(raw_path.to_string_lossy().into_owned());
+    }
+
+    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()
+        && let Ok((w, h)) = reader.into_dimensions()
+        && w.max(h) > MAX_LOCAL_COVER_PX
+        && let Ok(img) = image::load_from_memory(data)
     {
+        let thumb = img.resize(
+            MAX_LOCAL_COVER_PX,
+            MAX_LOCAL_COVER_PX,
+            image::imageops::FilterType::Triangle,
+        );
+        let rgb = thumb.to_rgb8();
+        let mut buf = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 88);
+        if enc.encode_image(&rgb).is_ok() && std::fs::write(&resized_path, &buf).is_ok() {
+            return Some(resized_path.to_string_lossy().into_owned());
+        }
+    }
+
+    if let Err(e) = std::fs::write(&raw_path, data) {
         log::warn!("write local cover cache failed: {e}");
         return None;
     }
-    Some(out.to_string_lossy().into_owned())
+    Some(raw_path.to_string_lossy().into_owned())
 }
 
 fn split_filename(stem: &str) -> (Option<String>, String) {

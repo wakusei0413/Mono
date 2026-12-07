@@ -223,6 +223,7 @@ impl AppState {
                         Err(e) => Load::Failed(e.to_string()),
                     },
                 );
+                this.prune_searches();
             },
         );
     }

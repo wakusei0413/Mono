@@ -18,6 +18,10 @@ pub fn set_device_scale(scale: f32) {
     DEVICE_SCALE.store(scale.clamp(1.0, 4.0).to_bits(), Ordering::Relaxed);
 }
 
+pub fn device_scale() -> f32 {
+    f32::from_bits(DEVICE_SCALE.load(Ordering::Relaxed))
+}
+
 pub fn set_scale(scale: f32) {
     SCALE.store(scale.to_bits(), Ordering::Relaxed);
 }

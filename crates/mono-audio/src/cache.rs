@@ -66,6 +66,25 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
+fn cleanup_stale_spools(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let my_pid_prefix = format!(".stream-{}-", std::process::id());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(".stream-")
+            && name.ends_with(".tmp")
+            && !name.starts_with(&my_pid_prefix)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub struct AudioCache {
     dir: PathBuf,
     max_bytes: AtomicU64,
@@ -80,6 +99,7 @@ impl AudioCache {
 
     pub fn in_dir(dir: PathBuf, max_bytes: u64) -> Self {
         let _ = fs::create_dir_all(&dir);
+        cleanup_stale_spools(&dir);
         Self {
             dir,
             max_bytes: AtomicU64::new(max_bytes),

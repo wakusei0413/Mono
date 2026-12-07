@@ -228,6 +228,9 @@ impl WindowsWindowInner {
             self.state
                 .restore_from_minimized
                 .set(self.state.callbacks.request_frame.take());
+            if let Ok(renderer) = self.state.renderer.try_borrow() {
+                renderer.trim();
+            }
             return Some(0);
         }
 
@@ -1283,6 +1286,10 @@ impl WindowsWindowInner {
         self.report_visibility();
         if wparam.0 == 1 {
             self.draw_window(handle, false);
+        } else if wparam.0 == 0
+            && let Ok(renderer) = self.state.renderer.try_borrow()
+        {
+            renderer.trim();
         }
         None
     }

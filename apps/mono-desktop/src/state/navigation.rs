@@ -355,6 +355,7 @@ impl AppState {
                                 Err(e) => Load::Failed(e.to_string()),
                             },
                         );
+                        this.prune_artist_albums();
                     },
                 );
             }
@@ -412,6 +413,7 @@ impl AppState {
             }
             _ => {}
         }
+        self.page_accessed_at.insert(route.clone(), Instant::now());
         if !force && matches!(self.pages.get(route), Some(Load::Ready(_) | Load::Loading)) {
             return;
         }
@@ -422,6 +424,7 @@ impl AppState {
             && let Some((cached, _)) = self.db.load_page::<CachedTrackPage>(&cache_key)
         {
             self.pages.insert(route.clone(), Load::Ready(cached.into()));
+            self.prune_pages();
         }
         // A forced reload of a shown page keeps the old content on screen
         // (stale-while-revalidate) instead of flashing a spinner.
@@ -460,8 +463,11 @@ impl AppState {
                             .save_page(&cache_key, pid, &CachedTrackPage::from(&page));
                     }
                     let tracks = page.tracks.clone();
-                    this.page_loaded_at.insert(key.clone(), Instant::now());
+                    let now = Instant::now();
+                    this.page_loaded_at.insert(key.clone(), now);
+                    this.page_accessed_at.insert(key.clone(), now);
                     this.pages.insert(key, Load::Ready(page));
+                    this.prune_pages();
                     if autoplay {
                         this.play_list(&tracks, 0, cx);
                     }

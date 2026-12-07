@@ -1,13 +1,20 @@
 //! Progressive HTTP download exposed as a blocking `Read + Seek` source, so
 //! playback starts as soon as the first few KB arrive.
 //!
+//! Downloaded bytes are spooled to a temporary file on disk (served from the OS
+//! page cache during playback and deleted on drop) instead of holding entire
+//! 10–100 MiB audio tracks in private heap RAM.
+//!
 //! Supports bounded prefetching (`prefetch_limit`): downloads the opening bytes
 //! of the upcoming track, releases the HTTP connection cleanly, and resumes via
 //! HTTP `Range` as soon as the track is promoted to active playback.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
 
@@ -17,19 +24,203 @@ use crate::cache::{AudioCache, CachedAudioMeta};
 /// (HTTP `Range`) instead of waiting for everything in between.
 const JUMP_BYTES: u64 = 1024 * 1024;
 
+static SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
+static HTTP_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+
+fn http_client() -> anyhow::Result<&'static reqwest::blocking::Client> {
+    if let Some(client) = HTTP_CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::blocking::Client::builder()
+        .timeout(None)
+        .connect_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .referer(false)
+        .build()?;
+    Ok(HTTP_CLIENT.get_or_init(|| built))
+}
+
+struct SpoolFile {
+    file: Option<File>,
+    path: PathBuf,
+    len: u64,
+    cursor: u64,
+}
+
+impl SpoolFile {
+    fn create(dir: &Path) -> io::Result<Self> {
+        let _ = std::fs::create_dir_all(dir);
+        let pid = std::process::id();
+        for _ in 0..8 {
+            let seq = SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".stream-{pid}-{seq}.tmp"));
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        file: Some(file),
+                        path,
+                        len: 0,
+                        cursor: 0,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique stream spool file",
+        ))
+    }
+
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let Some(f) = self.file.as_mut() else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "spool closed"));
+        };
+        if self.cursor != self.len {
+            f.seek(SeekFrom::Start(self.len))?;
+            self.cursor = self.len;
+        }
+        f.write_all(data)?;
+        self.len += data.len() as u64;
+        self.cursor = self.len;
+        Ok(())
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+        if offset >= self.len || out.is_empty() {
+            return Ok(0);
+        }
+        let Some(f) = self.file.as_mut() else {
+            return Ok(0);
+        };
+        if self.cursor != offset {
+            f.seek(SeekFrom::Start(offset))?;
+            self.cursor = offset;
+        }
+        let avail = (self.len - offset).min(out.len() as u64) as usize;
+        let n = f.read(&mut out[..avail])?;
+        self.cursor += n as u64;
+        Ok(n)
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.cursor = 0;
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.set_len(0);
+            let _ = f.seek(SeekFrom::Start(0));
+        }
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        // Close handle before unlinking so Windows deletes the temp file immediately.
+        self.file.take();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+enum StreamStore {
+    File(SpoolFile),
+    Memory(Vec<u8>),
+}
+
+impl Default for StreamStore {
+    fn default() -> Self {
+        Self::Memory(Vec::new())
+    }
+}
+
+impl StreamStore {
+    fn new(spool_dir: Option<&Path>) -> Self {
+        let primary = spool_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        match SpoolFile::create(&primary) {
+            Ok(spool) => Self::File(spool),
+            Err(e) => {
+                if spool_dir.is_some()
+                    && let Ok(spool) = SpoolFile::create(&std::env::temp_dir())
+                {
+                    return Self::File(spool);
+                }
+                log::warn!("stream spool file unavailable ({e}), falling back to RAM buffer");
+                Self::Memory(Vec::new())
+            }
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match self {
+            Self::File(f) => f.len,
+            Self::Memory(v) => v.len() as u64,
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::File(f) => f.append(data),
+            Self::Memory(v) => {
+                v.extend_from_slice(data);
+                Ok(())
+            }
+        }
+    }
+
+    fn read_at(&mut self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(f) => f.read_at(offset, out),
+            Self::Memory(v) => {
+                let start = offset as usize;
+                if start >= v.len() || out.is_empty() {
+                    return Ok(0);
+                }
+                let n = out.len().min(v.len() - start);
+                out[..n].copy_from_slice(&v[start..start + n]);
+                Ok(n)
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::File(f) => f.clear(),
+            Self::Memory(v) => {
+                v.clear();
+                v.shrink_to_fit();
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        *self = Self::Memory(Vec::new());
+    }
+}
+
 #[derive(Default)]
 struct Inner {
-    /// Bytes `base..base + buf.len()` of the resource.
-    buf: Vec<u8>,
-    /// Offset of `buf[0]`; non-zero after a jump.
+    /// Bytes `base..base + store.len()` of the resource.
+    store: StreamStore,
+    /// Offset of byte 0 in `store`; non-zero after a jump.
     base: u64,
     /// A reader asked to continue the download from this offset.
     restart_at: Option<u64>,
-    /// The download jumped at least once, so `buf` is not the whole file
+    /// The download jumped at least once, so `store` is not the whole file
     /// (and must not go to the disk cache).
     rebased: bool,
     total: Option<u64>,
-    /// When `Some(n)`, pause downloading once `buf.len() >= n` until promoted.
+    /// When `Some(n)`, pause downloading once `store.len() >= n` until promoted.
     limit: Option<u64>,
     done: bool,
     cancelled: bool,
@@ -46,7 +237,9 @@ pub struct Shared {
 
 impl Shared {
     pub fn cancel(&self) {
-        self.inner.lock().cancelled = true;
+        let mut i = self.inner.lock();
+        i.cancelled = true;
+        i.store.release();
         self.cv.notify_all();
     }
 
@@ -70,7 +263,7 @@ impl Shared {
     /// The download stopped before the whole body arrived.
     pub fn failed(&self) -> bool {
         let i = self.inner.lock();
-        i.done && i.error.is_some() && i.total.is_none_or(|t| i.base + (i.buf.len() as u64) < t)
+        i.done && i.error.is_some() && i.total.is_none_or(|t| i.base + i.store.len() < t)
     }
 
     /// The server rejected the URL as expired / no longer authorised.
@@ -86,7 +279,7 @@ impl Shared {
     pub fn progress(&self) -> f32 {
         let i = self.inner.lock();
         match i.total {
-            Some(t) if t > 0 => ((i.base + i.buf.len() as u64) as f32 / t as f32).min(1.0),
+            Some(t) if t > 0 => ((i.base + i.store.len()) as f32 / t as f32).min(1.0),
             _ if i.done => 1.0,
             _ => 0.0,
         }
@@ -95,24 +288,22 @@ impl Shared {
     /// Write the completed buffer to `file` in chunks under brief locks so we
     /// never duplicate the full audio buffer in RAM.
     fn write_to_file(&self, file: &mut File) -> io::Result<u64> {
-        let mut offset = 0usize;
+        let mut offset = 0u64;
         let mut scratch = vec![0u8; 256 * 1024];
         loop {
             let n = {
-                let i = self.inner.lock();
-                if offset >= i.buf.len() {
+                let mut i = self.inner.lock();
+                if i.cancelled || offset >= i.store.len() {
                     0
                 } else {
-                    let take = scratch.len().min(i.buf.len() - offset);
-                    scratch[..take].copy_from_slice(&i.buf[offset..offset + take]);
-                    take
+                    i.store.read_at(offset, &mut scratch)?
                 }
             };
             if n == 0 {
-                return Ok(offset as u64);
+                return Ok(offset);
             }
             file.write_all(&scratch[..n])?;
-            offset += n;
+            offset += n as u64;
         }
     }
 }
@@ -135,19 +326,16 @@ pub fn spawn_download(
     prefetch_limit: Option<u64>,
     cache_target: Option<CacheTarget>,
 ) -> Arc<Shared> {
-    let shared = Arc::new(Shared::default());
-    {
-        let mut i = shared.inner.lock();
-        i.limit = prefetch_limit;
-        if let Some(t) = size_hint.filter(|&t| t > 0) {
-            i.total = Some(t);
-            let reserve = match prefetch_limit {
-                Some(lim) => (t.min(lim + 64 * 1024)) as usize,
-                None => (t.min(32 * 1024 * 1024)) as usize,
-            };
-            i.buf.reserve(reserve);
-        }
-    }
+    let spool_dir = cache_target.as_ref().map(|t| t.cache.dir());
+    let shared = Arc::new(Shared {
+        inner: Mutex::new(Inner {
+            store: StreamStore::new(spool_dir),
+            limit: prefetch_limit,
+            total: size_hint.filter(|&t| t > 0),
+            ..Default::default()
+        }),
+        cv: Condvar::new(),
+    });
     let s = shared.clone();
     std::thread::Builder::new()
         .name("mono-audio-download".into())
@@ -164,7 +352,7 @@ pub fn spawn_download(
                 let mut i = s.inner.lock();
                 i.done = true;
                 if finished_ok && i.total.is_none() {
-                    i.total = Some(i.base + i.buf.len() as u64);
+                    i.total = Some(i.base + i.store.len());
                 }
             }
             s.cv.notify_all();
@@ -200,12 +388,7 @@ fn wait_for_jump(s: &Shared) -> bool {
 
 /// Returns `Ok(true)` if the entire stream completed cleanly, `Ok(false)` if cancelled.
 fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Result<bool> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(None)
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .referer(false)
-        .build()?;
-
+    let client = http_client()?;
     let mut chunk = vec![0u8; 64 * 1024];
 
     loop {
@@ -217,10 +400,10 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
             if let Some(at) = i.restart_at.take() {
                 log::debug!("download: jumping to byte {at}");
                 i.base = at;
-                i.buf.clear();
+                i.store.clear();
                 i.rebased = true;
             }
-            i.base + i.buf.len() as u64
+            i.base + i.store.len()
         };
 
         let mut req = client.get(url);
@@ -275,7 +458,7 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
                     break;
                 }
                 if let Some(lim) = i.limit
-                    && (i.buf.len() as u64) >= lim
+                    && i.store.len() >= lim
                 {
                     break;
                 }
@@ -285,7 +468,7 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
                 {
                     let mut i = s.inner.lock();
                     if i.total.is_none() {
-                        i.total = Some(i.base + i.buf.len() as u64);
+                        i.total = Some(i.base + i.store.len());
                     }
                 }
                 s.cv.notify_all();
@@ -299,11 +482,21 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
                 let drop_n = (skip as usize).min(n);
                 skip -= drop_n as u64;
                 if drop_n < n {
-                    s.inner.lock().buf.extend_from_slice(&chunk[drop_n..n]);
+                    let mut i = s.inner.lock();
+                    if i.cancelled {
+                        return Ok(false);
+                    }
+                    i.store.append(&chunk[drop_n..n])?;
+                    drop(i);
                     s.cv.notify_all();
                 }
             } else {
-                s.inner.lock().buf.extend_from_slice(&chunk[..n]);
+                let mut i = s.inner.lock();
+                if i.cancelled {
+                    return Ok(false);
+                }
+                i.store.append(&chunk[..n])?;
+                drop(i);
                 s.cv.notify_all();
             }
         }
@@ -343,11 +536,10 @@ impl Read for StreamReader {
             if i.cancelled {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
-            let have = i.base + i.buf.len() as u64;
+            let have = i.base + i.store.len();
             if self.pos >= i.base && self.pos < have {
-                let start = (self.pos - i.base) as usize;
-                let n = out.len().min(i.buf.len() - start);
-                out[..n].copy_from_slice(&i.buf[start..start + n]);
+                let start = self.pos - i.base;
+                let n = i.store.read_at(start, out)?;
                 self.pos += n as u64;
                 return Ok(n);
             }
@@ -384,7 +576,7 @@ impl Seek for StreamReader {
                         break t;
                     }
                     if i.done {
-                        break i.base + i.buf.len() as u64;
+                        break i.base + i.store.len();
                     }
                     self.shared.cv.wait(&mut i);
                 };
@@ -399,5 +591,67 @@ impl Seek for StreamReader {
         }
         self.pos = new as u64;
         Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spool_file_read_seek_clear_and_cleanup() {
+        let dir = std::env::temp_dir().join(format!("mono-spool-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut spool = SpoolFile::create(&dir).expect("create spool");
+        let path = spool.path.clone();
+        assert!(path.exists());
+
+        spool.append(b"hello ").unwrap();
+        spool.append(b"world!").unwrap();
+        assert_eq!(spool.len, 12);
+
+        let mut buf = [0u8; 5];
+        assert_eq!(spool.read_at(6, &mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"world");
+
+        // Append again after reading at an earlier offset.
+        spool.append(b"123").unwrap();
+        assert_eq!(spool.len, 15);
+        let mut tail = [0u8; 4];
+        assert_eq!(spool.read_at(11, &mut tail).unwrap(), 4);
+        assert_eq!(&tail, b"!123");
+
+        // Clear resets length and allows fresh writes.
+        spool.clear();
+        assert_eq!(spool.len, 0);
+        spool.append(b"abc").unwrap();
+        let mut small = [0u8; 3];
+        assert_eq!(spool.read_at(0, &mut small).unwrap(), 3);
+        assert_eq!(&small, b"abc");
+
+        drop(spool);
+        assert!(!path.exists(), "spool temp file must be removed on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_cancel_releases_spool_immediately() {
+        let dir =
+            std::env::temp_dir().join(format!("mono-spool-cancel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spool = SpoolFile::create(&dir).expect("create spool");
+        let path = spool.path.clone();
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                store: StreamStore::File(spool),
+                ..Default::default()
+            }),
+            cv: Condvar::new(),
+        });
+        shared.inner.lock().store.append(&[7u8; 1024]).unwrap();
+        assert!(path.exists());
+        shared.cancel();
+        assert!(!path.exists(), "cancel should remove spool file promptly");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

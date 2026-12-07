@@ -182,8 +182,9 @@ impl BilibiliProvider {
             bail!(t!("error.video_missing").into_owned());
         }
         let mut cache = self.videos.lock();
-        if cache.len() > 500 {
+        if cache.len() > 64 {
             cache.clear();
+            cache.shrink_to_fit();
         }
         cache.insert(bvid.to_string(), info.clone());
         Ok(info)
@@ -226,8 +227,9 @@ impl BilibiliProvider {
             .await?;
         let data = Arc::new(v["data"].clone());
         let mut cache = self.player_info.lock();
-        if cache.len() > 100 {
+        if cache.len() > 32 {
             cache.clear();
+            cache.shrink_to_fit();
         }
         cache.insert((bvid, cid), data.clone());
         Ok(data)

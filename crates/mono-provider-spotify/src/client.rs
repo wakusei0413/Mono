@@ -185,6 +185,8 @@ impl Client {
             http: reqwest::Client::builder()
                 .user_agent(USER_AGENT)
                 .timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(2)
+                .pool_idle_timeout(Duration::from_secs(30))
                 .build()
                 .expect("http client"),
             session: Mutex::new(SpotifySession::default()),

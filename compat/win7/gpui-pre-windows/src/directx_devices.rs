@@ -72,6 +72,11 @@ impl DirectXDevices {
 fn check_debug_layer_available() -> bool {
     #[cfg(debug_assertions)]
     {
+        // Only enable the heavy D3D11 SDK debug layers when explicitly asked,
+        // keeping everyday debug runs lean on RAM and CPU.
+        if !std::env::var("GPUI_D3D11_DEBUG").is_ok_and(|v| v == "1") {
+            return false;
+        }
         use windows::Win32::Graphics::Dxgi::{DXGIGetDebugInterface1, IDXGIInfoQueue};
 
         unsafe { DXGIGetDebugInterface1::<IDXGIInfoQueue>(0) }

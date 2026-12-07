@@ -11,11 +11,14 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
-/// Decoded-bytes budget (RGBA). Cover art is requested at display size, so a
-/// grid card is ~1 MB and a list thumbnail ~30 KB.
-const BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// Decoded-bytes budget (RGBA). Each decoded image also occupies roughly the
+/// same space in the GPU atlas, so 16 MiB CPU caps total image memory around
+/// ~32 MiB while comfortably holding visible grids, lists, and prefetched covers.
+const BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// Images used this recently are never evicted (they are on screen).
 const KEEP_RECENT: Duration = Duration::from_millis(400);
+/// Failed or never-decoded placeholder entries older than this are pruned.
+const STALE_EMPTY_AGE: Duration = Duration::from_secs(60);
 
 struct Entry {
     item: ImageCacheItem,
@@ -65,17 +68,53 @@ impl LruImageCache {
         entry.item.get().and_then(Result::ok)
     }
 
+    /// Aggressively drop decoded images and GPU atlas tiles when the main
+    /// window is hidden to the tray or minimized. Pass any resources still
+    /// shown in floating windows (e.g. Mini Player) in `keep`.
+    pub fn trim_background(&mut self, keep: &[Resource], cx: &mut App) {
+        let keep_keys: std::collections::HashSet<u64> = keep.iter().map(hash).collect();
+        let before = self.total;
+        let mut evicted = 0usize;
+        let stale: Vec<u64> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| !keep_keys.contains(k))
+            .collect();
+        for key in stale {
+            if let Some(e) = self.entries.remove(&key) {
+                self.total = self.total.saturating_sub(e.bytes);
+                evicted += 1;
+                if let Some(Ok(image)) = e.item.get() {
+                    cx.drop_image(image, None);
+                }
+            }
+        }
+        self.entries.shrink_to_fit();
+        if evicted > 0 {
+            log::debug!(
+                "image cache background trim: evicted {evicted}, {} -> {} KB, {} kept",
+                before / 1024,
+                self.total / 1024,
+                self.entries.len()
+            );
+        }
+    }
+
     fn size_of(image: &RenderImage) -> usize {
         let s = image.size(0);
         (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4
     }
 
-    fn evict(&mut self, window: &mut Window, cx: &mut App) {
+    fn evict(&mut self, _window: &mut Window, cx: &mut App) {
         self.eviction_scheduled = false;
+        let now = Instant::now();
+        // Prune old failed / zero-byte entries so the map cannot grow forever.
+        self.entries
+            .retain(|_, e| e.bytes > 0 || now.duration_since(e.last_used) <= STALE_EMPTY_AGE);
         if self.total <= BUDGET_BYTES {
             return;
         }
-        let now = Instant::now();
         let mut candidates: Vec<(u64, Instant)> = self
             .entries
             .iter()
@@ -90,10 +129,11 @@ impl LruImageCache {
                 break;
             }
             if let Some(e) = self.entries.remove(&key) {
-                self.total -= e.bytes;
+                self.total = self.total.saturating_sub(e.bytes);
                 evicted += 1;
                 if let Some(Ok(image)) = e.item.get() {
-                    cx.drop_image(image, Some(window));
+                    // Drop from all windows' atlases (main, mini, settings).
+                    cx.drop_image(image, None);
                 }
             }
         }

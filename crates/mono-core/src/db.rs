@@ -235,6 +235,7 @@ impl Database {
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -1024;
              PRAGMA temp_store = MEMORY;",
         )
         .context("configure sqlite pragmas")?;
@@ -250,6 +251,16 @@ impl Database {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Release unused SQLite page-cache memory back to the allocator and gently
+    /// checkpoint the WAL when entering background/idle state.
+    pub fn shrink_memory(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute_batch(
+            "PRAGMA wal_checkpoint(PASSIVE);
+             PRAGMA shrink_memory;",
+        );
     }
 
     fn migrate_schema(&self) -> Result<()> {

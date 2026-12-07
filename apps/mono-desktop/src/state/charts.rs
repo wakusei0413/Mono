@@ -161,6 +161,7 @@ impl AppState {
         {
             self.chart_details
                 .insert(key.clone(), Load::Ready(Arc::new(cached)));
+            self.prune_charts();
         }
 
         let is_fresh = self
@@ -186,6 +187,7 @@ impl AppState {
                     let _ = this.db.save_page(&cache_key, pid, &*chart);
                     this.chart_loaded_at.insert(key.clone(), Instant::now());
                     this.chart_details.insert(key, Load::Ready(chart));
+                    this.prune_charts();
                 }
                 Err(_) if had && matches!(this.chart_details.get(&key), Some(Load::Ready(_))) => {}
                 Err(e) => {

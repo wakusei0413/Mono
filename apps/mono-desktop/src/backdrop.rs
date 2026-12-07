@@ -24,7 +24,7 @@ use crate::ui::widgets::{img_resource, scale};
 /// scales this cleanly to any window size without visible pixels or banding.
 const TEX_W: u32 = 192;
 const TEX_H: u32 = 120;
-const MAX_CACHED_BACKDROPS: usize = 16;
+const MAX_CACHED_BACKDROPS: usize = 6;
 const CROSSFADE_DURATION: Duration = Duration::from_millis(550);
 
 /// Perceptual color in Bjorn Ottosson's Oklab space.
@@ -226,7 +226,7 @@ impl BackdropController {
         &mut self,
         key: String,
         image: Arc<RenderImage>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut App,
     ) {
         self.cache.insert(key, (image, Instant::now()));
@@ -243,9 +243,27 @@ impl BackdropController {
                 break;
             };
             if let Some((evicted, _)) = self.cache.remove(&evict_key) {
-                cx.drop_image(evicted, Some(window));
+                cx.drop_image(evicted, None);
             }
         }
+    }
+
+    /// Drop cached backdrop textures other than the active one when hidden.
+    pub fn trim_background(&mut self, cx: &mut App) {
+        let current_id = self.current.id;
+        let prev_id = self.previous.as_ref().map(|(img, _)| img.id);
+        let drop_keys: Vec<String> = self
+            .cache
+            .iter()
+            .filter(|(_, (img, _))| img.id != current_id && Some(img.id) != prev_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in drop_keys {
+            if let Some((evicted, _)) = self.cache.remove(&key) {
+                cx.drop_image(evicted, None);
+            }
+        }
+        self.cache.shrink_to_fit();
     }
 
     /// Render the ambient backdrop layer (with smooth crossfade on track change).

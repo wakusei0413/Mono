@@ -900,6 +900,18 @@ impl DirectXRenderer {
     pub(crate) fn mark_drawable(&mut self) {
         self.skip_draws = false;
     }
+
+    /// Ask DXGI to release temporary GPU/driver memory pools when the window is
+    /// minimized or hidden. Uses runtime `IDXGIDevice3` QI (Win8.1+, no-op on Win7).
+    pub(crate) fn trim(&self) {
+        if let Some(devices) = &self.devices
+            && let Ok(dxgi3) = devices.device.cast::<IDXGIDevice3>()
+        {
+            unsafe {
+                dxgi3.Trim();
+            }
+        }
+    }
 }
 
 impl DirectXResources {

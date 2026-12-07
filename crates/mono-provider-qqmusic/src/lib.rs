@@ -101,6 +101,8 @@ impl QqMusicProvider {
         let http = reqwest::Client::builder()
             .gzip(true)
             .timeout(std::time::Duration::from_secs(20))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("http client");
         let guid = format!(
@@ -124,6 +126,10 @@ impl QqMusicProvider {
             return Vec::new();
         };
         let mut cache = self.track_cache.lock();
+        if cache.len() > 2000 {
+            cache.clear();
+            cache.shrink_to_fit();
+        }
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             if let Some((track, song_id, media_mid)) = parse::track_with_meta(item) {

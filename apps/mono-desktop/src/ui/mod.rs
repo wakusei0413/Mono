@@ -208,6 +208,23 @@ fn is_window_hidden(window: &Window, hidden_flag: bool) -> bool {
     hidden_flag
 }
 
+/// Ask the OS to reclaim unused working-set pages after caches have been trimmed.
+fn trim_process_working_set() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::System::Memory::{
+            SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
 pub struct MonoApp {
     pub(crate) state: Entity<AppState>,
     focus: FocusHandle,
@@ -252,6 +269,10 @@ pub struct MonoApp {
     force_quit: Rc<Cell<bool>>,
     /// Tracks whether the window was hidden to the tray.
     window_hidden: Rc<Cell<bool>>,
+    /// Tracks minimize/hide transitions for one-shot background memory trimming.
+    was_hidden: bool,
+    /// Last `(current_cover, next_cover, ui_scale_bits, device_scale_bits)` prefetched.
+    last_prefetched_covers: (Option<String>, Option<String>, u32, u32),
     _system_poll: Task<()>,
     /// Bounded cover-art cache shared by every `img()` in the window.
     image_cache: Entity<crate::image_cache::LruImageCache>,
@@ -347,8 +368,11 @@ impl MonoApp {
                 }
             }),
             cx.observe_in(&state, window, |this, _, window, cx| {
-                this.sync_progress(window, cx);
                 this.sync_volume_and_hotkeys(window, cx);
+                if is_window_hidden(window, this.window_hidden.get()) {
+                    return;
+                }
+                this.sync_progress(window, cx);
                 cx.notify();
             }),
             cx.subscribe_in(
@@ -495,6 +519,8 @@ impl MonoApp {
             hotkeys: crate::hotkeys::GlobalHotkeys::new(global_hotkeys_enabled),
             force_quit,
             window_hidden,
+            was_hidden: false,
+            last_prefetched_covers: (None, None, 0, 0),
             _system_poll: system_poll,
             image_cache: crate::image_cache::LruImageCache::new(cx),
             backdrop: crate::backdrop::BackdropController::new(),
@@ -587,23 +613,52 @@ impl MonoApp {
         });
     }
 
-    pub(super) fn show_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         show_window_from_tray(window, cx);
         self.window_hidden.set(false);
+        self.was_hidden = false;
+        self.sync_progress(window, cx);
+        self.sync_volume_and_hotkeys(window, cx);
+        cx.notify();
     }
 
-    fn hide_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, _| s.save_playback());
         hide_window_to_tray(window, cx);
         self.window_hidden.set(true);
+        if !self.was_hidden {
+            self.was_hidden = true;
+            self.trim_memory_for_background(cx);
+        }
     }
 
-    fn toggle_window_visibility(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_window_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if is_window_hidden(window, self.window_hidden.get()) {
             self.show_window(window, cx);
         } else {
             self.hide_window(window, cx);
         }
+    }
+
+    fn trim_memory_for_background(&mut self, cx: &mut Context<Self>) {
+        let mut keep = Vec::new();
+        if self.is_mini_open()
+            && let Some(url) = self
+                .state
+                .read(cx)
+                .current_track()
+                .and_then(|t| t.album.cover_url.clone())
+        {
+            let k = widgets::scale();
+            keep.push(widgets::img_resource(&url, 76. * k));
+        }
+        self.image_cache
+            .update(cx, |cache, cx| cache.trim_background(&keep, cx));
+        self.backdrop.trim_background(cx);
+        self.home_backdrop.trim_background(cx);
+        self.last_prefetched_covers = (None, None, 0, 0);
+        self.state.update(cx, |s, _| s.trim_memory());
+        trim_process_working_set();
     }
 
     pub(super) fn is_settings_open(&self) -> bool {
@@ -952,6 +1007,20 @@ impl MonoApp {
             self.show_window(window, cx);
         }
 
+        // 0b. Detect minimize / close-to-tray transitions to trim background memory once,
+        // and immediately re-sync UI state upon restore.
+        let hidden_now = is_window_hidden(window, self.window_hidden.get());
+        if hidden_now && !self.was_hidden {
+            self.was_hidden = true;
+            self.trim_memory_for_background(cx);
+        } else if !hidden_now && self.was_hidden {
+            self.was_hidden = false;
+            self.window_hidden.set(false);
+            self.sync_progress(window, cx);
+            self.sync_volume_and_hotkeys(window, cx);
+            cx.notify();
+        }
+
         // 1. SMTC / OS media controls
         if let Some(media) = self.media.as_mut() {
             for event in media.drain() {
@@ -1124,23 +1193,34 @@ impl Render for MonoApp {
         // Decode the now-playing page's big cover (and the next track's
         // covers) ahead of time: opening the page then shows the sharp image
         // right away instead of the small one being swapped for it mid-flight.
+        // Only run when the cover pair or display scale actually changes.
         {
-            let s = self.state.read(cx);
-            let next_cover = s
+            let next_cover = self
+                .state
+                .read(cx)
                 .queue
                 .peek_next(true)
                 .and_then(|t| t.album.cover_url.clone());
             let k = widgets::scale();
-            let mut resources = Vec::new();
-            for url in current_cover.iter().chain(next_cover.iter()) {
-                resources.push(widgets::img_resource(url, widgets::BAR_COVER * k));
-                resources.push(widgets::img_resource(url, lyrics::BIG_COVER * k));
-            }
-            image_cache.update(cx, |c, cx| {
-                for r in &resources {
-                    c.prefetch(r, window, cx);
+            let prefetch_key = (
+                current_cover.clone(),
+                next_cover.clone(),
+                k.to_bits(),
+                widgets::device_scale().to_bits(),
+            );
+            if self.last_prefetched_covers != prefetch_key {
+                self.last_prefetched_covers = prefetch_key;
+                let mut resources = Vec::with_capacity(4);
+                for url in current_cover.iter().chain(next_cover.iter()) {
+                    resources.push(widgets::img_resource(url, widgets::BAR_COVER * k));
+                    resources.push(widgets::img_resource(url, lyrics::BIG_COVER * k));
                 }
-            });
+                image_cache.update(cx, |c, cx| {
+                    for r in &resources {
+                        c.prefetch(r, window, cx);
+                    }
+                });
+            }
         }
         self.backdrop.sync(
             current_cover.as_deref(),

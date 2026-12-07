@@ -79,6 +79,8 @@ impl NetEaseProvider {
         let http = reqwest::Client::builder()
             .gzip(true)
             .timeout(std::time::Duration::from_secs(20))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
             .build()
             .expect("http client");
         let mut cookies = BTreeMap::new();
