@@ -1,6 +1,7 @@
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar, h_flex,
 };
@@ -63,7 +64,28 @@ impl MonoApp {
                             .text_color(theme.primary_foreground)
                             .child(own_icon(own::LOGO).size(sz(22.))),
                     )
-                    .child(div().text_xl().font_weight(FontWeight::BOLD).child("Mono")),
+                    .child(div().text_xl().font_weight(FontWeight::BOLD).child("Mono"))
+                    .child(control(
+                        div()
+                            .id("brand-preview")
+                            .flex_none()
+                            .mt(sz(1.))
+                            .px(sz(6.))
+                            .py(sz(2.5))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.foreground.opacity(0.12))
+                            .bg(theme.foreground.opacity(0.05))
+                            .text_size(sz(11.))
+                            .line_height(sz(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .tooltip(|window, cx| {
+                                Tooltip::new(t!("title_bar.preview_tooltip").to_string())
+                                    .build(window, cx)
+                            })
+                            .child(t!("title_bar.preview").into_owned()),
+                    )),
             )
             .child(
                 h_flex()

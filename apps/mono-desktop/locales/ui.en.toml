@@ -53,6 +53,8 @@ back = "Back (Alt+←)"
 restoring = "Restoring sign-in…"
 login = "Sign in to %{provider}"
 settings = "Settings & Sources"
+preview = "Preview"
+preview_tooltip = "Still in preview — undiscovered issues may occur"
 
 [search]
 placeholder = "Search tracks, creators, playlists"

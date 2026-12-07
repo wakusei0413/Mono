@@ -53,6 +53,8 @@ back = "后退 (Alt+←)"
 restoring = "正在恢复登录…"
 login = "登录%{provider}"
 settings = "设置与音源"
+preview = "Preview"
+preview_tooltip = "当前仍处于预览阶段，可能存在尚未发现的问题"
 
 [search]
 placeholder = "搜索曲目、创作者、播放列表"
