@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
             p.login_complete(&challenge, &header).await?;
         }
         None => {
-            let s: String = storage::load("spotify-session.json").context("no saved session")?;
+            let s = storage::load_secret("spotify-session.json").context("no saved session")?;
             p.import_session(&s);
         }
     }

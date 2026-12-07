@@ -449,6 +449,8 @@ quit = "Quit Mono"
 tooltip = "Mono"
 
 [state]
+db_recovered = "Local database was unreadable; backed up to %{backup} and rebuilt with a fresh database"
+db_memory_fallback = "Could not open local database (%{error}); running in temporary memory mode and changes will not persist"
 radio_started = "Started a radio similar to “%{name}”"
 radio_empty = "No similar tracks found"
 substituted = "Not fully playable on its own platform, playing it from %{provider}"

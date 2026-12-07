@@ -17,18 +17,22 @@ use std::thread::JoinHandle;
 
 use parking_lot::{Mutex, RwLock};
 use rodio::mixer::{Mixer, MixerSource};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
     RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetDesktopWindow, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-    QS_ALLINPUT, TranslateMessage,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDesktopWindow, MSG,
+    MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
+    TranslateMessage, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
 
@@ -542,8 +546,12 @@ struct CallbackState {
     channels: RwLock<Vec<ChannelBuf>>,
     buffer_size: usize,
     num_channels: usize,
+    sample_rate: u32,
     driver_raw: usize,
     use_output_ready: AtomicBool,
+    /// Set before tearing down buffers or if a driver unexpectedly signals a
+    /// buffer-size change so `asio_buffer_switch` never touches invalid memory.
+    stopping: AtomicBool,
     reset_requested: Arc<AtomicBool>,
 }
 
@@ -566,6 +574,9 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
     let Some(state) = guard.as_ref() else {
         return;
     };
+    if state.stopping.load(Ordering::Acquire) {
+        return;
+    }
 
     let total_samples = state.buffer_size * state.num_channels;
     let Some(mut scratch) = state.scratch.try_lock() else {
@@ -609,6 +620,13 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
 
 unsafe extern "C" fn asio_sample_rate_changed(rate: f64) {
     log::info!("ASIO driver reported sample rate change: {rate} Hz");
+    if rate >= 8_000.0
+        && let Some(guard) = ACTIVE_CALLBACK.try_read()
+        && let Some(state) = guard.as_ref()
+        && (rate.round() as u32) != state.sample_rate
+    {
+        state.reset_requested.store(true, Ordering::Release);
+    }
 }
 
 unsafe extern "C" fn asio_message(
@@ -619,16 +637,18 @@ unsafe extern "C" fn asio_message(
 ) -> i32 {
     match selector {
         K_ASIO_SELECTOR_SUPPORTED => match value {
+            // Deliberately report `0` for `K_ASIO_BUFFER_SIZE_CHANGE` so
+            // compliant drivers issue `K_ASIO_RESET_REQUEST` instead of
+            // resizing buffers underneath an active callback.
             K_ASIO_ENGINE_VERSION
             | K_ASIO_RESET_REQUEST
-            | K_ASIO_BUFFER_SIZE_CHANGE
             | K_ASIO_RESYNC_REQUEST
             | K_ASIO_LATENCIES_CHANGED
             | K_ASIO_SUPPORTS_TIME_INFO => 1,
             _ => 0,
         },
         K_ASIO_ENGINE_VERSION => 2,
-        K_ASIO_RESET_REQUEST => {
+        K_ASIO_RESET_REQUEST | K_ASIO_RESYNC_REQUEST => {
             if let Some(guard) = ACTIVE_CALLBACK.try_read()
                 && let Some(state) = guard.as_ref()
             {
@@ -636,8 +656,18 @@ unsafe extern "C" fn asio_message(
             }
             1
         }
-        K_ASIO_BUFFER_SIZE_CHANGE | K_ASIO_RESYNC_REQUEST | K_ASIO_LATENCIES_CHANGED => 1,
-        K_ASIO_SUPPORTS_TIME_INFO => 1,
+        K_ASIO_BUFFER_SIZE_CHANGE => {
+            // Defensive guard if a driver emits buffer-size change anyway:
+            // immediately stop writing to old buffer pointers and request a full reset.
+            if let Some(guard) = ACTIVE_CALLBACK.try_read()
+                && let Some(state) = guard.as_ref()
+            {
+                state.stopping.store(true, Ordering::Release);
+                state.reset_requested.store(true, Ordering::Release);
+            }
+            1
+        }
+        K_ASIO_LATENCIES_CHANGED | K_ASIO_SUPPORTS_TIME_INFO => 1,
         _ => 0,
     }
 }
@@ -666,6 +696,7 @@ static ASIO_CALLBACKS: AsioCallbacks = AsioCallbacks {
 pub struct AsioStream {
     mixer: Mixer,
     stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     open_panel: Arc<AtomicBool>,
     reset_requested: Arc<AtomicBool>,
     event_raw: usize,
@@ -703,6 +734,8 @@ impl AsioStream {
         let channels = target_channels.clamp(1, 8);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_thread = alive.clone();
         let open_panel = Arc::new(AtomicBool::new(false));
         let open_panel_thread = open_panel.clone();
         let reset_requested = Arc::new(AtomicBool::new(false));
@@ -719,6 +752,7 @@ impl AsioStream {
                     rate,
                     channels,
                     stop_thread,
+                    alive_thread,
                     open_panel_thread,
                     reset_thread,
                     init_tx,
@@ -731,6 +765,7 @@ impl AsioStream {
                 Ok(Self {
                     mixer,
                     stop,
+                    alive,
                     open_panel,
                     reset_requested,
                     event_raw,
@@ -755,6 +790,11 @@ impl AsioStream {
 
     pub fn mixer(&self) -> &Mixer {
         &self.mixer
+    }
+
+    /// `false` once the ASIO STA host thread has exited.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     /// Returns `true` once if the ASIO driver sent `kAsioResetRequest`
@@ -820,18 +860,94 @@ impl Drop for DriverGuard {
     }
 }
 
-#[allow(clippy::type_complexity)]
+struct AliveGuard(Arc<AtomicBool>);
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Hidden process-owned HWND for `IASIO::init` and modal `controlPanel()`.
+/// Falls back to `GetDesktopWindow()` only if window creation fails.
+struct HostWindowGuard {
+    hwnd: HWND,
+    owned: bool,
+}
+
+unsafe extern "system" fn asio_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+impl HostWindowGuard {
+    fn create() -> Self {
+        let class_name = to_wide("MonoAsioHostWindow");
+        let title = to_wide("Mono ASIO Host");
+        if let Ok(hinstance) = unsafe { GetModuleHandleW(None) } {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(asio_host_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassW(&wc);
+            }
+            if let Ok(hwnd) = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_OVERLAPPED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinstance.into()),
+                    None,
+                )
+            } && !hwnd.0.is_null()
+            {
+                return Self { hwnd, owned: true };
+            }
+        }
+        Self {
+            hwnd: unsafe { GetDesktopWindow() },
+            owned: false,
+        }
+    }
+}
+
+impl Drop for HostWindowGuard {
+    fn drop(&mut self) {
+        if self.owned && !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn asio_sta_thread(
     driver_info: AsioDriverInfo,
     target_rate: u32,
     target_channels: u16,
     stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
     open_panel: Arc<AtomicBool>,
     reset_requested: Arc<AtomicBool>,
     init_tx: std::sync::mpsc::SyncSender<
         Result<(Mixer, String, u32, u16, AsioSampleType, usize, usize), String>,
     >,
 ) {
+    let _alive = AliveGuard(alive);
     let _com = match StaComGuard::init() {
         Ok(g) => g,
         Err(e) => {
@@ -839,6 +955,9 @@ fn asio_sta_thread(
             return;
         }
     };
+
+    // Keep the hidden host window alive longer than `DriverGuard` (drop order is LIFO).
+    let host_window = HostWindowGuard::create();
 
     // ASIO COM drivers use their own CLSID as both rclsid and riid.
     let raw_ptr: *mut AsioRaw = unsafe {
@@ -855,8 +974,7 @@ fn asio_sta_thread(
     };
     let driver = DriverGuard(raw_ptr);
 
-    let hwnd = unsafe { GetDesktopWindow() };
-    let ok = unsafe { ((*driver.0).vtbl().init)(driver.0, hwnd.0) };
+    let ok = unsafe { ((*driver.0).vtbl().init)(driver.0, host_window.hwnd.0) };
     if ok == 0 {
         let msg = unsafe { AsioRaw::last_error(driver.0) };
         let _ = init_tx.send(Err(format!(
@@ -955,8 +1073,10 @@ fn asio_sta_thread(
         channels: RwLock::new(Vec::new()),
         buffer_size,
         num_channels: num_channels as usize,
+        sample_rate: actual_rate,
         driver_raw: driver.0 as usize,
         use_output_ready: AtomicBool::new(false),
+        stopping: AtomicBool::new(false),
         reset_requested,
     });
 
@@ -1010,10 +1130,11 @@ fn asio_sta_thread(
     let err = unsafe { ((*driver.0).vtbl().start)(driver.0) };
     if err != ASE_OK {
         let msg = unsafe { AsioRaw::last_error(driver.0) };
+        cb_state.stopping.store(true, Ordering::Release);
+        *ACTIVE_CALLBACK.write() = None;
         unsafe {
             let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
         }
-        *ACTIVE_CALLBACK.write() = None;
         let _ = init_tx.send(Err(format!(
             "ASIO '{}' start failed: {} ({msg})",
             driver_info.name,
@@ -1025,11 +1146,14 @@ fn asio_sta_thread(
     let event = match unsafe { CreateEventW(None, false, false, None) } {
         Ok(h) => h,
         Err(e) => {
+            cb_state.stopping.store(true, Ordering::Release);
             unsafe {
                 let _ = ((*driver.0).vtbl().stop)(driver.0);
-                let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
             }
             *ACTIVE_CALLBACK.write() = None;
+            unsafe {
+                let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
+            }
             let _ = init_tx.send(Err(format!("CreateEventW failed: {e}")));
             return;
         }
@@ -1048,12 +1172,15 @@ fn asio_sta_thread(
         )))
         .is_err()
     {
+        cb_state.stopping.store(true, Ordering::Release);
         unsafe {
             let _ = ((*driver.0).vtbl().stop)(driver.0);
+        }
+        *ACTIVE_CALLBACK.write() = None;
+        unsafe {
             let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
             let _ = CloseHandle(event);
         }
-        *ACTIVE_CALLBACK.write() = None;
         return;
     }
 
@@ -1075,13 +1202,15 @@ fn asio_sta_thread(
         }
     }
 
-    // Tear down in strict ASIO order before clearing ACTIVE_CALLBACK and releasing COM.
+    // Tear down in strict order: silence callbacks -> stop driver -> drain &
+    // clear `ACTIVE_CALLBACK` -> dispose hardware buffers -> close handle.
+    cb_state.stopping.store(true, Ordering::Release);
     unsafe {
         let _ = ((*driver.0).vtbl().stop)(driver.0);
-        let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
     }
     *ACTIVE_CALLBACK.write() = None;
     unsafe {
+        let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
         let _ = CloseHandle(event);
     }
     let _ = ASE_SUCCESS;
@@ -1219,5 +1348,68 @@ mod tests {
         );
         assert_eq!(f32::from_le_bytes(buff32[0..4].try_into().unwrap()), 0.5);
         assert_eq!(f32::from_le_bytes(buff32[4..8].try_into().unwrap()), 0.0);
+    }
+
+    #[test]
+    fn asio_callbacks_handle_reset_buffer_size_and_rate_changes_safely() {
+        // Declining K_ASIO_BUFFER_SIZE_CHANGE tells compliant drivers to issue a reset request.
+        let supported = unsafe {
+            asio_message(
+                K_ASIO_SELECTOR_SUPPORTED,
+                K_ASIO_BUFFER_SIZE_CHANGE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(supported, 0);
+
+        let (_, mixer_source) = rodio::mixer::mixer(2, 48_000);
+        let reset = Arc::new(AtomicBool::new(false));
+        let cb = Arc::new(CallbackState {
+            mixer_source: Mutex::new(mixer_source),
+            scratch: Mutex::new(vec![0.0; 512]),
+            channels: RwLock::new(Vec::new()),
+            buffer_size: 256,
+            num_channels: 2,
+            sample_rate: 48_000,
+            driver_raw: 0,
+            use_output_ready: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            reset_requested: reset.clone(),
+        });
+        *ACTIVE_CALLBACK.write() = Some(cb.clone());
+
+        // Same sample rate should not trigger a reset.
+        unsafe { asio_sample_rate_changed(48_000.0) };
+        assert!(!reset.load(Ordering::Acquire));
+
+        // Different sample rate must trigger a reset.
+        unsafe { asio_sample_rate_changed(96_000.0) };
+        assert!(reset.swap(false, Ordering::AcqRel));
+
+        // Resync request must trigger a reset.
+        unsafe {
+            asio_message(
+                K_ASIO_RESYNC_REQUEST,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        assert!(reset.swap(false, Ordering::AcqRel));
+
+        // Buffer-size change must both stop buffer writes immediately AND request reset.
+        unsafe {
+            asio_message(
+                K_ASIO_BUFFER_SIZE_CHANGE,
+                512,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        assert!(cb.stopping.load(Ordering::Acquire));
+        assert!(reset.load(Ordering::Acquire));
+
+        *ACTIVE_CALLBACK.write() = None;
     }
 }

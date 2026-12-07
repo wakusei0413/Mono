@@ -104,33 +104,99 @@ pub struct LocalEnrichmentRecord {
     pub attempted: bool,
 }
 
+/// Diagnostic warning emitted if opening the on-disk SQLite database failed
+/// on startup and required recovery or in-memory fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatabaseStartupWarning {
+    /// Existing `mono.db` could not be opened (e.g. corrupt); moved aside to
+    /// `backup_path` and replaced with a fresh on-disk database.
+    RecoveredFromCorruption { backup_path: PathBuf },
+    /// Opening/creating an on-disk database failed completely; running on a
+    /// temporary in-memory database (changes will not persist across restarts).
+    InMemoryFallback { error: String },
+}
+
 /// Thread-safe handle to Mono's local SQLite database.
 pub struct Database {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
+    startup_warning: Mutex<Option<DatabaseStartupWarning>>,
 }
 
 static SHARED_DB: OnceLock<Arc<Database>> = OnceLock::new();
 
 impl Database {
     /// Process-wide database under `storage::data_dir()/mono.db`.
-    /// Falls back to an in-memory database if opening on disk fails.
+    ///
+    /// If the existing file is unreadable/corrupt, backs it up to
+    /// `mono.db.corrupt.<ts>` and recreates a fresh on-disk database. Only falls
+    /// back to an in-memory database if on-disk creation also fails, recording a
+    /// [`DatabaseStartupWarning`] so the UI can alert the user.
     pub fn shared() -> Arc<Self> {
         SHARED_DB
-            .get_or_init(|| {
-                let dir = storage::data_dir();
-                match Self::open_in_dir(&dir) {
-                    Ok(db) => Arc::new(db),
-                    Err(e) => {
-                        log::error!(
-                            "failed to open SQLite database in {}: {e}; falling back to in-memory DB",
-                            dir.display()
-                        );
-                        Arc::new(Self::open_in_memory().expect("in-memory SQLite"))
+            .get_or_init(|| Arc::new(Self::open_in_dir_with_recovery(&storage::data_dir())))
+            .clone()
+    }
+
+    /// Open `<dir>/mono.db` with automatic corruption quarantine and in-memory
+    /// fallback if disk persistence is unavailable.
+    pub fn open_in_dir_with_recovery(dir: &Path) -> Self {
+        match Self::open_in_dir(dir) {
+            Ok(db) => db,
+            Err(first_err) => {
+                log::error!(
+                    "failed to open SQLite database in {}: {first_err:#}",
+                    dir.display()
+                );
+                let db_path = dir.join(DB_FILE);
+                if db_path.exists() {
+                    let ts = now_ms();
+                    let backup_path = dir.join(format!("{DB_FILE}.corrupt.{ts}"));
+                    if std::fs::rename(&db_path, &backup_path).is_ok() {
+                        for suffix in ["-wal", "-shm"] {
+                            let sidecar = dir.join(format!("{DB_FILE}{suffix}"));
+                            if sidecar.exists() {
+                                let _ = std::fs::rename(
+                                    &sidecar,
+                                    dir.join(format!("{DB_FILE}.corrupt.{ts}{suffix}")),
+                                );
+                            }
+                        }
+                        match Self::open_in_dir(dir) {
+                            Ok(db) => {
+                                log::warn!(
+                                    "quarantined unreadable database to {} and created a fresh DB",
+                                    backup_path.display()
+                                );
+                                *db.startup_warning.lock() =
+                                    Some(DatabaseStartupWarning::RecoveredFromCorruption {
+                                        backup_path,
+                                    });
+                                return db;
+                            }
+                            Err(retry_err) => {
+                                log::error!(
+                                    "fresh SQLite database creation also failed: {retry_err:#}"
+                                );
+                            }
+                        }
                     }
                 }
-            })
-            .clone()
+                log::error!(
+                    "falling back to temporary in-memory SQLite DB; changes will not be saved"
+                );
+                let mem = Self::open_in_memory().expect("in-memory SQLite");
+                *mem.startup_warning.lock() = Some(DatabaseStartupWarning::InMemoryFallback {
+                    error: first_err.to_string(),
+                });
+                mem
+            }
+        }
+    }
+
+    /// Take the one-shot startup recovery/fallback warning, if any.
+    pub fn take_startup_warning(&self) -> Option<DatabaseStartupWarning> {
+        self.startup_warning.lock().take()
     }
 
     /// Open `<dir>/mono.db`, run schema migrations, and transparently migrate
@@ -176,6 +242,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
             path,
+            startup_warning: Mutex::new(None),
         };
         db.migrate_schema()?;
         Ok(db)
@@ -2009,5 +2076,32 @@ mod tests {
 
         db.hybrid_delete_playlist("hyb-1").unwrap();
         assert!(db.hybrid_playlists().is_empty());
+    }
+
+    #[test]
+    fn corrupt_database_is_quarantined_and_recovered() {
+        let dir = std::env::temp_dir().join(format!(
+            "mono-db-corrupt-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(DB_FILE), b"not a valid sqlite database file!").unwrap();
+
+        let db = Database::open_in_dir_with_recovery(&dir);
+        assert!(db.path().is_some());
+        let warning = db.take_startup_warning();
+        match warning {
+            Some(DatabaseStartupWarning::RecoveredFromCorruption { backup_path }) => {
+                assert!(backup_path.is_file());
+            }
+            other => panic!("expected RecoveredFromCorruption, got {other:?}"),
+        }
+        assert!(db.take_startup_warning().is_none());
+        db.kv_set("ok", &true).unwrap();
+        assert_eq!(db.kv_get::<bool>("ok"), Some(true));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -35,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
         .nth(1)
         .unwrap_or_else(|| "SJKoWAd5ySo".into());
     let p = YouTubeMusicProvider::new();
-    if let Some(sess) = storage::load::<String>("ytmusic-session.json") {
+    if let Some(sess) = storage::load_secret("ytmusic-session.json") {
         p.import_session(&sess);
     }
     println!("logged in: {}", p.is_logged_in());

@@ -20,7 +20,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| serde_json::json!({}));
 
     let qq = QqMusicProvider::new();
-    if let Some(session) = storage::load::<String>("qqmusic-session.json") {
+    if let Some(session) = storage::load_secret("qqmusic-session.json") {
         qq.import_session(&session);
         println!("Loaded saved session (logged_in={})", qq.is_logged_in());
     }

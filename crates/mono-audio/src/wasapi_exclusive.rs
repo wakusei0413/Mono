@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
+use parking_lot::Mutex;
 use rodio::mixer::{Mixer, MixerSource};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE, WAIT_OBJECT_0};
@@ -80,6 +81,8 @@ impl ExclusiveWireFormat {
 pub struct WasapiExclusiveStream {
     mixer: Mixer,
     stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
     event_raw: usize,
     thread: Option<JoinHandle<()>>,
     pub device_name: String,
@@ -101,6 +104,10 @@ impl WasapiExclusiveStream {
         let (mixer, mixer_source) = rodio::mixer::mixer(channels, rate);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = stop.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_thread = alive.clone();
+        let last_error = Arc::new(Mutex::new(None));
+        let last_error_thread = last_error.clone();
         let wanted = wanted_device.map(str::to_string);
 
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<
@@ -110,7 +117,16 @@ impl WasapiExclusiveStream {
         let thread = std::thread::Builder::new()
             .name("mono-wasapi-exclusive".into())
             .spawn(move || {
-                wasapi_render_thread(wanted, rate, channels, mixer_source, stop_thread, init_tx);
+                wasapi_render_thread(
+                    wanted,
+                    rate,
+                    channels,
+                    mixer_source,
+                    stop_thread,
+                    alive_thread,
+                    last_error_thread,
+                    init_tx,
+                );
             })
             .map_err(|e| format!("spawn WASAPI thread failed: {e}"))?;
 
@@ -118,6 +134,8 @@ impl WasapiExclusiveStream {
             Ok(Ok((device_name, wire_format, event_raw))) => Ok(Self {
                 mixer,
                 stop,
+                alive,
+                last_error,
                 event_raw,
                 thread: Some(thread),
                 device_name,
@@ -138,6 +156,17 @@ impl WasapiExclusiveStream {
 
     pub fn mixer(&self) -> &Mixer {
         &self.mixer
+    }
+
+    /// `false` once the render thread has terminated (e.g. DAC unplugged or
+    /// exclusive session invalidated by another process).
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Reason the render thread terminated unexpectedly, if any.
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().clone()
     }
 }
 
@@ -378,14 +407,25 @@ fn init_exclusive_client(
     }
 }
 
+struct AliveGuard(Arc<AtomicBool>);
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wasapi_render_thread(
     wanted: Option<String>,
     sample_rate: u32,
     channels: u16,
     mut source: MixerSource,
     stop: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
     init_tx: std::sync::mpsc::SyncSender<Result<(String, ExclusiveWireFormat, usize), String>>,
 ) {
+    let _alive = AliveGuard(alive);
     let _com = match ComGuard::init() {
         Ok(g) => g,
         Err(e) => {
@@ -473,11 +513,17 @@ fn wasapi_render_thread(
             match render_client.GetBuffer(buffer_frames) {
                 Ok(buf) => {
                     write_samples(buf, samples_per_buf, wire_format, &mut source);
-                    if render_client.ReleaseBuffer(buffer_frames, 0).is_err() {
+                    if let Err(e) = render_client.ReleaseBuffer(buffer_frames, 0) {
+                        log::warn!("WASAPI Exclusive ReleaseBuffer failed (device lost/preempted): {e}");
+                        *last_error.lock() = Some(format!("WASAPI Exclusive stream lost: {e}"));
                         break;
                     }
                 }
-                Err(_) => break,
+                Err(e) => {
+                    log::warn!("WASAPI Exclusive GetBuffer failed (device lost/preempted): {e}");
+                    *last_error.lock() = Some(format!("WASAPI Exclusive stream lost: {e}"));
+                    break;
+                }
             }
         }
     }

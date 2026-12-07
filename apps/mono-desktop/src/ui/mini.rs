@@ -144,7 +144,12 @@ impl Render for MiniWindow {
         let cover_url = track.as_ref().and_then(|t| t.album.cover_url.clone());
         let lyrics_active = self.lyrics_open.get();
 
-        let card_bg = theme.popover.opacity(0.96);
+        let legacy_win7 = crate::win7_compat::is_win7();
+        let card_bg = if legacy_win7 {
+            theme.popover
+        } else {
+            theme.popover.opacity(0.96)
+        };
         let hover_bg = theme.secondary_hover;
         let muted_fg = theme.muted_foreground;
         let bar_bounds = self.bar_bounds.clone();
@@ -152,7 +157,7 @@ impl Render for MiniWindow {
 
         div()
             .size_full()
-            .p(px(6.))
+            .when(!legacy_win7, |d| d.p(px(6.)))
             .font_family(theme.font_family.clone())
             .text_color(theme.foreground)
             .image_cache(self.image_cache.clone())
@@ -169,11 +174,10 @@ impl Render for MiniWindow {
             .child(
                 v_flex()
                     .size_full()
-                    .rounded(px(14.))
+                    .when(!legacy_win7, |d| d.rounded(px(14.)).shadow_lg())
                     .bg(card_bg)
                     .border_1()
                     .border_color(theme.border)
-                    .shadow_lg()
                     .overflow_hidden()
                     .window_control_area(WindowControlArea::Drag)
                     .child(

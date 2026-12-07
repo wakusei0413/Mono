@@ -306,7 +306,7 @@ impl AppState {
             .get(&id)
             .and_then(|a| a.provider.export_session())
         {
-            let _ = storage::save(&session_file(id), &s);
+            let _ = storage::save_secret(&session_file(id), &s);
         }
     }
 

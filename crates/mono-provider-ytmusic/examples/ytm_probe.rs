@@ -6,7 +6,7 @@ use mono_provider_ytmusic::YouTubeMusicProvider;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let p = YouTubeMusicProvider::new();
-    if let Some(sess) = storage::load::<String>("ytmusic-session.json") {
+    if let Some(sess) = storage::load_secret("ytmusic-session.json") {
         p.import_session(&sess);
     }
 

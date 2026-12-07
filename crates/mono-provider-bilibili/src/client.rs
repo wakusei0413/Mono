@@ -222,16 +222,19 @@ impl Client {
 
     /// GET and check `code`, with short backoff retries on transient risk control.
     pub async fn get(&self, url: &str, params: &[(&str, String)]) -> Result<Value> {
-        for attempt in 0..=RISK_RETRY_DELAYS.len() {
+        let mut attempts = RISK_RETRY_DELAYS.iter().enumerate();
+        loop {
             let v = self.get_raw(url, params).await?;
             let code = v["code"].as_i64().unwrap_or(0);
-            if is_risk_control(code) && attempt < RISK_RETRY_DELAYS.len() {
+            if is_risk_control(code)
+                && let Some((attempt, delay)) = attempts.next()
+            {
                 log::info!(
                     "bilibili risk control {code} on {url}, retrying ({}/{})",
                     attempt + 1,
                     RISK_RETRY_DELAYS.len()
                 );
-                tokio::time::sleep(RISK_RETRY_DELAYS[attempt]).await;
+                tokio::time::sleep(*delay).await;
                 if attempt == 0 {
                     let _ = self.refresh_buvid().await;
                 }
@@ -240,7 +243,6 @@ impl Client {
             self.check(&v, url)?;
             return Ok(v);
         }
-        unreachable!()
     }
 
     /// [`Client::get`] owning its arguments, for futures built in closures.

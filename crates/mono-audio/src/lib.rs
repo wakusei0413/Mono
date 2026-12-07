@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub use cache::{
     AudioCache, CacheStats, CachedAudio, CachedAudioMeta, DEFAULT_CACHE_LIMIT_MB, cache_key,
@@ -290,6 +290,11 @@ pub trait PlaybackBackend: Send + Sync {
     fn status(&self) -> Status;
     /// Events since the last call, oldest first.
     fn drain_events(&self) -> Vec<PlaybackEvent>;
+    /// Synchronously stop playback and release hardware audio outputs (ASIO /
+    /// WASAPI Exclusive / WebView hosts) before process exit or update restart.
+    fn shutdown(&self) {
+        self.stop();
+    }
 }
 
 #[derive(Clone)]
@@ -394,6 +399,7 @@ enum Command {
     OpenAsioControlPanel,
     SetCrossfadeMs(u32),
     Stop,
+    Shutdown(mpsc::SyncSender<()>),
 }
 
 /// The rodio/symphonia + optional WASAPI Exclusive / ASIO backend.
@@ -583,6 +589,15 @@ impl Player {
     pub fn stop(&self) {
         let _ = self.tx.send(Command::Stop);
     }
+
+    /// Gracefully shut down the audio thread and release any active hardware
+    /// output stream (ASIO / WASAPI Exclusive / Shared) before process exit.
+    pub fn shutdown(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(Command::Shutdown(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
 }
 
 impl Default for Player {
@@ -661,6 +676,9 @@ impl PlaybackBackend for Player {
     fn drain_events(&self) -> Vec<PlaybackEvent> {
         std::mem::take(&mut *self.events.lock())
     }
+    fn shutdown(&self) {
+        Player::shutdown(self)
+    }
 }
 
 // ------------------------------------------------------------------ outputs
@@ -731,6 +749,28 @@ impl ActiveOutput {
             ActiveOutput::WasapiExclusive(s) => s.wire_format.label().to_string(),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             ActiveOutput::Asio(s) => s.sample_type.label().to_string(),
+        }
+    }
+
+    /// `true` when the underlying hardware render thread exited unexpectedly
+    /// (e.g. DAC unplugged or WASAPI exclusive session invalidated).
+    fn is_dead(&self) -> bool {
+        match self {
+            ActiveOutput::Shared(_) => false,
+            #[cfg(target_os = "windows")]
+            ActiveOutput::WasapiExclusive(s) => !s.is_alive(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            ActiveOutput::Asio(s) => !s.is_alive(),
+        }
+    }
+
+    fn death_reason(&self) -> Option<String> {
+        match self {
+            ActiveOutput::Shared(_) => None,
+            #[cfg(target_os = "windows")]
+            ActiveOutput::WasapiExclusive(s) => s.last_error(),
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            ActiveOutput::Asio(_) => Some("ASIO output thread exited unexpectedly".into()),
         }
     }
 }
@@ -1220,6 +1260,7 @@ fn audio_thread(
     let mut volume: f32 = 1.0;
     let mut reported = false;
     let mut hotplug_ticks = 0u32;
+    let mut last_dead_reopen: Option<Instant> = None;
     let emit = |e: PlaybackEvent| events.lock().push(e);
 
     macro_rules! reopen_output {
@@ -1670,6 +1711,27 @@ fn audio_thread(
                     want_playing = false;
                     status.lock().state = PlaybackState::Idle;
                 }
+                Command::Shutdown(ack) => {
+                    if let Some(old) = current.take() {
+                        old.cancel();
+                    }
+                    if let Some(old) = next_stream.take() {
+                        old.cancel();
+                    }
+                    if let Some((_, old)) = prefetched.take() {
+                        old.cancel();
+                    }
+                    if let Some((_, sink)) = &output {
+                        sink.clear();
+                    }
+                    drop(seamless_ctrl.take());
+                    // Explicitly drop the hardware output stream (ASIO / WASAPI Exclusive / Shared)
+                    // before acknowledging shutdown so drivers release cleanly prior to exit.
+                    drop(output.take());
+                    status.lock().state = PlaybackState::Idle;
+                    let _ = ack.send(());
+                    return;
+                }
             },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -1704,6 +1766,30 @@ fn audio_thread(
                     from: tr.from,
                     to: tr.to,
                 });
+            }
+        }
+
+        // Recover immediately if a WASAPI Exclusive or ASIO render thread exited
+        // unexpectedly (e.g. USB DAC unplugged or exclusive session preempted).
+        if let Some((out, _)) = &output
+            && out.is_dead()
+            && last_dead_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            last_dead_reopen = Some(Instant::now());
+            let reason = out
+                .death_reason()
+                .unwrap_or_else(|| "audio output stream lost".into());
+            log::warn!("active audio output died ({reason}); reopening output");
+            let fmt = seamless_ctrl.as_ref().map(|c| {
+                let m = c.current_meta();
+                (m.sample_rate, m.channels)
+            });
+            reopen_output!(fmt);
+            if exclusive_fallback.is_none()
+                && output.as_ref().is_some_and(|(o, _)| o.mode() == OutputMode::Shared)
+                && output_mode_requested.is_exclusive()
+            {
+                exclusive_fallback = Some(reason);
             }
         }
 
@@ -1848,6 +1934,13 @@ mod tests {
             None
         ));
         assert!(!should_reopen_device(false, None, None, None, None));
+    }
+
+    #[test]
+    fn player_shutdown_exits_cleanly() {
+        let player = Player::new();
+        player.shutdown();
+        assert_eq!(player.status().state, PlaybackState::Idle);
     }
 
     #[test]

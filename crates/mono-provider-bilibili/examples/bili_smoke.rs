@@ -16,12 +16,12 @@ async fn main() -> anyhow::Result<()> {
     let keyword = args.first().cloned().unwrap_or_else(|| "晴天 钢琴".into());
     let play = args.iter().any(|a| a == "play");
     let p = BilibiliProvider::new();
-    if let Some(dir) = dirs_data() {
-        if let Ok(s) = std::fs::read_to_string(dir.join("bilibili-session.json")) {
-            let s: String = serde_json::from_str(&s).unwrap_or(s);
-            p.import_session(&s);
-            println!("session imported, user: {:?}", p.current_user().await.map(|u| u.map(|u| u.nickname)));
-        }
+    if let Some(s) = mono_core::storage::load_secret("bilibili-session.json") {
+        p.import_session(&s);
+        println!(
+            "session imported, user: {:?}",
+            p.current_user().await.map(|u| u.map(|u| u.nickname))
+        );
     }
 
     println!("hot: {:?}", p.hot_searches().await);
@@ -140,10 +140,6 @@ async fn main() -> anyhow::Result<()> {
         println!("feed: {:?}", p.radio(None).await.map(|t| t.iter().map(|t| t.name.clone()).collect::<Vec<_>>()));
     }
     Ok(())
-}
-
-fn dirs_data() -> Option<std::path::PathBuf> {
-    std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("Mono"))
 }
 
 async fn check_playback(s: &mono_core::StreamSource) {

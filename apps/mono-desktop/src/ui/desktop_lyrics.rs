@@ -135,17 +135,26 @@ impl PassThrough {
     #[cfg(target_os = "windows")]
     fn run(&self) {
         use std::sync::atomic::Ordering;
-        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Foundation::{COLORREF, HWND};
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, WS_EX_LAYERED,
-            WS_EX_TRANSPARENT,
+            GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, LWA_ALPHA, SetLayeredWindowAttributes,
+            SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
         };
         let hwnd = HWND(self.hwnd as *mut _);
+        let legacy_win7 = crate::win7_compat::is_win7();
+        let mut applied_win7_alpha = false;
         while !self.stop.load(Ordering::Relaxed) {
             if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                 break;
             }
-            let through = self.locked.load(Ordering::Relaxed) || !self.cursor_on_panel();
+            // On Windows 7 without DirectComposition, DXGI 1.1 HWND swapchains
+            // don't support per-pixel alpha; instead apply window-level `LWA_ALPHA`
+            // translucency and only toggle `WS_EX_TRANSPARENT` when locked.
+            let through = if legacy_win7 {
+                self.locked.load(Ordering::Relaxed)
+            } else {
+                self.locked.load(Ordering::Relaxed) || !self.cursor_on_panel()
+            };
             unsafe {
                 let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
                 let want = if through {
@@ -155,6 +164,10 @@ impl PassThrough {
                 };
                 if want != ex {
                     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want as isize);
+                }
+                if legacy_win7 && !applied_win7_alpha {
+                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 215, LWA_ALPHA);
+                    applied_win7_alpha = true;
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -691,8 +704,14 @@ impl Render for DesktopLyricsWindow {
         let show_controls = !locked && self.hovered;
         let dim_icon = white().opacity(0.80);
 
+        let legacy_win7 = crate::win7_compat::is_win7();
         v_flex()
             .size_full()
+            .when(legacy_win7, |d| {
+                d.bg(hsla(0., 0., 0.08, 1.0))
+                    .border_1()
+                    .border_color(white().opacity(0.14))
+            })
             .p(px(4.))
             .font_family(theme.font_family.clone())
             .items_center()

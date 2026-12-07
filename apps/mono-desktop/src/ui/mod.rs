@@ -510,9 +510,34 @@ impl MonoApp {
             _subscriptions: subscriptions,
         };
 
-        // Sync restored playback progress into the slider right away.
+        // Sync restored playback progress into the slider right away, and
+        // surface any one-shot SQLite corruption recovery / fallback warning.
         cx.defer_in(window, |this, window, cx| {
             this.sync_progress(window, cx);
+            if let Some(warning) = this.state.read(cx).take_db_startup_warning() {
+                match warning {
+                    mono_core::DatabaseStartupWarning::RecoveredFromCorruption { backup_path } => {
+                        let backup = backup_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| backup_path.display().to_string());
+                        window.push_notification(
+                            Notification::warning(
+                                t!("state.db_recovered", backup = backup).into_owned(),
+                            ),
+                            cx,
+                        );
+                    }
+                    mono_core::DatabaseStartupWarning::InMemoryFallback { error } => {
+                        window.push_notification(
+                            Notification::error(
+                                t!("state.db_memory_fallback", error = error).into_owned(),
+                            ),
+                            cx,
+                        );
+                    }
+                }
+            }
         });
 
         // Dev shortcut: `MONO_DEV_ROUTE=settings` opens the standalone settings window.

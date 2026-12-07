@@ -174,7 +174,7 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{get_proc, init, is_legacy_windows};
+pub use imp::{get_proc, init, is_legacy_windows, is_win7};
 
 #[cfg(not(target_os = "windows"))]
 #[allow(dead_code)]

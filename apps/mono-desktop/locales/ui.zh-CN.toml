@@ -449,6 +449,8 @@ quit = "退出 Mono"
 tooltip = "Mono · 单声道"
 
 [state]
+db_recovered = "本地数据库已损坏，已备份至 %{backup} 并重建，部分本地缓存或设置已重置"
+db_memory_fallback = "无法读写本地数据库（%{error}），当前以临时内存模式运行，退出后改动不会保存"
 radio_started = "已开始「%{name}」的相似内容电台"
 radio_empty = "没有找到相似内容"
 substituted = "该内容在原平台无法完整播放，已改从 %{provider} 播放"

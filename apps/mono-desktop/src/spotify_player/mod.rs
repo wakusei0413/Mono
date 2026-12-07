@@ -374,6 +374,10 @@ impl PlaybackBackend for SpotifyPlayer {
     fn drain_events(&self) -> Vec<PlaybackEvent> {
         std::mem::take(&mut self.shared.lock().events)
     }
+
+    fn shutdown(&self) {
+        SpotifyPlayer::shutdown(self);
+    }
 }
 
 /// Applies an event posted by `player.html`.

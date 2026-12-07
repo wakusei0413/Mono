@@ -11,7 +11,7 @@ use mono_provider_qqmusic::QqMusicProvider;
 async fn main() -> anyhow::Result<()> {
     let qq = QqMusicProvider::new();
     let session =
-        storage::load::<String>("qqmusic-session.json").expect("qqmusic-session.json required");
+        storage::load_secret("qqmusic-session.json").expect("qqmusic-session.json required");
     qq.import_session(&session);
     assert!(qq.is_logged_in());
 

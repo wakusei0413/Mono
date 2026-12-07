@@ -233,7 +233,7 @@ impl AppState {
         accounts.insert(ProviderId::Local, Account::new(local_provider));
         for (id, account) in &mut accounts {
             if account.provider.capabilities().requires_login
-                && let Some(session) = storage::load::<String>(&session_file(*id))
+                && let Some(session) = storage::load_secret_and_migrate(&session_file(*id))
             {
                 account.provider.import_session(&session);
                 // Local-First hydration: populate cached profile & library immediately
@@ -659,11 +659,14 @@ impl AppState {
 
     /// Save playback state and cleanly stop playback backends (including the
     /// hidden Spotify WebView2 host) right before the process exits.
+    pub fn take_db_startup_warning(&self) -> Option<mono_core::DatabaseStartupWarning> {
+        self.db.take_startup_warning()
+    }
+
     pub fn prepare_for_quit(&mut self) {
         self.save_playback();
         for backend in &self.backends {
-            backend.pause();
+            backend.shutdown();
         }
-        self.spotify_player.shutdown();
     }
 }
