@@ -1,0 +1,24 @@
+[package]
+name = "mono-provider-applemusic"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Apple Music provider for Mono: pure-Rust compliant MusicKit API metadata, library, charts, recommendations, and TTML syllable lyrics."
+
+[dependencies]
+mono-core.workspace = true
+anyhow.workspace = true
+rust-i18n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+parking_lot.workspace = true
+log.workspace = true
+tokio.workspace = true
+async-trait = "0.1"
+futures = "0.3"
+base64 = "0.22"
+url = "2"
+
+[dev-dependencies]
+tokio.workspace = true

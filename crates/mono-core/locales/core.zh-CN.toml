@@ -14,11 +14,11 @@ description = "网页登录 Google 账号，同步播放列表与推荐（国内
 
 [provider.spotify]
 name = "Spotify"
-description = "网页登录，官方播放器播放，免费账号也能完整收听"
+description = "浏览器 OAuth 登录；Premium 原生音频流，免费账号自动匹配其他音源"
 
 [provider.applemusic]
 name = "Apple Music"
-description = "通过 MusicKit 播放（需订阅）"
+description = "合规 MusicKit API 同步资料库、歌单、推荐与逐字歌词；播放自动匹配其他音源或官方试听"
 
 [provider.bilibili]
 name = "哔哩哔哩"

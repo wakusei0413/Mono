@@ -113,6 +113,7 @@ fn locales_are_complete_and_consistent() {
         "mono-provider-qqmusic",
         "mono-provider-ytmusic",
         "mono-provider-spotify",
+        "mono-provider-applemusic",
         "mono-provider-local",
         "mono-provider-bilibili",
     ] {

@@ -43,6 +43,12 @@ pub fn web_login(provider: mono_core::ProviderId) -> Option<WebLogin> {
             required: &[&["sp_dc"]],
             button: t!("webview.spotify").into_owned(),
         }),
+        ProviderId::AppleMusic => Some(WebLogin {
+            target_host: "music.apple.com",
+            cookie_uri: "https://music.apple.com",
+            required: &[&["media-user-token"]],
+            button: t!("webview.applemusic").into_owned(),
+        }),
         _ => None,
     }
 }
@@ -446,7 +452,10 @@ mod win {
                                 {
                                     let name = take_pwstr(name_ptr);
                                     let val = take_pwstr(val_ptr);
-                                    if !name.is_empty() && !val.is_empty() {
+                                    let valid = !name.is_empty()
+                                        && !val.is_empty()
+                                        && (name != "media-user-token" || val.len() >= 40);
+                                    if valid {
                                         map.insert(name, val);
                                     }
                                 }

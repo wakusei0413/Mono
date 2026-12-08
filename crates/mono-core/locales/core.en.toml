@@ -14,11 +14,11 @@ description = "Sign in with Google on the web to sync playlists and recommendati
 
 [provider.spotify]
 name = "Spotify"
-description = "Web sign-in; plays in Spotify's official player, free accounts included"
+description = "Browser OAuth sign-in; native streaming for Premium, cross-platform fallback for Free"
 
 [provider.applemusic]
 name = "Apple Music"
-description = "Plays through MusicKit (subscription required)"
+description = "Compliant MusicKit API for library, playlists, recommendations and syllable lyrics; plays via cross-platform fallback or official preview"
 
 [provider.bilibili]
 name = "Bilibili"

@@ -1,0 +1,34 @@
+_version = 1
+
+[fallback]
+liked_playlist = "喜爱歌曲"
+daily_title = "每日推荐"
+daily_subtitle = "根据你的 Apple Music 听歌偏好每日精选"
+user_default = "Apple Music (%{storefront})"
+user_unsubscribed = "Apple Music (%{storefront} · 未订阅)"
+
+[charts]
+top_songs = "热门歌曲榜"
+daily = "每日更新"
+
+[login]
+instructions = "点击下方按钮，在弹出的独立登录窗口中登录你的 Apple 账号（需有效 Apple Music 订阅）。\n登录完成后窗口会自动提取凭证并立即关闭销毁，不常驻内存；也可展开下方手动粘贴 media-user-token、Cookie 或 cURL。"
+placeholder = "备用：粘贴 media-user-token、Cookie、请求头或 cURL 命令…"
+
+[error]
+login_required = "请先登录 Apple Music"
+subscription_required = "当前账号未开通 Apple Music 订阅，无法访问云端资料库与收藏功能（可使用本地聚合歌单）"
+daily_empty = "Apple Music 还没有为你生成个性化推荐，多听几首歌后再来看看"
+playlist_missing = "歌单不存在或无权访问"
+album_missing = "专辑不存在"
+artist_missing = "歌手不存在"
+no_preview = "Apple Music 完整流受 MusicKit DRM 保护，将尝试从其他已登录音源播放"
+remove_track_missing = "在歌单中未找到该曲目，无法移除"
+
+[client]
+no_token = "未找到 media-user-token，请确认已登录 music.apple.com 并复制 media-user-token、Cookie 或 cURL"
+expired = "Apple Music 登录已失效，请重新获取 media-user-token"
+dev_token_failed = "无法从 Apple Music 网页提取 MusicKit Developer Token"
+rate_limited = "Apple Music 请求过于频繁，请稍后再试"
+http_error = "Apple Music 接口出错 (HTTP %{status})"
+api_error = "Apple Music 接口出错：%{msg}"

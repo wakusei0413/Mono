@@ -7,6 +7,7 @@ members = [
     "crates/mono-provider-qqmusic",
     "crates/mono-provider-ytmusic",
     "crates/mono-provider-spotify",
+    "crates/mono-provider-applemusic",
     "crates/mono-provider-local",
     "crates/mono-provider-bilibili",
     "apps/mono-desktop",
@@ -25,6 +26,7 @@ mono-provider-netease = { path = "crates/mono-provider-netease" }
 mono-provider-qqmusic = { path = "crates/mono-provider-qqmusic" }
 mono-provider-ytmusic = { path = "crates/mono-provider-ytmusic" }
 mono-provider-spotify = { path = "crates/mono-provider-spotify" }
+mono-provider-applemusic = { path = "crates/mono-provider-applemusic" }
 mono-provider-local = { path = "crates/mono-provider-local" }
 mono-provider-bilibili = { path = "crates/mono-provider-bilibili" }
 
@@ -35,7 +37,7 @@ anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies", "gzip", "stream", "system-proxy"] }
 rust-i18n = "4.2.4"
 sys-locale = "0.3"

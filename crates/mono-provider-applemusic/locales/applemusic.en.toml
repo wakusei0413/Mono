@@ -1,0 +1,34 @@
+_version = 1
+
+[fallback]
+liked_playlist = "Favorite Songs"
+daily_title = "Daily Mix"
+daily_subtitle = "Personalized picks from your Apple Music recommendations"
+user_default = "Apple Music (%{storefront})"
+user_unsubscribed = "Apple Music (%{storefront} · Free)"
+
+[charts]
+top_songs = "Top Songs"
+daily = "Updated daily"
+
+[login]
+instructions = "Click the button below to sign in with your Apple Account in a clean pop-up window (active Apple Music subscription required).\nOnce signed in, the window captures your token automatically and closes with zero resident footprint; or expand below to paste media-user-token, Cookie, or cURL manually."
+placeholder = "Optional: paste media-user-token, Cookie, request headers, or a cURL command…"
+
+[error]
+login_required = "Sign in to Apple Music first"
+subscription_required = "An active Apple Music subscription is required for cloud library and favorites (you can still save tracks to Mono's local playlists)"
+daily_empty = "Apple Music has not generated personalized recommendations yet. Listen to a few more songs and check back."
+playlist_missing = "Playlist not found or access denied"
+album_missing = "Album not found"
+artist_missing = "Artist not found"
+no_preview = "Apple Music full streams are protected by MusicKit DRM; falling back to other signed-in sources"
+remove_track_missing = "Could not find this track in the playlist to remove it"
+
+[client]
+no_token = "No media-user-token found. Sign in to music.apple.com and paste the media-user-token, Cookie, or cURL command."
+expired = "Apple Music sign-in expired. Please sign in again."
+dev_token_failed = "Could not extract the MusicKit Developer Token from Apple Music web"
+rate_limited = "Too many Apple Music requests. Try again later."
+http_error = "Apple Music API failed (HTTP %{status})"
+api_error = "Apple Music API error: %{msg}"

@@ -17,6 +17,7 @@ mono-provider-netease.workspace = true
 mono-provider-qqmusic.workspace = true
 mono-provider-ytmusic.workspace = true
 mono-provider-spotify.workspace = true
+mono-provider-applemusic.workspace = true
 mono-provider-local.workspace = true
 mono-provider-bilibili.workspace = true
 
@@ -34,6 +35,7 @@ log.workspace = true
 parking_lot.workspace = true
 env_logger.workspace = true
 reqwest.workspace = true
+url = "2"
 velopack.workspace = true
 semver.workspace = true
 qrcode = { version = "0.14", default-features = false }

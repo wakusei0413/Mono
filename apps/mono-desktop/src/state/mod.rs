@@ -33,6 +33,7 @@ use mono_core::{
     PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, StreamSource, Track, TrackKey,
     UserProfile, storage,
 };
+use mono_provider_applemusic::AppleMusicProvider;
 use mono_provider_bilibili::BilibiliProvider;
 use mono_provider_local::{LocalPlaylist, LocalProvider};
 use mono_provider_netease::NetEaseProvider;
@@ -41,9 +42,8 @@ use mono_provider_spotify::SpotifyProvider;
 use mono_provider_ytmusic::YouTubeMusicProvider;
 
 use crate::runtime;
-use crate::spotify_player::SpotifyPlayer;
 
-const SETTINGS_KV_KEY: &str = "settings";
+pub const SETTINGS_KV_KEY: &str = "settings";
 /// Number of recent plays loaded into memory for the Recent page (SQLite keeps full history).
 const RECENT_DISPLAY_LIMIT: usize = 500;
 const PLAYBACK_SAVE_INTERVAL: Duration = Duration::from_secs(3);
@@ -93,8 +93,6 @@ pub struct AppState {
     audio_cache: Arc<AudioCache>,
     /// Playback engines; the player bar and SMTC only see `backend()`.
     backends: Vec<Arc<dyn PlaybackBackend>>,
-    /// Spotify's official embed player (also in `backends`), reset on sign-in / sign-out.
-    spotify_player: Arc<SpotifyPlayer>,
     active_backend: BackendKind,
     /// Stream behind the current generation (for expiry checks).
     current_stream: Option<StreamSource>,
@@ -228,15 +226,16 @@ impl AppState {
         let netease: Arc<dyn MusicProvider> = Arc::new(NetEaseProvider::new());
         let qqmusic: Arc<dyn MusicProvider> = Arc::new(QqMusicProvider::new());
         let ytmusic: Arc<dyn MusicProvider> = Arc::new(YouTubeMusicProvider::new());
-        let spotify = Arc::new(SpotifyProvider::new());
-        let spotify_dyn: Arc<dyn MusicProvider> = spotify.clone();
+        let spotify: Arc<dyn MusicProvider> = Arc::new(SpotifyProvider::new());
+        let applemusic: Arc<dyn MusicProvider> = Arc::new(AppleMusicProvider::new());
         let bilibili: Arc<dyn MusicProvider> = Arc::new(BilibiliProvider::new());
         let local = Arc::new(LocalProvider::with_db(db.clone()));
         let local_provider: Arc<dyn MusicProvider> = local.clone();
         accounts.insert(ProviderId::NetEase, Account::new(netease));
         accounts.insert(ProviderId::QqMusic, Account::new(qqmusic));
         accounts.insert(ProviderId::YouTubeMusic, Account::new(ytmusic));
-        accounts.insert(ProviderId::Spotify, Account::new(spotify_dyn));
+        accounts.insert(ProviderId::Spotify, Account::new(spotify));
+        accounts.insert(ProviderId::AppleMusic, Account::new(applemusic));
         accounts.insert(ProviderId::Bilibili, Account::new(bilibili));
         accounts.insert(ProviderId::Local, Account::new(local_provider));
         for (id, account) in &mut accounts {
@@ -271,6 +270,8 @@ impl AppState {
         }
 
         let mut settings: Settings = db.kv_get(SETTINGS_KV_KEY).unwrap_or_default();
+        crate::theme::migrate_legacy_theme_file(&db, &mut settings);
+        settings.theme = settings.theme.sanitized();
         settings.language.apply();
         if !accounts
             .get(&settings.primary)
@@ -295,7 +296,7 @@ impl AppState {
         let local_track_count = local.track_count();
         let local_playlists = local.custom_playlists();
         crate::ui::widgets::set_scale(settings.ui_scale * UI_BASE);
-        crate::theme::reapply(cx);
+        crate::theme::apply(&settings.theme, None, cx);
         let audio_cache = Arc::new(AudioCache::new(settings.audio_cache_mb));
         let engine: Arc<dyn PlaybackBackend> = Arc::new(Player::with_cache(audio_cache.clone()));
         engine.set_volume(settings.volume);
@@ -306,8 +307,7 @@ impl AppState {
         if settings.output_mode == mono_audio::OutputMode::Shared && settings.wasapi_exclusive {
             settings.output_mode = mono_audio::OutputMode::WasapiExclusive;
         }
-        settings.wasapi_exclusive =
-            settings.output_mode == mono_audio::OutputMode::WasapiExclusive;
+        settings.wasapi_exclusive = settings.output_mode == mono_audio::OutputMode::WasapiExclusive;
         let startup_device = if settings.output_mode == mono_audio::OutputMode::Asio {
             settings.asio_device.clone()
         } else {
@@ -327,8 +327,6 @@ impl AppState {
             settings.eq = saved_eq;
         }
         engine.set_eq(settings.eq.clone());
-        let spotify_player = Arc::new(SpotifyPlayer::new(Arc::new(move || spotify.web_cookies())));
-        spotify_player.set_volume(settings.volume);
 
         // Restore saved playback queue and progress (paused at last position).
         let dev_autoplay = std::env::var("MONO_DEV_PLAY").is_ok_and(|v| v == "1");
@@ -469,8 +467,7 @@ impl AppState {
             accounts,
             local,
             audio_cache,
-            backends: vec![engine, spotify_player.clone()],
-            spotify_player,
+            backends: vec![engine],
             active_backend: BackendKind::Engine,
             current_stream: None,
             stream_refreshed: false,
@@ -666,12 +663,11 @@ impl AppState {
         self.load_home(cx);
     }
 
-    /// Save playback state and cleanly stop playback backends (including the
-    /// hidden Spotify WebView2 host) right before the process exits.
     pub fn take_db_startup_warning(&self) -> Option<mono_core::DatabaseStartupWarning> {
         self.db.take_startup_warning()
     }
 
+    /// Save playback state and cleanly stop playback backends right before the process exits.
     pub fn prepare_for_quit(&mut self) {
         self.save_playback();
         for backend in &self.backends {

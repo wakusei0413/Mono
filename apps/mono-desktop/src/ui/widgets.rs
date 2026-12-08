@@ -71,6 +71,17 @@ pub fn thumb(url: &str, display_px: f32) -> SharedString {
             return format!("{prefix}{size}{rest}").into();
         }
     }
+    // Apple Music covers: resize `600x600bb.` to the smallest bucket that covers `n`.
+    if url.contains("mzstatic.com/image/thumb/") && url.contains("/600x600bb.") {
+        let bucket = if n <= 200 {
+            "/200x200bb."
+        } else if n <= 400 {
+            "/400x400bb."
+        } else {
+            "/600x600bb."
+        };
+        return url.replace("/600x600bb.", bucket).into();
+    }
     if (url.contains("lh3.googleusercontent.com") || url.contains("yt3.ggpht.com"))
         && let Some(eq) = url.rfind('=')
     {

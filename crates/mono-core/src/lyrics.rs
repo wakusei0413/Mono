@@ -157,6 +157,19 @@ impl Lyrics {
         Self { lines }
     }
 
+    /// Build lyrics from Apple Music TTML (`syllable-lyrics` or line-synced `lyrics`).
+    ///
+    /// Supports word/syllable-level `<span begin="..." end="...">`, line-level `<p begin="..." end="...">`,
+    /// inline `ttm:role="x-translation"` / `ttm:role="x-roman"`, and `<iTunesMetadata>`
+    /// `<translations>` / `<transliterations>` matched by `itunes:key`.
+    pub fn from_ttml(ttml: &str) -> Self {
+        let mut lines = parse_ttml(ttml);
+        lines.sort_by_key(|l| l.time_ms);
+        let mut lyrics = Self { lines };
+        lyrics.drop_placeholder_translations();
+        lyrics
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
@@ -575,6 +588,503 @@ fn parse_stamp(tag: &str) -> Option<u64> {
     Some(min * 60_000 + sec * 1000 + frac_ms)
 }
 
+// ---------------------------------------------------------------- TTML parser
+
+fn parse_ttml(xml: &str) -> Vec<LyricLine> {
+    let translations = parse_ttml_metadata_map(xml, "translations");
+    let transliterations = parse_ttml_metadata_map(xml, "transliterations");
+
+    // Extract body section if present, else parse full document.
+    let body = extract_tag_inner(xml, "body").unwrap_or(xml);
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some((_p_start, p_attrs, p_inner, p_end)) = next_element(body, pos, "p") {
+        pos = p_end;
+
+        let line_begin = xml_attr(p_attrs, "begin").and_then(parse_ttml_time_ms);
+        let line_end = xml_attr(p_attrs, "end").and_then(parse_ttml_time_ms);
+        let key = xml_attr(p_attrs, "itunes:key").or_else(|| xml_attr(p_attrs, "key"));
+
+        let parsed = parse_ttml_p_inner(p_inner);
+        let text = parsed.text.trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+
+        let time_ms = line_begin
+            .or_else(|| parsed.words.first().map(|w| w.time_ms))
+            .unwrap_or(0);
+        let duration_ms = match (line_begin, line_end) {
+            (Some(b), Some(e)) => e.saturating_sub(b),
+            _ => parsed
+                .words
+                .last()
+                .map(|w| {
+                    w.time_ms
+                        .saturating_add(w.duration_ms)
+                        .saturating_sub(time_ms)
+                })
+                .unwrap_or(0),
+        };
+
+        let translation = parsed
+            .translation
+            .or_else(|| key.and_then(|k| translations.get(k).cloned()))
+            .filter(|s| !s.trim().is_empty());
+        let romaji = parsed
+            .romaji
+            .or_else(|| key.and_then(|k| transliterations.get(k).cloned()))
+            .filter(|s| !s.trim().is_empty());
+
+        lines.push(LyricLine {
+            time_ms,
+            duration_ms,
+            text,
+            words: parsed.words,
+            translation,
+            romaji,
+        });
+    }
+
+    lines
+}
+
+struct ParsedTtmlP {
+    text: String,
+    words: Vec<LyricWord>,
+    translation: Option<String>,
+    romaji: Option<String>,
+}
+
+fn parse_ttml_p_inner(inner: &str) -> ParsedTtmlP {
+    let mut text = String::new();
+    let mut words: Vec<LyricWord> = Vec::new();
+    let mut translation: Option<String> = None;
+    let mut romaji: Option<String> = None;
+
+    let mut pos = 0usize;
+    let bytes = inner.as_bytes();
+    while pos < bytes.len() {
+        let Some(rel_lt) = inner[pos..].find('<') else {
+            append_ttml_plain(&inner[pos..], &mut text, &mut words);
+            break;
+        };
+        if rel_lt > 0 {
+            append_ttml_plain(&inner[pos..pos + rel_lt], &mut text, &mut words);
+        }
+        let tag_start = pos + rel_lt;
+        let rest = &inner[tag_start..];
+        if rest.starts_with("<!--") {
+            pos = rest.find("-->").map_or(bytes.len(), |i| tag_start + i + 3);
+            continue;
+        }
+        let Some(rel_gt) = rest.find('>') else {
+            break;
+        };
+        let tag_raw = &rest[1..rel_gt];
+        let after_open = tag_start + rel_gt + 1;
+        let self_closing = tag_raw.trim_end().ends_with('/');
+        let tag_clean = tag_raw.trim().trim_end_matches('/').trim();
+        let (tag_name, tag_attrs) = split_tag_name_attrs(tag_clean);
+
+        if tag_name.eq_ignore_ascii_case("br") {
+            if !text.ends_with(' ') && !text.is_empty() {
+                text.push(' ');
+            }
+            pos = after_open;
+            continue;
+        }
+        if tag_name.starts_with('/') || self_closing {
+            pos = after_open;
+            continue;
+        }
+
+        let Some((elem_inner, after_close)) = find_matching_close(inner, after_open, tag_name)
+        else {
+            pos = after_open;
+            continue;
+        };
+        pos = after_close;
+
+        if tag_name.eq_ignore_ascii_case("span") {
+            let role = xml_attr(tag_attrs, "ttm:role")
+                .or_else(|| xml_attr(tag_attrs, "itunes:role"))
+                .or_else(|| xml_attr(tag_attrs, "role"))
+                .unwrap_or("");
+            match role {
+                "x-translation" => {
+                    let tr = strip_xml_tags(elem_inner);
+                    if !tr.is_empty() && translation.is_none() {
+                        translation = Some(tr);
+                    }
+                    continue;
+                }
+                "x-roman" => {
+                    let rm = strip_xml_tags(elem_inner);
+                    if !rm.is_empty() && romaji.is_none() {
+                        romaji = Some(rm);
+                    }
+                    continue;
+                }
+                "x-bg" | "background" => {
+                    // Background vocals overlap with the lead line; skip them from
+                    // the lead karaoke stream so timing stays monotonic.
+                    continue;
+                }
+                _ => {}
+            }
+
+            if let Some(begin) = xml_attr(tag_attrs, "begin").and_then(parse_ttml_time_ms) {
+                let end = xml_attr(tag_attrs, "end")
+                    .and_then(parse_ttml_time_ms)
+                    .unwrap_or(begin);
+                let word_text = strip_xml_tags_preserve_spaces(elem_inner);
+                if !word_text.is_empty() {
+                    text.push_str(&word_text);
+                    words.push(LyricWord {
+                        time_ms: begin,
+                        duration_ms: end.saturating_sub(begin),
+                        text: word_text,
+                    });
+                }
+            } else {
+                let nested = parse_ttml_p_inner(elem_inner);
+                if !nested.text.is_empty() {
+                    text.push_str(&nested.text);
+                }
+                words.extend(nested.words);
+                if translation.is_none() {
+                    translation = nested.translation;
+                }
+                if romaji.is_none() {
+                    romaji = nested.romaji;
+                }
+            }
+        }
+    }
+
+    while text.ends_with(char::is_whitespace) {
+        text.pop();
+    }
+    if let Some(last) = words.last_mut() {
+        let trimmed_end = last.text.trim_end().to_string();
+        if !trimmed_end.is_empty() {
+            last.text = trimmed_end;
+        }
+    }
+
+    ParsedTtmlP {
+        text,
+        words,
+        translation,
+        romaji,
+    }
+}
+
+fn append_ttml_plain(raw: &str, text: &mut String, words: &mut [LyricWord]) {
+    let decoded = decode_xml_entities(raw);
+    if decoded.is_empty() {
+        return;
+    }
+    if decoded.chars().all(char::is_whitespace) {
+        if !text.is_empty() && !text.ends_with(' ') {
+            text.push(' ');
+            if let Some(last) = words.last_mut()
+                && !last.text.ends_with(' ')
+            {
+                last.text.push(' ');
+            }
+        }
+        return;
+    }
+    let normalized = collapse_xml_ws(&decoded);
+    if !normalized.is_empty() {
+        text.push_str(&normalized);
+    }
+}
+
+fn parse_ttml_metadata_map(xml: &str, section: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some(block) = extract_tag_inner(xml, section) else {
+        return map;
+    };
+    let mut pos = 0usize;
+    while let Some((_, attrs, inner, end)) = next_element(block, pos, "text") {
+        pos = end;
+        let Some(key) = xml_attr(attrs, "for") else {
+            continue;
+        };
+        let cleaned = strip_xml_tags(inner);
+        if !cleaned.is_empty() {
+            map.entry(key.to_string()).or_insert(cleaned);
+        }
+    }
+    map
+}
+
+fn parse_ttml_time_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(ms_str) = s.strip_suffix("ms") {
+        return ms_str.trim().parse::<f64>().ok().map(|v| v.round() as u64);
+    }
+    if let Some(sec_str) = s.strip_suffix('s') {
+        return sec_str
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .map(|v| (v * 1000.0).round() as u64);
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.as_slice() {
+        [sec] => parse_seconds_ms(sec),
+        [min, sec] => {
+            let m: u64 = min.trim().parse().ok()?;
+            let s_ms = parse_seconds_ms(sec)?;
+            Some(m.saturating_mul(60_000).saturating_add(s_ms))
+        }
+        [hr, min, sec] => {
+            let h: u64 = hr.trim().parse().ok()?;
+            let m: u64 = min.trim().parse().ok()?;
+            let s_ms = parse_seconds_ms(sec)?;
+            Some(
+                h.saturating_mul(3_600_000)
+                    .saturating_add(m.saturating_mul(60_000))
+                    .saturating_add(s_ms),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn parse_seconds_ms(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if let Some((whole, frac)) = raw.split_once('.') {
+        let s: u64 = whole.parse().ok()?;
+        let frac = frac.trim();
+        let ms: u64 = match frac.len() {
+            0 => 0,
+            1 => frac.parse::<u64>().ok()? * 100,
+            2 => frac.parse::<u64>().ok()? * 10,
+            _ => frac.get(..3)?.parse::<u64>().ok()?,
+        };
+        Some(s.saturating_mul(1000).saturating_add(ms))
+    } else {
+        let s: u64 = raw.parse().ok()?;
+        Some(s.saturating_mul(1000))
+    }
+}
+
+fn extract_tag_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    next_element(xml, 0, tag).map(|(_, _, inner, _)| inner)
+}
+
+fn next_element<'a>(
+    xml: &'a str,
+    from: usize,
+    target: &str,
+) -> Option<(usize, &'a str, &'a str, usize)> {
+    let mut pos = from;
+    while let Some(rel_lt) = xml[pos..].find('<') {
+        let start = pos + rel_lt;
+        let rest = &xml[start..];
+        if rest.starts_with("<!--") {
+            pos = rest.find("-->").map_or(xml.len(), |i| start + i + 3);
+            continue;
+        }
+        let rel_gt = rest.find('>')?;
+        let raw_tag = &rest[1..rel_gt];
+        let after_open = start + rel_gt + 1;
+        let self_closing = raw_tag.trim_end().ends_with('/');
+        let clean = raw_tag.trim().trim_end_matches('/').trim();
+        let (name, attrs) = split_tag_name_attrs(clean);
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local.eq_ignore_ascii_case(target) {
+            if self_closing {
+                return Some((start, attrs, "", after_open));
+            }
+            if let Some((inner, after_close)) = find_matching_close(xml, after_open, name) {
+                return Some((start, attrs, inner, after_close));
+            }
+            return None;
+        }
+        pos = after_open;
+    }
+    None
+}
+
+fn find_matching_close<'a>(
+    xml: &'a str,
+    content_start: usize,
+    tag_name: &str,
+) -> Option<(&'a str, usize)> {
+    let mut depth = 1usize;
+    let mut pos = content_start;
+    while let Some(rel_lt) = xml[pos..].find('<') {
+        let start = pos + rel_lt;
+        let rest = &xml[start..];
+        if rest.starts_with("<!--") {
+            pos = rest.find("-->").map_or(xml.len(), |i| start + i + 3);
+            continue;
+        }
+        let rel_gt = rest.find('>')?;
+        let raw = rest[1..rel_gt].trim();
+        let after = start + rel_gt + 1;
+        if let Some(close_name) = raw.strip_prefix('/') {
+            if close_name.trim().eq_ignore_ascii_case(tag_name) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&xml[content_start..start], after));
+                }
+            }
+        } else if !raw.ends_with('/') {
+            let (open_name, _) = split_tag_name_attrs(raw);
+            if open_name.eq_ignore_ascii_case(tag_name) {
+                depth += 1;
+            }
+        }
+        pos = after;
+    }
+    None
+}
+
+fn split_tag_name_attrs(clean: &str) -> (&str, &str) {
+    match clean.find(char::is_whitespace) {
+        Some(i) => (&clean[..i], clean[i..].trim()),
+        None => (clean, ""),
+    }
+}
+
+fn xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &attrs[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let val = &attrs[val_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            if key.eq_ignore_ascii_case(name) {
+                return Some(val);
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val = &attrs[val_start..i];
+            if key.eq_ignore_ascii_case(name) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn strip_xml_tags(raw: &str) -> String {
+    collapse_xml_ws(&strip_xml_tags_preserve_spaces(raw))
+        .trim()
+        .to_string()
+}
+
+fn strip_xml_tags_preserve_spaces(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for c in raw.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    decode_xml_entities(&out)
+}
+
+fn collapse_xml_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(c);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn decode_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,7 +1203,10 @@ mod tests {
                 l.lines[0].romaji.as_deref(),
                 Some("i ki wo su u o to da ke ki ko e te ru")
             );
-            assert_eq!(l.lines[0].translation.as_deref(), Some("耳边只有呼吸声浅浅"));
+            assert_eq!(
+                l.lines[0].translation.as_deref(),
+                Some("耳边只有呼吸声浅浅")
+            );
         }
 
         // YRC 3-tuple romaji must also parse cleanly.
@@ -718,5 +1231,64 @@ mod tests {
             cached.lines[0].translation.as_deref(),
             Some("耳边只有呼吸声浅浅 (Live)")
         );
+    }
+
+    #[test]
+    fn parses_apple_music_ttml_syllable_and_metadata() {
+        let ttml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" itunes:timing="Word">
+  <head>
+    <metadata>
+      <iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal">
+        <translations>
+          <translation type="subtitle" xml:lang="zh-Hans">
+            <text for="L1">你好，世界</text>
+          </translation>
+        </translations>
+        <transliterations>
+          <transliteration xml:lang="ja-Latn">
+            <text for="L2"><span begin="00:15.000" end="00:15.400">ka</span><span begin="00:15.400" end="00:15.800">ze</span></text>
+          </transliteration>
+        </transliterations>
+      </iTunesMetadata>
+    </metadata>
+  </head>
+  <body>
+    <div>
+      <p begin="00:10.000" end="00:13.500" itunes:key="L1" ttm:agent="v1">
+        <span begin="00:10.000" end="00:10.500">Hel</span><span begin="00:10.500" end="00:11.000">lo,</span> <span begin="00:11.200" end="00:12.500">world &amp; sky</span>
+        <span ttm:role="x-bg">(<span begin="00:12.000" end="00:12.800">ooh</span>)</span>
+      </p>
+      <p begin="00:15.000" end="00:17.000" itunes:key="L2">
+        <span begin="00:15.000" end="00:15.800">風</span>
+        <span ttm:role="x-translation" xml:lang="zh-Hans">风</span>
+      </p>
+      <p begin="1:02:03.45" end="1:02:05.50">Plain line</p>
+    </div>
+  </body>
+</tt>"#;
+
+        let l = Lyrics::from_ttml(ttml);
+        assert!(l.has_word_timing());
+        assert_eq!(l.lines.len(), 3);
+
+        assert_eq!(l.lines[0].time_ms, 10_000);
+        assert_eq!(l.lines[0].duration_ms, 3_500);
+        assert_eq!(l.lines[0].text, "Hello, world & sky");
+        assert_eq!(l.lines[0].words.len(), 3);
+        assert_eq!(l.lines[0].words[0].text, "Hel");
+        assert_eq!(l.lines[0].words[1].text, "lo, ");
+        assert_eq!(l.lines[0].words[2].text, "world & sky");
+        assert_eq!(l.lines[0].translation.as_deref(), Some("你好，世界"));
+
+        assert_eq!(l.lines[1].time_ms, 15_000);
+        assert_eq!(l.lines[1].text, "風");
+        assert_eq!(l.lines[1].translation.as_deref(), Some("风"));
+        assert_eq!(l.lines[1].romaji.as_deref(), Some("kaze"));
+
+        assert_eq!(l.lines[2].time_ms, 3_723_450);
+        assert_eq!(l.lines[2].duration_ms, 2_050);
+        assert_eq!(l.lines[2].text, "Plain line");
+        assert!(l.lines[2].words.is_empty());
     }
 }
