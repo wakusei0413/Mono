@@ -120,7 +120,12 @@ impl AppState {
                 }
                 match res {
                     Ok(l) => {
-                        if l.is_empty() && track_for_upgrade.key.provider == ProviderId::Bilibili {
+                        if l.is_empty()
+                            && matches!(
+                                track_for_upgrade.key.provider,
+                                ProviderId::Bilibili | ProviderId::Spotify | ProviderId::AppleMusic
+                            )
+                        {
                             this.load_fallback_lyrics(token, track_for_upgrade, cx);
                             return;
                         }
@@ -140,7 +145,14 @@ impl AppState {
                         }
                     }
                     Err(e) if is_unsupported(&e) => {
-                        this.lyrics = Load::Ready(Lyrics::default());
+                        if matches!(
+                            track_for_upgrade.key.provider,
+                            ProviderId::Spotify | ProviderId::AppleMusic
+                        ) {
+                            this.load_fallback_lyrics(token, track_for_upgrade, cx);
+                        } else {
+                            this.lyrics = Load::Ready(Lyrics::default());
+                        }
                     }
                     Err(e) => {
                         if !matches!(this.lyrics, Load::Ready(_)) {

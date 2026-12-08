@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::Result;
-use mono_core::{ProviderId, Quality, storage};
+use mono_core::{ProviderId, Quality, StreamDecrypt, storage};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CACHE_LIMIT_MB: u64 = 512;
@@ -27,6 +27,12 @@ pub struct CachedAudioMeta {
     /// Loudness gain of the stream (see `StreamSource::gain_mb`).
     #[serde(default)]
     pub gain_mb: Option<i32>,
+    /// Optional on-the-fly decryption needed to play the cached bytes.
+    #[serde(default)]
+    pub decrypt: Option<StreamDecrypt>,
+    /// Byte offset where the actual audio container starts.
+    #[serde(default)]
+    pub body_offset: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -271,6 +277,8 @@ mod tests {
             size: 0,
             duration_ms: Some(180_000),
             gain_mb: None,
+            decrypt: None,
+            body_offset: 0,
         };
         let k1 = cache_key(ProviderId::NetEase, "1", Quality::Higher);
         let k2 = cache_key(ProviderId::NetEase, "2", Quality::Higher);

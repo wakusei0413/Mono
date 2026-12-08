@@ -13,7 +13,6 @@ mod logging;
 mod media;
 mod runtime;
 mod smooth_scroll;
-mod spotify_player;
 mod state;
 mod theme;
 mod touch;

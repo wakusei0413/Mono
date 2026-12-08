@@ -15,9 +15,12 @@ daily = "每日更新"
 weekly = "每周更新"
 
 [login]
-instructions = "点击下方按钮，在弹出的窗口中登录 Spotify（免费账号即可）。\n进入 Spotify 网页版后，Mono 会自动读取登录状态并关闭窗口。\n播放使用 Spotify 官方播放器，免费账号同样可以完整收听。"
+instructions = "点击下方按钮，在弹出的窗口中登录 Spotify（仅用于同步歌单与元数据）。\n如需 Spotify Premium 原生音频播放，请切换到「浏览器登录」标签使用 OAuth 登录。"
 placeholder = "备用：粘贴 open.spotify.com 的 Cookie（需含 sp_dc）、cURL 或 Cookie-Editor JSON…"
 cookie_not_signed_in = "Cookie 未处于登录状态，请重新登录 Spotify"
+oauth_missing_code = "授权回调中缺少 code 参数"
+oauth_state_mismatch = "OAuth 状态校验失败，请重试"
+oauth_exchange_failed = "Spotify OAuth 换取令牌失败：%{detail}"
 
 [error]
 daily_empty = "Spotify 还没有为你生成每日推荐，多听几首歌后再来看看"
@@ -30,6 +33,13 @@ album_invalid = "专辑数据异常"
 artist_missing = "歌手不存在"
 artist_invalid = "歌手数据异常"
 login_required = "请先登录 Spotify"
+premium_required = "Spotify 免费账号不提供原生音频流，将尝试从其他已登录音源播放"
+oauth_required = "请使用浏览器 OAuth 重新登录 Spotify 以启用 Premium 原生音频流"
+invalid_track_id = "无效的 Spotify 曲目 ID"
+no_audio_file = "该曲目在 Spotify 上没有可播放的音频文件"
+no_cdn_url = "无法获取 Spotify 音频流地址"
+audio_key_failed = "获取 Spotify 音频解密密钥失败：%{error}"
+librespot_connect_failed = "连接 Spotify 音频服务失败：%{error}"
 
 [client]
 no_sp_dc = "没有找到 sp_dc 登录 Cookie，请先在浏览器登录 open.spotify.com"

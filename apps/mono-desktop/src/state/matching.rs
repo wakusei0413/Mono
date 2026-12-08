@@ -85,7 +85,6 @@ pub(super) fn pick_lyric_fallback<'a>(
 }
 
 /// Platforms tried, in order, for a track its own platform can't play.
-/// Mono's own engine first; Spotify (official embed player) last.
 pub(super) const SUBSTITUTE_ORDER: [ProviderId; 4] = [
     ProviderId::NetEase,
     ProviderId::QqMusic,

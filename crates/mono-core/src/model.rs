@@ -71,7 +71,7 @@ impl ProviderId {
     /// Audio is played by the platform's own official player (DRM), so Mono
     /// has no say in the quality.
     pub fn official_player(self) -> bool {
-        matches!(self, ProviderId::Spotify | ProviderId::AppleMusic)
+        false
     }
 
     /// Brand-ish accent used for badges, as `0xRRGGBB`.
@@ -469,6 +469,13 @@ impl PlaybackRoute {
     }
 }
 
+/// Transparent on-the-fly stream decryption performed by `mono-audio`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamDecrypt {
+    /// AES-128-CTR with a 128-bit big-endian counter (Spotify CDN Ogg/MP3).
+    Aes128Ctr { key: [u8; 16], iv: [u8; 16] },
+}
+
 /// A resolved, directly fetchable audio stream (HTTP URL or local file path).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct StreamSource {
@@ -511,6 +518,13 @@ pub struct StreamSource {
     /// Channel count when already known.
     #[serde(default)]
     pub channels: Option<u8>,
+    /// Optional on-the-fly decryption applied by `mono-audio` while reading/seeking.
+    #[serde(default)]
+    pub decrypt: Option<StreamDecrypt>,
+    /// Byte offset where the actual audio container starts (e.g. Spotify's
+    /// 167-byte Ogg metadata header `0xa7`).
+    #[serde(default)]
+    pub body_offset: u64,
 }
 
 /// Select the effective gain in hundredths of a dB for the active [`ReplayGainMode`].

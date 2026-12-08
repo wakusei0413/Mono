@@ -15,6 +15,7 @@
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod asio;
 pub mod cache;
+mod decrypt;
 pub mod eq;
 mod fmp4;
 pub mod seamless;
@@ -41,7 +42,7 @@ pub use eq::{
     DEFAULT_EQ_FREQS, EQ_PRESETS, EqBand, EqConfig, EqFilterKind, EqPresetMeta, MAX_GAIN_DB,
     MIN_GAIN_DB,
 };
-pub use mono_core::BackendKind;
+pub use mono_core::{BackendKind, StreamDecrypt};
 use parking_lot::Mutex;
 use rodio::cpal::SampleFormat;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
@@ -51,8 +52,8 @@ use serde::{Deserialize, Serialize};
 
 use eq::{EqSource, SharedEq};
 use seamless::{PreparedTrack, SeamlessShared, SeamlessSource, TrackAudioMeta};
-pub use speed::{MAX_SPEED, MIN_SPEED};
 use speed::{Clock, Stretch};
+pub use speed::{MAX_SPEED, MIN_SPEED};
 use stream::{CacheTarget, Shared, StreamReader};
 
 type BoxedSource = Box<dyn Source<Item = f32> + Send>;
@@ -328,6 +329,10 @@ pub struct LoadRequest {
     pub bit_depth: Option<u8>,
     /// Optional known bitrate in kbps from metadata.
     pub bitrate_kbps: Option<u32>,
+    /// Optional on-the-fly decryption applied while reading/seeking.
+    pub decrypt: Option<StreamDecrypt>,
+    /// Byte offset where the audio container starts (e.g. Spotify's 167-byte Ogg header).
+    pub body_offset: u64,
 }
 
 pub struct PrefetchRequest {
@@ -343,6 +348,7 @@ pub struct PrefetchRequest {
 enum AudioReader {
     Http(StreamReader),
     File(BufReader<File>),
+    Decrypt(Box<decrypt::DecryptSubfile<AudioReader>>),
 }
 
 impl Read for AudioReader {
@@ -350,6 +356,7 @@ impl Read for AudioReader {
         match self {
             AudioReader::Http(r) => r.read(buf),
             AudioReader::File(r) => r.read(buf),
+            AudioReader::Decrypt(r) => r.read(buf),
         }
     }
 }
@@ -359,6 +366,7 @@ impl Seek for AudioReader {
         match self {
             AudioReader::Http(r) => r.seek(pos),
             AudioReader::File(r) => r.seek(pos),
+            AudioReader::Decrypt(r) => r.seek(pos),
         }
     }
 }
@@ -947,9 +955,17 @@ fn local_file_path(url: &str) -> Option<PathBuf> {
 
 fn open_source(
     mut reader: AudioReader,
-    byte_len: Option<u64>,
+    mut byte_len: Option<u64>,
     format: Option<&str>,
+    decrypt: Option<StreamDecrypt>,
+    body_offset: u64,
 ) -> Result<BoxedSource, String> {
+    if decrypt.is_some() || body_offset > 0 {
+        let wrapped = decrypt::DecryptSubfile::new(reader, decrypt, body_offset)
+            .map_err(|e| e.to_string())?;
+        reader = AudioReader::Decrypt(Box::new(wrapped));
+        byte_len = byte_len.map(|l| l.saturating_sub(body_offset));
+    }
     if fmp4::is_fmp4(&mut reader) {
         return fmp4::Fmp4Source::new(reader)
             .map(|s| Box::new(s) as BoxedSource)
@@ -1019,7 +1035,13 @@ fn spawn_file_probe(
             };
             let file_len = file.metadata().ok().map(|m| m.len());
             let reader = AudioReader::File(BufReader::new(file));
-            match open_source(reader, file_len, req.format.as_deref()) {
+            match open_source(
+                reader,
+                file_len,
+                req.format.as_deref(),
+                req.decrypt,
+                req.body_offset,
+            ) {
                 Ok(source) => {
                     let meta = build_meta(&req, generation, &source);
                     let cmd = if for_next {
@@ -1063,7 +1085,13 @@ fn spawn_http_probe(
         .spawn(move || {
             let reader = AudioReader::Http(StreamReader::new(shared.clone()));
             let byte_len = req.size.filter(|&l| l > 0).or_else(|| shared.total());
-            match open_source(reader, byte_len, req.format.as_deref()) {
+            match open_source(
+                reader,
+                byte_len,
+                req.format.as_deref(),
+                req.decrypt,
+                req.body_offset,
+            ) {
                 Ok(source) => {
                     let meta = build_meta(&req, generation, &source);
                     let cmd = if for_next {
@@ -1121,10 +1149,15 @@ fn spawn_probe(
         if req.format.is_none() {
             req.format = Some(hit.meta.format);
         }
+        if req.decrypt.is_none() {
+            req.decrypt = hit.meta.decrypt;
+        }
+        if req.body_offset == 0 {
+            req.body_offset = hit.meta.body_offset;
+        }
         spawn_file_probe(hit.path, req, generation, for_next, tx);
     } else {
-        let shared = if reuse_slot
-            && let Some(cur) = stream_slot.as_ref().filter(|s| s.is_usable())
+        let shared = if reuse_slot && let Some(cur) = stream_slot.as_ref().filter(|s| s.is_usable())
         {
             cur.clone()
         } else {
@@ -1143,20 +1176,16 @@ fn spawn_probe(
                 }
             });
             let shared = promoted.unwrap_or_else(|| {
-                let target = req.cache_key.clone().zip(req.cache_meta.clone()).map(
-                    |(key, meta)| CacheTarget {
-                        cache: cache.clone(),
-                        key,
-                        meta,
-                    },
-                );
-                stream::spawn_download(
-                    req.url.clone(),
-                    req.size,
-                    req.headers.clone(),
-                    None,
-                    target,
-                )
+                let target =
+                    req.cache_key
+                        .clone()
+                        .zip(req.cache_meta.clone())
+                        .map(|(key, meta)| CacheTarget {
+                            cache: cache.clone(),
+                            key,
+                            meta,
+                        });
+                stream::spawn_download(req.url.clone(), req.size, req.headers.clone(), None, target)
             });
             *stream_slot = Some(shared.clone());
             shared
@@ -1526,7 +1555,9 @@ fn audio_thread(
                     seamless_ctrl = Some(shared_ctrl);
                     source_loaded = true;
 
-                    let rel_pos = pending_seek.take().unwrap_or_else(|| status.lock().position);
+                    let rel_pos = pending_seek
+                        .take()
+                        .unwrap_or_else(|| status.lock().position);
                     let abs_pos = meta.range_start + rel_pos;
                     if abs_pos > Duration::from_millis(50)
                         && let Err(e) = sink.try_seek(abs_pos)
@@ -1578,12 +1609,10 @@ fn audio_thread(
                 Command::Play => {
                     want_playing = true;
                     if output.is_none() {
-                        let fmt = seamless_ctrl
-                            .as_ref()
-                            .map(|c| {
-                                let m = c.current_meta();
-                                (m.sample_rate, m.channels)
-                            });
+                        let fmt = seamless_ctrl.as_ref().map(|c| {
+                            let m = c.current_meta();
+                            (m.sample_rate, m.channels)
+                        });
                         reopen_output!(fmt);
                     }
                     if let Some((_, sink)) = &output {
@@ -1786,7 +1815,9 @@ fn audio_thread(
             });
             reopen_output!(fmt);
             if exclusive_fallback.is_none()
-                && output.as_ref().is_some_and(|(o, _)| o.mode() == OutputMode::Shared)
+                && output
+                    .as_ref()
+                    .is_some_and(|(o, _)| o.mode() == OutputMode::Shared)
                 && output_mode_requested.is_exclusive()
             {
                 exclusive_fallback = Some(reason);
@@ -1860,9 +1891,7 @@ fn audio_thread(
         if matches!(s.state, PlaybackState::Error(_) | PlaybackState::Idle) {
             continue;
         }
-        if source_loaded
-            && let (Some((_, sink)), Some(ctrl)) = (&output, &seamless_ctrl)
-        {
+        if source_loaded && let (Some((_, sink)), Some(ctrl)) = (&output, &seamless_ctrl) {
             s.position = ctrl.position();
             let finished_naturally = ctrl.finished_generation() == active_gen;
             if (sink.empty() || finished_naturally) && !reported {

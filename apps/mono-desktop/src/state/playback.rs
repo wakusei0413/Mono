@@ -404,10 +404,9 @@ impl AppState {
             .as_ref()
     }
 
-    /// The current track plays in an official player (Spotify), not Mono's engine.
+    /// The current track plays in an external official player, not Mono's engine.
     pub fn on_official_player(&self) -> bool {
-        self.current_track()
-            .is_some_and(|t| t.key.provider.official_player())
+        self.active_backend != BackendKind::Engine
     }
 
     fn backend_for(&self, kind: BackendKind) -> Option<Arc<dyn PlaybackBackend>> {
@@ -588,6 +587,8 @@ impl AppState {
             size: info.size,
             duration_ms: (dur_ms > 0).then_some(dur_ms),
             gain_mb: info.gain_mb,
+            decrypt: info.decrypt,
+            body_offset: info.body_offset,
         });
         let (gain, replay_gain_db) = self.track_gain_pair(Some(info));
         log::debug!(
@@ -618,6 +619,8 @@ impl AppState {
             replay_gain_db,
             bit_depth: info.bit_depth,
             bitrate_kbps,
+            decrypt: info.decrypt,
+            body_offset: info.body_offset,
         }
     }
 
@@ -636,7 +639,10 @@ impl AppState {
         };
         let req = self.build_load_request(&next, &info, Duration::ZERO, true, cache_key);
         if let Some(generation) = backend.queue_next(req) {
-            log::debug!("pre-queued next track into engine (gen {generation}): {}", next.name);
+            log::debug!(
+                "pre-queued next track into engine (gen {generation}): {}",
+                next.name
+            );
             self.queued_next = Some(QueuedNextTrack {
                 track: next,
                 generation,
@@ -759,6 +765,8 @@ impl AppState {
             replay_gain_db: None,
             bit_depth: None,
             bitrate_kbps: None,
+            decrypt: None,
+            body_offset: 0,
         });
         self.current_stream = None;
         self.loaded_generation = Some(generation);
@@ -856,6 +864,8 @@ impl AppState {
                 range_end_ms: None,
                 duration_ms: hit.meta.duration_ms,
                 gain_mb: hit.meta.gain_mb,
+                decrypt: hit.meta.decrypt,
+                body_offset: hit.meta.body_offset,
                 ..Default::default()
             };
             self.load_into_engine(&track, info, start_at, autoplay, kind, None, cx);
@@ -1136,6 +1146,8 @@ impl AppState {
                 range_end_ms: None,
                 duration_ms: hit.meta.duration_ms,
                 gain_mb: hit.meta.gain_mb,
+                decrypt: hit.meta.decrypt,
+                body_offset: hit.meta.body_offset,
                 ..Default::default()
             };
             self.queue_next_into_engine(next, info, None, None);
@@ -1191,6 +1203,8 @@ impl AppState {
                     size: info.size,
                     duration_ms: (dur_ms > 0).then_some(dur_ms),
                     gain_mb: info.gain_mb,
+                    decrypt: info.decrypt,
+                    body_offset: info.body_offset,
                 });
                 if let Some(backend) = this.backend_for(BackendKind::Engine) {
                     backend.prefetch(PrefetchRequest {

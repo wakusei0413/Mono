@@ -3,7 +3,7 @@ name = "mono-provider-spotify"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Spotify provider for Mono: metadata from Spotify's own web GraphQL with the signed-in web session; audio is played by Spotify's official embed player (free accounts included)."
+description = "Spotify provider for Mono: cross-platform OAuth PKCE + librespot native audio streaming (Premium) and Pathfinder metadata."
 
 [dependencies]
 mono-core.workspace = true
@@ -17,7 +17,15 @@ log.workspace = true
 tokio.workspace = true
 async-trait = "0.1"
 futures = "0.3"
+base64 = "0.22"
+rand = "0.8"
+sha2 = "0.10"
+url = "2"
+librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
 
 [dev-dependencies]
 tokio.workspace = true
-

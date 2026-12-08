@@ -151,8 +151,7 @@ async fn main() -> Result<()> {
     println!("followed artists: {}", p.followed_artists().await?.len());
     println!(
         "stream: {:?}",
-        p.stream("4uLU6hMCjMI75M1A2tKUQC", Default::default())
-            .await?
+        p.stream("4uLU6hMCjMI75M1A2tKUQC", Default::default()).await
     );
     Ok(())
 }

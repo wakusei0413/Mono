@@ -158,9 +158,6 @@ impl AppState {
     pub fn on_login_confirmed(&mut self, id: ProviderId, cx: &mut Context<Self>) {
         self.clear_session_expired(id);
         self.persist_session(id);
-        if id == ProviderId::Spotify {
-            self.spotify_player.reset();
-        }
         let Some(p) = self.provider(id) else { return };
         self.io(
             cx,
@@ -232,9 +229,10 @@ impl AppState {
                         a.playlists = list;
                     }
                 }
-                Err(e) => cx.emit(AppEvent::Error(
+                Err(e) if !mono_core::is_unsupported(&e) => cx.emit(AppEvent::Error(
                     t!("state.playlist_load_failed", error = e).into_owned(),
                 )),
+                Err(_) => {}
             },
         );
         let p2 = p.clone();
@@ -263,9 +261,6 @@ impl AppState {
         account.expired = false;
         if let Some(h) = account.provider.session_health() {
             h.reset();
-        }
-        if id == ProviderId::Spotify {
-            self.spotify_player.reset();
         }
         account.playlists.clear();
         account.liked.clear();

@@ -21,6 +21,10 @@ use mono_core::{
 use qrcode::{Color, QrCode};
 use rust_i18n::t;
 
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
+use url::Url;
+
 use super::MonoApp;
 use crate::runtime;
 use crate::state::AppState;
@@ -65,6 +69,15 @@ enum Phase {
         submitting: bool,
         error: Option<String>,
     },
+    ShowOAuth {
+        challenge: LoginChallenge,
+        authorize_url: String,
+        input: Entity<InputState>,
+        show_manual: bool,
+        listening: bool,
+        submitting: bool,
+        error: Option<String>,
+    },
     Expired,
     Failed(String),
 }
@@ -89,9 +102,8 @@ impl LoginView {
     ) -> Self {
         let methods = state.read(cx).provider_caps(provider_id).login_methods;
         let method = methods
-            .iter()
+            .first()
             .copied()
-            .find(|m| !matches!(m, LoginMethod::OAuthPkce))
             .unwrap_or(LoginMethod::Qr(QrVariant::App));
         let mut this = Self {
             state,
@@ -116,6 +128,15 @@ impl LoginView {
     }
 
     fn launch_webview_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spec) = webview_login::web_login(self.provider_id) else {
+            if let Phase::ShowCookie { open_url, .. } = &self.phase
+                && !open_url.is_empty()
+            {
+                let url = open_url.clone();
+                open_in_web_browser(&url, cx);
+            }
+            return;
+        };
         let (challenge, open_url) = match &mut self.phase {
             Phase::ShowCookie {
                 challenge,
@@ -141,9 +162,6 @@ impl LoginView {
         };
         let provider_id = self.provider_id;
         let title = t!("login.title", provider = provider_id.name()).into_owned();
-        let Some(spec) = webview_login::web_login(provider_id) else {
-            return;
-        };
 
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
             let captured = runtime::handle()
@@ -242,10 +260,85 @@ impl LoginView {
     }
 
     fn toggle_manual_cookie(&mut self, cx: &mut Context<Self>) {
-        if let Phase::ShowCookie { show_manual, .. } = &mut self.phase {
-            *show_manual = !*show_manual;
-            cx.notify();
+        match &mut self.phase {
+            Phase::ShowCookie { show_manual, .. } | Phase::ShowOAuth { show_manual, .. } => {
+                *show_manual = !*show_manual;
+                cx.notify();
+            }
+            _ => {}
         }
+    }
+
+    fn open_oauth_browser(&mut self, cx: &mut Context<Self>) {
+        if let Phase::ShowOAuth { authorize_url, .. } = &self.phase {
+            let url = authorize_url.clone();
+            open_in_web_browser(&url, cx);
+        }
+    }
+
+    fn submit_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (challenge, raw) = match &mut self.phase {
+            Phase::ShowOAuth {
+                challenge,
+                input,
+                submitting,
+                error,
+                ..
+            } => {
+                if *submitting {
+                    return;
+                }
+                let raw = input.read(cx).value().to_string();
+                if raw.trim().is_empty() {
+                    *error = Some(t!("login.oauth_code_first").into_owned());
+                    cx.notify();
+                    return;
+                }
+                *submitting = true;
+                *error = None;
+                (challenge.clone(), raw)
+            }
+            _ => return,
+        };
+        cx.notify();
+
+        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
+            return;
+        };
+        let provider_id = self.provider_id;
+        self._poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let p = provider.clone();
+            let res = runtime::handle()
+                .spawn(async move { p.login_complete(&challenge, &raw).await })
+                .await;
+            let _ = this.update_in(cx, |v, window, cx| match res {
+                Ok(Ok(())) => {
+                    v.state
+                        .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                    window.close_dialog(cx);
+                }
+                Ok(Err(e)) => {
+                    if let Phase::ShowOAuth {
+                        submitting, error, ..
+                    } = &mut v.phase
+                    {
+                        *submitting = false;
+                        *error = Some(e.to_string());
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    if let Phase::ShowOAuth {
+                        submitting, error, ..
+                    } = &mut v.phase
+                    {
+                        *submitting = false;
+                        *error = Some(e.to_string());
+                    }
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn submit_cookie(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -330,10 +423,6 @@ impl LoginView {
         };
         let provider_id = self.provider_id;
         let method = self.method;
-        if method == LoginMethod::OAuthPkce {
-            self.phase = Phase::Failed(t!("login.oauth_coming").into_owned());
-            return;
-        }
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
             let p = provider.clone();
             let created = runtime::handle()
@@ -360,7 +449,7 @@ impl LoginView {
                             open_url,
                             instructions,
                             input,
-                            show_manual: false,
+                            show_manual: webview_login::web_login(provider_id).is_none(),
                             webview_open: false,
                             submitting: false,
                             error: None,
@@ -369,10 +458,112 @@ impl LoginView {
                     });
                     return;
                 }
-                Ok(Ok(LoginChallenge::OAuth { .. })) => {
-                    let _ = this.update(cx, |v, cx| {
-                        v.phase = Phase::Failed(t!("login.oauth_coming").into_owned());
+                Ok(Ok(
+                    ref c @ LoginChallenge::OAuth {
+                        ref authorize_url,
+                        ref redirect_uri,
+                        ref state,
+                        ..
+                    },
+                )) => {
+                    let c = c.clone();
+                    let authorize_url = authorize_url.clone();
+                    let redirect_uri = redirect_uri.clone();
+                    let expected_state = state.clone();
+                    let _ = this.update_in(cx, |v, window, cx| {
+                        let input = cx.new(|cx| {
+                            InputState::new(window, cx)
+                                .placeholder(t!("login.oauth_placeholder").into_owned())
+                        });
+                        v.phase = Phase::ShowOAuth {
+                            challenge: c.clone(),
+                            authorize_url,
+                            input,
+                            show_manual: false,
+                            listening: true,
+                            submitting: false,
+                            error: None,
+                        };
                         cx.notify();
+                    });
+
+                    let html_ok = oauth_callback_html(&t!("login.oauth_callback_ok"));
+                    let html_err = oauth_callback_html(&t!("login.oauth_callback_err"));
+                    let callback = runtime::handle()
+                        .spawn(async move {
+                            wait_oauth_callback(&redirect_uri, &expected_state, &html_ok, &html_err)
+                                .await
+                        })
+                        .await;
+                    let code = match callback {
+                        Ok(Ok(code)) => code,
+                        Ok(Err(e)) => {
+                            let _ = this.update(cx, |v, cx| {
+                                if let Phase::ShowOAuth {
+                                    listening,
+                                    show_manual,
+                                    error,
+                                    ..
+                                } = &mut v.phase
+                                {
+                                    *listening = false;
+                                    *show_manual = true;
+                                    *error = Some(
+                                        t!("login.oauth_listener_failed", error = e).into_owned(),
+                                    );
+                                }
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+
+                    let _ = this.update(cx, |v, cx| {
+                        if let Phase::ShowOAuth {
+                            listening,
+                            submitting,
+                            error,
+                            ..
+                        } = &mut v.phase
+                        {
+                            *listening = false;
+                            *submitting = true;
+                            *error = None;
+                        }
+                        cx.notify();
+                    });
+
+                    let p = provider.clone();
+                    let res = runtime::handle()
+                        .spawn(async move { p.login_complete(&c, &code).await })
+                        .await;
+                    let _ = this.update_in(cx, |v, window, cx| match res {
+                        Ok(Ok(())) => {
+                            v.state
+                                .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                            window.close_dialog(cx);
+                        }
+                        Ok(Err(e)) => {
+                            if let Phase::ShowOAuth {
+                                submitting, error, ..
+                            } = &mut v.phase
+                            {
+                                *submitting = false;
+                                *error = Some(e.to_string());
+                            }
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            if let Phase::ShowOAuth {
+                                submitting, error, ..
+                            } = &mut v.phase
+                            {
+                                *submitting = false;
+                                *error = Some(e.to_string());
+                            }
+                            cx.notify();
+                        }
                     });
                     return;
                 }
@@ -742,46 +933,39 @@ impl LoginView {
 impl Render for LoginView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let method_tabs = (self.methods.len() > 1).then(|| {
-            h_flex()
-                .p_1()
-                .gap_1()
-                .mb_4()
-                .rounded_full()
-                .bg(theme.secondary)
-                .children(self.methods.iter().copied().map(|m| {
-                    let active = m == self.method;
-                    let soon = m == LoginMethod::OAuthPkce;
-                    div()
-                        .id(SharedString::from(format!("login-method-{}", m.label())))
-                        .px_4()
-                        .py_1()
-                        .rounded_full()
-                        .text_sm()
-                        .when(!soon, |d| d.cursor_pointer())
-                        .when(active, |d| {
-                            d.bg(theme.background)
-                                .text_color(theme.foreground)
-                                .font_semibold()
-                                .shadow_xs()
-                        })
-                        .when(!active && !soon, |d| {
-                            d.text_color(theme.muted_foreground)
-                                .hover(|d| d.text_color(theme.foreground))
-                        })
-                        .when(soon, |d| d.text_color(theme.muted_foreground.opacity(0.5)))
-                        .when(!soon, |d| {
-                            d.on_click(cx.listener(move |this, _, window, cx| {
+        let method_tabs =
+            (self.methods.len() > 1).then(|| {
+                h_flex()
+                    .p_1()
+                    .gap_1()
+                    .mb_4()
+                    .rounded_full()
+                    .bg(theme.secondary)
+                    .children(self.methods.iter().copied().map(|m| {
+                        let active = m == self.method;
+                        div()
+                            .id(SharedString::from(format!("login-method-{}", m.label())))
+                            .px_4()
+                            .py_1()
+                            .rounded_full()
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(active, |d| {
+                                d.bg(theme.background)
+                                    .text_color(theme.foreground)
+                                    .font_semibold()
+                                    .shadow_xs()
+                            })
+                            .when(!active, |d| {
+                                d.text_color(theme.muted_foreground)
+                                    .hover(|d| d.text_color(theme.foreground))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.switch_method(m, window, cx)
                             }))
-                        })
-                        .child(if soon {
-                            t!("login.coming_soon_label", label = m.label())
-                        } else {
-                            m.label()
-                        })
-                }))
-        });
+                            .child(m.label())
+                    }))
+            });
 
         let body: AnyElement = match &self.phase {
             Phase::Form(f) => self.render_form(f, cx),
@@ -920,6 +1104,104 @@ impl Render for LoginView {
                     })
                     .into_any_element()
             }
+            Phase::ShowOAuth {
+                input,
+                show_manual,
+                listening,
+                submitting,
+                error,
+                ..
+            } => {
+                let show_manual = *show_manual;
+                let listening = *listening;
+                let submitting = *submitting;
+                let instructions = t!(
+                    "login.oauth_instructions",
+                    provider = self.provider_id.name()
+                )
+                .into_owned();
+                let instructions_lines: Vec<String> =
+                    instructions.lines().map(str::to_string).collect();
+                v_flex()
+                    .w_full()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p_3()
+                            .gap_1()
+                            .rounded(theme.radius)
+                            .bg(theme.secondary)
+                            .children(instructions_lines.into_iter().map(|line| {
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(line)
+                            })),
+                    )
+                    .child(
+                        h_flex().w_full().gap_2().child(
+                            Button::new("oauth-login-launch")
+                                .icon(lucide("external-link"))
+                                .label(if submitting {
+                                    t!("login.verifying").into_owned()
+                                } else {
+                                    t!("login.oauth_open_browser").into_owned()
+                                })
+                                .primary()
+                                .disabled(submitting)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.open_oauth_browser(cx)),
+                                ),
+                        ),
+                    )
+                    .when(listening && !submitting, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(t!("login.oauth_waiting_callback")),
+                        )
+                    })
+                    .when_some(error.clone(), |d, err| {
+                        d.child(div().text_xs().text_color(theme.danger).child(err))
+                    })
+                    .child(
+                        div()
+                            .id("toggle-manual-oauth")
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .hover(|d| d.text_color(theme.foreground))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_manual_cookie(cx)))
+                            .child(if show_manual {
+                                t!("login.oauth_collapse_manual")
+                            } else {
+                                t!("login.oauth_expand_manual")
+                            }),
+                    )
+                    .when(show_manual, |d| {
+                        d.child(
+                            v_flex().w_full().gap_3().child(Input::new(input)).child(
+                                h_flex().w_full().justify_end().gap_2().child(
+                                    Button::new("oauth-login-submit")
+                                        .label(if submitting {
+                                            t!("login.verifying_short")
+                                        } else {
+                                            t!("login.oauth_submit_manual")
+                                        })
+                                        .outline()
+                                        .small()
+                                        .disabled(submitting)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.submit_oauth(window, cx)
+                                        })),
+                                ),
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            }
             Phase::Expired => self.retry(&t!("login.qr_expired"), cx),
             Phase::Failed(e) => {
                 let msg = t!("login.failed", error = e).into_owned();
@@ -976,7 +1258,7 @@ pub(crate) fn open_login_dialog(
         t!("login.title", provider = provider_id.name()).into_owned()
     };
     let width = match first {
-        Some(LoginMethod::BrowserCookie) => sz(460.),
+        Some(LoginMethod::BrowserCookie | LoginMethod::OAuthPkce) => sz(460.),
         Some(LoginMethod::Password | LoginMethod::SmsCode) => sz(400.),
         _ => sz(360.),
     };
@@ -994,5 +1276,272 @@ impl MonoApp {
         cx: &mut Context<Self>,
     ) {
         open_login_dialog(self.state.clone(), provider_id, window, cx);
+    }
+}
+
+fn oauth_callback_html(message: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Mono</title>\
+         <style>body{{font-family:system-ui,sans-serif;display:flex;align-items:center;\
+         justify-content:center;min-height:100vh;margin:0;background:#111;color:#f5f5f5;}}\
+         p{{font-size:15px;padding:24px 32px;border-radius:12px;background:#1c1c1e;}}</style>\
+         </head><body><p>{message}</p></body></html>"
+    )
+}
+
+async fn wait_oauth_callback(
+    redirect_uri: &str,
+    expected_state: &str,
+    html_ok: &str,
+    html_err: &str,
+) -> anyhow::Result<String> {
+    let parsed = Url::parse(redirect_uri)?;
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let port = parsed.port().unwrap_or(8898);
+    let listener = TcpListener::bind((host, port)).await?;
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let mut reader = BufReader::new(&mut stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).await? == 0 {
+            continue;
+        }
+        // Drain remaining request headers so the browser receives our response cleanly.
+        let mut hdr = String::new();
+        loop {
+            hdr.clear();
+            let n = reader.read_line(&mut hdr).await?;
+            if n == 0 || hdr == "\r\n" || hdr == "\n" {
+                break;
+            }
+        }
+        let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+        let full = format!("http://{host}:{port}{target}");
+        let Ok(url) = Url::parse(&full) else {
+            continue;
+        };
+        if url.path() == "/favicon.ico" {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            continue;
+        }
+        let mut code = None;
+        let mut state = None;
+        let mut error = None;
+        for (k, v) in url.query_pairs() {
+            match k.as_ref() {
+                "code" if !v.is_empty() => code = Some(v.into_owned()),
+                "state" if !v.is_empty() => state = Some(v.into_owned()),
+                "error" if !v.is_empty() => error = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        if let Some(err) = error {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html_err.len(),
+                html_err
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            anyhow::bail!("{err}");
+        }
+        if let Some(c) = code {
+            let state_ok = state.as_deref().is_none_or(|s| s == expected_state);
+            let body = if state_ok { html_ok } else { html_err };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.flush().await;
+            if !state_ok {
+                anyhow::bail!("OAuth state mismatch");
+            }
+            return Ok(c);
+        }
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+    }
+}
+
+/// Open `url` directly in the user's default web browser, bypassing Windows
+/// "Apps for Websites" URI interception (which otherwise redirects
+/// `https://music.apple.com/` into the Microsoft Store Apple Music app).
+fn open_in_web_browser(url: &str, cx: &mut Context<LoginView>) {
+    #[cfg(windows)]
+    {
+        if try_spawn_windows_browser(url) {
+            return;
+        }
+    }
+    cx.open_url(url);
+}
+
+#[cfg(windows)]
+fn try_spawn_windows_browser(url: &str) -> bool {
+    use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
+
+    let cmd = read_reg_sz(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+        Some("ProgId"),
+    )
+    .and_then(|prog_id| {
+        read_reg_sz(
+            HKEY_CLASSES_ROOT,
+            &format!(r"{prog_id}\shell\open\command"),
+            None,
+        )
+    })
+    .or_else(|| read_reg_sz(HKEY_CLASSES_ROOT, r"https\shell\open\command", None));
+
+    let Some(cmd) = cmd else {
+        return false;
+    };
+    let Some((exe, args)) = parse_browser_command(&cmd, url) else {
+        return false;
+    };
+    match std::process::Command::new(&exe).args(&args).spawn() {
+        Ok(_) => {
+            log::debug!("opened login URL directly in browser: {exe}");
+            true
+        }
+        Err(e) => {
+            log::warn!("failed to launch browser {exe}: {e}; falling back to ShellExecute");
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_reg_sz(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value: Option<&str>,
+) -> Option<String> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::{HSTRING, PCWSTR};
+
+    let sub = HSTRING::from(subkey);
+    let val = value.map(HSTRING::from);
+    let val_ptr = val.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+
+    let mut byte_len: u32 = 0;
+    let rc = unsafe { RegGetValueW(root, &sub, val_ptr, flags, None, None, Some(&mut byte_len)) };
+    if rc != ERROR_SUCCESS || byte_len < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let rc = unsafe {
+        RegGetValueW(
+            root,
+            &sub,
+            val_ptr,
+            flags,
+            None,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            Some(&mut byte_len),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..nul]);
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Parse a Windows `shell\open\command` template (e.g. Chrome/Edge/Firefox)
+/// into `(executable, args)` with `%1` substituted by `url`.
+fn parse_browser_command(template: &str, url: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+
+    for ch in template.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+
+    let mut iter = tokens.into_iter();
+    let exe = iter.next().filter(|s| !s.is_empty())?;
+    let mut replaced = false;
+    let mut args = Vec::new();
+    for tok in iter {
+        if tok.contains("%1") {
+            args.push(tok.replace("%1", url));
+            replaced = true;
+        } else if tok == "%*" || tok == "%L" || tok == "%l" {
+            args.push(url.to_string());
+            replaced = true;
+        } else {
+            args.push(tok);
+        }
+    }
+    if !replaced {
+        args.push(url.to_string());
+    }
+    Some((exe, args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_browser_command;
+
+    #[test]
+    fn parses_chrome_edge_and_firefox_browser_commands() {
+        let (exe, args) = parse_browser_command(
+            r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --single-argument %1"#,
+            "https://music.apple.com/",
+        )
+        .unwrap();
+        assert_eq!(
+            exe,
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        );
+        assert_eq!(args, vec!["--single-argument", "https://music.apple.com/"]);
+
+        let (exe, args) = parse_browser_command(
+            r#""C:\Program Files\Mozilla Firefox\firefox.exe" -osint -url "%1""#,
+            "https://music.apple.com/",
+        )
+        .unwrap();
+        assert_eq!(exe, r"C:\Program Files\Mozilla Firefox\firefox.exe");
+        assert_eq!(args, vec!["-osint", "-url", "https://music.apple.com/"]);
+
+        let (exe, args) =
+            parse_browser_command(r#""C:\Browser\browser.exe""#, "https://music.apple.com/")
+                .unwrap();
+        assert_eq!(exe, r"C:\Browser\browser.exe");
+        assert_eq!(args, vec!["https://music.apple.com/"]);
     }
 }

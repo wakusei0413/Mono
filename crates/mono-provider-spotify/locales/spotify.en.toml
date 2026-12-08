@@ -15,9 +15,12 @@ daily = "Updated daily"
 weekly = "Updated weekly"
 
 [login]
-instructions = "Click the button below to sign in to Spotify in the pop-up window (free accounts work).\nOnce the Spotify web player opens, Mono reads the sign-in state automatically and closes the window.\nPlayback uses Spotify's official player, so free accounts can listen in full too."
+instructions = "Click the button below to sign in to Spotify in the pop-up window (for library & metadata sync).\nFor Spotify Premium native audio streaming, switch to the Browser Sign-In (OAuth) tab."
 placeholder = "Optional: paste the Cookie from open.spotify.com (must include sp_dc), a cURL command, or Cookie-Editor JSON…"
 cookie_not_signed_in = "The Cookie is not signed in. Sign in to Spotify again."
+oauth_missing_code = "Authorization callback is missing the code parameter"
+oauth_state_mismatch = "OAuth state mismatch. Please try again."
+oauth_exchange_failed = "Spotify OAuth token exchange failed: %{detail}"
 
 [error]
 daily_empty = "Spotify has not generated your Daily Mixes yet. Listen to a few more songs and check back."
@@ -28,8 +31,15 @@ playlist_missing = "Playlist not found"
 album_missing = "Album not found"
 album_invalid = "Invalid album data"
 artist_missing = "Artist not found"
-artist_invalid = "Invalid artist data"
+artist_invalid = "Artist not found"
 login_required = "Sign in to Spotify first"
+premium_required = "Spotify Free accounts do not provide native audio streams; falling back to other signed-in sources"
+oauth_required = "Sign in to Spotify with Browser OAuth to enable Premium native audio streaming"
+invalid_track_id = "Invalid Spotify track ID"
+no_audio_file = "No playable audio file is available for this track on Spotify"
+no_cdn_url = "Could not resolve a Spotify audio CDN URL"
+audio_key_failed = "Failed to fetch Spotify audio decryption key: %{error}"
+librespot_connect_failed = "Failed to connect to Spotify audio service: %{error}"
 
 [client]
 no_sp_dc = "No sp_dc sign-in Cookie found. Sign in to open.spotify.com in your browser first."

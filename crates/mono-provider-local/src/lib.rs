@@ -364,7 +364,9 @@ impl LocalProvider {
                 };
                 let parent_norm = normalize_path_key(parent);
                 if (parent_norm == root_norm || parent_norm.starts_with(&root_norm))
-                    && !subdirs.iter().any(|(p, _)| normalize_path_key(p) == parent_norm)
+                    && !subdirs
+                        .iter()
+                        .any(|(p, _)| normalize_path_key(p) == parent_norm)
                 {
                     let direct = dir_counts.get(&parent_norm).copied().unwrap_or(0);
                     subdirs.push((parent.to_path_buf(), direct));
@@ -1105,6 +1107,7 @@ fn build_stream_source(st: &ScannedTrack) -> StreamSource {
         sample_rate,
         bit_depth,
         channels,
+        ..Default::default()
     }
 }
 
@@ -1161,8 +1164,7 @@ fn insert_folder_path(node: &mut LocalFolderNode, root: &Path, rel: &Path, direc
 }
 
 fn finalize_folder_node(node: &mut LocalFolderNode) -> usize {
-    node.children
-        .sort_by_key(|c| c.name.to_ascii_lowercase());
+    node.children.sort_by_key(|c| c.name.to_ascii_lowercase());
     let mut total = node.direct_tracks;
     for child in &mut node.children {
         total += finalize_folder_node(child);
@@ -1187,10 +1189,7 @@ fn version_flags(s: &str) -> u8 {
     if low.contains("伴奏") || low.contains("instrumental") || low.contains("off vocal") {
         bits |= 2;
     }
-    if low.contains("remix")
-        || low.contains("dj")
-        || low.contains("翻唱")
-        || low.contains("cover")
+    if low.contains("remix") || low.contains("dj") || low.contains("翻唱") || low.contains("cover")
     {
         bits |= 4;
     }

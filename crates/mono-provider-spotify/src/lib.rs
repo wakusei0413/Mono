@@ -1,17 +1,23 @@
 //! Spotify provider.
 //!
-//! Aligned with Spotify's official clients instead of working around them:
-//! - Sign-in is the normal web login; the `sp_*` session cookies are kept.
+//! Cross-platform pure-Rust implementation aligned with Mono's other providers:
+//! - Sign-in: OAuth 2.0 Authorization Code with PKCE (works on Windows, macOS,
+//!   Linux, and mobile with no WebView2), plus legacy web-cookie import for
+//!   backward compatibility.
 //! - Metadata (search, library, playlists, albums, artists, likes) comes from
-//!   the GraphQL API Spotify's own web/embed players use, authorized with the
-//!   token Spotify issues to its embed page for that session.
-//! - Audio is never fetched here. [`MusicProvider::stream`] returns
-//!   [`PlaybackRoute::Delegated`]; the desktop app plays it in Spotify's
-//!   official embed player (full tracks for free accounts too, Spotify's own
-//!   DRM, ads and rules).
+//!   Spotify's Pathfinder GraphQL API.
+//! - Audio playback:
+//!   - **Spotify Premium**: resolves the encrypted CDN URL and AES-128-CTR key
+//!     via `librespot` and returns [`PlaybackRoute::Stream`] so audio flows
+//!     directly through `mono-audio`'s native engine (EQ, ReplayGain, speed,
+//!     gapless/crossfade, prefetch, disk cache, WASAPI Exclusive / ASIO).
+//!   - **Spotify Free**: never provides native audio (and never connects
+//!     `librespot`); [`MusicProvider::stream`] returns a clear error so Mono
+//!     automatically substitutes audio from another signed-in platform.
 
 mod client;
 mod parse;
+mod stream;
 rust_i18n::i18n!("locales", fallback = "en");
 
 use rust_i18n::t;
@@ -19,24 +25,25 @@ use rust_i18n::t;
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use mono_core::{
-    AlbumSummary, ArtistSummary, BackendKind, Capabilities, Capability, Chart, ChartEntry,
-    ChartSummary, DelegatedPlayback, HomeSection, LoginChallenge, LoginMethod, MusicProvider,
-    PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities, ProviderId, Quality,
-    SearchKind, SearchPage, SearchResults, Track, UserProfile, clean_keywords, unsupported,
+    AlbumSummary, ArtistSummary, Capabilities, Capability, Chart, ChartEntry, ChartSummary,
+    HomeSection, LoginChallenge, LoginMethod, Lyrics, MusicProvider, PlaybackRoute, Playlist,
+    PlaylistSummary, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
+    SearchResults, Track, UserProfile, clean_keywords, unsupported,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use client::Client;
-pub use client::SpotifySession;
+pub use client::{OAuthSession, SpotifySession};
+use stream::AudioEngine;
 
 /// Playlist id of the user's "Liked Songs".
 pub const LIKED_ID: &str = "liked";
-/// Where users sign in; the session cookies are read once it lands on the web player.
+/// Where users sign in with legacy web cookies.
 pub const LOGIN_URL: &str =
     "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F";
 
-const LOGIN_METHODS: &[LoginMethod] = &[LoginMethod::BrowserCookie];
+const LOGIN_METHODS: &[LoginMethod] = &[LoginMethod::OAuthPkce, LoginMethod::BrowserCookie];
 
 const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Home,
@@ -50,6 +57,8 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Albums,
     Capability::Artists,
     Capability::ArtistAlbums,
+    Capability::Lyrics,
+    Capability::Qualities,
     Capability::Charts,
 ]);
 
@@ -103,6 +112,7 @@ fn interleave(lists: Vec<Vec<Track>>, max: usize) -> Vec<Track> {
 
 pub struct SpotifyProvider {
     api: Client,
+    audio: AudioEngine,
     user: Mutex<Option<UserProfile>>,
 }
 
@@ -116,17 +126,9 @@ impl SpotifyProvider {
     pub fn new() -> Self {
         Self {
             api: Client::new(),
+            audio: AudioEngine::new(),
             user: Mutex::new(None),
         }
-    }
-
-    /// The session cookies, for signing Spotify's embed player in.
-    pub fn web_cookies(&self) -> Vec<(String, String)> {
-        let s = self.api.session.lock();
-        s.cookies
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
     }
 
     /// Raw GraphQL call, exposed for `examples/`.
@@ -262,6 +264,7 @@ impl MusicProvider for SpotifyProvider {
 
     fn import_session(&self, session: &str) {
         if let Ok(s) = serde_json::from_str::<SpotifySession>(session) {
+            self.audio.reset();
             *self.api.session.lock() = s;
         }
     }
@@ -274,7 +277,8 @@ impl MusicProvider for SpotifyProvider {
         Some(&self.api.health)
     }
 
-    /// Fetching a token is what notices a dead `sp_dc` (guest token).
+    /// Fetching / refreshing a token is what detects a revoked OAuth refresh
+    /// token or a dead `sp_dc` cookie.
     async fn keep_alive(&self) -> Result<()> {
         if !self.is_logged_in() {
             return Ok(());
@@ -283,43 +287,104 @@ impl MusicProvider for SpotifyProvider {
     }
 
     fn logout(&self) {
+        self.audio.reset();
         *self.api.session.lock() = SpotifySession::default();
         *self.user.lock() = None;
     }
 
     async fn login_start(&self, method: LoginMethod) -> Result<LoginChallenge> {
-        if method != LoginMethod::BrowserCookie {
-            return unsupported("unsupported.login_method");
+        match method {
+            LoginMethod::OAuthPkce => Ok(client::build_oauth_challenge()),
+            LoginMethod::BrowserCookie => Ok(LoginChallenge::Cookie {
+                open_url: LOGIN_URL.into(),
+                instructions: t!("login.instructions").into_owned(),
+                placeholder: t!("login.placeholder").into_owned(),
+            }),
+            _ => unsupported("unsupported.login_method"),
         }
-        Ok(LoginChallenge::Cookie {
-            open_url: LOGIN_URL.into(),
-            instructions: t!("login.instructions").into_owned(),
-            placeholder: t!("login.placeholder").into_owned(),
-        })
     }
 
     async fn login_complete(&self, challenge: &LoginChallenge, input: &str) -> Result<()> {
-        let LoginChallenge::Cookie { .. } = challenge else {
-            return unsupported("unsupported.login_method");
-        };
-        let session = SpotifySession::parse(input)?;
-        let prev = std::mem::replace(&mut *self.api.session.lock(), session);
-        match self.current_user().await {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => {
-                *self.api.session.lock() = prev;
-                bail!(t!("login.cookie_not_signed_in").into_owned());
+        match challenge {
+            LoginChallenge::OAuth {
+                redirect_uri,
+                state,
+                verifier,
+                ..
+            } => {
+                let (code, got_state) = client::parse_oauth_input(input)?;
+                if let Some(s) = got_state
+                    && s != *state
+                {
+                    bail!(t!("login.oauth_state_mismatch").into_owned());
+                }
+                let oauth = self
+                    .api
+                    .exchange_oauth_code(redirect_uri, verifier, &code)
+                    .await?;
+                self.audio.reset();
+                let prev = {
+                    let mut lock = self.api.session.lock();
+                    let prev = lock.clone();
+                    lock.oauth = Some(oauth);
+                    prev
+                };
+                match self.api.fetch_oauth_me().await {
+                    Ok((Some(user), is_premium)) => {
+                        log::info!(
+                            "spotify OAuth signed in as '{}' (premium={is_premium})",
+                            user.nickname
+                        );
+                        self.audio.set_verified_premium(is_premium);
+                        *self.user.lock() = Some(user);
+                        Ok(())
+                    }
+                    Ok((None, is_premium)) => {
+                        self.audio.set_verified_premium(is_premium);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        *self.api.session.lock() = prev;
+                        Err(e)
+                    }
+                }
             }
-            Err(e) => {
-                *self.api.session.lock() = prev;
-                Err(e)
+            LoginChallenge::Cookie { .. } => {
+                let session = SpotifySession::parse(input)?;
+                self.audio.reset();
+                let prev = std::mem::replace(&mut *self.api.session.lock(), session);
+                match self.current_user().await {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => {
+                        *self.api.session.lock() = prev;
+                        bail!(t!("login.cookie_not_signed_in").into_owned());
+                    }
+                    Err(e) => {
+                        *self.api.session.lock() = prev;
+                        Err(e)
+                    }
+                }
             }
+            _ => unsupported("unsupported.login_method"),
         }
     }
 
     async fn current_user(&self) -> Result<Option<UserProfile>> {
         if !self.is_logged_in() {
             return Ok(None);
+        }
+        if self.api.has_oauth() {
+            match self.api.fetch_oauth_me().await {
+                Ok((user, is_premium)) => {
+                    self.audio.set_verified_premium(is_premium);
+                    if user.is_some() {
+                        *self.user.lock() = user.clone();
+                        return Ok(user);
+                    }
+                }
+                Err(e) if mono_core::is_session_expired(&e) => return Err(e),
+                Err(e) => log::debug!("spotify /v1/me fallback to profileAttributes: {e:#}"),
+            }
         }
         let data = self.api.query("profileAttributes", json!({})).await?;
         let user = parse::user(&data["me"]["profile"]);
@@ -721,14 +786,29 @@ impl MusicProvider for SpotifyProvider {
 
     // ---- playback
 
-    async fn stream(&self, track_id: &str, _quality: Quality) -> Result<PlaybackRoute> {
+    async fn stream(&self, track_id: &str, quality: Quality) -> Result<PlaybackRoute> {
         if !self.is_logged_in() {
             bail!(t!("error.login_required").into_owned());
         }
-        Ok(PlaybackRoute::Delegated(DelegatedPlayback {
-            backend: BackendKind::Spotify,
-            uri: format!("spotify:track:{track_id}"),
-        }))
+        let source = self
+            .audio
+            .resolve_stream(&self.api, track_id, quality)
+            .await?;
+        Ok(PlaybackRoute::Stream(source))
+    }
+
+    async fn track_qualities(&self, _track_id: &str) -> Result<Vec<Quality>> {
+        if !self.api.has_oauth() || self.api.cached_is_premium() == Some(false) {
+            return Ok(Vec::new());
+        }
+        Ok(vec![Quality::Standard, Quality::Higher])
+    }
+
+    async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
+        if !self.is_logged_in() {
+            return unsupported("unsupported.lyrics");
+        }
+        self.audio.fetch_lyrics(&self.api, track_id).await
     }
 
     // ---- library
