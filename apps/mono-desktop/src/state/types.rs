@@ -300,6 +300,8 @@ pub struct Settings {
     pub device_eq_profiles: BTreeMap<String, EqConfig>,
     /// Automatically switch EQ profile when the active output device changes.
     pub auto_switch_device_eq: bool,
+    /// Visual appearance, colors, typography, and scroll/lyric motion preferences.
+    pub theme: crate::theme::MonoTheme,
 }
 
 impl Default for Settings {
@@ -335,6 +337,7 @@ impl Default for Settings {
             eq: EqConfig::flat(),
             device_eq_profiles: BTreeMap::new(),
             auto_switch_device_eq: true,
+            theme: crate::theme::MonoTheme::default(),
         }
     }
 }

@@ -277,8 +277,7 @@ mod dpapi {
             Vec::new()
         } else {
             unsafe {
-                let slice =
-                    std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+                let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
                 let vec = slice.to_vec();
                 LocalFree(out_blob.pb_data.cast());
                 vec
@@ -319,8 +318,7 @@ mod dpapi {
             Vec::new()
         } else {
             unsafe {
-                let slice =
-                    std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
+                let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
                 let vec = slice.to_vec();
                 LocalFree(out_blob.pb_data.cast());
                 vec

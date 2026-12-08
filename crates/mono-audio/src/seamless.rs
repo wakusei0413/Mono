@@ -323,7 +323,8 @@ impl Iterator for SeamlessSource {
 
         // 1. Active equal-power crossfade between current and next track.
         if let Some(mut fade) = self.fading.take() {
-            let t = (fade.elapsed_samples as f32 / fade.total_samples.max(1) as f32).clamp(0.0, 1.0);
+            let t =
+                (fade.elapsed_samples as f32 / fade.total_samples.max(1) as f32).clamp(0.0, 1.0);
             let cur_sample = if self.current_reached_range_end() {
                 None
             } else {
@@ -362,7 +363,8 @@ impl Iterator for SeamlessSource {
                 (t * FRAC_PI_2).cos() * self.current_gain()
             };
             let next_gain = (t * FRAC_PI_2).sin() * fade.next_meta.gain;
-            let mixed = cur_sample.unwrap_or(0.0) * cur_gain + next_sample.unwrap_or(0.0) * next_gain;
+            let mixed =
+                cur_sample.unwrap_or(0.0) * cur_gain + next_sample.unwrap_or(0.0) * next_gain;
             self.fading = Some(fade);
             self.sample_in_frame = (self.sample_in_frame + 1) % self.channels as usize;
             return Some(mixed);

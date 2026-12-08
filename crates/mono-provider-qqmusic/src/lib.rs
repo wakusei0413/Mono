@@ -1471,7 +1471,8 @@ impl MusicProvider for QqMusicProvider {
                 if let Some(raw_qrc) = decode_field(&d["lyric"]) {
                     let tr = decode_field(&d["trans"]).filter(|s| !s.trim().is_empty());
                     let rm = decode_field(&d["roma"]).filter(|s| !s.trim().is_empty());
-                    let parsed = Lyrics::from_qrc(&raw_qrc, tr.as_deref()).with_romaji(rm.as_deref());
+                    let parsed =
+                        Lyrics::from_qrc(&raw_qrc, tr.as_deref()).with_romaji(rm.as_deref());
                     if !parsed.is_empty() {
                         return Ok(parsed);
                     }

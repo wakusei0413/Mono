@@ -297,6 +297,12 @@ impl MonoApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::instance::register_main_window(window);
         let state = cx.new(AppState::new);
+        {
+            let theme = state.read(cx).settings.theme.clone();
+            if theme.mode == crate::theme::AppearanceMode::System {
+                crate::theme::apply(&theme, Some(window), cx);
+            }
+        }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search.placeholder")));
         let comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("comments.input_placeholder")));
@@ -360,6 +366,12 @@ impl MonoApp {
         }
 
         let subscriptions = vec![
+            cx.observe_window_appearance(window, |this, window, cx| {
+                let theme = this.state.read(cx).settings.theme.clone();
+                if theme.mode == crate::theme::AppearanceMode::System {
+                    crate::theme::apply(&theme, Some(window), cx);
+                }
+            }),
             // Back in the foreground: pick up library changes made in other
             // clients (likes, collected playlists / albums …).
             cx.observe_window_activation(window, |this, window, cx| {
@@ -1178,8 +1190,8 @@ impl Render for MonoApp {
         };
         let queue_mounted = show_queue || self.queue_anim.is_some();
 
-        // UI scale: rem-based sizes (text, components) follow the rem size.
-        window.set_rem_size(sz(16.));
+        // UI scale + base font size: rem-based sizes (text, components) follow theme.font_size.
+        window.set_rem_size(cx.theme().font_size);
         widgets::set_device_scale(window.scale_factor());
 
         // Pre-warm and crossfade the cover-derived ambient backdrop as soon as

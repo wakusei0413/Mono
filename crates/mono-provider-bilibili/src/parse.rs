@@ -193,7 +193,11 @@ pub fn video_parts(view: &Value) -> Vec<Track> {
     let pages = view["pages"].as_array().cloned().unwrap_or_default();
     let multi = pages.len() > 1;
     let album = Album {
-        id: if multi { bvid.to_string() } else { String::new() },
+        id: if multi {
+            bvid.to_string()
+        } else {
+            String::new()
+        },
         name: if multi { title.clone() } else { String::new() },
         cover_url: cover,
     };
@@ -230,7 +234,10 @@ pub fn video_album(view: &Value) -> Option<AlbumSummary> {
         id: view["bvid"].as_str()?.to_string(),
         name: view["title"].as_str()?.to_string(),
         cover_url: image_url(&view["pic"]),
-        artist_name: view["owner"]["name"].as_str().unwrap_or_default().to_string(),
+        artist_name: view["owner"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         track_count: view["pages"].as_array().map_or(1, |p| p.len() as u64),
     })
 }

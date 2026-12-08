@@ -94,9 +94,7 @@ impl<S: Source<Item = f32>> Stretch<S> {
         let window = ((rate as f64 * WINDOW_SECS) as usize).max(64) & !1;
         let hop = window / 2;
         let hann = (0..window)
-            .map(|i| {
-                0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / window as f32).cos()
-            })
+            .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / window as f32).cos())
             .collect();
         clock.set_position(start);
         Self {
@@ -235,7 +233,9 @@ impl<S: Source<Item = f32>> Stretch<S> {
             }
             return false;
         }
-        let lo = nominal.saturating_sub(self.search as u64).max(self.input_start);
+        let lo = nominal
+            .saturating_sub(self.search as u64)
+            .max(self.input_start);
         let hi = (nominal + self.search as u64).min(end.saturating_sub(n).max(lo));
         let pos = match self.natural {
             Some(target) if target + self.hop as u64 <= end && hi > lo => {
@@ -265,7 +265,11 @@ impl<S: Source<Item = f32>> Stretch<S> {
         for i in 0..self.window {
             let w = self.hann[i];
             for c in 0..self.channels {
-                let s = self.input.get(base + i * self.channels + c).copied().unwrap_or(0.0);
+                let s = self
+                    .input
+                    .get(base + i * self.channels + c)
+                    .copied()
+                    .unwrap_or(0.0);
                 self.ola[i * self.channels + c] += w * s;
             }
         }
@@ -281,8 +285,8 @@ impl<S: Source<Item = f32>> Stretch<S> {
             .min(self.natural.unwrap_or(u64::MAX))
             .min(pos);
         if keep_from > self.input_start {
-            let drop = ((keep_from - self.input_start) as usize * self.channels)
-                .min(self.input.len());
+            let drop =
+                ((keep_from - self.input_start) as usize * self.channels).min(self.input.len());
             self.input.drain(..drop);
             self.input_start += (drop / self.channels) as u64;
         }

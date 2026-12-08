@@ -20,9 +20,7 @@ use windows::Win32::Media::Audio::{
     IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
     WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eConsole, eRender,
 };
-use windows::Win32::Media::KernelStreaming::{
-    KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE,
-};
+use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
@@ -327,9 +325,8 @@ fn negotiate_format(
     ];
     for wf in order {
         let ext = build_extensible(sample_rate, channels, wf);
-        let hr = unsafe {
-            client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &ext.Format, None)
-        };
+        let hr =
+            unsafe { client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &ext.Format, None) };
         if hr.is_ok() {
             return Ok(NegotiatedFormat::Extensible(ext, wf));
         }
@@ -481,7 +478,12 @@ fn wasapi_render_thread(
     // Pre-fill initial buffer before starting the hardware stream.
     unsafe {
         if let Ok(buf) = render_client.GetBuffer(buffer_frames) {
-            write_samples(buf, buffer_frames as usize * channels as usize, wire_format, &mut source);
+            write_samples(
+                buf,
+                buffer_frames as usize * channels as usize,
+                wire_format,
+                &mut source,
+            );
             let _ = render_client.ReleaseBuffer(buffer_frames, 0);
         }
     }
@@ -514,7 +516,9 @@ fn wasapi_render_thread(
                 Ok(buf) => {
                     write_samples(buf, samples_per_buf, wire_format, &mut source);
                     if let Err(e) = render_client.ReleaseBuffer(buffer_frames, 0) {
-                        log::warn!("WASAPI Exclusive ReleaseBuffer failed (device lost/preempted): {e}");
+                        log::warn!(
+                            "WASAPI Exclusive ReleaseBuffer failed (device lost/preempted): {e}"
+                        );
                         *last_error.lock() = Some(format!("WASAPI Exclusive stream lost: {e}"));
                         break;
                     }

@@ -323,18 +323,12 @@ impl PlaylistPickerView {
                                         .truncate()
                                         .child(pl.name.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(t!(
-                                            "page.hybrid_subtitle",
-                                            count = t!(
-                                                "common.track_count",
-                                                count = pl.tracks.len()
-                                            )
-                                        )),
-                                ),
+                                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                    t!(
+                                        "page.hybrid_subtitle",
+                                        count = t!("common.track_count", count = pl.tracks.len())
+                                    ),
+                                )),
                         )
                         .child(
                             div()
@@ -361,35 +355,31 @@ impl PlaylistPickerView {
             );
 
             if owned.is_empty() {
-                list = list.child(
-                    v_flex()
-                        .w_full()
-                        .py_6()
-                        .px_4()
-                        .gap_2()
-                        .items_center()
-                        .rounded(theme.radius)
-                        .bg(theme.secondary.opacity(0.5))
-                        .child(
-                            lucide("list-music")
-                                .size(sz(24.))
-                                .text_color(theme.muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(
-                                    t!("picker.no_playlists", provider = pid.name()).into_owned(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground.opacity(0.8))
-                                .child(t!("picker.create_hint")),
-                        ),
-                );
+                list =
+                    list.child(
+                        v_flex()
+                            .w_full()
+                            .py_6()
+                            .px_4()
+                            .gap_2()
+                            .items_center()
+                            .rounded(theme.radius)
+                            .bg(theme.secondary.opacity(0.5))
+                            .child(
+                                lucide("list-music")
+                                    .size(sz(24.))
+                                    .text_color(theme.muted_foreground),
+                            )
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(
+                                t!("picker.no_playlists", provider = pid.name()).into_owned(),
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground.opacity(0.8))
+                                    .child(t!("picker.create_hint")),
+                            ),
+                    );
             } else {
                 for (idx, pl) in owned.into_iter().enumerate() {
                     let state = state.clone();
@@ -410,9 +400,8 @@ impl PlaylistPickerView {
                             .on_click(move |_, window, cx| {
                                 let pl_id = pl_id.clone();
                                 let t = t.clone();
-                                state.update(cx, |s, cx| {
-                                    s.add_track_to_playlist(pid, pl_id, t, cx)
-                                });
+                                state
+                                    .update(cx, |s, cx| s.add_track_to_playlist(pid, pl_id, t, cx));
                                 window.close_dialog(cx);
                             })
                             .child(cover(pl.cover_url.as_deref(), 42., cx))
@@ -429,13 +418,9 @@ impl PlaylistPickerView {
                                             .child(pl.name.clone()),
                                     )
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(t!(
-                                                "common.track_count",
-                                                count = pl.track_count
-                                            )),
+                                        div().text_xs().text_color(theme.muted_foreground).child(
+                                            t!("common.track_count", count = pl.track_count),
+                                        ),
                                     ),
                             )
                             .child(

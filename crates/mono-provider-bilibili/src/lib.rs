@@ -540,10 +540,9 @@ impl BilibiliProvider {
         let pick = match quality {
             Quality::Standard => by_id(AUDIO_64K).or_else(|| audio.first().cloned()),
             Quality::Higher => best_lossy(),
-            Quality::Lossless | Quality::HiRes => hires
-                .is_object()
-                .then(|| hires.clone())
-                .or_else(best_lossy),
+            Quality::Lossless | Quality::HiRes => {
+                hires.is_object().then(|| hires.clone()).or_else(best_lossy)
+            }
         }?;
         let got = match u64_of(&pick["id"]) {
             AUDIO_HIRES => Quality::HiRes,
@@ -570,10 +569,7 @@ impl BilibiliProvider {
             }
         }
         let p2p = |u: &str| u.contains(".mcdn.bilivideo") || u.contains("szbdyd.com");
-        urls.iter()
-            .find(|u| !p2p(u))
-            .or(urls.first())
-            .cloned()
+        urls.iter().find(|u| !p2p(u)).or(urls.first()).cloned()
     }
 }
 
@@ -733,11 +729,8 @@ impl MusicProvider for BilibiliProvider {
     // ---- browse
 
     async fn home(&self) -> Result<Vec<HomeSection>> {
-        let (rcmd, music, knowledge) = futures::join!(
-            self.radio(None),
-            self.ranking(3),
-            self.ranking(36),
-        );
+        let (rcmd, music, knowledge) =
+            futures::join!(self.radio(None), self.ranking(3), self.ranking(36),);
         let mut sections = Vec::new();
         let mut first_err = None;
 
@@ -1261,7 +1254,8 @@ impl MusicProvider for BilibiliProvider {
         let dash = &v["data"]["dash"];
         let (audio, got) = Self::pick_audio(dash, quality)
             .ok_or_else(|| anyhow!(t!("error.no_audio").into_owned()))?;
-        let url = Self::pick_url(&audio).ok_or_else(|| anyhow!(t!("error.no_audio").into_owned()))?;
+        let url =
+            Self::pick_url(&audio).ok_or_else(|| anyhow!(t!("error.no_audio").into_owned()))?;
         let duration_ms = u64_of(&dash["duration"]) * 1000;
         Ok(PlaybackRoute::Stream(StreamSource {
             expires_at: deadline_ms(&url).map(|d| d.saturating_sub(60_000)),
@@ -1398,7 +1392,10 @@ impl MusicProvider for BilibiliProvider {
             self.client
                 .post(
                     &format!("{API}/x/v3/fav/season/{action}"),
-                    &[("season_id", season.to_string()), ("platform", "web".into())],
+                    &[
+                        ("season_id", season.to_string()),
+                        ("platform", "web".into()),
+                    ],
                 )
                 .await?;
         } else {

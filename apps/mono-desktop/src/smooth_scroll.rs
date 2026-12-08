@@ -9,7 +9,7 @@
 //! frames with exponential decay. Because the replay goes through normal event
 //! dispatch, every scroll container (lists, gpui-kit components, lyrics) gets
 //! it for free. Direction is unchanged; distance per notch is tunable
-//! (`scroll_wheel_distance` in theme.toml).
+//! (`scroll_wheel_distance` in `Settings::theme`).
 
 use std::cell::RefCell;
 use std::rc::Rc;

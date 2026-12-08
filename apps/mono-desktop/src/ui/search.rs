@@ -231,9 +231,7 @@ impl MonoApp {
                 Row::Status(si) => section_status(&state, &sections[si], &keyword, kind, cx),
                 Row::LoadMore(si) => {
                     let pid = sections[si].provider;
-                    let loading = state
-                        .read(cx)
-                        .is_loading_more_search(pid, &keyword, kind);
+                    let loading = state.read(cx).is_loading_more_search(pid, &keyword, kind);
                     let state = state.clone();
                     let kw = keyword.clone();
                     div()
@@ -252,9 +250,7 @@ impl MonoApp {
                                 .disabled(loading)
                                 .on_click(move |_, _, cx| {
                                     let kw = kw.clone();
-                                    state.update(cx, |s, cx| {
-                                        s.load_more_search(pid, kw, kind, cx)
-                                    })
+                                    state.update(cx, |s, cx| s.load_more_search(pid, kw, kind, cx))
                                 }),
                         )
                         .into_any_element()

@@ -534,7 +534,9 @@ mod tests {
             self.rate
         }
         fn total_duration(&self) -> Option<Duration> {
-            Some(Duration::from_secs_f64(self.total as f64 / self.rate as f64))
+            Some(Duration::from_secs_f64(
+                self.total as f64 / self.rate as f64,
+            ))
         }
     }
 
@@ -593,7 +595,10 @@ mod tests {
 
         // Measure steady-state second half.
         let ratio = rms(&wet[2400..]) / rms(&dry[2400..]);
-        assert!((ratio - 2.0).abs() < 0.08, "expected ~2.0x gain, got {ratio}");
+        assert!(
+            (ratio - 2.0).abs() < 0.08,
+            "expected ~2.0x gain, got {ratio}"
+        );
     }
 
     #[test]

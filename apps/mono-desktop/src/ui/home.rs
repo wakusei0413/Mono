@@ -11,9 +11,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt a
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{
-    HomeSection, PlaylistSummary, ProviderId, Track, format_count, format_duration,
-};
+use mono_core::{HomeSection, PlaylistSummary, ProviderId, Track, format_count, format_duration};
 use rust_i18n::t;
 
 use super::MonoApp;
@@ -746,9 +744,8 @@ fn home_track_card(
                                 .right(sz(fab / 4.))
                                 .bottom(sz(fab / 4.))
                                 .child(play_fab(fab_id, fab, accent, h, move |_, _, cx| {
-                                    state_fab.update(cx, |s, cx| {
-                                        s.play_list(&tracks_fab, index, cx)
-                                    })
+                                    state_fab
+                                        .update(cx, |s, cx| s.play_list(&tracks_fab, index, cx))
                                 })),
                         ),
                 )
@@ -765,7 +762,13 @@ fn home_track_card(
                         .child(name),
                 )
                 .when(!artist.is_empty(), |d| {
-                    d.child(div().text_xs().text_color(muted_fg).truncate().child(artist))
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .truncate()
+                            .child(artist),
+                    )
                 }),
         )
         .into_any_element()

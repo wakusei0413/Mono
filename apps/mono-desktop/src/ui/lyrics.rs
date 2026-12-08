@@ -287,7 +287,8 @@ impl MonoApp {
         // Line-level LRC feels snappier ~150ms ahead; word-by-word YRC/QRC is
         // already syllable-accurate so keep a tiny 40ms audio-buffer compensation.
         let lead_ms = if has_words { 40 } else { 150 };
-        let position_ms = (smooth_ms.saturating_add(lead_ms) as i64 + lyric_offset_ms).max(0) as u64;
+        let position_ms =
+            (smooth_ms.saturating_add(lead_ms) as i64 + lyric_offset_ms).max(0) as u64;
 
         let active = lyrics.ready().and_then(|l| l.line_at(position_ms));
         if active_tab == NowTab::Lyrics && lyrics.ready().is_some_and(|l| !l.is_empty()) {
@@ -298,7 +299,8 @@ impl MonoApp {
             }
         }
         let active_chapter_idx = chapters.iter().rposition(|c| c.start_ms <= status_pos_ms);
-        let active_chapter_title = active_chapter_idx.and_then(|i| chapters.get(i).map(|c| c.title.clone()));
+        let active_chapter_title =
+            active_chapter_idx.and_then(|i| chapters.get(i).map(|c| c.title.clone()));
 
         let viewport_h = window.viewport_size().height - player_bar_height() - sz(200.);
         let fs = sz(mono.lyric_font_size);
@@ -505,9 +507,7 @@ impl MonoApp {
                                 },
                             )
                             .when_some(
-                                show_translation
-                                    .then(|| line.translation.clone())
-                                    .flatten(),
+                                show_translation.then(|| line.translation.clone()).flatten(),
                                 |d, tr| {
                                     d.child(
                                         div()
@@ -886,8 +886,9 @@ fn now_header_bar(
                                                     .font_semibold()
                                             })
                                             .when(!show_translation, |el| {
-                                                el.text_color(white().opacity(0.55))
-                                                    .hover(|el| el.text_color(white().opacity(0.88)))
+                                                el.text_color(white().opacity(0.55)).hover(|el| {
+                                                    el.text_color(white().opacity(0.88))
+                                                })
                                             })
                                             .on_click(move |_, _, cx| {
                                                 st_tr.update(cx, |s, cx| {
@@ -912,8 +913,9 @@ fn now_header_bar(
                                                     .font_semibold()
                                             })
                                             .when(!show_romaji, |el| {
-                                                el.text_color(white().opacity(0.55))
-                                                    .hover(|el| el.text_color(white().opacity(0.88)))
+                                                el.text_color(white().opacity(0.55)).hover(|el| {
+                                                    el.text_color(white().opacity(0.88))
+                                                })
                                             })
                                             .on_click(move |_, _, cx| {
                                                 st_rm.update(cx, |s, cx| s.toggle_lyric_romaji(cx))
@@ -944,9 +946,8 @@ fn now_header_bar(
                                             el.bg(white().opacity(0.12)).text_color(white())
                                         })
                                         .on_click(move |_, _, cx| {
-                                            st_minus.update(cx, |s, cx| {
-                                                s.adjust_lyric_offset(-500, cx)
-                                            })
+                                            st_minus
+                                                .update(cx, |s, cx| s.adjust_lyric_offset(-500, cx))
                                         })
                                         .child("−0.5s"),
                                 )
@@ -984,9 +985,8 @@ fn now_header_bar(
                                             el.bg(white().opacity(0.12)).text_color(white())
                                         })
                                         .on_click(move |_, _, cx| {
-                                            st_plus.update(cx, |s, cx| {
-                                                s.adjust_lyric_offset(500, cx)
-                                            })
+                                            st_plus
+                                                .update(cx, |s, cx| s.adjust_lyric_offset(500, cx))
                                         })
                                         .child("+0.5s"),
                                 ),

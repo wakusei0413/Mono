@@ -27,12 +27,11 @@ one of these ways:
   (`vcvars64.bat`). This sets `VCINSTALLDIR` / `LIB`, and rustc then uses that
   environment.
 
-## Theme hot reload
+## Appearance & motion settings
 
-`apps/mono-desktop/theme.toml` is polled while the app runs, and saved changes
-apply immediately. Debug builds read the file from the source tree. Release
-builds read `%APPDATA%\Mono\theme.toml` and create it from the template on the
-first launch.
+Appearance mode, accent color, radii, font sizes, lyric scroll stiffness, and
+smooth wheel-scrolling parameters live in `Settings::theme` (`MonoTheme`,
+persisted in SQLite `mono.db`) and are edited live under Settings → 配色与动效.
 
 ## Jump straight to a page
 
@@ -65,5 +64,4 @@ The app stores these files under the platform config directory
 (`%APPDATA%\Mono` on Windows):
 
 - `netease-session.json`: NetEase cookies. **Do not share this file.**
-- `settings.json`: volume, quality and play mode.
-- `theme.toml`: release builds only.
+- `mono.db`: SQLite database storing settings (including appearance & motion), play history, playback state, and caches.

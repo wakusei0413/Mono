@@ -31,7 +31,11 @@ struct RotatingLogFile {
 impl RotatingLogFile {
     fn open(path: PathBuf, max_bytes: u64) -> Option<Self> {
         rotate_if_oversized(&path, max_bytes);
-        let file = OpenOptions::new().create(true).append(true).open(&path).ok()?;
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
         let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         Some(Self {
             path,

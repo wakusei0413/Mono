@@ -19,7 +19,7 @@ as the first source.
 - **Audio engine**: progressive HTTP streaming into rodio / symphonia, so playback starts after the first few KB. Supports seeking, volume, gapless decoding, and MP3 / FLAC / AAC.
 - **Play queue**: repeat all / repeat one / shuffle, play next, and remove or clear items.
 - **UI**: sidebar, virtualized track lists, a player bar, and a full-window lyrics page. The lyrics page has spring-animated scrolling and an ambient cover backdrop.
-- **`theme.toml` hot reload**: change the accent color, radius, font sizes, and lyric scroll spring, and see the result as soon as you save.
+- **Live appearance & motion settings**: adjust appearance mode, accent color, corner radii, font sizes, lyric scroll spring, and smooth mouse-wheel scrolling in Settings with instant preview.
 
 ## Layout
 
@@ -30,7 +30,7 @@ mono/
 │   ├── mono-audio/             # Audio thread, progressive HTTP stream reader, rodio playback
 │   └── mono-provider-netease/  # NetEase provider (weapi/eapi crypto + endpoints)
 ├── apps/
-│   └── mono-desktop/           # GPUI + gpui-kit desktop client, theme.toml
+│   └── mono-desktop/           # GPUI + gpui-kit desktop client
 └── docs/
 ```
 

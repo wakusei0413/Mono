@@ -82,9 +82,7 @@ mod imp {
     pub fn init() {
         let (maj, min, build) = os_version();
         if is_legacy_windows() {
-            log::info!(
-                "Windows legacy compatibility mode active (NT {maj}.{min}.{build})"
-            );
+            log::info!("Windows legacy compatibility mode active (NT {maj}.{min}.{build})");
             if is_win7() {
                 // DirectComposition (`dcomp.dll`) does not exist on Windows 7.
                 // Force GPUI's HWND SwapChain path so rendering uses DXGI 1.1 / D3D11.
@@ -125,18 +123,14 @@ mod imp {
     unsafe extern "system" fn thunk_co_task_mem_alloc(cb: usize) -> *mut c_void {
         type FnType = unsafe extern "system" fn(usize) -> *mut c_void;
         static PROC: OnceLock<FnType> = OnceLock::new();
-        let f = *PROC.get_or_init(|| unsafe {
-            std::mem::transmute(ole32_proc(c"CoTaskMemAlloc"))
-        });
+        let f = *PROC.get_or_init(|| unsafe { std::mem::transmute(ole32_proc(c"CoTaskMemAlloc")) });
         unsafe { f(cb) }
     }
 
     unsafe extern "system" fn thunk_co_task_mem_free(pv: *const c_void) {
         type FnType = unsafe extern "system" fn(*const c_void);
         static PROC: OnceLock<FnType> = OnceLock::new();
-        let f = *PROC.get_or_init(|| unsafe {
-            std::mem::transmute(ole32_proc(c"CoTaskMemFree"))
-        });
+        let f = *PROC.get_or_init(|| unsafe { std::mem::transmute(ole32_proc(c"CoTaskMemFree")) });
         unsafe { f(pv) }
     }
 

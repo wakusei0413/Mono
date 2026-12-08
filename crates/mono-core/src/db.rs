@@ -15,8 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Lyrics, PlayMode, PlayQueue, ProviderId, Quality, Track, TrackKey, UserProfile, now_ms,
-    storage,
+    Lyrics, PlayMode, PlayQueue, ProviderId, Quality, Track, TrackKey, UserProfile, now_ms, storage,
 };
 
 const DB_FILE: &str = "mono.db";
@@ -530,7 +529,12 @@ impl Database {
             "SELECT position_ms, duration_ms FROM track_positions
              WHERE provider = ?1 AND track_id = ?2",
             params![provider.key(), track_id],
-            |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
+                ))
+            },
         )
         .optional()
         .ok()
@@ -548,9 +552,9 @@ impl Database {
 
     pub fn list_track_positions(&self) -> HashMap<(ProviderId, String), (u64, u64)> {
         let conn = self.conn.lock();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT provider, track_id, position_ms, duration_ms FROM track_positions",
-        ) else {
+        let Ok(mut stmt) = conn
+            .prepare("SELECT provider, track_id, position_ms, duration_ms FROM track_positions")
+        else {
             return HashMap::new();
         };
         let Ok(rows) = stmt.query_map([], |r| {

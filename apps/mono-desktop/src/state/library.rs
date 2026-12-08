@@ -224,8 +224,7 @@ impl AppState {
         let (mine, _) = account.split_playlists();
         mine.into_iter()
             .filter(|p| {
-                !(pid == ProviderId::NetEase
-                    && p.id == mono_provider_netease::CLOUD_PLAYLIST_ID)
+                !(pid == ProviderId::NetEase && p.id == mono_provider_netease::CLOUD_PLAYLIST_ID)
             })
             .cloned()
             .collect()

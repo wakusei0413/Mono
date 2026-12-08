@@ -43,10 +43,7 @@ const KEPT_COOKIES: [&str; 9] = [
 const WBI_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// Backoff delays before retrying a GET rejected by transient risk control.
-const RISK_RETRY_DELAYS: [Duration; 2] = [
-    Duration::from_millis(600),
-    Duration::from_millis(1500),
-];
+const RISK_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(600), Duration::from_millis(1500)];
 
 fn is_risk_control(code: i64) -> bool {
     matches!(code, -352 | -412 | -509 | -799)
@@ -171,7 +168,9 @@ impl Client {
             return Ok(key);
         }
         // `nav` answers -101 when signed out but still carries the keys.
-        let v = self.get_raw(&format!("{API}/x/web-interface/nav"), &[]).await?;
+        let v = self
+            .get_raw(&format!("{API}/x/web-interface/nav"), &[])
+            .await?;
         let stem = |url: &str| {
             url.rsplit('/')
                 .next()
@@ -248,7 +247,11 @@ impl Client {
     }
 
     /// [`Client::get`] owning its arguments, for futures built in closures.
-    pub async fn get_owned(&self, url: String, params: Vec<(&'static str, String)>) -> Result<Value> {
+    pub async fn get_owned(
+        &self,
+        url: String,
+        params: Vec<(&'static str, String)>,
+    ) -> Result<Value> {
         self.get(&url, &params).await
     }
 
@@ -269,8 +272,10 @@ impl Client {
         loop {
             let key = self.mixin_key(force_wbi).await?;
             let signed = sign(params, &key, mono_core::now_ms() / 1000);
-            let refs: Vec<(&str, String)> =
-                signed.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let refs: Vec<(&str, String)> = signed
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.clone()))
+                .collect();
             let v = self.get_raw(url, &refs).await?;
             let code = v["code"].as_i64().unwrap_or(0);
             if code == -403 && !force_wbi {
@@ -302,9 +307,7 @@ impl Client {
         self.ensure_buvid().await?;
         let csrf = self.csrf();
         if csrf.is_empty() {
-            return Err(self
-                .health
-                .expired(t!("error.login_required").into_owned()));
+            return Err(self.health.expired(t!("error.login_required").into_owned()));
         }
         let mut body: Vec<(&str, String)> = form.to_vec();
         body.push(("csrf", csrf));
@@ -346,11 +349,7 @@ impl Client {
             .or_else(|| v["msg"].as_str())
             .unwrap_or_default()
             .to_string();
-        let path = url
-            .split("bilibili.com")
-            .nth(1)
-            .unwrap_or(url)
-            .to_string();
+        let path = url.split("bilibili.com").nth(1).unwrap_or(url).to_string();
         log::warn!("bilibili {path}: code {code} {msg}");
         match code {
             -101 | -111 if self.is_logged_in() => Err(self.health.expired(path)),
@@ -428,9 +427,7 @@ mod tests {
     #[test]
     fn wbi_signature_matches_reference() {
         // Reference values from the public WBI documentation.
-        let key = mixin_key(
-            "7cd084941338484aae1ad9425b84077c4932caff0ff746eab6f01bf08b70ac45",
-        );
+        let key = mixin_key("7cd084941338484aae1ad9425b84077c4932caff0ff746eab6f01bf08b70ac45");
         assert_eq!(key, "ea1db124af3c7062474693fa704f4ff8");
         let signed = sign(
             &[

@@ -13,9 +13,9 @@ use async_trait::async_trait;
 use rust_i18n::t;
 
 use crate::{
-    AlbumSummary, ArtistSummary, Chapter, Chart, ChartSummary, Comment, CommentPage, HomeSection, Lyrics,
-    PlaybackRoute, Playlist, PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, Track,
-    UserProfile,
+    AlbumSummary, ArtistSummary, Chapter, Chart, ChartSummary, Comment, CommentPage, HomeSection,
+    Lyrics, PlaybackRoute, Playlist, PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage,
+    Track, UserProfile,
 };
 
 // ---------------------------------------------------------------- unsupported

@@ -122,7 +122,8 @@ impl MonoApp {
         // A filter that matches nothing here falls back to 全部.
         let filter = s.library_source.filter(|f| sources.contains(f));
         let show_hybrids = filter.is_none() && !hybrid_lists.is_empty();
-        let mixed = filter.is_none() && (sources.len() > 1 || (show_hybrids && !sources.is_empty()));
+        let mixed =
+            filter.is_none() && (sources.len() > 1 || (show_hybrids && !sources.is_empty()));
         let shown: Vec<(ProviderId, Item)> = all
             .into_iter()
             .filter(|(pid, _)| filter.is_none_or(|f| f == *pid))

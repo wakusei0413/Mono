@@ -152,12 +152,14 @@ mod win {
                 let get_pointer_touch_info =
                     crate::win7_compat::get_proc(w!("user32.dll"), c"GetPointerTouchInfo")?;
                 Some(PointerApi {
-                    get_pointer_type: std::mem::transmute::<*const std::ffi::c_void, GetPointerTypeFn>(
-                        get_pointer_type,
-                    ),
-                    get_pointer_info: std::mem::transmute::<*const std::ffi::c_void, GetPointerInfoFn>(
-                        get_pointer_info,
-                    ),
+                    get_pointer_type: std::mem::transmute::<
+                        *const std::ffi::c_void,
+                        GetPointerTypeFn,
+                    >(get_pointer_type),
+                    get_pointer_info: std::mem::transmute::<
+                        *const std::ffi::c_void,
+                        GetPointerInfoFn,
+                    >(get_pointer_info),
                     get_pointer_touch_info: std::mem::transmute::<
                         *const std::ffi::c_void,
                         GetPointerTouchInfoFn,

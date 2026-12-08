@@ -297,7 +297,8 @@ impl DesktopLyricsWindow {
                 self.last_smooth_ms = status_pos_ms;
             }
         }
-        let extra = (now.duration_since(self.clock_at).as_secs_f64() * speed as f64 * 1000.0) as u64;
+        let extra =
+            (now.duration_since(self.clock_at).as_secs_f64() * speed as f64 * 1000.0) as u64;
         let est = self.clock_pos_ms.saturating_add(extra);
         let smooth = est.max(self.last_smooth_ms);
         self.last_smooth_ms = smooth;

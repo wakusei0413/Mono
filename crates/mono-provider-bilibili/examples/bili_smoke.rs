@@ -32,8 +32,10 @@ async fn main() -> anyhow::Result<()> {
             secs.len(),
             secs.iter()
                 .map(|s| match s {
-                    mono_core::HomeSection::TrackGrid { title, items } => (title.as_str(), items.len()),
-                    mono_core::HomeSection::PlaylistGrid { title, items } => (title.as_str(), items.len()),
+                    mono_core::HomeSection::TrackGrid { title, items } =>
+                        (title.as_str(), items.len()),
+                    mono_core::HomeSection::PlaylistGrid { title, items } =>
+                        (title.as_str(), items.len()),
                     mono_core::HomeSection::DailyHero { title, .. } => (title.as_str(), 0),
                 })
                 .collect::<Vec<_>>()
@@ -42,7 +44,10 @@ async fn main() -> anyhow::Result<()> {
     }
     match p.charts().await {
         Ok(list) => {
-            println!("charts: {:?}", list.iter().map(|c| (&c.id, &c.name)).collect::<Vec<_>>());
+            println!(
+                "charts: {:?}",
+                list.iter().map(|c| (&c.id, &c.name)).collect::<Vec<_>>()
+            );
             if let Some(first_chart) = list.first() {
                 match p.chart(&first_chart.id).await {
                     Ok(c) => println!(
@@ -59,10 +64,19 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let page = p.search(&keyword, SearchKind::Tracks, 0, 10).await?;
-    let SearchResults::Tracks(tracks) = page.results else { unreachable!() };
+    let SearchResults::Tracks(tracks) = page.results else {
+        unreachable!()
+    };
     println!("search total {}:", page.total);
     for t in &tracks {
-        println!("  {} | {} | {} | {}ms | album {:?}", t.key.id, t.name, t.artist_names(), t.duration_ms, t.album.id);
+        println!(
+            "  {} | {} | {} | {}ms | album {:?}",
+            t.key.id,
+            t.name,
+            t.artist_names(),
+            t.duration_ms,
+            t.album.id
+        );
     }
     let a = p.search(&keyword, SearchKind::Artists, 0, 5).await?;
     if let SearchResults::Artists(list) = a.results {
@@ -74,7 +88,14 @@ async fn main() -> anyhow::Result<()> {
     let first = tracks.first().cloned().expect("a result");
     match p.stream(first.id(), Quality::Higher).await? {
         PlaybackRoute::Stream(s) => {
-            println!("stream {:?} {}bps dur={:?} exp={:?}\n  {}", s.quality, s.bitrate, s.duration_ms, s.expires_at, &s.url[..s.url.len().min(120)]);
+            println!(
+                "stream {:?} {}bps dur={:?} exp={:?}\n  {}",
+                s.quality,
+                s.bitrate,
+                s.duration_ms,
+                s.expires_at,
+                &s.url[..s.url.len().min(120)]
+            );
             if play {
                 check_playback(&s).await;
             }
@@ -83,12 +104,25 @@ async fn main() -> anyhow::Result<()> {
     }
     println!("qualities: {:?}", p.track_qualities(first.id()).await);
     match p.lyrics(first.id()).await {
-        Ok(l) => println!("lyrics: {} lines, first {:?}", l.lines.len(), l.lines.first().map(|l| &l.text)),
+        Ok(l) => println!(
+            "lyrics: {} lines, first {:?}",
+            l.lines.len(),
+            l.lines.first().map(|l| &l.text)
+        ),
         Err(e) => println!("lyrics error: {e}"),
     }
-    println!("chapters: {:?}", p.chapters(first.id()).await.map(|c| c.len()));
+    println!(
+        "chapters: {:?}",
+        p.chapters(first.id()).await.map(|c| c.len())
+    );
     match p.comments(first.id(), 0, 20).await {
-        Ok(c) => println!("comments total {} hot {} latest {} more {}", c.total, c.hot.len(), c.comments.len(), c.has_more),
+        Ok(c) => println!(
+            "comments total {} hot {} latest {} more {}",
+            c.total,
+            c.hot.len(),
+            c.comments.len(),
+            c.has_more
+        ),
         Err(e) => println!("comments error: {e}"),
     }
     println!("fav count: {:?}", p.track_like_count(first.id()).await);
@@ -99,7 +133,12 @@ async fn main() -> anyhow::Result<()> {
     if let Some(mid) = first.artists.first().map(|a| a.id.clone()) {
         match p.artist(&mid).await {
             Ok((c, t)) => {
-                println!("creator {} uploads {} (archives {})", c.name, t.len(), c.album_count);
+                println!(
+                    "creator {} uploads {} (archives {})",
+                    c.name,
+                    t.len(),
+                    c.album_count
+                );
                 if c.album_count as usize > t.len() {
                     println!(
                         "  page 2 uploads: {:?}",
@@ -113,31 +152,65 @@ async fn main() -> anyhow::Result<()> {
         }
         match p.artist_albums(&mid).await {
             Ok(a) => {
-                println!("collections: {:?}", a.iter().map(|a| (&a.id, &a.name)).collect::<Vec<_>>());
+                println!(
+                    "collections: {:?}",
+                    a.iter().map(|a| (&a.id, &a.name)).collect::<Vec<_>>()
+                );
                 if let Some(first) = a.first() {
-                    println!("  album: {:?}", p.album(&first.id).await.map(|(s, t)| (s.name, t.len())));
+                    println!(
+                        "  album: {:?}",
+                        p.album(&first.id).await.map(|(s, t)| (s.name, t.len()))
+                    );
                 }
             }
             Err(e) => println!("collections error: {e}"),
         }
     }
     if first.album.id.is_empty() {
-        println!("album of single video: {:?}", p.album(first.id()).await.map(|(a, t)| (a.name, t.len())));
+        println!(
+            "album of single video: {:?}",
+            p.album(first.id()).await.map(|(a, t)| (a.name, t.len()))
+        );
     } else {
-        println!("parts: {:?}", p.album(&first.album.id).await.map(|(a, t)| (a.name, t.iter().map(|t| t.key.id.clone()).collect::<Vec<_>>())));
+        println!(
+            "parts: {:?}",
+            p.album(&first.album.id).await.map(|(a, t)| (
+                a.name,
+                t.iter().map(|t| t.key.id.clone()).collect::<Vec<_>>()
+            ))
+        );
     }
 
     if let Ok(Some(me)) = p.current_user().await {
         let pls = p.user_playlists(&me.id).await?;
         for pl in &pls {
-            println!("  playlist {} {} ({}) liked={} by {:?}", pl.id, pl.name, pl.track_count, pl.is_liked, pl.creator.as_ref().map(|c| &c.nickname));
+            println!(
+                "  playlist {} {} ({}) liked={} by {:?}",
+                pl.id,
+                pl.name,
+                pl.track_count,
+                pl.is_liked,
+                pl.creator.as_ref().map(|c| &c.nickname)
+            );
         }
         println!("liked ids: {:?}", p.liked_track_ids(&me.id).await);
         if let Some(pl) = pls.iter().find(|p| !p.is_liked) {
-            println!("playlist {}: {:?}", pl.id, p.playlist(&pl.id).await.map(|p| p.tracks.len()));
+            println!(
+                "playlist {}: {:?}",
+                pl.id,
+                p.playlist(&pl.id).await.map(|p| p.tracks.len())
+            );
         }
-        println!("followings: {:?}", p.followed_artists().await.map(|a| a.len()));
-        println!("feed: {:?}", p.radio(None).await.map(|t| t.iter().map(|t| t.name.clone()).collect::<Vec<_>>()));
+        println!(
+            "followings: {:?}",
+            p.followed_artists().await.map(|a| a.len())
+        );
+        println!(
+            "feed: {:?}",
+            p.radio(None)
+                .await
+                .map(|t| t.iter().map(|t| t.name.clone()).collect::<Vec<_>>())
+        );
     }
     Ok(())
 }
@@ -162,15 +235,27 @@ async fn check_playback(s: &mono_core::StreamSource) {
         replay_gain_db: None,
         bit_depth: None,
         bitrate_kbps: None,
+        decrypt: s.decrypt,
+        body_offset: s.body_offset,
     });
     for i in 0..16 {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let st = player.status();
-        println!("  t+{:.1}s {:?} pos={:?} dur={:?} buf={:.2}", (i + 1) as f32 * 0.5, st.state, st.position, st.duration, st.buffered);
+        println!(
+            "  t+{:.1}s {:?} pos={:?} dur={:?} buf={:.2}",
+            (i + 1) as f32 * 0.5,
+            st.state,
+            st.position,
+            st.duration,
+            st.buffered
+        );
         if i == 7 {
             println!("  seek -> 60s");
             player.seek(Duration::from_secs(60));
         }
     }
-    println!("  events: {:?}", mono_audio::PlaybackBackend::drain_events(&player));
+    println!(
+        "  events: {:?}",
+        mono_audio::PlaybackBackend::drain_events(&player)
+    );
 }

@@ -189,8 +189,7 @@ pub fn init_velopack() {
         let low = arg.to_ascii_lowercase();
         low.starts_with("--veloapp-") || low.starts_with("--squirrel-")
     });
-    if !has_hook_arg
-        && locator::auto_locate_app_manifest(LocationContext::FromCurrentExe).is_err()
+    if !has_hook_arg && locator::auto_locate_app_manifest(LocationContext::FromCurrentExe).is_err()
     {
         log::debug!("updater: running unpacked (no Velopack manifest); skipping VelopackApp hooks");
         return;

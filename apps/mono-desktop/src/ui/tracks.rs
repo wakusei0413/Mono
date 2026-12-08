@@ -24,8 +24,7 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::widgets::{
-    cover, cover_round, own_icon, provider_icon, source_label, source_pill, suppress_autoscroll,
-    sz,
+    cover, cover_round, own_icon, provider_icon, source_label, source_pill, suppress_autoscroll, sz,
 };
 use crate::assets::own;
 use crate::state::{AppState, ArtistTab, Load, LocalLibraryView, Route, TrackPage};
@@ -119,13 +118,16 @@ impl TrackListState {
                 let st = cx.new(|cx| {
                     InputState::new(window, cx).placeholder(t!("tracks.filter_placeholder"))
                 });
-                let sub = cx.subscribe_in(&st, window, |this, _, ev: &InputEvent, window, cx| {
-                    match ev {
-                        InputEvent::Change => cx.notify(),
-                        InputEvent::Blur => this.reclaim_root_focus_if_unfocused(window, cx),
-                        _ => {}
-                    }
-                });
+                let sub =
+                    cx.subscribe_in(
+                        &st,
+                        window,
+                        |this, _, ev: &InputEvent, window, cx| match ev {
+                            InputEvent::Change => cx.notify(),
+                            InputEvent::Blur => this.reclaim_root_focus_if_unfocused(window, cx),
+                            _ => {}
+                        },
+                    );
                 self.filter_input = Some(st.clone());
                 self._filter_sub = Some(sub);
                 st
@@ -301,11 +303,9 @@ impl MonoApp {
         let is_hybrid = matches!(route, Route::HybridPlaylist(_));
         let (cols, card) = super::home::grid_metrics(window);
         let artist_more = match (&route, &albums) {
-            (Route::Artist(pid, id), None) if s.can_load_more_artist(*pid, id) => Some((
-                *pid,
-                id.clone(),
-                s.is_loading_more_artist(*pid, id),
-            )),
+            (Route::Artist(pid, id), None) if s.can_load_more_artist(*pid, id) => {
+                Some((*pid, id.clone(), s.is_loading_more_artist(*pid, id)))
+            }
             _ => None,
         };
         let is_local_all =
@@ -335,8 +335,7 @@ impl MonoApp {
         match s.page(&route) {
             Load::Ready(page) => {
                 let source_tracks = folder_tracks.as_ref().unwrap_or(&page.tracks);
-                let displayed_tracks =
-                    filter_and_sort_tracks(source_tracks, &filter_query, sort);
+                let displayed_tracks = filter_and_sort_tracks(source_tracks, &filter_query, sort);
                 let filtering = !filter_query.trim().is_empty();
                 let show_artist_more = !filtering && artist_more.is_some();
                 let body_items = match &albums {
@@ -436,11 +435,8 @@ impl MonoApp {
                 .size_full();
 
                 if local_view == LocalLibraryView::Folders {
-                    let sidebar = self.render_local_folder_tree(
-                        &folder_tree_nodes,
-                        total_local_tracks,
-                        cx,
-                    );
+                    let sidebar =
+                        self.render_local_folder_tree(&folder_tree_nodes, total_local_tracks, cx);
                     h_flex()
                         .size_full()
                         .min_w_0()
@@ -543,9 +539,7 @@ impl MonoApp {
                                     .rounded(theme.radius)
                                     .cursor_pointer()
                                     .when(all_selected, |d| {
-                                        d.bg(theme.list_active)
-                                            .text_color(accent)
-                                            .font_medium()
+                                        d.bg(theme.list_active).text_color(accent).font_medium()
                                     })
                                     .hover(|d| d.bg(theme.list_hover))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -592,9 +586,7 @@ impl MonoApp {
                                     .rounded(theme.radius)
                                     .cursor_pointer()
                                     .when(is_sel, |d| {
-                                        d.bg(theme.list_active)
-                                            .text_color(accent)
-                                            .font_medium()
+                                        d.bg(theme.list_active).text_color(accent).font_medium()
                                     })
                                     .hover(|d| d.bg(theme.list_hover))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -956,16 +948,12 @@ fn header(
                         .min_w_0()
                         .gap_2()
                         .child(
-                            div()
-                                .text_3xl()
-                                .font_bold()
-                                .line_clamp(2)
-                                .child(
-                                    selected_folder
-                                        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
-                                        .map(ToString::to_string)
-                                        .unwrap_or_else(|| page.title.display()),
-                                ),
+                            div().text_3xl().font_bold().line_clamp(2).child(
+                                selected_folder
+                                    .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| page.title.display()),
+                            ),
                         )
                         .child(
                             div()
@@ -1010,38 +998,35 @@ fn header(
                                 .children(local_actions)
                                 .children(clear_recent)
                                 .when(show_filter_bar, |h| {
-                                    h.child(div().flex_1())
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .when(filtering, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(format!(
-                                                                "{} / {}",
-                                                                displayed_tracks.len(),
-                                                                page.tracks.len()
-                                                            )),
-                                                    )
-                                                })
-                                                .child(
-                                                    div().w(sz(210.)).child(suppress_autoscroll(
-                                                        Input::new(filter_input)
-                                                            .small()
-                                                            .prefix(
-                                                                Icon::new(IconName::Search)
-                                                                    .xsmall()
-                                                                    .text_color(
-                                                                        theme.muted_foreground,
-                                                                    ),
-                                                            )
-                                                            .cleanable(true),
-                                                    )),
-                                                ),
-                                        )
+                                    h.child(div().flex_1()).child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .when(filtering, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "{} / {}",
+                                                            displayed_tracks.len(),
+                                                            page.tracks.len()
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                div().w(sz(210.)).child(suppress_autoscroll(
+                                                    Input::new(filter_input)
+                                                        .small()
+                                                        .prefix(
+                                                            Icon::new(IconName::Search)
+                                                                .xsmall()
+                                                                .text_color(theme.muted_foreground),
+                                                        )
+                                                        .cleanable(true),
+                                                )),
+                                            ),
+                                    )
                                 }),
                         ),
                 ),
@@ -1245,7 +1230,11 @@ fn sortable_column_header(app: &Entity<MonoApp>, sort: TrackSort, cx: &App) -> i
                 })
                 .hover(|d| d.text_color(theme.foreground))
                 .on_click(sort_click(SortCol::Title))
-                .child(format!("{}{}", t!("tracks.col_title"), indicator(SortCol::Title))),
+                .child(format!(
+                    "{}{}",
+                    t!("tracks.col_title"),
+                    indicator(SortCol::Title)
+                )),
         )
         .child(
             div()
@@ -1257,7 +1246,11 @@ fn sortable_column_header(app: &Entity<MonoApp>, sort: TrackSort, cx: &App) -> i
                 })
                 .hover(|d| d.text_color(theme.foreground))
                 .on_click(sort_click(SortCol::Album))
-                .child(format!("{}{}", t!("tracks.col_album"), indicator(SortCol::Album))),
+                .child(format!(
+                    "{}{}",
+                    t!("tracks.col_album"),
+                    indicator(SortCol::Album)
+                )),
         )
         .child(div().w(sz(40.)).text_center().child(t!("tracks.col_liked")))
         .child(
@@ -1626,10 +1619,9 @@ fn track_row_inner(
                                 })
                                 .when_some(progress_pct, |h, pct| {
                                     h.child(
-                                        Tag::secondary()
-                                            .outline()
-                                            .xsmall()
-                                            .child(t!("tracks.progress_pct", pct = pct).into_owned()),
+                                        Tag::secondary().outline().xsmall().child(
+                                            t!("tracks.progress_pct", pct = pct).into_owned(),
+                                        ),
                                     )
                                 })
                                 .child({

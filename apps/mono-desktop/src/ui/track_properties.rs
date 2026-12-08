@@ -185,32 +185,18 @@ fn signal_row(
         .px_3p5()
         .gap_3()
         .items_stretch()
-        .when(!is_last, |d| d.border_b_1().border_color(theme.border.opacity(0.55)))
+        .when(!is_last, |d| {
+            d.border_b_1().border_color(theme.border.opacity(0.55))
+        })
         // Left continuous signal rail with centered status node
         .child(
             v_flex()
                 .w(sz(16.))
                 .flex_none()
                 .items_center()
-                .child(
-                    div()
-                        .w(sz(1.5))
-                        .flex_1()
-                        .when(!is_first, |d| d.bg(rail)),
-                )
-                .child(
-                    div()
-                        .size(sz(8.))
-                        .flex_none()
-                        .rounded_full()
-                        .bg(dot_color),
-                )
-                .child(
-                    div()
-                        .w(sz(1.5))
-                        .flex_1()
-                        .when(!is_last, |d| d.bg(rail)),
-                ),
+                .child(div().w(sz(1.5)).flex_1().when(!is_first, |d| d.bg(rail)))
+                .child(div().size(sz(8.)).flex_none().rounded_full().bg(dot_color))
+                .child(div().w(sz(1.5)).flex_1().when(!is_last, |d| d.bg(rail))),
         )
         // Middle: title + compact technical readout
         .child(
@@ -220,13 +206,7 @@ fn signal_row(
                 .py_2p5()
                 .justify_center()
                 .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .truncate()
-                        .child(title.into()),
-                )
+                .child(div().text_sm().font_medium().truncate().child(title.into()))
                 .child(
                     div()
                         .text_xs()
@@ -236,13 +216,7 @@ fn signal_row(
                 ),
         )
         // Right: inline live control
-        .child(
-            h_flex()
-                .flex_none()
-                .py_2()
-                .items_center()
-                .child(right),
-        )
+        .child(h_flex().flex_none().py_2().items_center().child(right))
 }
 
 fn format_crossfade_short(ms: u32) -> String {
@@ -346,7 +320,12 @@ impl Render for SignalPathView {
             } else {
                 t!("signal_path.verdict_exclusive_dsp").into_owned()
             };
-            (dsp_blue, title, dsp_blue.opacity(0.08), dsp_blue.opacity(0.30))
+            (
+                dsp_blue,
+                title,
+                dsp_blue.opacity(0.08),
+                dsp_blue.opacity(0.30),
+            )
         } else if sp.resampled {
             (
                 amber,
@@ -438,7 +417,11 @@ impl Render for SignalPathView {
                 .py_1()
                 .rounded(theme.radius)
                 .bg(theme.secondary.opacity(0.65))
-                .child(provider_icon(pid).size(sz(12.)).text_color(rgb(pid.color())))
+                .child(
+                    provider_icon(pid)
+                        .size(sz(12.))
+                        .text_color(rgb(pid.color())),
+                )
                 .child(div().text_xs().text_color(muted).child(pid.name()))
                 .into_any_element()
         } else {
@@ -849,9 +832,7 @@ impl Render for SignalPathView {
                                                 .child(out_flow.clone()),
                                         )
                                     })
-                                    .when(src_flow.is_empty(), |h| {
-                                        h.child(t!("signal_path.idle"))
-                                    }),
+                                    .when(src_flow.is_empty(), |h| h.child(t!("signal_path.idle"))),
                             ),
                     )
                     .when(wasapi_supported || asio_supported, |h| {
@@ -882,29 +863,32 @@ impl Render for SignalPathView {
                                 .gap(sz(2.))
                                 .rounded(theme.radius)
                                 .bg(theme.secondary.opacity(0.75))
-                                .children(modes.into_iter().map(|(mode, key, label, supported)| {
-                                    let st = state_mode.clone();
-                                    let selected = output_mode_req == mode;
-                                    let active_c = if sp.bit_perfect { emerald } else { dsp_blue };
-                                    Button::new(SharedString::from(format!("sp-mode-{key}")))
-                                        .xsmall()
-                                        .label(label)
-                                        .disabled(!supported)
-                                        .selected(selected)
-                                        .when(selected && mode.is_exclusive(), |b| {
-                                            b.outline()
-                                                .bg(theme.background)
-                                                .border_color(active_c.opacity(0.55))
-                                                .text_color(active_c)
-                                        })
-                                        .when(selected && !mode.is_exclusive(), |b| {
-                                            b.outline().bg(theme.background)
-                                        })
-                                        .when(!selected, |b| b.ghost().text_color(muted))
-                                        .on_click(move |_, _, cx| {
-                                            st.update(cx, |s, cx| s.set_output_mode(mode, cx));
-                                        })
-                                })),
+                                .children(modes.into_iter().map(
+                                    |(mode, key, label, supported)| {
+                                        let st = state_mode.clone();
+                                        let selected = output_mode_req == mode;
+                                        let active_c =
+                                            if sp.bit_perfect { emerald } else { dsp_blue };
+                                        Button::new(SharedString::from(format!("sp-mode-{key}")))
+                                            .xsmall()
+                                            .label(label)
+                                            .disabled(!supported)
+                                            .selected(selected)
+                                            .when(selected && mode.is_exclusive(), |b| {
+                                                b.outline()
+                                                    .bg(theme.background)
+                                                    .border_color(active_c.opacity(0.55))
+                                                    .text_color(active_c)
+                                            })
+                                            .when(selected && !mode.is_exclusive(), |b| {
+                                                b.outline().bg(theme.background)
+                                            })
+                                            .when(!selected, |b| b.ghost().text_color(muted))
+                                            .on_click(move |_, _, cx| {
+                                                st.update(cx, |s, cx| s.set_output_mode(mode, cx));
+                                            })
+                                    },
+                                )),
                         )
                     }),
             )
@@ -1288,75 +1272,79 @@ impl MonoApp {
             let state_switch = state.clone();
             let app_signal = app.clone();
 
-            dialog
-                .title(t!("properties.title"))
-                .w(sz(520.))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_4()
-                        .pt_2()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .gap_3p5()
-                                .items_center()
-                                .child(cover(track.album.cover_url.as_deref(), 64., cx))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_base()
-                                                .font_bold()
-                                                .truncate()
-                                                .child(track.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(muted)
-                                                .truncate()
-                                                .child(format!(
-                                                    "{} · {}",
-                                                    track.artist_names(),
-                                                    if track.album.name.is_empty() {
-                                                        "-"
-                                                    } else {
-                                                        &track.album.name
-                                                    }
-                                                )),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(
-                                                    provider_icon(pid)
-                                                        .size(sz(12.))
-                                                        .text_color(rgb(pid.color())),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(muted)
-                                                        .child(pid.name()),
-                                                )
-                                                .when(takeover.is_some(), |h| {
-                                                    h.child(
-                                                        Tag::success().xsmall().child(
-                                                            t!("signal_path.takeover_badge"),
-                                                        ),
-                                                    )
-                                                }),
+            dialog.title(t!("properties.title")).w(sz(520.)).child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_4()
+                    .pt_2()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_3p5()
+                            .items_center()
+                            .child(cover(track.album.cover_url.as_deref(), 64., cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_bold()
+                                            .truncate()
+                                            .child(track.name.clone()),
+                                    )
+                                    .child(div().text_xs().text_color(muted).truncate().child(
+                                        format!(
+                                            "{} · {}",
+                                            track.artist_names(),
+                                            if track.album.name.is_empty() {
+                                                "-"
+                                            } else {
+                                                &track.album.name
+                                            }
                                         ),
-                                ),
-                        )
-                        .child(
+                                    ))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                provider_icon(pid)
+                                                    .size(sz(12.))
+                                                    .text_color(rgb(pid.color())),
+                                            )
+                                            .child(
+                                                div().text_xs().text_color(muted).child(pid.name()),
+                                            )
+                                            .when(takeover.is_some(), |h| {
+                                                h.child(
+                                                    Tag::success()
+                                                        .xsmall()
+                                                        .child(t!("signal_path.takeover_badge")),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(muted)
+                                    .child(t!("properties.audio_specs")),
+                            )
+                            .child(specs_card),
+                    )
+                    .when_some(file_path, |v, path| {
+                        let reveal_path = path.clone();
+                        v.child(
                             v_flex()
                                 .gap_1p5()
                                 .child(
@@ -1364,113 +1352,95 @@ impl MonoApp {
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(muted)
-                                        .child(t!("properties.audio_specs")),
+                                        .child(t!("properties.file_location")),
                                 )
-                                .child(specs_card),
-                        )
-                        .when_some(file_path, |v, path| {
-                            let reveal_path = path.clone();
-                            v.child(
-                                v_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(muted)
-                                            .child(t!("properties.file_location")),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .w_full()
-                                            .min_w_0()
-                                            .px_3()
-                                            .py_2p5()
-                                            .gap_2()
-                                            .rounded(theme.radius)
-                                            .bg(theme.secondary.opacity(0.45))
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .text_xs()
-                                                    .text_color(theme.foreground)
-                                                    .child(path.display().to_string()),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .justify_end()
-                                                    .when(takeover.is_some(), |h| {
-                                                        let state_sw = state_switch.clone();
-                                                        h.child(
-                                                            Button::new("props-use-online")
-                                                                .xsmall()
-                                                                .outline()
-                                                                .label(t!("signal_path.use_online"))
-                                                                .on_click(move |_, window, cx| {
-                                                                    state_sw.update(cx, |s, cx| {
-                                                                        s.play_original_online_stream(
-                                                                            cx,
-                                                                        );
-                                                                    });
-                                                                    window.close_dialog(cx);
-                                                                }),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        Button::new("props-reveal-file")
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .px_3()
+                                        .py_2p5()
+                                        .gap_2()
+                                        .rounded(theme.radius)
+                                        .bg(theme.secondary.opacity(0.45))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(path.display().to_string()),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .justify_end()
+                                                .when(takeover.is_some(), |h| {
+                                                    let state_sw = state_switch.clone();
+                                                    h.child(
+                                                        Button::new("props-use-online")
                                                             .xsmall()
                                                             .outline()
-                                                            .icon(lucide("folder-open"))
-                                                            .label(t!("properties.reveal_in_folder"))
-                                                            .on_click(move |_, _, _| {
-                                                                AppState::reveal_in_file_manager(
-                                                                    &reveal_path,
-                                                                );
+                                                            .label(t!("signal_path.use_online"))
+                                                            .on_click(move |_, window, cx| {
+                                                                state_sw.update(cx, |s, cx| {
+                                                                    s.play_original_online_stream(
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                                window.close_dialog(cx);
                                                             }),
-                                                    ),
-                                            ),
-                                    ),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap_2()
-                                .when(is_current, |h| {
-                                    let app_sp = app_signal.clone();
-                                    h.child(
-                                        Button::new("props-open-signal-path")
-                                            .outline()
-                                            .icon(lucide("activity"))
-                                            .label(t!("signal_path.title"))
-                                            .on_click(move |_, window, cx| {
-                                                window.close_dialog(cx);
-                                                app_sp.update(cx, |this, cx| {
-                                                    this.open_signal_path_dialog(window, cx);
-                                                });
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    Button::new("props-close")
-                                        .outline()
-                                        .label(t!("common.close"))
-                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                                    )
+                                                })
+                                                .child(
+                                                    Button::new("props-reveal-file")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .icon(lucide("folder-open"))
+                                                        .label(t!("properties.reveal_in_folder"))
+                                                        .on_click(move |_, _, _| {
+                                                            AppState::reveal_in_file_manager(
+                                                                &reveal_path,
+                                                            );
+                                                        }),
+                                                ),
+                                        ),
                                 ),
-                        ),
-                )
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_2()
+                            .when(is_current, |h| {
+                                let app_sp = app_signal.clone();
+                                h.child(
+                                    Button::new("props-open-signal-path")
+                                        .outline()
+                                        .icon(lucide("activity"))
+                                        .label(t!("signal_path.title"))
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            app_sp.update(cx, |this, cx| {
+                                                this.open_signal_path_dialog(window, cx);
+                                            });
+                                        }),
+                                )
+                            })
+                            .child(
+                                Button::new("props-close")
+                                    .outline()
+                                    .label(t!("common.close"))
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
+                    ),
+            )
         });
     }
 
     /// Open the live interactive Signal Path & Audio Output Control Center.
-    pub(super) fn open_signal_path_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn open_signal_path_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
         let app = cx.entity().clone();
         let view = cx.new(|cx| SignalPathView::new(state, app, window, cx));

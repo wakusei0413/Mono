@@ -138,12 +138,8 @@ struct AsioChannelInfo {
 struct AsioCallbacks {
     buffer_switch: unsafe extern "C" fn(double_buffer_index: i32, direct_process: i32),
     sample_rate_changed: unsafe extern "C" fn(sample_rate: f64),
-    asio_message: unsafe extern "C" fn(
-        selector: i32,
-        value: i32,
-        message: *mut c_void,
-        opt: *mut f64,
-    ) -> i32,
+    asio_message:
+        unsafe extern "C" fn(selector: i32, value: i32, message: *mut c_void, opt: *mut f64) -> i32,
     buffer_switch_time_info: unsafe extern "C" fn(
         params: *mut c_void,
         double_buffer_index: i32,
@@ -154,8 +150,11 @@ struct AsioCallbacks {
 /// Binary-exact COM vtable for `IASIO` on Windows x86_64.
 #[repr(C)]
 struct AsioVtbl {
-    query_interface:
-        unsafe extern "system" fn(this: *mut AsioRaw, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT,
+    query_interface: unsafe extern "system" fn(
+        this: *mut AsioRaw,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT,
     add_ref: unsafe extern "system" fn(this: *mut AsioRaw) -> u32,
     release: unsafe extern "system" fn(this: *mut AsioRaw) -> u32,
     init: unsafe extern "system" fn(this: *mut AsioRaw, sys_handle: *mut c_void) -> i32,
@@ -365,7 +364,13 @@ pub fn list_drivers() -> Vec<AsioDriverInfo> {
         let sub_wide = to_wide(&sub_name);
         let mut sub_key = HKEY::default();
         if unsafe {
-            RegOpenKeyExW(root, PCWSTR(sub_wide.as_ptr()), Some(0), KEY_READ, &mut sub_key)
+            RegOpenKeyExW(
+                root,
+                PCWSTR(sub_wide.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut sub_key,
+            )
         }
         .is_err()
         {
@@ -761,22 +766,28 @@ impl AsioStream {
             .map_err(|e| format!("spawn ASIO thread failed: {e}"))?;
 
         match init_rx.recv() {
-            Ok(Ok((mixer, device_name, sample_rate, channels, sample_type, buffer_size, event_raw))) => {
-                Ok(Self {
-                    mixer,
-                    stop,
-                    alive,
-                    open_panel,
-                    reset_requested,
-                    event_raw,
-                    thread: Some(thread),
-                    device_name,
-                    sample_rate,
-                    channels,
-                    sample_type,
-                    buffer_size,
-                })
-            }
+            Ok(Ok((
+                mixer,
+                device_name,
+                sample_rate,
+                channels,
+                sample_type,
+                buffer_size,
+                event_raw,
+            ))) => Ok(Self {
+                mixer,
+                stop,
+                alive,
+                open_panel,
+                reset_requested,
+                event_raw,
+                thread: Some(thread),
+                device_name,
+                sample_rate,
+                channels,
+                sample_type,
+                buffer_size,
+            }),
             Ok(Err(err)) => {
                 let _ = thread.join();
                 Err(err)

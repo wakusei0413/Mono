@@ -80,7 +80,10 @@ impl<'a> Cur<'a> {
         Self { d, p: 0 }
     }
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        let s = self.d.get(self.p..self.p + n).ok_or_else(|| bad("short box"))?;
+        let s = self
+            .d
+            .get(self.p..self.p + n)
+            .ok_or_else(|| bad("short box"))?;
         self.p += n;
         Ok(s)
     }
@@ -135,7 +138,10 @@ fn children(d: &[u8]) -> Vec<([u8; 4], &[u8])> {
 }
 
 fn child<'a>(d: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
-    children(d).into_iter().find(|(k, _)| k == kind).map(|(_, b)| b)
+    children(d)
+        .into_iter()
+        .find(|(k, _)| k == kind)
+        .map(|(_, b)| b)
 }
 
 /// MPEG-4 descriptor length (1–4 bytes, 7 bits each).
@@ -514,8 +520,8 @@ impl<R: Read + Seek> Fmp4Source<R> {
         } else {
             span
         };
-        let total = (ticks > 0)
-            .then(|| Duration::from_secs_f64(ticks as f64 / track.timescale as f64));
+        let total =
+            (ticks > 0).then(|| Duration::from_secs_f64(ticks as f64 / track.timescale as f64));
         let mut src = Self {
             reader,
             channels: track.params.channels.map_or(2, |c| c.count() as u16),

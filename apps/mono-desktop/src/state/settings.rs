@@ -62,9 +62,60 @@ impl AppState {
     pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
         self.settings.ui_scale = scale.clamp(0.8, 1.6);
         crate::ui::widgets::set_scale(self.settings.ui_scale * UI_BASE);
-        crate::theme::reapply(cx);
+        crate::theme::apply(&self.settings.theme, None, cx);
         self.save_settings();
         cx.notify();
+    }
+
+    pub fn set_theme(
+        &mut self,
+        theme: crate::theme::MonoTheme,
+        persist: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = theme.sanitized();
+        let changed = self.settings.theme != next;
+        if changed {
+            self.settings.theme = next;
+            crate::theme::apply(&self.settings.theme, window, cx);
+            cx.notify();
+        }
+        if persist {
+            self.save_settings();
+        }
+    }
+
+    pub fn set_theme_mode(
+        &mut self,
+        mode: crate::theme::AppearanceMode,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.settings.theme.clone();
+        next.mode = mode;
+        self.set_theme(next, true, window, cx);
+    }
+
+    pub fn set_theme_accent(&mut self, accent: String, persist: bool, cx: &mut Context<Self>) {
+        let mut next = self.settings.theme.clone();
+        next.accent = accent;
+        self.set_theme(next, persist, None, cx);
+    }
+
+    pub fn update_theme_field(
+        &mut self,
+        persist: bool,
+        edit: impl FnOnce(&mut crate::theme::MonoTheme),
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.settings.theme.clone();
+        edit(&mut next);
+        self.set_theme(next, persist, None, cx);
+    }
+
+    pub fn reset_theme(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.set_theme(crate::theme::MonoTheme::default(), true, window, cx);
     }
 
     pub fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
@@ -201,13 +252,11 @@ impl AppState {
     /// WASAPI Exclusive (on Windows), and bypasses ReplayGain, PEQ, crossfade,
     /// and speed changes without altering user volume.
     pub fn enable_direct_chain(&mut self, cx: &mut Context<Self>) {
-        if self.settings.output_mode != OutputMode::Asio
-            && mono_audio::supports_wasapi_exclusive()
+        if self.settings.output_mode != OutputMode::Asio && mono_audio::supports_wasapi_exclusive()
         {
             self.settings.output_mode = OutputMode::WasapiExclusive;
         }
-        self.settings.wasapi_exclusive =
-            self.settings.output_mode == OutputMode::WasapiExclusive;
+        self.settings.wasapi_exclusive = self.settings.output_mode == OutputMode::WasapiExclusive;
         self.settings.replay_gain_mode = ReplayGainMode::Off;
         self.settings.normalize = false;
         self.settings.eq.enabled = false;
