@@ -25,6 +25,8 @@ use crate::ui::widgets::{img_resource, scale};
 const TEX_W: u32 = 192;
 const TEX_H: u32 = 120;
 const MAX_CACHED_BACKDROPS: usize = 6;
+/// A 24 logical-pixel blur at the standard window size, in mesh texels.
+const GLASS_BLUR_SIGMA: f32 = 3.6;
 const CROSSFADE_DURATION: Duration = Duration::from_millis(550);
 
 /// Perceptual color in Bjorn Ottosson's Oklab space.
@@ -100,13 +102,51 @@ impl BackdropPalette {
     }
 }
 
+#[derive(Clone)]
+struct BackdropFrame {
+    mesh: Arc<RenderImage>,
+    glass: Option<Arc<RenderImage>>,
+}
+
+impl BackdropFrame {
+    fn new(palette: &BackdropPalette, frost: bool) -> Self {
+        let raw = render_mesh_bgra(palette, TEX_W, TEX_H);
+        let image = RgbaImage::from_raw(TEX_W, TEX_H, raw).expect("exact BGRA buffer size");
+        let glass = frost.then(|| {
+            Arc::new(RenderImage::new(vec![Frame::new(image::imageops::blur(
+                &image,
+                GLASS_BLUR_SIGMA,
+            ))]))
+        });
+        Self {
+            mesh: Arc::new(RenderImage::new(vec![Frame::new(image)])),
+            glass,
+        }
+    }
+
+    fn image(&self, glass: bool) -> Arc<RenderImage> {
+        if glass && let Some(image) = &self.glass {
+            return image.clone();
+        }
+        self.mesh.clone()
+    }
+
+    fn drop_atlas_images(self, cx: &mut App) {
+        cx.drop_image(self.mesh, None);
+        if let Some(image) = self.glass {
+            cx.drop_image(image, None);
+        }
+    }
+}
+
 /// Manages cover color extraction, texture caching, and track-change crossfades.
 pub struct BackdropController {
-    default_image: Arc<RenderImage>,
-    cache: HashMap<String, (Arc<RenderImage>, Instant)>,
+    default_image: BackdropFrame,
+    cache: HashMap<String, (BackdropFrame, Instant)>,
     active_key: Option<String>,
-    current: Arc<RenderImage>,
-    previous: Option<(Arc<RenderImage>, Instant)>,
+    current: BackdropFrame,
+    previous: Option<(BackdropFrame, Instant)>,
+    frost: bool,
     /// Cover URL currently being processed on the background thread.
     in_flight: Option<String>,
     /// Latest cover URL requested by the UI (guards stale background finishes).
@@ -115,13 +155,18 @@ pub struct BackdropController {
 
 impl BackdropController {
     pub fn new() -> Self {
-        let default_image = synthesize_backdrop(&BackdropPalette::default_neutral());
+        Self::with_frost(false)
+    }
+
+    pub fn with_frost(frost: bool) -> Self {
+        let default_image = BackdropFrame::new(&BackdropPalette::default_neutral(), frost);
         Self {
             current: default_image.clone(),
             default_image,
             cache: HashMap::new(),
             active_key: None,
             previous: None,
+            frost,
             in_flight: None,
             wanted_key: None,
         }
@@ -187,9 +232,10 @@ impl BackdropController {
         let url_owned = url.to_string();
         self.in_flight = Some(url_owned.clone());
 
+        let frost = self.frost;
         let bg_task = cx
             .background_executor()
-            .spawn(async move { backdrop_from_render_image(&cover_img) });
+            .spawn(async move { backdrop_from_render_image(&cover_img, frost) });
 
         cx.spawn_in(window, async move |this, cx| {
             let rendered = bg_task.await;
@@ -214,8 +260,8 @@ impl BackdropController {
         .detach();
     }
 
-    fn transition_to(&mut self, next: Arc<RenderImage>) {
-        if self.current.id == next.id {
+    fn transition_to(&mut self, next: BackdropFrame) {
+        if self.current.mesh.id == next.mesh.id {
             return;
         }
         let prev = std::mem::replace(&mut self.current, next);
@@ -225,42 +271,42 @@ impl BackdropController {
     fn insert_cached(
         &mut self,
         key: String,
-        image: Arc<RenderImage>,
+        image: BackdropFrame,
         _window: &mut Window,
         cx: &mut App,
     ) {
         self.cache.insert(key, (image, Instant::now()));
         while self.cache.len() > MAX_CACHED_BACKDROPS {
-            let current_id = self.current.id;
-            let prev_id = self.previous.as_ref().map(|(img, _)| img.id);
+            let current_id = self.current.mesh.id;
+            let prev_id = self.previous.as_ref().map(|(img, _)| img.mesh.id);
             let oldest = self
                 .cache
                 .iter()
-                .filter(|(_, (img, _))| img.id != current_id && Some(img.id) != prev_id)
+                .filter(|(_, (img, _))| img.mesh.id != current_id && Some(img.mesh.id) != prev_id)
                 .min_by_key(|(_, (_, t))| *t)
                 .map(|(k, _)| k.clone());
             let Some(evict_key) = oldest else {
                 break;
             };
             if let Some((evicted, _)) = self.cache.remove(&evict_key) {
-                cx.drop_image(evicted, None);
+                evicted.drop_atlas_images(cx);
             }
         }
     }
 
     /// Drop cached backdrop textures other than the active one when hidden.
     pub fn trim_background(&mut self, cx: &mut App) {
-        let current_id = self.current.id;
-        let prev_id = self.previous.as_ref().map(|(img, _)| img.id);
+        let current_id = self.current.mesh.id;
+        let prev_id = self.previous.as_ref().map(|(img, _)| img.mesh.id);
         let drop_keys: Vec<String> = self
             .cache
             .iter()
-            .filter(|(_, (img, _))| img.id != current_id && Some(img.id) != prev_id)
+            .filter(|(_, (img, _))| img.mesh.id != current_id && Some(img.mesh.id) != prev_id)
             .map(|(k, _)| k.clone())
             .collect();
         for key in drop_keys {
             if let Some((evicted, _)) = self.cache.remove(&key) {
-                cx.drop_image(evicted, None);
+                evicted.drop_atlas_images(cx);
             }
         }
         self.cache.shrink_to_fit();
@@ -274,6 +320,16 @@ impl BackdropController {
     /// [`Self::render`] for a rounded card: content masks are rectangular, so
     /// the images carry the corner radius themselves.
     pub fn render_rounded(&mut self, window: &mut Window, radius: Pixels) -> AnyElement {
+        self.render_layer(window, radius, false)
+    }
+
+    /// The player bar sits over the same mesh as the lyrics. Paint its blurred
+    /// copy at the same scale and clip it to the bar's strip in the page.
+    pub fn render_glass(&mut self, window: &mut Window) -> AnyElement {
+        self.render_layer(window, px(0.), true)
+    }
+
+    fn render_layer(&mut self, window: &mut Window, radius: Pixels, glass: bool) -> AnyElement {
         let mut fade_alpha = 1.0_f32;
         let mut prev_img = None;
 
@@ -285,12 +341,12 @@ impl BackdropController {
             } else {
                 // Smooth ease-out cubic crossfade; stops requesting frames once settled.
                 fade_alpha = 1.0 - (1.0 - raw_t).powi(3);
-                prev_img = Some(prev.clone());
+                prev_img = Some(prev.image(glass));
                 window.request_animation_frame();
             }
         }
 
-        let current = self.current.clone();
+        let current = self.current.image(glass);
         div()
             .absolute()
             .inset_0()
@@ -320,7 +376,7 @@ impl BackdropController {
 }
 
 /// Extract palette from a GPUI `RenderImage` (BGRA) and synthesize its backdrop.
-fn backdrop_from_render_image(source: &RenderImage) -> Option<Arc<RenderImage>> {
+fn backdrop_from_render_image(source: &RenderImage, frost: bool) -> Option<BackdropFrame> {
     let bytes = source.as_bytes(0)?;
     let sz = source.size(0);
     let w = sz.width.0.max(0) as u32;
@@ -329,7 +385,7 @@ fn backdrop_from_render_image(source: &RenderImage) -> Option<Arc<RenderImage>> 
         return None;
     }
     let palette = extract_palette_from_bgra(bytes, w, h);
-    Some(synthesize_backdrop(&palette))
+    Some(BackdropFrame::new(&palette, frost))
 }
 
 /// Extract a harmonized 4-color dark-surface palette from BGRA pixels.
@@ -390,13 +446,13 @@ pub fn extract_palette_from_bgra(bgra: &[u8], width: u32, height: u32) -> Backdr
 
     // Detect monochrome / near-grayscale covers so we keep an editorial tonal
     // look instead of inventing artificial hues.
-    let max_chroma = clusters
-        .iter()
-        .filter(|c| c.weight >= 0.025)
-        .map(|c| c.color.chroma())
-        .fold(0.0_f32, f32::max);
+    let has_color = |c: &Cluster| {
+        let chroma = c.color.chroma();
+        c.weight >= 0.02
+            && (chroma >= 0.032 || chroma >= 0.014 && chroma >= 0.13 * c.color.l.max(0.10))
+    };
 
-    if max_chroma < 0.032 {
+    if !clusters.iter().any(has_color) {
         let tint_c = mean.chroma().min(0.014);
         let tint_h = mean.hue();
         return BackdropPalette {
@@ -414,6 +470,7 @@ pub fn extract_palette_from_bgra(bgra: &[u8], width: u32, height: u32) -> Backdr
     let mut primary_ranked: Vec<(usize, f32)> = clusters
         .iter()
         .enumerate()
+        .filter(|(_, c)| has_color(c))
         .map(|(i, c)| {
             let chroma = c.color.chroma();
             let midtone = 1.0 - ((c.color.l - 0.52).abs() / 0.56).clamp(0.0, 0.72);
@@ -429,6 +486,7 @@ pub fn extract_palette_from_bgra(bgra: &[u8], width: u32, height: u32) -> Backdr
     let mut accent_ranked: Vec<(usize, f32)> = clusters
         .iter()
         .enumerate()
+        .filter(|(_, c)| has_color(c))
         .map(|(i, c)| {
             let chroma = c.color.chroma();
             let midtone = 1.0 - ((c.color.l - 0.55).abs() / 0.55).clamp(0.0, 0.78);
@@ -510,10 +568,10 @@ pub fn extract_palette_from_bgra(bgra: &[u8], width: u32, height: u32) -> Backdr
 
     // Sculpt each role into the dark-luxury tonal window so the page glows with
     // the cover's true identity while keeping white lyrics & controls crisp.
-    let base = sculpt_role(base_raw, (0.16, 0.235), (0.022, 0.065), 0.82);
-    let primary = sculpt_role(primary_raw, (0.40, 0.54), (0.060, 0.150), 1.18);
-    let secondary = sculpt_role(secondary_raw, (0.285, 0.41), (0.048, 0.125), 1.08);
-    let accent = sculpt_role(accent_raw, (0.38, 0.52), (0.058, 0.145), 1.12);
+    let base = sculpt_role(base_raw, (0.16, 0.235), (0.012, 0.047), 0.72);
+    let primary = sculpt_role(primary_raw, (0.45, 0.56), (0.075, 0.160), 1.30);
+    let secondary = sculpt_role(secondary_raw, (0.30, 0.41), (0.057, 0.127), 1.14);
+    let accent = sculpt_role(accent_raw, (0.42, 0.54), (0.068, 0.150), 1.24);
 
     BackdropPalette {
         base,
@@ -522,13 +580,6 @@ pub fn extract_palette_from_bgra(bgra: &[u8], width: u32, height: u32) -> Backdr
         accent,
         seed_angle: primary.hue(),
     }
-}
-
-/// Synthesize a smooth, band-free BGRA `RenderImage` from a 4-color palette.
-pub fn synthesize_backdrop(palette: &BackdropPalette) -> Arc<RenderImage> {
-    let raw = render_mesh_bgra(palette, TEX_W, TEX_H);
-    let img = RgbaImage::from_raw(TEX_W, TEX_H, raw).expect("exact BGRA buffer size");
-    Arc::new(RenderImage::new(vec![Frame::new(img)]))
 }
 
 /// Render the multi-point Oklab Gaussian mesh gradient into a BGRA byte buffer.
@@ -590,7 +641,7 @@ pub fn render_mesh_bgra(palette: &BackdropPalette, width: u32, height: u32) -> V
     );
 
     let lobes = [
-        // Hero primary halo cradling the 340px album cover on the left.
+        // Hero primary halo cradling the album cover on the left.
         Lobe::new(
             0.24 + jx,
             0.40 + jy,
@@ -679,9 +730,8 @@ pub fn render_mesh_bgra(palette: &BackdropPalette, width: u32, height: u32) -> V
 
             let (r, g, b) = oklab_to_srgb_f32(mixed);
 
-            // Triangular Interleaved Gradient Noise dithering (±0.65/255) to
-            // completely eliminate 8-bit dark gradient banding.
-            let dither = ign_triangular(x as f32, y as f32) * (0.65 / 255.0);
+            // Fine deterministic grain also masks dark gradient banding.
+            let dither = ign_triangular(x as f32, y as f32) * (1.25 / 255.0);
             let rb = ((r + dither).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             let gb = ((g + dither).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             let bb = ((b + dither).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -791,7 +841,8 @@ fn sculpt_role(raw: Oklab, l_range: (f32, f32), c_range: (f32, f32), chroma_boos
     // than hard-clipping everything to the boundary.
     let norm_l = ((raw.l - 0.08) / 0.84).clamp(0.0, 1.0);
     let l = l_range.0 + (l_range.1 - l_range.0) * norm_l;
-    let c = (raw.chroma() * chroma_boost).clamp(c_range.0, c_range.1);
+    let lift = (l / raw.l.max(0.12)).clamp(1.0, 1.45);
+    let c = (raw.chroma() * chroma_boost * lift).clamp(c_range.0, c_range.1);
     let h = raw.hue();
     // Ensure the sculpted color sits comfortably inside the sRGB gamut so the
     // final blend keeps true hue without channel clipping.
@@ -971,6 +1022,16 @@ mod tests {
             p.primary.l <= 0.40,
             "bright white cover must tone down for white lyrics"
         );
+    }
+
+    #[test]
+    fn dark_cover_lifts_color_instead_of_following_neutral_shadows() {
+        let bgra = make_split_bgra([12, 12, 12], [21, 33, 49], 48);
+        let p = extract_palette_from_bgra(&bgra, 48, 48);
+        let original = srgb_u8_to_oklab(21, 33, 49);
+        assert!(p.primary.l > original.l + 0.15);
+        assert!(p.primary.chroma() > original.chroma());
+        assert!(hue_diff(p.primary.hue(), original.hue()) < 0.1);
     }
 
     #[test]

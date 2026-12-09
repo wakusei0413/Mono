@@ -27,6 +27,81 @@ fn control(child: impl IntoElement) -> Div {
     div().occlude().child(child)
 }
 
+pub(super) fn immersive_title_bar(
+    window: &Window,
+    cx: &App,
+    collapse: impl IntoElement,
+) -> impl IntoElement {
+    #[cfg(target_os = "windows")]
+    {
+        // Keep the native caption hit targets while drawing the glyphs over artwork.
+        let caption = |id, area, icon| {
+            let (hover, active) = if area == WindowControlArea::Close {
+                (cx.theme().danger, cx.theme().danger_active)
+            } else {
+                (white().opacity(0.12), white().opacity(0.2))
+            };
+            h_flex()
+                .id(id)
+                .w(gpui_kit::component::TITLE_BAR_HEIGHT)
+                .h_full()
+                .flex_none()
+                .justify_center()
+                .items_center()
+                .text_color(white().opacity(0.75))
+                .hover(|d| d.bg(hover).text_color(white()))
+                .active(|d| d.bg(active).text_color(white()))
+                .window_control_area(area)
+                .child(Icon::new(icon).small())
+        };
+        let supported = window.window_controls();
+        h_flex()
+            .h(title_bar_height())
+            .child(
+                h_flex()
+                    .h_full()
+                    .flex_1()
+                    .pl(px(12.))
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(control(collapse)),
+            )
+            .when(supported.minimize, |d| {
+                d.child(caption(
+                    "immersive-minimize",
+                    WindowControlArea::Min,
+                    IconName::WindowMinimize,
+                ))
+            })
+            .when(supported.maximize, |d| {
+                d.child(caption(
+                    "immersive-maximize",
+                    WindowControlArea::Max,
+                    if window.is_maximized() {
+                        IconName::WindowRestore
+                    } else {
+                        IconName::WindowMaximize
+                    },
+                ))
+            })
+            .child(caption(
+                "immersive-close",
+                WindowControlArea::Close,
+                IconName::WindowClose,
+            ))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, cx);
+        TitleBar::new()
+            .h(title_bar_height())
+            .bg(transparent_black())
+            .border_b_0()
+            .text_color(white())
+            .child(control(collapse))
+    }
+}
+
 impl MonoApp {
     pub(super) fn render_title_bar(
         &mut self,
