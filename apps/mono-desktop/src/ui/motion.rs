@@ -1,9 +1,25 @@
-//! The one transition curve every page switch and panel slide uses.
+//! Shared motion curves and critically-damped spring presets.
 //!
-//! Transitions are time-boxed: frames are requested only while one runs, and
-//! a page switch only changes opacity, never layout.
+//! Inspired by osu!lazer (`OutQuint` / `OutExpo`) and modern desktop craft
+//! (Emil Kowalski / Rauno Freiberg): instant attack with a long, weightless,
+//! mathematically smooth deceleration — never sluggish, never gimmicky bounce.
 
 use std::time::Duration;
+
+use gpui_kit::SpringConfig;
+
+/// Critically-damped silky glide: fast initial response with zero cartoonish
+/// overshoot. Used for hover pills, segmented sliders, switch thumbs, and
+/// popover height morphs.
+pub const SPRING_SILK: SpringConfig = SpringConfig::new(420., 40., 1.);
+
+/// Slightly softer critically-damped spring for larger spatial moves
+/// (scrubber preview pill, rail expansion, cover lift).
+pub const SPRING_GLIDE: SpringConfig = SpringConfig::new(320., 35., 1.);
+
+/// Subtle elastic settle reserved solely for intentional tactile beats
+/// (like-heart toggle, play-button press release).
+pub const SPRING_TACTILE: SpringConfig = SpringConfig::new(480., 34., 1.);
 
 /// CSS-style `cubic-bezier(x1, y1, x2, y2)` easing.
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +92,24 @@ pub fn ease(t: f32) -> f32 {
     CURVE.ease(t)
 }
 
+/// Exact osu!lazer `OutQuint`: `1 - (1 - t)^5`.
+/// Rapid burst of speed at t=0 followed by an ultra-smooth deceleration tail.
+pub fn out_quint(t: f32) -> f32 {
+    let u = 1. - t.clamp(0., 1.);
+    1. - u * u * u * u * u
+}
+
+/// Exact osu!lazer `OutExpo`: `1 - 2^(-10t)`.
+/// Weightless, instantaneous punch for click halos and short micro-transitions.
+pub fn out_expo(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    if t >= 1. {
+        1.
+    } else {
+        1. - 2f32.powf(-10. * t)
+    }
+}
+
 /// Page switch: the incoming page fades in, in place.
 pub const PAGE_DURATION: Duration = Duration::from_millis(220);
 
@@ -95,6 +129,16 @@ mod tests {
         }
         // Decelerating: well past halfway at the midpoint.
         assert!(ease(0.5) > 0.85);
+    }
+
+    #[test]
+    fn out_quint_and_out_expo_hit_endpoints() {
+        assert_eq!(out_quint(0.), 0.);
+        assert_eq!(out_quint(1.), 1.);
+        assert!(out_quint(0.5) > 0.95);
+        assert!((out_expo(0.) - 0.).abs() < 1e-3);
+        assert_eq!(out_expo(1.), 1.);
+        assert!(out_expo(0.3) > 0.85);
     }
 
     #[test]
