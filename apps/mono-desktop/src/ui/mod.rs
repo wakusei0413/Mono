@@ -1,3 +1,4 @@
+mod audio_controls;
 mod charts;
 mod collection;
 mod comments;
@@ -535,7 +536,7 @@ impl MonoApp {
             last_prefetched_covers: (None, None, 0, 0),
             _system_poll: system_poll,
             image_cache: crate::image_cache::LruImageCache::new(cx),
-            backdrop: crate::backdrop::BackdropController::new(),
+            backdrop: crate::backdrop::BackdropController::with_frost(true),
             smooth_scroll: Default::default(),
             settings_window,
             main_window,

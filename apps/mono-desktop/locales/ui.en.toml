@@ -92,8 +92,8 @@ loading = "Loading lyrics…"
 instrumental = "No lyrics or subtitles"
 hide = "Hide (Ctrl+L)"
 tab = "Lyrics"
-mode_lyrics = "Lyrics"
-mode_transcript = "Transcript"
+mode_line_by_line = "Line by line"
+mode_full_text = "Full text"
 toggle_translation = "TR"
 toggle_romaji = "RO"
 
@@ -123,6 +123,11 @@ skip_fwd_15 = "Forward 15s"
 queue = "Play Queue"
 quality = "Audio Quality"
 speed = "Playback Speed"
+audio_controls = "Audio Controls"
+equalizer = "Equalizer"
+signal_path = "Signal Path"
+seek = "Playback Position"
+volume = "Volume"
 chapter_tooltip = "Current chapter: %{title} (click to view all chapters)"
 
 [queue]
@@ -581,11 +586,13 @@ normalize = "Normalize volume"
 menu = "Sleep timer and volume normalization"
 
 [mini]
+label = "Mini player"
 toggle = "Mini player (Ctrl+M)"
 expand = "Show main window"
 close = "Close mini player"
 
 [desktop_lyrics]
+label = "Desktop lyrics"
 toggle = "Desktop lyrics (Ctrl+D)"
 toggle_unlock = "Desktop lyrics locked — click to unlock"
 locked = "Desktop lyrics locked — unlock from the tray menu or main window"

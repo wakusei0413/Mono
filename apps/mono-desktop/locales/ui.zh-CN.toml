@@ -92,8 +92,8 @@ loading = "歌词加载中…"
 instrumental = "暂无歌词或字幕"
 hide = "收起 (Ctrl+L)"
 tab = "歌词"
-mode_lyrics = "歌词"
-mode_transcript = "文稿"
+mode_line_by_line = "逐行"
+mode_full_text = "全文"
 toggle_translation = "译"
 toggle_romaji = "音"
 
@@ -123,6 +123,11 @@ skip_fwd_15 = "前进 15 秒"
 queue = "播放队列"
 quality = "音质"
 speed = "倍速"
+audio_controls = "音频设置"
+equalizer = "均衡器"
+signal_path = "信号路径"
+seek = "播放进度"
+volume = "音量"
 chapter_tooltip = "当前章节：%{title}（点击查看全部章节）"
 
 [queue]
@@ -581,11 +586,13 @@ normalize = "音量均衡"
 menu = "睡眠定时与音量均衡"
 
 [mini]
+label = "迷你播放器"
 toggle = "迷你播放器 (Ctrl+M)"
 expand = "显示主窗口"
 close = "关闭迷你播放器"
 
 [desktop_lyrics]
+label = "桌面歌词"
 toggle = "桌面歌词 (Ctrl+D)"
 toggle_unlock = "桌面歌词已锁定，点击解锁"
 locked = "桌面歌词已锁定，可在托盘菜单或主窗口解锁"

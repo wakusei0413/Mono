@@ -1,58 +1,152 @@
-use super::widgets::lucide;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::base::slider::{Slider as BaseSlider, SliderIndicator, SliderTrack};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::slider::Slider;
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt as _};
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_audio::PlaybackState;
-use mono_core::{PlayMode, Quality, ReplayGainMode, format_duration};
+use mono_core::{PlayMode, Track, format_duration};
 use rust_i18n::t;
 
-/// An icon button with a small counter at its top-right, like "100w+".
-fn with_count(count: Option<String>, color: Hsla, button: impl IntoElement) -> impl IntoElement {
-    // In the layout flow (not absolute), so it reserves its own width.
-    h_flex()
-        .items_start()
-        .child(button)
-        .when_some(count, |d, n| {
-            d.child(
-                div()
-                    .mt(sz(-2.))
-                    .ml(sz(-6.))
-                    .mr(sz(4.))
-                    .text_size(sz(10.))
-                    .text_color(color)
-                    .whitespace_nowrap()
-                    .child(n),
-            )
-        })
-}
-
-fn quality_menu_label(q: Quality) -> String {
-    match q {
-        Quality::Standard => t!("player.quality_standard").into_owned(),
-        Quality::Higher => t!("player.quality_higher").into_owned(),
-        Quality::Lossless => t!("player.quality_lossless").into_owned(),
-        Quality::HiRes => t!("player.quality_hires").into_owned(),
-    }
-}
-
-const SPEED_PRESETS: &[f32] = &[0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
-
-fn format_speed(speed: f32) -> String {
-    if (speed * 2.0).fract().abs() < 0.01 {
-        format!("{speed:.1}x")
-    } else {
-        format!("{speed:.2}x")
-    }
-}
-
 use super::MonoApp;
-use super::widgets::{album_link, artist_links, cover, icon_button, own_icon, sz};
+use super::motion::{SPRING_GLIDE, SPRING_SILK, SPRING_TACTILE, out_expo, out_quint};
+use super::widgets::{LONG_AUDIO_MS, album_link, cover, lucide, own_icon, sz};
 use crate::assets::own;
+use crate::state::{AppState, Route};
+
+#[derive(Default, Clone, Copy)]
+struct BarMotion {
+    hover: Option<&'static str>,
+    pressed: Option<&'static str>,
+    /// Incremented on Play/Like click to fire a crisp osu!-style `OutExpo` halo.
+    play_pulse: u32,
+    like_pulse: u32,
+    /// Normalized cursor X (`0..=1`) over the top progress rail for the
+    /// cursor-following timestamp preview pill.
+    scrub_ratio: Option<f32>,
+}
+
+impl BarMotion {
+    fn is_hovered(&self, id: &'static str) -> bool {
+        self.hover == Some(id)
+    }
+
+    fn is_pressed(&self, id: &'static str) -> bool {
+        self.pressed == Some(id)
+    }
+}
+
+fn wire_hover(
+    motion: &Entity<Cell<BarMotion>>,
+    key: &'static str,
+) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+    let motion = motion.clone();
+    move |hovered: &bool, _, cx| {
+        motion.update(cx, |m, cx| {
+            let mut cur = m.get();
+            let changed = if *hovered {
+                let c = cur.hover != Some(key);
+                cur.hover = Some(key);
+                c
+            } else {
+                let c = cur.hover == Some(key)
+                    || cur.pressed == Some(key)
+                    || (key == "progress" && cur.scrub_ratio.is_some());
+                if cur.hover == Some(key) {
+                    cur.hover = None;
+                }
+                if cur.pressed == Some(key) {
+                    cur.pressed = None;
+                }
+                if key == "progress" {
+                    cur.scrub_ratio = None;
+                }
+                c
+            };
+            if changed {
+                m.set(cur);
+                cx.notify();
+            }
+        });
+    }
+}
+
+fn wire_press_down(
+    motion: &Entity<Cell<BarMotion>>,
+    key: &'static str,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let motion = motion.clone();
+    move |_, _, cx| {
+        motion.update(cx, |m, cx| {
+            let mut cur = m.get();
+            if cur.pressed != Some(key) {
+                cur.pressed = Some(key);
+                m.set(cur);
+                cx.notify();
+            }
+        });
+    }
+}
+
+fn wire_press_up(
+    motion: &Entity<Cell<BarMotion>>,
+    key: &'static str,
+) -> impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static {
+    let motion = motion.clone();
+    move |_, _, cx| {
+        motion.update(cx, |m, cx| {
+            let mut cur = m.get();
+            if cur.pressed == Some(key) {
+                cur.pressed = None;
+                m.set(cur);
+                cx.notify();
+            }
+        });
+    }
+}
+
+fn now_artist_links(state: &Entity<AppState>, track: &Track, color: Hsla, hover: Hsla) -> Div {
+    let mut names = String::new();
+    let mut ranges = Vec::new();
+    let mut artist_ids = Vec::new();
+    for (i, artist) in track.artists.iter().enumerate() {
+        if i > 0 {
+            names.push_str(" / ");
+        }
+        let start = names.len();
+        names.push_str(&artist.name.replace(['\r', '\n'], " "));
+        if !artist.id.is_empty() {
+            ranges.push(start..names.len());
+            artist_ids.push(artist.id.clone());
+        }
+    }
+    let state = state.clone();
+    let provider = track.key.provider;
+    div()
+        .min_w_0()
+        .truncate()
+        .text_xs()
+        .text_color(color)
+        .hover(|d| d.text_color(hover))
+        .child(
+            InteractiveText::new("now-artists", StyledText::new(names)).on_click(
+                ranges,
+                move |i, _, cx| {
+                    cx.stop_propagation();
+                    state.update(cx, |s, cx| {
+                        s.navigate(Route::Artist(provider, artist_ids[i].clone()), cx)
+                    });
+                },
+            ),
+        )
+}
 
 pub fn player_bar_height() -> Pixels {
     sz(80.)
@@ -60,6 +154,7 @@ pub fn player_bar_height() -> Pixels {
 
 /// Linear blend of two colors (in RGB space), `t` in 0..=1.
 fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0., 1.);
     let (a, b) = (a.to_rgb(), b.to_rgb());
     let l = |x: f32, y: f32| x + (y - x) * t;
     Hsla::from(Rgba {
@@ -70,43 +165,232 @@ fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
     })
 }
 
+/// Unified pill button for left-side track actions (like / comments).
+/// Icons remain razor-sharp at fixed integer size; motion lives in the smooth
+/// background blend and optional `OutExpo` click halo.
+#[allow(clippy::too_many_arguments)]
+fn action_pill(
+    id: &'static str,
+    icon: Icon,
+    count: Option<String>,
+    icon_color: Hsla,
+    count_color: Hsla,
+    rest_bg: Hsla,
+    hover_bg: Hsla,
+    halo: Option<(u32, Hsla)>,
+    tooltip_text: String,
+    motion_state: &Entity<Cell<BarMotion>>,
+    motion: BarMotion,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let hovered = motion.is_hovered(id);
+    let pressed = motion.is_pressed(id);
+    let bg_target = if pressed {
+        1.0
+    } else if hovered {
+        0.72
+    } else {
+        0.0
+    };
+    let has_count = count.is_some();
+
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .cursor_pointer()
+        .on_hover(wire_hover(motion_state, id))
+        .on_mouse_down(MouseButton::Left, wire_press_down(motion_state, id))
+        .on_mouse_up(MouseButton::Left, wire_press_up(motion_state, id))
+        .on_click(on_click)
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .when_some(halo.filter(|(seq, _)| *seq > 0), |d, (seq, color)| {
+            d.child(
+                div()
+                    .absolute()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(color)
+                    .with_animation(
+                        (SharedString::from(format!("{id}-halo")), seq as usize),
+                        Animation::new(Duration::from_millis(380)).with_easing(out_expo),
+                        |ring, t| {
+                            let pad = -7. * t;
+                            ring.top(sz(pad))
+                                .bottom(sz(pad))
+                                .left(sz(pad))
+                                .right(sz(pad))
+                                .opacity(0.45 * (1. - t))
+                        },
+                    ),
+            )
+        })
+        .child(
+            h_flex()
+                .h(sz(30.))
+                .when(has_count, |d| d.px(sz(9.)).gap(sz(5.)))
+                .when(!has_count, |d| d.w(sz(30.)).justify_center())
+                .items_center()
+                .rounded_full()
+                .child(
+                    div()
+                        .size(sz(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(icon_color)
+                        .child(icon.size(sz(16.))),
+                )
+                .when_some(count, |d, n| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(sz(11.))
+                            .line_height(sz(13.))
+                            .font_medium()
+                            .text_color(count_color)
+                            .whitespace_nowrap()
+                            .child(n),
+                    )
+                })
+                .with_spring(
+                    SharedString::from(format!("{id}-bg")),
+                    SpringAnimation::new(SPRING_SILK)
+                        .to(bg_target)
+                        .with_epsilon(0.004),
+                    move |pill, t| pill.bg(blend(rest_bg, hover_bg, t)),
+                ),
+        )
+}
+
+/// Clean circular transport button: razor-sharp fixed-size icon, critically-
+/// damped hover luminance fill, active pill tint (no stray dots), and directional
+/// glide on Prev / Next.
+#[allow(clippy::too_many_arguments)]
+fn transport_btn(
+    id: &'static str,
+    icon: Icon,
+    icon_px: f32,
+    fg: Hsla,
+    hover_fg: Hsla,
+    active_bg: Hsla,
+    hover_bg: Hsla,
+    nudge_x: f32,
+    disabled: bool,
+    tooltip_text: String,
+    motion_state: &Entity<Cell<BarMotion>>,
+    motion: BarMotion,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let hovered = !disabled && motion.is_hovered(id);
+    let pressed = !disabled && motion.is_pressed(id);
+    let hover_target = if pressed {
+        1.0
+    } else if hovered {
+        0.70
+    } else {
+        0.0
+    };
+    let nudge_target = if pressed {
+        1.0
+    } else if hovered {
+        0.55
+    } else {
+        0.0
+    };
+
+    div()
+        .id(id)
+        .size(sz(34.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(disabled, |d| d.opacity(0.32))
+        .when(!disabled, |d| {
+            d.cursor_pointer()
+                .on_hover(wire_hover(motion_state, id))
+                .on_mouse_down(MouseButton::Left, wire_press_down(motion_state, id))
+                .on_mouse_up(MouseButton::Left, wire_press_up(motion_state, id))
+                .on_click(on_click)
+        })
+        .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+        .child(
+            div()
+                .size(sz(34.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon.size(sz(icon_px)))
+                        .with_spring(
+                            SharedString::from(format!("{id}-nudge")),
+                            SpringAnimation::new(SPRING_SILK)
+                                .to(nudge_target)
+                                .with_epsilon(0.004),
+                            move |el, t| el.left(sz(nudge_x * t)),
+                        ),
+                )
+                .with_spring(
+                    SharedString::from(format!("{id}-bg")),
+                    SpringAnimation::new(SPRING_SILK)
+                        .to(hover_target)
+                        .with_epsilon(0.004),
+                    move |el, t| {
+                        let c = t.clamp(0., 1.);
+                        el.bg(blend(active_bg, hover_bg, c))
+                            .text_color(blend(fg, hover_fg, c))
+                    },
+                ),
+        )
+}
+
 impl MonoApp {
     pub(super) fn render_player_bar(
         &mut self,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let progress_focus = window
+            .use_keyed_state("player-progress-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let volume_focus = window
+            .use_keyed_state("player-volume-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let motion_state = window.use_keyed_state("player-bar-motion", cx, |_, _| {
+            Cell::new(BarMotion::default())
+        });
+        let progress_bounds = window
+            .use_keyed_state("player-progress-bounds", cx, |_, _| {
+                Rc::new(Cell::new(None::<Bounds<Pixels>>))
+            })
+            .read(cx)
+            .clone();
+        let motion = motion_state.read(cx).get();
+
         let theme = cx.theme();
         let s = self.state.read(cx);
         let track = s.current_track().cloned();
         let status = s.status.clone();
         let mode = s.settings.mode;
-        let quality = s.settings.quality;
-        let speed = s.settings.speed;
-        // Show what is actually playing; fall back to the chosen quality.
-        let shown_quality = s.stream_quality.unwrap_or(quality);
-        // Official players (Spotify) pick the quality themselves.
         let official = s.on_official_player();
-        let sleep = s.sleep;
-        let sleep_left = s.sleep_remaining();
-        let rg_mode = s.settings.replay_gain_mode;
-        let signal_path = status.signal_path.clone();
         let takeover = s.current_takeover.clone();
-        let mini_open = self.is_mini_open();
-        let desktop_lyrics_open = self.is_desktop_lyrics_open();
-        let desktop_lyrics_locked = self.is_desktop_lyrics_locked();
-        // Qualities this song can't be played at are greyed out up front.
-        let playable = s.track_qualities.clone();
         let volume = s.settings.volume;
         let liked = track.as_ref().is_some_and(|t| s.is_liked(t));
         let show_lyrics = s.show_lyrics;
         let show_queue = s.show_queue;
-        let comments_open = s.show_lyrics && s.now_tab == crate::state::NowTab::Comments;
         let supports_comments = track.as_ref().is_some_and(|t| {
             s.provider_caps(t.key.provider)
                 .has(mono_core::Capability::Comments)
         });
-        // Superscript counters, as in NetEase: "100w+" red hearts, "1w+" comments.
         let like_count = s.like_count.clone();
         let comment_count = s
             .comments
@@ -116,6 +400,10 @@ impl MonoApp {
         let chapters = s.chapters.clone();
         let pos_ms = status.position.as_millis() as u64;
         let dur_ms = status.duration.as_millis() as u64;
+        let long_form = !chapters.is_empty()
+            || track
+                .as_ref()
+                .is_some_and(|t| t.duration_ms.max(dur_ms) > LONG_AUDIO_MS);
         let active_chapter = (!chapters.is_empty()).then(|| {
             chapters
                 .iter()
@@ -138,306 +426,399 @@ impl MonoApp {
         let p = self.lyrics_progress;
         let fg = blend(theme.foreground, white(), p);
         let muted = blend(theme.muted_foreground, white().opacity(0.62), p);
-        let border = theme.border.opacity(1.0 - p);
+        let accent = blend(theme.primary, white(), p);
+        let progress_active =
+            self.seeking || progress_focus.is_focused(window) || motion.is_hovered("progress");
+        let volume_active = volume_focus.is_focused(window) || motion.is_hovered("volume");
+        let fraction = self.progress.read(cx).percentage().end;
+        let vol_fraction = self.volume.read(cx).percentage().end;
+        let rail_color = blend(theme.foreground.opacity(0.09), white().opacity(0.18), p);
+        let tick_base = blend(theme.background.opacity(0.85), black().opacity(0.65), p);
+        let hover_pill = blend(theme.foreground.opacity(0.065), white().opacity(0.11), p);
+        let active_tint = blend(theme.primary.opacity(0.10), white().opacity(0.14), p);
 
         let mode_icon = match mode {
             PlayMode::RepeatAll => lucide("repeat"),
             PlayMode::RepeatOne => lucide("repeat-1"),
             PlayMode::Shuffle => lucide("shuffle"),
         };
+        let mode_active = mode != PlayMode::RepeatAll;
         let volume_icon = match volume {
             v if v <= 0.001 => lucide("volume-x"),
             v if v < 0.5 => lucide("volume-1"),
             _ => lucide("volume-2"),
         };
 
-        v_flex()
+        let progress_target = if has_track && progress_active {
+            1.0
+        } else {
+            0.0
+        };
+        let volume_target = if volume_active { 1.0 } else { 0.0 };
+
+        // Cursor-following scrub preview (glides smoothly along the top edge).
+        let scrub_ratio = if self.seeking {
+            Some(fraction)
+        } else {
+            motion.scrub_ratio
+        };
+        let scrub_visible = has_track && dur_ms > 0 && scrub_ratio.is_some();
+        let preview_ratio = scrub_ratio.unwrap_or(fraction);
+        let preview_ms = (dur_ms as f64 * preview_ratio as f64).round() as u64;
+        let preview_bg = blend(rgb(0x181b20).into(), hsla(0., 0., 1., 0.94), p);
+        let preview_fg = blend(white(), rgb(0x161a21).into(), p);
+
+        // Key for smooth `OutQuint` track-switch slide on the left metadata.
+        let track_anim_key = {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            if let Some(t) = &track {
+                t.key.hash(&mut h);
+            }
+            h.finish() as usize
+        };
+
+        // Fixed outer bar height (80px):
+        // - Top 2px progress rail sits flush at y = 0..2px (overlaid so it
+        //   never steals 12px of flow space from the top!).
+        // - Content row fills y = 2..80px (78px), giving EXACT 1:1 vertical
+        //   symmetry (13px above & 13px below the 52px cover; 17px above &
+        //   17px below the 44px play button).
+        div()
+            .relative()
             .w_full()
+            .h(player_bar_height())
             .flex_none()
-            .bg(theme.background.opacity(1.0 - p))
-            .border_t_1()
-            .border_color(border)
+            .bg(blend(theme.background, black().opacity(0.24), p))
             .text_color(fg)
-            // Thin progress slider across the full width, with chapter ticks when available.
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(sz(10.))
-                    .mt(sz(-6.))
-                    .px_0()
-                    .child(Slider::new(&self.progress).disabled(!has_track))
-                    .when(has_track && dur_ms > 0 && !chapters.is_empty(), |d| {
-                        d.children(chapters.iter().filter_map(|ch| {
-                            if ch.start_ms == 0 || ch.start_ms >= dur_ms {
-                                return None;
-                            }
-                            let frac = (ch.start_ms as f32 / dur_ms as f32).clamp(0.0, 1.0);
-                            let passed = ch.start_ms <= pos_ms;
-                            let tick_color = if passed {
-                                if p > 0.0 {
-                                    white().opacity(0.85)
-                                } else {
-                                    theme.background.opacity(0.9)
-                                }
-                            } else {
-                                muted.opacity(0.65)
-                            };
-                            Some(
-                                div()
-                                    .absolute()
-                                    .left(relative(frac))
-                                    .top(sz(2.))
-                                    .w(sz(2.))
-                                    .h(sz(6.))
-                                    .rounded_full()
-                                    .bg(tick_color),
-                            )
-                        }))
-                    }),
-            )
+            // Content row (exact vertical symmetry below the 2px rail)
             .child(
                 h_flex()
-                    .h(player_bar_height() - sz(6.))
+                    .w_full()
+                    .h_full()
+                    .pt(sz(2.))
                     .px_5()
                     .gap_4()
                     .items_center()
-                    // Left: now playing
+                    // Left: tightly grouped track identity + actions
                     .child(
                         h_flex()
-                            .w(sz(330.))
-                            .flex_none()
+                            .flex_1()
+                            .min_w_0()
+                            .justify_start()
                             .gap_3()
                             .items_center()
                             .when_some(track.clone(), |this, t| {
-                                // In the lyrics page the big artwork is shown, so the
-                                // small cover collapses and the title slides left.
-                                let cover_w = 52. * (1.0 - p);
+                                let cover_w = super::widgets::BAR_COVER * (1.0 - p);
                                 let state = state.clone();
                                 let state_like = state.clone();
+                                let motion_like = motion_state.clone();
                                 let state_comments = state.clone();
                                 let state_links = state.clone();
                                 let state_more = state.clone();
                                 let app_more = app.clone();
                                 let t_like = t.clone();
                                 let t_more = t.clone();
-                                this.child(
-                                    div()
-                                        .id("now-cover")
-                                        .flex_none()
-                                        .w(sz(cover_w))
-                                        .mr(sz(-12. * p))
-                                        .overflow_hidden()
-                                        .opacity(1.0 - p)
-                                        .relative()
-                                        .group("now-cover")
-                                        .cursor_pointer()
-                                        .rounded_md()
-                                        .tooltip(|window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                t!("player.open_lyrics").to_string(),
-                                            )
-                                            .build(window, cx)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            state.update(cx, |s, cx| {
-                                                s.show_lyrics = !s.show_lyrics;
-                                                cx.notify();
-                                            })
-                                        })
-                                        // Hidden while it "flies" to/from the lyrics page.
-                                        .when(cover_in_flight, |d| d.opacity(0.))
-                                        .child(cover(
-                                            t.album.cover_url.as_deref(),
-                                            super::widgets::BAR_COVER,
-                                            cx,
-                                        ))
-                                        .child(
+                                let cover_target = if motion.is_hovered("cover") { 1.0 } else { 0.0 };
+
+                                let this = this
+                                    .when(p < 1.0, |this| {
+                                        this.child(
                                             div()
-                                                .absolute()
-                                                .inset_0()
-                                                .rounded(sz(6.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(black().opacity(0.35))
-                                                .text_color(white())
-                                                .invisible()
-                                                .group_hover("now-cover", |d| d.visible())
-                                                .child(Icon::new(if show_lyrics {
-                                                    IconName::ChevronDown
-                                                } else {
-                                                    IconName::ChevronUp
-                                                })),
-                                        )
-                                        // Record the resting position for the cover flight.
-                                        .when(p == 0.0 && !cover_in_flight, |d| {
-                                            d.child(super::lyrics::measure_bar(
-                                                bar_cover_bounds.clone(),
-                                            ))
-                                        }),
-                                )
-                                .child(
-                                    v_flex()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .gap_0p5()
-                                        // Title -> album page, artist -> artist page.
-                                        .child(
-                                            album_link(
-                                                &state_links,
-                                                &t,
-                                                "now-title",
-                                                t.name.clone(),
-                                                theme.primary,
-                                            )
-                                            .text_sm(),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .min_w_0()
-                                                .child(div().text_xs().flex_none().child(
-                                                    artist_links(&state_links, &t, muted, fg),
-                                                ))
-                                                .when_some(active_chapter.clone(), |d, ch| {
-                                                    let state_ch = state_links.clone();
-                                                    let tip = t!(
-                                                        "player.chapter_tooltip",
-                                                        title = ch
+                                                .id("now-cover")
+                                                .flex_none()
+                                                .w(sz(cover_w))
+                                                .h(sz(super::widgets::BAR_COVER))
+                                                .mr(sz(-12. * p))
+                                                .opacity(1.0 - p)
+                                                .relative()
+                                                .cursor_pointer()
+                                                .on_hover(wire_hover(&motion_state, "cover"))
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new(
+                                                        t!("player.open_lyrics").to_string(),
                                                     )
-                                                    .into_owned();
-                                                    d.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(muted)
-                                                            .flex_none()
-                                                            .child("·"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("now-chapter")
-                                                            .min_w_0()
-                                                            .flex_1()
-                                                            .text_xs()
-                                                            .text_color(theme.primary.opacity(0.9))
-                                                            .truncate()
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.underline())
-                                                            .tooltip(move |window, cx| {
-                                                                gpui_kit::component::tooltip::Tooltip::new(
-                                                                    tip.clone(),
+                                                    .build(window, cx)
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    state.update(cx, |s, cx| {
+                                                        s.show_lyrics = !s.show_lyrics;
+                                                        cx.notify();
+                                                    })
+                                                })
+                                                .when(cover_in_flight, |d| d.opacity(0.))
+                                                .child(
+                                                    div()
+                                                        .relative()
+                                                        .size(sz(super::widgets::BAR_COVER))
+                                                        .rounded(sz(8.))
+                                                        .overflow_hidden()
+                                                        .child(cover(
+                                                            t.album.cover_url.as_deref(),
+                                                            super::widgets::BAR_COVER,
+                                                            cx,
+                                                        ))
+                                                        .with_spring(
+                                                            "now-cover-spring",
+                                                            SpringAnimation::new(SPRING_GLIDE)
+                                                                .to(cover_target)
+                                                                .with_epsilon(0.004),
+                                                            move |el, h| {
+                                                                let c = h.clamp(0., 1.);
+                                                                el.top(sz(-1.5 * c)).child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .inset_0()
+                                                                        .rounded(sz(8.))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .bg(black()
+                                                                            .opacity(0.36 * c))
+                                                                        .text_color(white())
+                                                                        .opacity(c)
+                                                                        .child(
+                                                                            div()
+                                                                                .relative()
+                                                                                .top(sz(
+                                                                                    3. * (1. - c),
+                                                                                ))
+                                                                                .child(Icon::new(
+                                                                                    if show_lyrics {
+                                                                                        IconName::ChevronDown
+                                                                                    } else {
+                                                                                        IconName::ChevronUp
+                                                                                    },
+                                                                                )),
+                                                                        ),
                                                                 )
-                                                                .build(window, cx)
-                                                            })
-                                                            .on_click(move |_, _, cx| {
-                                                                state_ch.update(cx, |s, cx| {
-                                                                    s.show_lyrics = true;
-                                                                    s.show_queue = false;
-                                                                    s.now_tab =
-                                                                        crate::state::NowTab::Chapters;
-                                                                    cx.notify();
-                                                                });
-                                                            })
-                                                            .child(ch),
-                                                    )
+                                                            },
+                                                        ),
+                                                )
+                                                .when(p == 0.0 && !cover_in_flight, |d| {
+                                                    d.child(super::lyrics::measure_bar(
+                                                        bar_cover_bounds.clone(),
+                                                    ))
                                                 }),
-                                        ),
-                                )
-                                .child(with_count(
-                                    like_count.clone(),
-                                    muted,
-                                    icon_button(
+                                        )
+                                    })
+                                    .when(!show_lyrics, |this| {
+                                        this.child(
+                                            // Shrink without growing: hugs text width so actions
+                                            // stay paired on the left, yet truncates smoothly on
+                                            // long names. New tracks glide in on `OutQuint`.
+                                            v_flex()
+                                                .relative()
+                                                .min_w_0()
+                                                .flex_shrink(1.)
+                                                .overflow_hidden()
+                                                .gap_0p5()
+                                                .child(
+                                                    album_link(
+                                                        &state_links,
+                                                        &t,
+                                                        "now-title",
+                                                        t.name.replace(['\r', '\n'], " "),
+                                                        theme.primary,
+                                                    )
+                                                    .text_sm()
+                                                    .font_medium(),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .min_w_0()
+                                                        .child(
+                                                            now_artist_links(
+                                                                &state_links,
+                                                                &t,
+                                                                muted,
+                                                                fg,
+                                                            )
+                                                            .when(active_chapter.is_some(), |d| {
+                                                                d.max_w(relative(0.7))
+                                                            }),
+                                                        )
+                                                        .when_some(
+                                                            active_chapter.clone(),
+                                                            |d, ch| {
+                                                                let state_ch = state_links.clone();
+                                                                let tip = t!(
+                                                                    "player.chapter_tooltip",
+                                                                    title = ch
+                                                                )
+                                                                .into_owned();
+                                                                d.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(muted)
+                                                                        .flex_none()
+                                                                        .child("·"),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .id("now-chapter")
+                                                                        .min_w_0()
+                                                                        .flex_1()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            theme
+                                                                                .primary
+                                                                                .opacity(0.9),
+                                                                        )
+                                                                        .truncate()
+                                                                        .cursor_pointer()
+                                                                        .hover(|s| s.underline())
+                                                                        .tooltip(
+                                                                            move |window, cx| {
+                                                                                Tooltip::new(
+                                                                                    tip.clone(),
+                                                                                )
+                                                                                .build(window, cx)
+                                                                            },
+                                                                        )
+                                                                        .on_click(
+                                                                            move |_, _, cx| {
+                                                                                state_ch.update(
+                                                                                    cx,
+                                                                                    |s, cx| {
+                                                                                        s.show_lyrics = true;
+                                                                                        s.show_queue = false;
+                                                                                        s.now_tab =
+                                                                                            crate::state::NowTab::Chapters;
+                                                                                        cx.notify();
+                                                                                    },
+                                                                                );
+                                                                            },
+                                                                        )
+                                                                        .child(ch),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                                .with_animation(
+                                                    ("bar-track-enter", track_anim_key),
+                                                    Animation::new(Duration::from_millis(280))
+                                                        .with_easing(out_quint),
+                                                    |el, t| {
+                                                        el.top(sz(5. * (1. - t))).opacity(t)
+                                                    },
+                                                ),
+                                        )
+                                    });
+
+                                let like_rest_bg = if liked {
+                                    active_tint
+                                } else {
+                                    transparent_black()
+                                };
+                                let like_hover_bg = if liked {
+                                    blend(theme.primary.opacity(0.16), white().opacity(0.20), p)
+                                } else {
+                                    hover_pill
+                                };
+
+                                let actions = h_flex()
+                                    .items_center()
+                                    .flex_none()
+                                    .gap_1()
+                                    .when(!show_lyrics, |d| d.ml_1())
+                                    .child(action_pill(
                                         "like-now",
                                         if liked {
                                             own_icon(own::HEART_FILL)
                                         } else {
                                             Icon::new(IconName::Heart)
                                         },
-                                        if liked { theme.primary } else { fg },
-                                        fg,
+                                        like_count.clone(),
+                                        if liked { accent } else { fg.opacity(0.78) },
+                                        if liked { accent.opacity(0.92) } else { muted },
+                                        like_rest_bg,
+                                        like_hover_bg,
+                                        Some((motion.like_pulse, accent)),
+                                        if liked {
+                                            t!("player.unlike").to_string()
+                                        } else {
+                                            t!("player.like").to_string()
+                                        },
+                                        &motion_state,
+                                        motion,
                                         move |_, _, cx| {
+                                            motion_like.update(cx, |m, cx| {
+                                                let mut cur = m.get();
+                                                cur.like_pulse = cur.like_pulse.wrapping_add(1);
+                                                m.set(cur);
+                                                cx.notify();
+                                            });
                                             state_like
                                                 .update(cx, |s, cx| s.toggle_like(&t_like, cx))
                                         },
-                                    )
-                                    .tooltip(
-                                        move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(if liked {
-                                                t!("player.unlike").to_string()
-                                            } else {
-                                                t!("player.like").to_string()
-                                            })
-                                            .build(window, cx)
-                                        },
-                                    ),
-                                ))
-                                .when(supports_comments, |d| {
-                                    d.child(with_count(
-                                        comment_count.clone(),
-                                        muted,
-                                        icon_button(
+                                    ))
+                                    .when(supports_comments && !show_lyrics, |d| {
+                                        d.child(action_pill(
                                             "comments",
                                             lucide("message-square"),
-                                            if comments_open { theme.primary } else { fg },
-                                            fg,
+                                            comment_count.clone(),
+                                            fg.opacity(0.78),
+                                            muted,
+                                            transparent_black(),
+                                            hover_pill,
+                                            None,
+                                            t!("player.comments").to_string(),
+                                            &motion_state,
+                                            motion,
                                             move |_, _, cx| {
                                                 state_comments
                                                     .update(cx, |s, cx| s.toggle_comments(cx))
                                             },
-                                        )
-                                        .tooltip(
-                                            |window, cx| {
-                                                gpui_kit::component::tooltip::Tooltip::new(
-                                                    t!("player.comments").to_string(),
-                                                )
-                                                .build(window, cx)
-                                            },
-                                        ),
-                                    ))
-                                })
-                                .child({
-                                    let pid = t_more.key.provider;
-                                    let has_album = !t_more.album.id.is_empty();
-                                    let first_artist = t_more
-                                        .artists
-                                        .first()
-                                        .filter(|a| !a.id.is_empty())
-                                        .cloned();
-                                    let has_takeover = takeover.is_some();
-                                    Button::new("more-now")
-                                        .ghost()
-                                        .small()
-                                        .text_color(fg)
-                                        .icon(lucide("ellipsis"))
-                                        .tooltip(t!("player.more"))
-                                        .dropdown_menu_with_anchor(
-                                            Anchor::BottomLeft,
-                                            move |mut menu, _, _| {
-                                                {
-                                                    let app = app_more.clone();
-                                                    let track = t_more.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(t!(
-                                                            "player.add_to_playlist"
-                                                        ))
-                                                        .icon(lucide("list-music"))
-                                                        .on_click(move |_, window, cx| {
-                                                            let track = track.clone();
-                                                            app.update(cx, |this, cx| {
-                                                                this.open_add_to_playlist(
-                                                                    track, window, cx,
-                                                                )
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                                menu = menu.item(PopupMenuItem::separator());
-                                                if !official {
-                                                    let app = app_more.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(t!("signal_path.title"))
+                                        ))
+                                    })
+                                    .child({
+                                        let pid = t_more.key.provider;
+                                        let has_album = !t_more.album.id.is_empty();
+                                        let first_artist = t_more
+                                            .artists
+                                            .first()
+                                            .filter(|a| !a.id.is_empty())
+                                            .cloned();
+                                        let has_takeover = takeover.is_some();
+                                        Button::new("more-now")
+                                            .ghost()
+                                            .small()
+                                            .rounded_full()
+                                            .size(sz(30.))
+                                            .text_color(fg.opacity(0.78))
+                                            .icon(lucide("ellipsis"))
+                                            .tooltip(t!("player.more"))
+                                            .dropdown_menu_with_anchor(
+                                                Anchor::BottomLeft,
+                                                move |mut menu, _, _| {
+                                                    {
+                                                        let app = app_more.clone();
+                                                        let track = t_more.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(t!(
+                                                                "player.add_to_playlist"
+                                                            ))
+                                                            .icon(lucide("list-music"))
+                                                            .on_click(move |_, window, cx| {
+                                                                let track = track.clone();
+                                                                app.update(cx, |this, cx| {
+                                                                    this.open_add_to_playlist(
+                                                                        track, window, cx,
+                                                                    )
+                                                                });
+                                                            }),
+                                                        );
+                                                    }
+                                                    menu = menu.item(PopupMenuItem::separator());
+                                                    if !official {
+                                                        let app = app_more.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(t!(
+                                                                "signal_path.title"
+                                                            ))
                                                             .icon(lucide("activity"))
                                                             .on_click(move |_, window, cx| {
                                                                 app.update(cx, |this, cx| {
@@ -446,13 +827,15 @@ impl MonoApp {
                                                                     )
                                                                 });
                                                             }),
-                                                    );
-                                                }
-                                                {
-                                                    let app = app_more.clone();
-                                                    let track = t_more.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(t!("properties.title"))
+                                                        );
+                                                    }
+                                                    {
+                                                        let app = app_more.clone();
+                                                        let track = t_more.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(t!(
+                                                                "properties.title"
+                                                            ))
                                                             .icon(lucide("info"))
                                                             .on_click(move |_, window, cx| {
                                                                 let track = track.clone();
@@ -462,30 +845,35 @@ impl MonoApp {
                                                                     )
                                                                 });
                                                             }),
-                                                    );
-                                                }
-                                                if has_takeover {
-                                                    let state = state_more.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(t!(
-                                                            "signal_path.use_online"
-                                                        ))
-                                                        .icon(lucide("refresh-cw"))
-                                                        .on_click(move |_, _, cx| {
-                                                            state.update(cx, |s, cx| {
-                                                                s.play_original_online_stream(cx)
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                                if has_album || first_artist.is_some() {
-                                                    menu = menu.item(PopupMenuItem::separator());
-                                                }
-                                                if has_album {
-                                                    let state = state_more.clone();
-                                                    let album_id = t_more.album.id.clone();
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(t!("player.view_album"))
+                                                        );
+                                                    }
+                                                    if has_takeover {
+                                                        let state = state_more.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(t!(
+                                                                "signal_path.use_online"
+                                                            ))
+                                                            .icon(lucide("refresh-cw"))
+                                                            .on_click(move |_, _, cx| {
+                                                                state.update(cx, |s, cx| {
+                                                                    s.play_original_online_stream(
+                                                                        cx,
+                                                                    )
+                                                                });
+                                                            }),
+                                                        );
+                                                    }
+                                                    if has_album || first_artist.is_some() {
+                                                        menu =
+                                                            menu.item(PopupMenuItem::separator());
+                                                    }
+                                                    if has_album {
+                                                        let state = state_more.clone();
+                                                        let album_id = t_more.album.id.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(t!(
+                                                                "player.view_album"
+                                                            ))
                                                             .icon(lucide("disc-3"))
                                                             .on_click(move |_, _, cx| {
                                                                 let id = album_id.clone();
@@ -498,34 +886,35 @@ impl MonoApp {
                                                                     )
                                                                 });
                                                             }),
-                                                    );
-                                                }
-                                                if let Some(artist) = first_artist.clone() {
-                                                    let state = state_more.clone();
-                                                    let artist_id = artist.id;
-                                                    menu = menu.item(
-                                                        PopupMenuItem::new(t!(
-                                                            "player.view_artist",
-                                                            name = artist.name
-                                                        ))
-                                                        .icon(lucide("mic-vocal"))
-                                                        .on_click(move |_, _, cx| {
-                                                            let id = artist_id.clone();
-                                                            state.update(cx, |s, cx| {
-                                                                s.navigate(
-                                                                    crate::state::Route::Artist(
-                                                                        pid, id,
-                                                                    ),
-                                                                    cx,
-                                                                )
-                                                            });
-                                                        }),
-                                                    );
-                                                }
-                                                menu
-                                            },
-                                        )
-                                })
+                                                        );
+                                                    }
+                                                    if let Some(artist) = first_artist.clone() {
+                                                        let state = state_more.clone();
+                                                        let artist_id = artist.id;
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(t!(
+                                                                "player.view_artist",
+                                                                name = artist.name
+                                                            ))
+                                                            .icon(lucide("mic-vocal"))
+                                                            .on_click(move |_, _, cx| {
+                                                                let id = artist_id.clone();
+                                                                state.update(cx, |s, cx| {
+                                                                    s.navigate(
+                                                                        crate::state::Route::Artist(
+                                                                            pid, id,
+                                                                        ),
+                                                                        cx,
+                                                                    )
+                                                                });
+                                                            }),
+                                                        );
+                                                    }
+                                                    menu
+                                                },
+                                            )
+                                    });
+                                this.child(actions)
                             })
                             .when(!has_track, |this| {
                                 this.child(
@@ -536,375 +925,616 @@ impl MonoApp {
                                 )
                             }),
                     )
-                    // Center: transport controls
-                    .child(
+                    // Center: dead-center transport controls
+                    .child({
+                        let play_hovered = motion.is_hovered("play");
+                        let play_pressed = motion.is_pressed("play");
+                        let play_target = if play_pressed {
+                            -1.0
+                        } else if play_hovered {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let play_fg = blend(theme.primary_foreground, rgb(0x151719).into(), p);
+                        let play_bg_hover = blend(theme.primary_hover, white().opacity(0.92), p);
+                        let motion_play = motion_state.clone();
+                        let play_pulse = motion.play_pulse;
+
                         h_flex()
-                            .flex_1()
+                            .flex_none()
                             .justify_center()
-                            .gap_3()
+                            .gap_2()
                             .items_center()
-                            .child(
-                                Button::new("mode")
-                                    .ghost()
-                                    .text_color(fg)
-                                    .icon(mode_icon)
-                                    .tooltip(mode.label())
-                                    .on_click({
-                                        let state = state.clone();
-                                        move |_, _, cx| state.update(cx, |s, cx| s.cycle_mode(cx))
-                                    }),
-                            )
-                            .child(
-                                Button::new("skip-back-15")
-                                    .ghost()
-                                    .small()
-                                    .text_color(muted)
-                                    .icon(lucide("rotate-ccw"))
-                                    .disabled(!has_track)
-                                    .tooltip(t!("player.skip_back_15"))
-                                    .on_click({
-                                        let state = state.clone();
-                                        move |_, _, cx| state.update(cx, |s, cx| s.skip_by(-15, cx))
-                                    }),
-                            )
-                            .child(
-                                Button::new("prev")
-                                    .ghost()
-                                    .text_color(fg)
-                                    .icon(own_icon(own::PREV))
-                                    .disabled(!has_track)
-                                    .tooltip(t!("player.previous"))
-                                    .on_click({
-                                        let state = state.clone();
-                                        move |_, _, cx| state.update(cx, |s, cx| s.previous(cx))
-                                    }),
-                            )
+                            .child(transport_btn(
+                                "mode",
+                                mode_icon,
+                                16.,
+                                if mode_active { accent } else { muted },
+                                if mode_active { accent } else { fg },
+                                if mode_active {
+                                    active_tint
+                                } else {
+                                    transparent_black()
+                                },
+                                hover_pill,
+                                0.,
+                                false,
+                                mode.label().to_string(),
+                                &motion_state,
+                                motion,
+                                {
+                                    let state = state.clone();
+                                    move |_, _, cx| state.update(cx, |s, cx| s.cycle_mode(cx))
+                                },
+                            ))
+                            .when(long_form, |d| {
+                                d.child(
+                                    Button::new("skip-back-15")
+                                        .ghost()
+                                        .small()
+                                        .rounded_full()
+                                        .text_color(muted)
+                                        .label("−15s")
+                                        .disabled(!has_track)
+                                        .tooltip(t!("player.skip_back_15"))
+                                        .on_click({
+                                            let state = state.clone();
+                                            move |_, _, cx| {
+                                                state.update(cx, |s, cx| s.skip_by(-15, cx))
+                                            }
+                                        }),
+                                )
+                            })
+                            .child(transport_btn(
+                                "prev",
+                                own_icon(own::PREV),
+                                17.,
+                                fg.opacity(0.90),
+                                fg,
+                                transparent_black(),
+                                hover_pill,
+                                -2.0,
+                                !has_track,
+                                t!("player.previous").to_string(),
+                                &motion_state,
+                                motion,
+                                {
+                                    let state = state.clone();
+                                    move |_, _, cx| state.update(cx, |s, cx| s.previous(cx))
+                                },
+                            ))
+                            // Fixed 48px slot keeps flanking controls steady while Play breathes.
                             .child(
                                 div()
                                     .id("play")
+                                    .relative()
                                     .size(sz(48.))
-                                    .rounded_full()
+                                    .flex_none()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .bg(theme.primary)
-                                    .text_color(theme.primary_foreground)
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme.primary_hover))
-                                    .active(|s| s.bg(theme.primary_active))
-                                    .tooltip(|window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(
-                                            t!("player.play_pause").to_string(),
-                                        )
-                                        .build(window, cx)
-                                    })
-                                    .child(if playing && !loading {
-                                        own_icon(own::PAUSE).size_5()
-                                    } else if loading {
-                                        Icon::new(IconName::LoaderCircle).size_5()
-                                    } else {
-                                        own_icon(own::PLAY).size_5()
-                                    })
-                                    .on_click({
-                                        let state = state.clone();
-                                        move |_, _, cx| state.update(cx, |s, cx| s.toggle_play(cx))
-                                    }),
-                            )
-                            .child(
-                                Button::new("next")
-                                    .ghost()
-                                    .text_color(fg)
-                                    .icon(own_icon(own::NEXT))
-                                    .disabled(!has_track)
-                                    .tooltip(t!("player.next"))
-                                    .on_click({
-                                        let state = state.clone();
-                                        move |_, _, cx| state.update(cx, |s, cx| s.next(cx))
-                                    }),
-                            )
-                            .child(
-                                Button::new("skip-fwd-15")
-                                    .ghost()
-                                    .small()
-                                    .text_color(muted)
-                                    .icon(lucide("rotate-cw"))
-                                    .disabled(!has_track)
-                                    .tooltip(t!("player.skip_fwd_15"))
-                                    .on_click({
-                                        let state = state.clone();
-                                        move |_, _, cx| state.update(cx, |s, cx| s.skip_by(15, cx))
-                                    }),
-                            )
-                            .child(
-                                Button::new("queue")
-                                    .ghost()
-                                    .text_color(if show_queue { theme.primary } else { fg })
-                                    .icon(lucide("list-music"))
-                                    .tooltip(t!("player.queue"))
-                                    .on_click({
-                                        let state = state.clone();
-                                        move |_, _, cx| state.update(cx, |s, cx| s.toggle_queue(cx))
-                                    }),
-                            ),
-                    )
-                    // Right: time, signal path, speed, quality, lyrics, volume
-                    .child(
-                        h_flex()
-                            .w(sz(410.))
-                            .flex_none()
-                            .justify_end()
-                            .gap_1p5()
-                            .items_center()
-                            .child(div().text_xs().text_color(muted).child(format!(
-                                "{} / {}",
-                                format_duration(status.position.as_millis() as u64),
-                                format_duration(status.duration.as_millis() as u64)
-                            )))
-                            .when(!official && has_track, |d| {
-                                let badge_text = super::track_properties::signal_path_short_badge(
-                                    &signal_path,
-                                    takeover.as_ref(),
-                                );
-                                let highlight = if signal_path.bit_perfect || takeover.is_some() {
-                                    Some(theme.success)
-                                } else if signal_path.output_mode.is_exclusive()
-                                    || signal_path.eq_active
-                                {
-                                    Some(hsla(211. / 360., 0.85, 0.52, 1.0))
-                                } else {
-                                    None
-                                };
-                                let tip = if signal_path.bit_perfect {
-                                    t!("signal_path.bar_tip_bit_perfect").into_owned()
-                                } else if takeover.is_some() {
-                                    t!("signal_path.bar_tip_takeover").into_owned()
-                                } else {
-                                    t!("signal_path.bar_tip").into_owned()
-                                };
-                                d.child(
-                                    Button::new("signal-path")
-                                        .outline()
-                                        .xsmall()
-                                        .icon(lucide("activity"))
-                                        .label(badge_text)
-                                        .text_color(highlight.unwrap_or(muted))
-                                        .when(p > 0.0, |b| {
-                                            b.bg(transparent_black()).border_color(
-                                                highlight
-                                                    .map(|c| c.opacity(0.8))
-                                                    .unwrap_or_else(|| muted.opacity(0.6)),
-                                            )
-                                        })
-                                        .tooltip(tip)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_signal_path_dialog(window, cx);
-                                        })),
-                                )
-                            })
-                            .when(!official, |d| {
-                                let state = state.clone();
-                                let active_speed = (speed - 1.0).abs() >= 0.01;
-                                d.child(
-                                    Button::new("speed")
-                                        .outline()
-                                        .xsmall()
-                                        .text_color(if active_speed { theme.primary } else { muted })
-                                        .when(p > 0.0, |b| {
-                                            b.bg(transparent_black()).border_color(if active_speed {
-                                                theme.primary.opacity(0.8)
-                                            } else {
-                                                muted.opacity(0.6)
-                                            })
-                                        })
-                                        .label(format_speed(speed))
-                                        .tooltip(t!("player.speed"))
-                                        .dropdown_menu_with_anchor(
-                                            Anchor::BottomRight,
-                                            move |menu, _, _| {
-                                                SPEED_PRESETS.iter().fold(menu, |menu, &sp| {
-                                                    let state = state.clone();
-                                                    menu.item(
-                                                        PopupMenuItem::new(format_speed(sp))
-                                                            .checked((sp - speed).abs() < 0.01)
-                                                            .on_click(move |_, _, cx| {
-                                                                state.update(cx, |s, cx| {
-                                                                    s.set_speed(sp, cx)
-                                                                })
-                                                            }),
-                                                    )
-                                                })
-                                            },
-                                        ),
-                                )
-                            })
-                            .when(!official, |d| {
-                                let state = state.clone();
-                                d.child(
-                                    Button::new("quality")
-                                        .outline()
-                                        .xsmall()
-                                        .text_color(muted)
-                                        // In the lyrics page the bar is transparent; keep the
-                                        // badge transparent too instead of a white chip.
-                                        .when(p > 0.0, |b| {
-                                            b.bg(transparent_black())
-                                                .border_color(muted.opacity(0.6))
-                                        })
-                                        .label(shown_quality.label())
-                                        .tooltip(t!("player.quality"))
-                                        .dropdown_menu_with_anchor(
-                                            Anchor::BottomRight,
-                                            move |menu, _, _| {
-                                                let playable = playable.clone();
-                                                Quality::ALL.iter().rev().fold(menu, |menu, &q| {
-                                                    let state = state.clone();
-                                                    menu.item(
-                                                        PopupMenuItem::new(quality_menu_label(q))
-                                                            .checked(q == quality)
-                                                            .disabled(
-                                                                playable.as_ref().is_some_and(
-                                                                    |a| !a.contains(&q),
-                                                                ),
-                                                            )
-                                                            .on_click(move |_, _, cx| {
-                                                                state.update(cx, |s, cx| {
-                                                                    s.set_quality(q, cx)
-                                                                })
-                                                            }),
-                                                    )
-                                                })
-                                            },
-                                        ),
-                                )
-                            })
-                            // Sleep timer and volume normalization.
-                            .child({
-                                use crate::state::SleepTimer;
-                                let state = state.clone();
-                                let active = sleep != SleepTimer::Off;
-                                Button::new("sleep")
-                                    .ghost()
-                                    .xsmall()
-                                    .text_color(if active { theme.primary } else { fg })
-                                    .icon(lucide(if active { "moon" } else { "timer" }))
-                                    .when_some(sleep_left, |b, left| {
-                                        b.label(format_duration(left.as_millis() as u64))
-                                    })
-                                    .tooltip(t!("sleep.menu"))
-                                    .dropdown_menu_with_anchor(
-                                        Anchor::BottomRight,
-                                        move |menu, _, _| {
-                                            // `None` minutes: after this track; `Some(0)`: off.
-                                            let item = |label: String, checked: bool, minutes: Option<u64>| {
-                                                let state = state.clone();
-                                                PopupMenuItem::new(label).checked(checked).on_click(
-                                                    move |_, _, cx| {
-                                                        let timer = match minutes {
-                                                            Some(0) => SleepTimer::Off,
-                                                            Some(m) => SleepTimer::At(
-                                                                std::time::Instant::now()
-                                                                    + std::time::Duration::from_secs(m * 60),
-                                                            ),
-                                                            None => SleepTimer::AfterTrack,
-                                                        };
-                                                        state.update(cx, |s, cx| {
-                                                            s.set_sleep_timer(timer, cx)
-                                                        })
-                                                    },
-                                                )
-                                            };
-                                            let mut menu = menu.label(t!("sleep.title")).item(item(
-                                                t!("sleep.off").into_owned(),
-                                                sleep == SleepTimer::Off,
-                                                Some(0),
-                                            ));
-                                            for m in [15u64, 30, 45, 60, 90] {
-                                                menu = menu.item(item(
-                                                    t!("sleep.minutes", minutes = m).into_owned(),
-                                                    false,
-                                                    Some(m),
-                                                ));
-                                            }
-                                            let mut menu = menu
-                                                .item(item(
-                                                    t!("sleep.after_track").into_owned(),
-                                                    sleep == SleepTimer::AfterTrack,
-                                                    None,
-                                                ))
-                                                .separator()
-                                                .label(t!("settings.replay_gain"));
-                                            for mode in ReplayGainMode::ALL {
-                                                let rg_state = state.clone();
-                                                let label =
-                                                    super::track_properties::replay_gain_mode_label(
-                                                        mode,
-                                                    );
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(label)
-                                                        .checked(rg_mode == mode)
-                                                        .on_click(move |_, _, cx| {
-                                                            rg_state.update(cx, |s, cx| {
-                                                                s.set_replay_gain_mode(mode, cx)
-                                                            })
-                                                        }),
-                                                );
-                                            }
-                                            menu
-                                        },
+                                    .on_hover(wire_hover(&motion_state, "play"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        wire_press_down(&motion_state, "play"),
                                     )
-                            })
-                            .child(
-                                Button::new("desktop-lyrics")
-                                    .ghost()
-                                    .xsmall()
-                                    .text_color(if desktop_lyrics_open {
-                                        theme.primary
-                                    } else {
-                                        fg
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        wire_press_up(&motion_state, "play"),
+                                    )
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new(t!("player.play_pause").to_string())
+                                            .build(window, cx)
                                     })
-                                    .icon(lucide(if desktop_lyrics_locked {
-                                        "lock"
-                                    } else {
-                                        "captions"
-                                    }))
-                                    .tooltip(if desktop_lyrics_locked {
-                                        t!("desktop_lyrics.toggle_unlock")
-                                    } else {
-                                        t!("desktop_lyrics.toggle")
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.on_desktop_lyrics_bar_click(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("mini-player")
-                                    .ghost()
-                                    .xsmall()
-                                    .text_color(if mini_open { theme.primary } else { fg })
-                                    .icon(lucide("picture-in-picture-2"))
-                                    .tooltip(t!("mini.toggle"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_mini_player(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("mute")
-                                    .ghost()
-                                    .text_color(fg)
-                                    .icon(volume_icon)
                                     .on_click({
                                         let state = state.clone();
                                         move |_, _, cx| {
-                                            state.update(cx, |s, cx| {
-                                                let v =
-                                                    if s.settings.volume > 0.0 { 0.0 } else { 0.8 };
-                                                s.set_volume(v, cx)
-                                            })
+                                            motion_play.update(cx, |m, cx| {
+                                                let mut cur = m.get();
+                                                cur.play_pulse = cur.play_pulse.wrapping_add(1);
+                                                m.set(cur);
+                                                cx.notify();
+                                            });
+                                            state.update(cx, |s, cx| s.toggle_play(cx))
                                         }
-                                    }),
+                                    })
+                                    // Crisp osu! `OutExpo` click halo ring.
+                                    .when(play_pulse > 0, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(accent)
+                                                .with_animation(
+                                                    ("play-halo", play_pulse as usize),
+                                                    Animation::new(Duration::from_millis(420))
+                                                        .with_easing(out_expo),
+                                                    |ring, t| {
+                                                        let size_px = 44. + 18. * t;
+                                                        let off = (48. - size_px) * 0.5;
+                                                        ring.top(sz(off))
+                                                            .left(sz(off))
+                                                            .size(sz(size_px))
+                                                            .opacity(0.42 * (1. - t))
+                                                    },
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(play_fg)
+                                            .with_spring(
+                                                "play-btn-spring",
+                                                SpringAnimation::new(SPRING_TACTILE)
+                                                    .to(play_target)
+                                                    .with_epsilon(0.004),
+                                                move |el, s| {
+                                                    let d = (44. + 2.0 * s).clamp(40.5, 46.5);
+                                                    let hover_t = s.clamp(0., 1.);
+                                                    el.size(sz(d))
+                                                        .bg(blend(accent, play_bg_hover, hover_t))
+                                                        .shadow(vec![BoxShadow {
+                                                            color: black()
+                                                                .opacity(0.09 + 0.06 * hover_t),
+                                                            offset: point(px(0.), sz(2.)),
+                                                            blur_radius: sz(8. + 4. * hover_t),
+                                                            spread_radius: sz(-2.),
+                                                            inset: false,
+                                                        }])
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .with_animation(
+                                                                    (
+                                                                        "play-glyph",
+                                                                        usize::from(playing) * 2
+                                                                            + usize::from(loading),
+                                                                    ),
+                                                                    Animation::new(
+                                                                        Duration::from_millis(180),
+                                                                    )
+                                                                    .with_easing(out_quint),
+                                                                    |g, t| g.opacity(0.35 + 0.65 * t),
+                                                                )
+                                                                .child(if playing && !loading {
+                                                                    own_icon(own::PAUSE)
+                                                                        .size(sz(18.))
+                                                                        .into_any_element()
+                                                                } else if loading {
+                                                                    Icon::new(
+                                                                        IconName::LoaderCircle,
+                                                                    )
+                                                                    .size(sz(18.))
+                                                                    .into_any_element()
+                                                                } else {
+                                                                    div()
+                                                                        .ml(sz(2.))
+                                                                        .child(
+                                                                            own_icon(own::PLAY)
+                                                                                .size(sz(18.)),
+                                                                        )
+                                                                        .into_any_element()
+                                                                }),
+                                                        )
+                                                },
+                                            ),
+                                    ),
                             )
-                            .child(div().w(sz(90.)).child(Slider::new(&self.volume))),
+                            .child(transport_btn(
+                                "next",
+                                own_icon(own::NEXT),
+                                17.,
+                                fg.opacity(0.90),
+                                fg,
+                                transparent_black(),
+                                hover_pill,
+                                2.0,
+                                !has_track,
+                                t!("player.next").to_string(),
+                                &motion_state,
+                                motion,
+                                {
+                                    let state = state.clone();
+                                    move |_, _, cx| state.update(cx, |s, cx| s.next(cx))
+                                },
+                            ))
+                            .when(long_form, |d| {
+                                d.child(
+                                    Button::new("skip-fwd-15")
+                                        .ghost()
+                                        .small()
+                                        .rounded_full()
+                                        .text_color(muted)
+                                        .label("+15s")
+                                        .disabled(!has_track)
+                                        .tooltip(t!("player.skip_fwd_15"))
+                                        .on_click({
+                                            let state = state.clone();
+                                            move |_, _, cx| {
+                                                state.update(cx, |s, cx| s.skip_by(15, cx))
+                                            }
+                                        }),
+                                )
+                            })
+                            .child(transport_btn(
+                                "queue",
+                                lucide("list-music"),
+                                16.,
+                                if show_queue { accent } else { muted },
+                                if show_queue { accent } else { fg },
+                                if show_queue {
+                                    active_tint
+                                } else {
+                                    transparent_black()
+                                },
+                                hover_pill,
+                                0.,
+                                false,
+                                t!("player.queue").to_string(),
+                                &motion_state,
+                                motion,
+                                {
+                                    let state = state.clone();
+                                    move |_, _, cx| state.update(cx, |s, cx| s.toggle_queue(cx))
+                                },
+                            ))
+                    })
+                    // Right: calm timestamp, minimal audio capsule, cohesive pill volume bar
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .justify_end()
+                            .gap_2p5()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(sz(3.))
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .child(
+                                        div()
+                                            .font_medium()
+                                            .text_color(fg.opacity(0.78))
+                                            .child(format_duration(pos_ms)),
+                                    )
+                                    .child(div().text_color(muted.opacity(0.5)).child("/"))
+                                    .child(div().text_color(muted).child(format_duration(dur_ms))),
+                            )
+                            .child(super::audio_controls::audio_controls(
+                                &app, &state, fg, accent, p, window, cx,
+                            ))
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(transport_btn(
+                                        "mute",
+                                        volume_icon,
+                                        16.,
+                                        muted,
+                                        fg,
+                                        transparent_black(),
+                                        hover_pill,
+                                        0.,
+                                        false,
+                                        t!("player.volume").to_string(),
+                                        &motion_state,
+                                        motion,
+                                        {
+                                            let state = state.clone();
+                                            move |_, _, cx| {
+                                                state.update(cx, |s, cx| {
+                                                    let v = if s.settings.volume > 0.0 {
+                                                        0.0
+                                                    } else {
+                                                        0.8
+                                                    };
+                                                    s.set_volume(v, cx)
+                                                })
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        // Cohesive minimal pill slider: clean 4px track at rest
+                                        // (no static protruding ball), smoothly blooms to 6px +
+                                        // crisp thumb on hover/drag.
+                                        div()
+                                            .id("player-volume")
+                                            .w(sz(80.))
+                                            .h(sz(24.))
+                                            .flex_none()
+                                            .on_hover(wire_hover(&motion_state, "volume"))
+                                            .child(
+                                                BaseSlider::new(&self.volume)
+                                                    .track_focus(&volume_focus)
+                                                    .accessibility_label(
+                                                        t!("player.volume").into_owned(),
+                                                    )
+                                                    .size_full()
+                                                    .child(
+                                                        SliderTrack::new(&self.volume)
+                                                            .size_full()
+                                                            .cursor_pointer()
+                                                            .child(
+                                                                SliderIndicator::new(&self.volume)
+                                                                    .relative()
+                                                                    .size_full()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .with_spring(
+                                                                        "player-volume-spring",
+                                                                        SpringAnimation::new(
+                                                                            SPRING_SILK,
+                                                                        )
+                                                                        .to(volume_target)
+                                                                        .with_epsilon(0.004),
+                                                                        move |el, t| {
+                                                                            let c = t.clamp(0., 1.);
+                                                                            let rail_h =
+                                                                                4.0 + 1.5 * c;
+                                                                            let thumb_d =
+                                                                                (11. * c).max(0.);
+                                                                            let fill_color = blend(
+                                                                                fg.opacity(0.55),
+                                                                                accent,
+                                                                                c,
+                                                                            );
+                                                                            el.child(
+                                                                                div()
+                                                                                    .relative()
+                                                                                    .w_full()
+                                                                                    .h(sz(rail_h))
+                                                                                    .rounded_full()
+                                                                                    .bg(rail_color)
+                                                                                    .overflow_hidden()
+                                                                                    .child(
+                                                                                        div()
+                                                                                            .h_full()
+                                                                                            .w(relative(
+                                                                                                vol_fraction,
+                                                                                            ))
+                                                                                            .rounded_full()
+                                                                                            .bg(fill_color),
+                                                                                    ),
+                                                                            )
+                                                                            .when(
+                                                                                thumb_d > 0.5,
+                                                                                |d| {
+                                                                                    d.child(
+                                                                                        div()
+                                                                                            .absolute()
+                                                                                            .top(sz(
+                                                                                                (24. - thumb_d)
+                                                                                                    * 0.5,
+                                                                                            ))
+                                                                                            .left(
+                                                                                                relative(
+                                                                                                    vol_fraction,
+                                                                                                ),
+                                                                                            )
+                                                                                            .ml(sz(
+                                                                                                -thumb_d
+                                                                                                    * 0.5,
+                                                                                            ))
+                                                                                            .size(
+                                                                                                sz(thumb_d),
+                                                                                            )
+                                                                                            .rounded_full()
+                                                                                            .bg(accent)
+                                                                                            .opacity(c)
+                                                                                            .shadow(vec![
+                                                                                                BoxShadow {
+                                                                                                    color: black()
+                                                                                                        .opacity(
+                                                                                                            0.18
+                                                                                                                * c,
+                                                                                                        ),
+                                                                                                    offset: point(
+                                                                                                        px(0.),
+                                                                                                        sz(1.),
+                                                                                                    ),
+                                                                                                    blur_radius: sz(4.),
+                                                                                                    spread_radius: px(0.),
+                                                                                                    inset: false,
+                                                                                                },
+                                                                                            ]),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                        },
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
                     ),
             )
+            // Overlaid top progress rail: flush at y = 0..2px (expands downward
+            // to 4px on hover without shifting the bar's vertical balance).
+            .child({
+                let bounds_measure = progress_bounds.clone();
+                let bounds_move = progress_bounds.clone();
+                let motion_move = motion_state.clone();
+                div()
+                    .id("player-progress")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(sz(12.))
+                    .on_hover(wire_hover(&motion_state, "progress"))
+                    .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                        let Some(b) = bounds_move.get() else {
+                            return;
+                        };
+                        if b.size.width <= px(0.) {
+                            return;
+                        }
+                        let r = ((ev.position.x - b.origin.x) / b.size.width).clamp(0., 1.);
+                        motion_move.update(cx, |m, cx| {
+                            let mut cur = m.get();
+                            if cur.scrub_ratio.is_none_or(|old| (old - r).abs() > 0.001) {
+                                cur.scrub_ratio = Some(r);
+                                m.set(cur);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .child(
+                        canvas(move |b, _, _| bounds_measure.set(Some(b)), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                    )
+                    .child(
+                        BaseSlider::new(&self.progress)
+                            .disabled(!has_track)
+                            .track_focus(&progress_focus.tab_stop(has_track))
+                            .accessibility_label(t!("player.seek").into_owned())
+                            .size_full()
+                            .child(
+                                SliderTrack::new(&self.progress)
+                                    .disabled(!has_track)
+                                    .size_full()
+                                    .when(has_track, |d| d.cursor_pointer())
+                                    .child(
+                                        SliderIndicator::new(&self.progress)
+                                            .relative()
+                                            .size_full()
+                                            .with_spring(
+                                                "player-progress-spring",
+                                                SpringAnimation::new(SPRING_SILK)
+                                                    .to(progress_target)
+                                                    .with_epsilon(0.004),
+                                                move |el, t| {
+                                                    let c = t.clamp(0., 1.);
+                                                    let rail_h = 2.0 + 2.5 * c;
+                                                    let thumb_d = (11. * c).max(0.);
+                                                    el.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .left_0()
+                                                            .right_0()
+                                                            .h(sz(rail_h))
+                                                            .bg(rail_color)
+                                                            .when(has_track, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .h_full()
+                                                                        .w(relative(fraction))
+                                                                        .rounded_r_full()
+                                                                        .bg(accent),
+                                                                )
+                                                            })
+                                                            .children(chapters.iter().filter_map(
+                                                                |ch| {
+                                                                    if ch.start_ms == 0
+                                                                        || ch.start_ms >= dur_ms
+                                                                    {
+                                                                        return None;
+                                                                    }
+                                                                    let left = ch.start_ms as f32
+                                                                        / dur_ms as f32;
+                                                                    let color =
+                                                                        if ch.start_ms <= pos_ms {
+                                                                            tick_base
+                                                                        } else {
+                                                                            muted
+                                                                        };
+                                                                    Some(
+                                                                        div()
+                                                                            .absolute()
+                                                                            .left(relative(left))
+                                                                            .top_0()
+                                                                            .h_full()
+                                                                            .w(sz(2.))
+                                                                            .bg(color),
+                                                                    )
+                                                                },
+                                                            )),
+                                                    )
+                                                    .when(has_track && thumb_d > 0.5, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .absolute()
+                                                                .top(sz(rail_h * 0.5 - thumb_d * 0.5))
+                                                                .left(relative(fraction))
+                                                                .ml(sz(-thumb_d * 0.5))
+                                                                .size(sz(thumb_d))
+                                                                .rounded_full()
+                                                                .bg(accent)
+                                                                .opacity(c)
+                                                                .shadow(vec![BoxShadow {
+                                                                    color: accent
+                                                                        .opacity(0.38 * c),
+                                                                    offset: point(px(0.), px(0.)),
+                                                                    blur_radius: sz(8.),
+                                                                    spread_radius: px(0.),
+                                                                    inset: false,
+                                                                }]),
+                                                        )
+                                                    })
+                                                },
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Cursor-following time preview pill gliding along the rail.
+                    .child(
+                        div()
+                            .absolute()
+                            .top(sz(-28.))
+                            .ml(sz(-22.))
+                            .child(
+                                div()
+                                    .min_w(sz(44.))
+                                    .px(sz(6.))
+                                    .h(sz(22.))
+                                    .rounded(sz(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .whitespace_nowrap()
+                                    .bg(preview_bg)
+                                    .text_color(preview_fg)
+                                    .text_size(sz(11.))
+                                    .font_medium()
+                                    .shadow_md()
+                                    .child(format_duration(preview_ms))
+                                    .with_spring(
+                                        "player-scrub-vis",
+                                        SpringAnimation::new(SPRING_GLIDE)
+                                            .to(if scrub_visible { 1.0 } else { 0.0 })
+                                            .with_epsilon(0.005),
+                                        |pill, a| {
+                                            let c = a.clamp(0., 1.);
+                                            pill.relative().top(sz(4. * (1. - c))).opacity(c)
+                                        },
+                                    ),
+                            )
+                            .with_spring(
+                                "player-scrub-x",
+                                SpringAnimation::new(SPRING_SILK)
+                                    .to(preview_ratio.clamp(0.03, 0.97))
+                                    .with_epsilon(0.001),
+                                |el, r| el.left(relative(r)),
+                            ),
+                    )
+            })
     }
 }
