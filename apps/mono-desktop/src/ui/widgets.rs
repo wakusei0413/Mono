@@ -117,8 +117,44 @@ pub fn img_source(url: &str, display_px: f32) -> ImageSource {
     ImageSource::Resource(img_resource(url, display_px))
 }
 
+fn cover_radius(size: f32, cx: &App) -> Pixels {
+    sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0))
+}
+
+pub(super) fn cover_image(url: &str, size: f32, radius: Pixels) -> Img {
+    img(img_source(url, size * scale()))
+        .absolute()
+        .inset_0()
+        .size_full()
+        // The image's intrinsic ratio belongs to the crop, not the layout box.
+        .aspect_ratio(1.)
+        .rounded(radius)
+        .object_fit(ObjectFit::Cover)
+}
+
+pub(super) fn cover_frame(
+    radius: Pixels,
+    background: Hsla,
+    images: impl IntoIterator<Item = Img>,
+) -> Div {
+    div()
+        .relative()
+        .rounded(radius)
+        .overflow_hidden()
+        .bg(background)
+        .children(images)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(radius)
+                .border_1()
+                .border_color(black().opacity(0.06)),
+        )
+}
+
 pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
-    let radius = sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0));
+    let radius = cover_radius(size, cx);
     let muted = cx.theme().muted;
     let fg = cx.theme().muted_foreground;
     let placeholder = move || {
@@ -127,91 +163,58 @@ pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
             .flex()
             .items_center()
             .justify_center()
-            .bg(muted)
             .text_color(fg)
             .child(lucide("music"))
             .into_any_element()
     };
-    match url {
-        Some(url) => div()
-            .size(sz(size))
-            .flex_none()
-            .rounded(radius)
-            .overflow_hidden()
-            .bg(muted)
-            .child(
-                img(img_source(url, size * scale()))
-                    .size_full()
-                    // Content masks are rectangular; round the image itself.
-                    .rounded(radius)
-                    .object_fit(ObjectFit::Cover)
-                    .with_fallback(placeholder),
-            )
-            .into_any_element(),
-        None => div()
-            .size(sz(size))
-            .flex_none()
-            .rounded(radius)
-            .overflow_hidden()
-            .child(placeholder())
-            .into_any_element(),
-    }
+    cover_frame(
+        radius,
+        muted,
+        url.map(|url| cover_image(url, size, radius).with_fallback(placeholder)),
+    )
+    .size(sz(size))
+    .flex_none()
+    .when(url.is_none(), |d| d.child(placeholder()))
+    .into_any_element()
 }
 
 /// Player-bar artwork size; this thumbnail is always decoded for the current
 /// track, so larger views layer over it while their own size loads.
 pub const BAR_COVER: f32 = 52.;
+pub(super) const LONG_AUDIO_MS: u64 = 15 * 60 * 1000;
 
 /// A large cover that never flashes empty: the (already cached) player-bar
 /// thumbnail is drawn underneath, and the full-size image covers it as soon
 /// as it is decoded.
-pub fn layered_cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
+pub fn layered_cover(url: Option<&str>, size: f32, request_size: f32, cx: &App) -> AnyElement {
     let Some(url) = url else {
         return cover(None, size, cx);
     };
-    let radius = sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0));
-    div()
-        .relative()
-        .size(sz(size))
-        .flex_none()
-        .rounded(radius)
-        .overflow_hidden()
-        .bg(cx.theme().muted)
-        .child(
-            img(img_source(url, BAR_COVER * scale()))
-                .absolute()
-                .size_full()
-                .rounded(radius)
-                .object_fit(ObjectFit::Cover),
-        )
-        .child(
-            img(img_source(url, size * scale()))
-                .absolute()
-                .size_full()
-                .rounded(radius)
-                .object_fit(ObjectFit::Cover),
-        )
-        .into_any_element()
+    let radius = cover_radius(size, cx);
+    cover_frame(
+        radius,
+        cx.theme().muted,
+        [
+            cover_image(url, BAR_COVER, radius),
+            cover_image(url, request_size, radius),
+        ],
+    )
+    .size(sz(size))
+    .flex_none()
+    .into_any_element()
 }
 
 /// Circular artwork (artists).
 pub fn cover_round(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
-    let muted = cx.theme().muted;
-    div()
-        .size(sz(size))
-        .flex_none()
-        .rounded_full()
-        .overflow_hidden()
-        .bg(muted)
-        .when_some(url.map(str::to_string), |d, url| {
-            d.child(
-                img(img_source(&url, size * scale()))
-                    .size_full()
-                    .rounded_full()
-                    .object_fit(ObjectFit::Cover),
-            )
-        })
-        .into_any_element()
+    let radius = sz(size / 2.);
+    cover_frame(
+        radius,
+        cx.theme().muted,
+        url.map(|url| cover_image(url, size, radius)),
+    )
+    .size(sz(size))
+    .flex_none()
+    .into_any_element()
 }
 
 /// A Lucide icon outside gpui-kit's default set (bundled in `assets.rs`).
@@ -304,6 +307,7 @@ fn h_flex_nowrap() -> Div {
 
 /// Small round icon button whose hover tint follows the surrounding text
 /// colour, so it works on light pages and on the dark now-playing page.
+#[allow(dead_code)]
 pub fn icon_button(
     id: &'static str,
     icon: impl Into<Icon>,

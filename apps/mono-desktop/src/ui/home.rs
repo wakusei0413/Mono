@@ -15,7 +15,7 @@ use mono_core::{HomeSection, PlaylistSummary, ProviderId, Track, format_count, f
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::widgets::{cover, img_source, lucide, own_icon, scale, sz};
+use super::widgets::{cover, cover_frame, cover_image, lucide, own_icon, scale, sz};
 use crate::assets::own;
 use crate::state::{AppState, Load, Route};
 use crate::theme::MonoTheme;
@@ -495,15 +495,18 @@ fn cover_deck(
                     let url = tracks[i].album.cover_url.clone();
                     let state = state.clone();
                     let tracks = tracks.clone();
-                    div()
-                        .id(("deck-cover", i))
+                    let art = cover_frame(
+                        radius,
+                        white().opacity(0.14),
+                        url.as_deref()
+                            .map(|url| cover_image(url, HERO_COVER, radius)),
+                    );
+                    art.id(("deck-cover", i))
                         .absolute()
                         .right(sz(right))
                         .top(sz(top))
                         .opacity(alpha)
                         .size(sz(size))
-                        .rounded(radius)
-                        .bg(white().opacity(0.14))
                         .shadow(vec![BoxShadow {
                             color: black().opacity(0.2),
                             offset: point(px(0.), sz(4.)),
@@ -511,14 +514,6 @@ fn cover_deck(
                             spread_radius: sz(-4.),
                             inset: false,
                         }])
-                        .when_some(url, |d, url| {
-                            d.child(
-                                img(img_source(&url, HERO_COVER * scale()))
-                                    .size_full()
-                                    .rounded(radius)
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             state.update(cx, |s, cx| s.play_list(&tracks, i, cx));
@@ -598,23 +593,19 @@ fn home_card(
             hover_spring(hovered),
             move |el, h| {
                 let grow = size * zoom * h;
+                // Fixed request size: zooming must not refetch.
+                let art = cover_frame(
+                    radius,
+                    muted,
+                    cover_url
+                        .as_deref()
+                        .map(|url| cover_image(url, size, radius)),
+                );
                 el.child(
-                    div()
-                        .absolute()
+                    art.absolute()
                         .left(sz(-grow))
                         .top(sz(-grow))
                         .size(sz(size + 2. * grow))
-                        .rounded(radius)
-                        .bg(muted)
-                        .when_some(cover_url, |d, url| {
-                            d.child(
-                                // Fixed request size: zooming must not refetch.
-                                img(img_source(&url, size * scale()))
-                                    .size_full()
-                                    .rounded(radius)
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                        })
                         .when_some(count, |d, count| {
                             d.child(
                                 h_flex()
@@ -707,22 +698,18 @@ fn home_track_card(
             hover_spring(hovered),
             move |el, h| {
                 let grow = size * zoom * h;
+                let art = cover_frame(
+                    radius,
+                    muted,
+                    cover_url
+                        .as_deref()
+                        .map(|url| cover_image(url, size, radius)),
+                );
                 el.child(
-                    div()
-                        .absolute()
+                    art.absolute()
                         .left(sz(-grow))
                         .top(sz(-grow))
                         .size(sz(size + 2. * grow))
-                        .rounded(radius)
-                        .bg(muted)
-                        .when_some(cover_url, |d, url| {
-                            d.child(
-                                img(img_source(&url, size * scale()))
-                                    .size_full()
-                                    .rounded(radius)
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                        })
                         .when_some(dur, |d, dur| {
                             d.child(
                                 div()
