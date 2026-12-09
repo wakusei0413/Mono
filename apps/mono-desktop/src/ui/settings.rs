@@ -7,6 +7,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     ActiveTheme, Colorize as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -658,7 +659,6 @@ impl SettingsWindow {
     fn render_appearance_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.clone();
         let mono = self.state.read(cx).settings.theme.clone();
-        let muted = cx.theme().muted_foreground;
         let smooth_enabled = mono.scroll_smoothness > 0.0;
 
         let mode_label = |mode: AppearanceMode| -> String {
@@ -848,7 +848,50 @@ impl SettingsWindow {
         } else {
             t!("common.off").into_owned()
         };
+        let muted = cx.theme().muted_foreground;
         let motion_card = group_card(cx)
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .gap_x_4()
+                    .gap_y_2()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(sz(200.))
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .child(t!("settings.theme_reduce_motion")),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(t!("settings.theme_reduce_motion_hint")),
+                            ),
+                    )
+                    .child({
+                        let state = state.clone();
+                        Switch::new("reduce-motion")
+                            .checked(mono.reduce_motion)
+                            .on_click(move |on, _, cx| {
+                                let on = *on;
+                                state.update(cx, |s, cx| {
+                                    s.update_theme_field(true, |t| t.reduce_motion = on, cx)
+                                });
+                            })
+                    }),
+            )
             .child(slider_row(
                 t!("settings.theme_lyric_stiffness").as_ref(),
                 t!("settings.theme_lyric_stiffness_hint").as_ref(),
@@ -1397,7 +1440,7 @@ impl SettingsWindow {
                 let selected = eq.preset.as_deref() == Some(id);
                 Button::new(SharedString::from(format!("eq-preset-{id}")))
                     .small()
-                    .label(super::track_properties::eq_preset_label(id))
+                    .label(super::audio_controls::eq_preset_label(id))
                     .selected(selected)
                     .when(selected, |b| b.primary())
                     .when(!selected, |b| b.outline())
@@ -1714,44 +1757,17 @@ impl SettingsWindow {
             )
             .into_any_element()
     }
-}
 
-impl Focusable for SettingsWindow {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-impl Render for SettingsWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(cx.theme().font_size);
-        super::widgets::set_device_scale(window.scale_factor());
-
+    fn render_sources_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.clone();
         let s = self.state.read(cx);
         let primary = s.primary();
         let available = s.available_providers();
-        let quality = s.settings.quality;
-        let output_device = s.settings.output_device.clone();
-        let asio_device = s.settings.asio_device.clone();
-        let active_output_device = s.active_output_device();
-        let output_mode = s.settings.output_mode;
-        let crossfade_ms = s.settings.crossfade_ms;
-        let rg_mode = s.settings.replay_gain_mode;
-        let prefer_local_lossless = s.settings.prefer_local_lossless;
-        let signal_path = s.status.signal_path.clone();
-        let ui_scale = s.settings.ui_scale;
-        let language = s.settings.language;
-        let close_to_tray = s.settings.close_to_tray;
-        let global_hotkeys = s.settings.global_hotkeys;
-        let audio_cache_mb = s.settings.audio_cache_mb;
-        let cache_stats = s.audio_cache_stats();
         let local_folders = s.local_folders.clone();
         let local_count = s.local_track_count;
         let local_scanning = s.local_scanning;
         let local_enriching = s.local_enriching;
         let muted = cx.theme().muted_foreground;
-
         // ---- Music sources (implemented providers first, coming-soon below)
         let mut sources = v_flex().gap_3();
         let mut ordered_providers: Vec<ProviderId> = ProviderId::ALL.to_vec();
@@ -1996,6 +2012,35 @@ impl Render for SettingsWindow {
             );
         }
 
+        v_flex()
+            .child(
+                section(
+                    t!("settings.sources_title").as_ref(),
+                    Some(t!("settings.sources_hint").as_ref()),
+                    cx,
+                )
+                .mt_2(),
+            )
+            .child(sources)
+            .into_any_element()
+    }
+
+    fn render_playback_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.clone();
+        let s = self.state.read(cx);
+        let quality = s.settings.quality;
+        let output_device = s.settings.output_device.clone();
+        let asio_device = s.settings.asio_device.clone();
+        let active_output_device = s.active_output_device();
+        let output_mode = s.settings.output_mode;
+        let crossfade_ms = s.settings.crossfade_ms;
+        let rg_mode = s.settings.replay_gain_mode;
+        let prefer_local_lossless = s.settings.prefer_local_lossless;
+        let signal_path = s.status.signal_path.clone();
+        let audio_cache_mb = s.settings.audio_cache_mb;
+        let cache_stats = s.audio_cache_stats();
+        let row =
+            |label: &str, hint: &str, control: AnyElement| settings_row(label, hint, control, cx);
         // ---- Playback
         let is_asio_mode = output_mode == OutputMode::Asio;
         let asio_drivers = if is_asio_mode {
@@ -2158,7 +2203,7 @@ impl Render for SettingsWindow {
         } else if signal_path.bit_perfect {
             t!(
                 "settings.wasapi_active_bp_hint",
-                rate = super::track_properties::format_sample_rate(
+                rate = super::audio_controls::format_sample_rate(
                     signal_path.output_sample_rate.unwrap_or(0)
                 ),
                 fmt = signal_path.output_sample_format.as_deref().unwrap_or("PCM")
@@ -2215,20 +2260,14 @@ impl Render for SettingsWindow {
                         }),
                 );
 
-        let crossfade_presets: [(u32, String); 6] = [
-            (0, t!("settings.gapless_0s").into_owned()),
-            (2_000, "2s".into()),
-            (4_000, "4s".into()),
-            (6_000, "6s".into()),
-            (8_000, "8s".into()),
-            (12_000, "12s".into()),
-        ];
-        let crossfade_row = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .children(crossfade_presets.iter().map(|(ms, label)| {
+        let crossfade_row = h_flex().flex_wrap().gap_2().children(
+            super::audio_controls::CROSSFADE_OPTIONS.iter().map(|&ms| {
                 let state = state.clone();
-                let ms = *ms;
+                let label = if ms == 0 {
+                    t!("settings.gapless_0s").into_owned()
+                } else {
+                    super::audio_controls::format_crossfade_short(ms)
+                };
                 let selected = crossfade_ms == ms;
                 Button::new(SharedString::from(format!("xfade-{ms}")))
                     .small()
@@ -2237,7 +2276,8 @@ impl Render for SettingsWindow {
                     .when(selected, |b| b.primary())
                     .when(!selected, |b| b.outline())
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_crossfade_ms(ms, cx)))
-            }));
+            }),
+        );
 
         let replay_gain_row =
             h_flex()
@@ -2252,7 +2292,7 @@ impl Render for SettingsWindow {
                         ReplayGainMode::Album => "album",
                     };
                     Button::new(SharedString::from(format!("rg-{key}")))
-                        .label(super::track_properties::replay_gain_mode_label(mode))
+                        .label(super::audio_controls::replay_gain_mode_label(mode))
                         .selected(selected)
                         .when(selected, |b| b.primary())
                         .when(!selected, |b| b.outline())
@@ -2345,6 +2385,57 @@ impl Render for SettingsWindow {
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_audio_cache(cx)))
             });
 
+        section(t!("settings.playback").as_ref(), None, cx)
+            .child(
+                v_flex()
+                    .gap_3()
+                    .child(row(
+                        t!("settings.output_mode").as_ref(),
+                        &output_mode_hint,
+                        output_mode_toggle.into_any_element(),
+                    ))
+                    .child(row(
+                        output_device_title.as_ref(),
+                        &output_device_hint,
+                        output_device_control,
+                    ))
+                    .child(row(
+                        t!("settings.gapless_crossfade").as_ref(),
+                        t!("settings.gapless_crossfade_hint").as_ref(),
+                        crossfade_row.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.replay_gain").as_ref(),
+                        t!("settings.replay_gain_hint").as_ref(),
+                        replay_gain_row.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.local_takeover").as_ref(),
+                        t!("settings.local_takeover_hint").as_ref(),
+                        local_takeover_toggle.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.quality").as_ref(),
+                        t!("settings.quality_hint").as_ref(),
+                        quality_row.into_any_element(),
+                    ))
+                    .child(row(
+                        t!("settings.audio_cache").as_ref(),
+                        &cache_hint,
+                        cache_controls.into_any_element(),
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_desktop_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.clone();
+        let s = self.state.read(cx);
+        let close_to_tray = s.settings.close_to_tray;
+        let global_hotkeys = s.settings.global_hotkeys;
+        let muted = cx.theme().muted_foreground;
+        let row =
+            |label: &str, hint: &str, control: AnyElement| settings_row(label, hint, control, cx);
         // ---- Desktop & hotkeys
         let close_behavior_row = h_flex()
             .flex_wrap()
@@ -2413,98 +2504,7 @@ impl Render for SettingsWindow {
                 }),
         );
 
-        // ---- Interface
-        let scale_row = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .children(SCALES.iter().map(|&(v, label)| {
-                let state = state.clone();
-                let selected = (v - ui_scale).abs() < 0.01;
-                Button::new(SharedString::from(format!("scale-{label}")))
-                    .label(label)
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_ui_scale(v, cx)))
-            }));
-        let language_row = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .children(Language::ALL.iter().map(|&lang| {
-                let state = state.clone();
-                let selected = language == lang;
-                Button::new(SharedString::from(format!("lang-{}", lang.key())))
-                    .label(lang.label())
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
-            }));
-
-        let row =
-            |label: &str, hint: &str, control: AnyElement| settings_row(label, hint, control, cx);
-
-        let body = v_flex()
-            .w_full()
-            .min_w_0()
-            .max_w(sz(780.))
-            .mx_auto()
-            .child(
-                section(
-                    t!("settings.sources_title").as_ref(),
-                    Some(t!("settings.sources_hint").as_ref()),
-                    cx,
-                )
-                .mt_2(),
-            )
-            .child(sources)
-            .child(section(t!("settings.playback").as_ref(), None, cx))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(row(
-                        t!("settings.output_mode").as_ref(),
-                        &output_mode_hint,
-                        output_mode_toggle.into_any_element(),
-                    ))
-                    .child(row(
-                        output_device_title.as_ref(),
-                        &output_device_hint,
-                        output_device_control,
-                    ))
-                    .child(row(
-                        t!("settings.gapless_crossfade").as_ref(),
-                        t!("settings.gapless_crossfade_hint").as_ref(),
-                        crossfade_row.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.replay_gain").as_ref(),
-                        t!("settings.replay_gain_hint").as_ref(),
-                        replay_gain_row.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.local_takeover").as_ref(),
-                        t!("settings.local_takeover_hint").as_ref(),
-                        local_takeover_toggle.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.quality").as_ref(),
-                        t!("settings.quality_hint").as_ref(),
-                        quality_row.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.audio_cache").as_ref(),
-                        &cache_hint,
-                        cache_controls.into_any_element(),
-                    )),
-            )
-            .child(section(
-                t!("settings.eq_section").as_ref(),
-                Some(t!("settings.eq_section_hint").as_ref()),
-                cx,
-            ))
-            .child(self.render_peq_section(cx))
-            .child(section(t!("settings.desktop").as_ref(), None, cx))
+        section(t!("settings.desktop").as_ref(), None, cx)
             .child(
                 v_flex()
                     .gap_3()
@@ -2556,7 +2556,45 @@ impl Render for SettingsWindow {
                             .when(global_hotkeys, |d| d.child(hotkeys_cheat_sheet)),
                     ),
             )
-            .child(section(t!("settings.interface").as_ref(), None, cx))
+            .into_any_element()
+    }
+
+    fn render_interface_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.state.clone();
+        let s = self.state.read(cx);
+        let ui_scale = s.settings.ui_scale;
+        let language = s.settings.language;
+        let row =
+            |label: &str, hint: &str, control: AnyElement| settings_row(label, hint, control, cx);
+        // ---- Interface
+        let scale_row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(SCALES.iter().map(|&(v, label)| {
+                let state = state.clone();
+                let selected = (v - ui_scale).abs() < 0.01;
+                Button::new(SharedString::from(format!("scale-{label}")))
+                    .label(label)
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_ui_scale(v, cx)))
+            }));
+        let language_row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(Language::ALL.iter().map(|&lang| {
+                let state = state.clone();
+                let selected = language == lang;
+                Button::new(SharedString::from(format!("lang-{}", lang.key())))
+                    .label(lang.label())
+                    .selected(selected)
+                    .when(selected, |b| b.primary())
+                    .when(!selected, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
+            }));
+
+        section(t!("settings.interface").as_ref(), None, cx)
             .child(
                 v_flex()
                     .gap_3()
@@ -2571,6 +2609,36 @@ impl Render for SettingsWindow {
                         scale_row.into_any_element(),
                     )),
             )
+            .into_any_element()
+    }
+}
+
+impl Focusable for SettingsWindow {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(cx.theme().font_size);
+        super::widgets::set_device_scale(window.scale_factor());
+
+        let body = v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(sz(780.))
+            .mx_auto()
+            .child(self.render_sources_section(cx))
+            .child(self.render_playback_section(cx))
+            .child(section(
+                t!("settings.eq_section").as_ref(),
+                Some(t!("settings.eq_section_hint").as_ref()),
+                cx,
+            ))
+            .child(self.render_peq_section(cx))
+            .child(self.render_desktop_section(cx))
+            .child(self.render_interface_section(cx))
             .child(self.render_appearance_section(cx))
             .child(section(t!("settings.about").as_ref(), None, cx))
             .child(self.render_about_and_updates(cx));

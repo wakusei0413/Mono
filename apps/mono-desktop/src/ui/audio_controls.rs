@@ -22,9 +22,8 @@ use mono_core::{Quality, ReplayGainMode, format_duration};
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::motion::{SPRING_GLIDE, SPRING_SILK, out_quint};
-use super::track_properties::{format_sample_rate, replay_gain_short_label};
-use super::widgets::{lucide, sz};
+use super::motion::{SPRING_GLIDE, SPRING_SILK, duration, out_quint};
+use super::widgets::{blend, lucide, sz};
 use crate::state::{AppState, SleepTimer};
 
 const SPEEDS: [f32; 9] = [0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 2.5, 3.];
@@ -36,6 +35,60 @@ const ROW_GAP: f32 = 2.;
 const ROW_STEP: f32 = ROW_H + ROW_GAP;
 const SUB_HEADER_H: f32 = 42.; // 32px header + 5px pb + 4px mb + 1px border
 const TOOLS_H: f32 = 45.; // 6px mt + 8px pt + 1px border + 30px bar
+
+/// Single source of truth for the crossfade presets. Both the player-bar
+/// audio popover, the Signal Path dialog and the Settings page render these.
+pub(super) const CROSSFADE_OPTIONS: [u32; 6] = [0, 2_000, 4_000, 6_000, 8_000, 12_000];
+
+pub(super) fn format_sample_rate(hz: u32) -> String {
+    if hz == 0 {
+        return "-".into();
+    }
+    if hz.is_multiple_of(1000) {
+        format!("{} kHz", hz / 1000)
+    } else {
+        format!("{:.1} kHz", hz as f64 / 1000.0)
+    }
+}
+
+pub(super) fn format_crossfade_short(ms: u32) -> String {
+    if ms == 0 {
+        t!("signal_path.gapless_short").into_owned()
+    } else if ms.is_multiple_of(1000) {
+        format!("{}s", ms / 1000)
+    } else {
+        format!("{:.1}s", ms as f32 / 1000.0)
+    }
+}
+
+pub(super) fn replay_gain_mode_label(mode: ReplayGainMode) -> String {
+    match mode {
+        ReplayGainMode::Off => t!("common.off").into_owned(),
+        ReplayGainMode::Track => t!("settings.rg_track").into_owned(),
+        ReplayGainMode::Album => t!("settings.rg_album").into_owned(),
+    }
+}
+
+pub(super) fn replay_gain_short_label(mode: ReplayGainMode) -> String {
+    match mode {
+        ReplayGainMode::Off => t!("signal_path.rg_short_off").into_owned(),
+        ReplayGainMode::Track => t!("signal_path.rg_short_track").into_owned(),
+        ReplayGainMode::Album => t!("signal_path.rg_short_album").into_owned(),
+    }
+}
+
+pub(super) fn eq_preset_label(id: &str) -> String {
+    match id {
+        "flat" => t!("settings.eq_preset_flat").into_owned(),
+        "harman" => t!("settings.eq_preset_harman").into_owned(),
+        "vocal" => t!("settings.eq_preset_vocal").into_owned(),
+        "bass" => t!("settings.eq_preset_bass").into_owned(),
+        "acg" => t!("settings.eq_preset_acg").into_owned(),
+        "classical" => t!("settings.eq_preset_classical").into_owned(),
+        "late_night" => t!("settings.eq_preset_late_night").into_owned(),
+        other => other.to_string(),
+    }
+}
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -83,18 +136,6 @@ fn quality_detail_label(q: Quality) -> String {
         Quality::Lossless => t!("player.quality_lossless").into_owned(),
         Quality::HiRes => t!("player.quality_hires").into_owned(),
     }
-}
-
-fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0., 1.);
-    let (a, b) = (a.to_rgb(), b.to_rgb());
-    let l = |x: f32, y: f32| x + (y - x) * t;
-    Hsla::from(Rgba {
-        r: l(a.r, b.r),
-        g: l(a.g, b.g),
-        b: l(a.b, b.b),
-        a: l(a.a, b.a),
-    })
 }
 
 /// Restrained, hairline-bordered capsule trigger for the player bar.
@@ -1142,7 +1183,7 @@ fn audio_panel(
         .overflow_hidden()
         .child(content.relative().with_animation(
             ("audio-panel-nav", nav.seq),
-            Animation::new(Duration::from_millis(240)).with_easing(out_quint),
+            Animation::new(duration::LIST).with_easing(out_quint),
             move |el, t| {
                 let rem = 1.0 - t;
                 match dir {

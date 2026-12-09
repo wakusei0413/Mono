@@ -10,27 +10,18 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_audio::{AudioSignalPath, EQ_PRESETS, OutputMode};
+use mono_audio::{AudioSignalPath, EQ_PRESETS, EqConfig, OutputMode};
 use mono_core::{ProviderId, ReplayGainMode, Track, format_duration};
 use rust_i18n::t;
 
 use crate::state::AppState;
 
 use super::MonoApp;
+use super::audio_controls::{
+    CROSSFADE_OPTIONS, eq_preset_label, format_crossfade_short, format_sample_rate,
+    replay_gain_mode_label, replay_gain_short_label,
+};
 use super::widgets::{cover, lucide, provider_icon, sz};
-
-const CROSSFADE_OPTIONS: [u32; 6] = [0, 2_000, 4_000, 6_000, 8_000, 12_000];
-
-pub(super) fn format_sample_rate(hz: u32) -> String {
-    if hz == 0 {
-        return "-".into();
-    }
-    if hz.is_multiple_of(1000) {
-        format!("{} kHz", hz / 1000)
-    } else {
-        format!("{:.1} kHz", hz as f64 / 1000.0)
-    }
-}
 
 pub(super) fn format_bitrate(raw: u64) -> String {
     if raw == 0 {
@@ -60,35 +51,6 @@ pub(super) fn format_channels(ch: u16) -> String {
         1 => t!("signal_path.channels_mono").into_owned(),
         2 => t!("signal_path.channels_stereo").into_owned(),
         n => t!("signal_path.channels_multi", count = n).into_owned(),
-    }
-}
-
-pub(super) fn replay_gain_mode_label(mode: ReplayGainMode) -> String {
-    match mode {
-        ReplayGainMode::Off => t!("common.off").into_owned(),
-        ReplayGainMode::Track => t!("settings.rg_track").into_owned(),
-        ReplayGainMode::Album => t!("settings.rg_album").into_owned(),
-    }
-}
-
-pub(super) fn replay_gain_short_label(mode: ReplayGainMode) -> String {
-    match mode {
-        ReplayGainMode::Off => t!("signal_path.rg_short_off").into_owned(),
-        ReplayGainMode::Track => t!("signal_path.rg_short_track").into_owned(),
-        ReplayGainMode::Album => t!("signal_path.rg_short_album").into_owned(),
-    }
-}
-
-pub(super) fn eq_preset_label(id: &str) -> String {
-    match id {
-        "flat" => t!("settings.eq_preset_flat").into_owned(),
-        "harman" => t!("settings.eq_preset_harman").into_owned(),
-        "vocal" => t!("settings.eq_preset_vocal").into_owned(),
-        "bass" => t!("settings.eq_preset_bass").into_owned(),
-        "acg" => t!("settings.eq_preset_acg").into_owned(),
-        "classical" => t!("settings.eq_preset_classical").into_owned(),
-        "late_night" => t!("settings.eq_preset_late_night").into_owned(),
-        other => other.to_string(),
     }
 }
 
@@ -177,16 +139,6 @@ fn signal_row(
         .child(h_flex().flex_none().py_2().items_center().child(right))
 }
 
-fn format_crossfade_short(ms: u32) -> String {
-    if ms == 0 {
-        t!("signal_path.gapless_short").into_owned()
-    } else if ms.is_multiple_of(1000) {
-        format!("{}s", ms / 1000)
-    } else {
-        format!("{:.1}s", ms as f32 / 1000.0)
-    }
-}
-
 fn is_lossless_format(sp: &AudioSignalPath) -> bool {
     matches!(
         sp.source_format
@@ -218,6 +170,360 @@ impl SignalPathView {
             _sub: sub,
         }
     }
+
+    fn replay_gain_control(
+        &self,
+        rg_mode: ReplayGainMode,
+        radius: Pixels,
+        secondary: Hsla,
+        background: Hsla,
+        muted: Hsla,
+    ) -> AnyElement {
+        h_flex()
+            .p(sz(2.))
+            .gap(sz(2.))
+            .rounded(radius)
+            .bg(secondary.opacity(0.75))
+            .children(ReplayGainMode::ALL.into_iter().map(|mode| {
+                let state = self.state.clone();
+                let selected = rg_mode == mode;
+                let key = match mode {
+                    ReplayGainMode::Off => "off",
+                    ReplayGainMode::Track => "track",
+                    ReplayGainMode::Album => "album",
+                };
+                Button::new(SharedString::from(format!("sp-rg-{key}")))
+                    .xsmall()
+                    .label(replay_gain_short_label(mode))
+                    .selected(selected)
+                    .when(selected, |b| b.outline().bg(background))
+                    .when(!selected, |b| b.ghost().text_color(muted))
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_replay_gain_mode(mode, cx));
+                    })
+            }))
+            .into_any_element()
+    }
+
+    fn eq_row(
+        &self,
+        eq_cfg: &EqConfig,
+        sp_eq_active: bool,
+        emerald: Hsla,
+        dsp_blue: Hsla,
+        muted: Hsla,
+    ) -> (Hsla, String, AnyElement) {
+        let active_bands = eq_cfg
+            .bands
+            .iter()
+            .filter(|b| b.gain_db.abs() > 0.01)
+            .count();
+        let preset_name = eq_cfg
+            .preset
+            .as_deref()
+            .map(eq_preset_label)
+            .unwrap_or_else(|| t!("signal_path.eq_custom").into_owned());
+        let (eq_dot, eq_sub) = if sp_eq_active {
+            (
+                dsp_blue,
+                t!(
+                    "signal_path.eq_active_compact",
+                    preset = preset_name,
+                    bands = active_bands,
+                    preamp = format!("{:+.1}", eq_cfg.preamp_db)
+                )
+                .into_owned(),
+            )
+        } else if eq_cfg.enabled {
+            (emerald, t!("signal_path.eq_flat_active").into_owned())
+        } else {
+            (emerald, t!("signal_path.bypass_clean").into_owned())
+        };
+        let eq_control = {
+            let state_preset = self.state.clone();
+            let state_toggle = self.state.clone();
+            let cur_preset = eq_cfg.preset.clone();
+            let eq_on = eq_cfg.enabled;
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(
+                    Button::new("sp-eq-preset")
+                        .xsmall()
+                        .outline()
+                        .label(preset_name)
+                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                            for p in EQ_PRESETS {
+                                let st = state_preset.clone();
+                                let id = p.id;
+                                menu = menu.item(
+                                    PopupMenuItem::new(eq_preset_label(id))
+                                        .checked(cur_preset.as_deref() == Some(id))
+                                        .on_click(move |_, _, cx| {
+                                            st.update(cx, |s, cx| {
+                                                s.apply_eq_preset(id, cx);
+                                                if id != "flat" {
+                                                    s.set_eq_enabled(true, cx);
+                                                }
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .child(
+                    Button::new("sp-eq-toggle")
+                        .xsmall()
+                        .label(if eq_on {
+                            t!("common.on")
+                        } else {
+                            t!("settings.eq_bypass")
+                        })
+                        .when(eq_on, |b| {
+                            b.outline()
+                                .border_color(dsp_blue.opacity(0.6))
+                                .text_color(dsp_blue)
+                        })
+                        .when(!eq_on, |b| b.ghost().text_color(muted))
+                        .on_click(move |_, _, cx| {
+                            state_toggle.update(cx, |s, cx| s.set_eq_enabled(!eq_on, cx));
+                        }),
+                )
+                .into_any_element()
+        };
+        (eq_dot, eq_sub, eq_control)
+    }
+
+    fn engine_row(
+        &self,
+        speed_active: bool,
+        speed: f32,
+        crossfade_ms: u32,
+        emerald: Hsla,
+        dsp_blue: Hsla,
+    ) -> (Hsla, String, AnyElement) {
+        let engine_dot = if speed_active || crossfade_ms > 0 {
+            dsp_blue
+        } else {
+            emerald
+        };
+        let engine_sub = {
+            let trans = if crossfade_ms > 0 {
+                t!(
+                    "signal_path.crossfade_desc",
+                    secs = format!("{:.1}", crossfade_ms as f32 / 1000.0)
+                )
+                .into_owned()
+            } else {
+                t!("signal_path.gapless_desc").into_owned()
+            };
+            if speed_active {
+                format!("{trans} · {speed:.2}x")
+            } else {
+                trans
+            }
+        };
+        let engine_control = {
+            let state_xf = self.state.clone();
+            let state_sp = self.state.clone();
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .when(speed_active, |h| {
+                    h.child(
+                        Button::new("sp-reset-speed")
+                            .xsmall()
+                            .outline()
+                            .label(format!("{speed:.2}x → 1x"))
+                            .on_click(move |_, _, cx| {
+                                state_sp.update(cx, |s, cx| s.set_speed(1.0, cx));
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("sp-crossfade-pick")
+                        .xsmall()
+                        .outline()
+                        .label(format_crossfade_short(crossfade_ms))
+                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                            for ms in CROSSFADE_OPTIONS {
+                                let st = state_xf.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(format_crossfade_short(ms))
+                                        .checked(crossfade_ms == ms)
+                                        .on_click(move |_, _, cx| {
+                                            st.update(cx, |s, cx| s.set_crossfade_ms(ms, cx));
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+                .into_any_element()
+        };
+
+        (engine_dot, engine_sub, engine_control)
+    }
+
+    fn output_row(
+        &self,
+        s: &AppState,
+        emerald: Hsla,
+        dsp_blue: Hsla,
+        amber: Hsla,
+        muted: Hsla,
+        out_flow: &str,
+    ) -> (Hsla, String, String, AnyElement) {
+        let sp = &s.status.signal_path;
+        let output_mode_req = s.settings.output_mode;
+        let output_choice = s.settings.output_device.clone();
+        let asio_choice = s.settings.asio_device.clone();
+        let active_device = s.active_output_device();
+        let is_exclusive = sp.output_mode.is_exclusive();
+        // ---- Row 5: Hardware Output & Device Picker (interactive) ----
+        let out_title = match sp.output_mode {
+            OutputMode::Asio => t!("signal_path.mode_asio").into_owned(),
+            OutputMode::WasapiExclusive => t!("signal_path.mode_exclusive").into_owned(),
+            OutputMode::Shared => t!("signal_path.mode_shared").into_owned(),
+        };
+        let out_dot = if sp.bit_perfect {
+            emerald
+        } else if sp.resampled {
+            amber
+        } else if is_exclusive {
+            dsp_blue
+        } else {
+            muted
+        };
+        let out_sub = if out_flow.is_empty() {
+            t!("signal_path.idle").into_owned()
+        } else if sp.resampled {
+            format!("{out_flow} · {}", t!("signal_path.resampled"))
+        } else {
+            out_flow.to_string()
+        };
+        let output_control: AnyElement = if output_mode_req == OutputMode::Asio {
+            let state_dev = self.state.clone();
+            let state_panel = self.state.clone();
+            let current_asio = asio_choice.clone();
+            let asio_btn_label = if sp.output_mode == OutputMode::Asio {
+                active_device
+                    .clone()
+                    .or_else(|| asio_choice.clone())
+                    .unwrap_or_else(|| t!("settings.asio_device_auto").into_owned())
+            } else {
+                asio_choice
+                    .clone()
+                    .unwrap_or_else(|| t!("settings.asio_device_auto").into_owned())
+            };
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .when(sp.output_mode == OutputMode::Asio, |h| {
+                    h.child(
+                        Button::new("sp-asio-panel")
+                            .xsmall()
+                            .ghost()
+                            .icon(lucide("sliders-horizontal"))
+                            .tooltip(t!("settings.asio_control_panel"))
+                            .on_click(move |_, _, cx| {
+                                state_panel.read(cx).open_asio_control_panel();
+                            }),
+                    )
+                })
+                .child(
+                    Button::new("sp-asio-picker")
+                        .xsmall()
+                        .outline()
+                        .icon(lucide("volume-2"))
+                        .label(asio_btn_label)
+                        .max_w(sz(178.))
+                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                            let drivers = mono_audio::list_asio_devices();
+                            let st_auto = state_dev.clone();
+                            let mut menu = menu.item(
+                                PopupMenuItem::new(t!("settings.asio_device_auto"))
+                                    .checked(current_asio.is_none())
+                                    .on_click(move |_, _, cx| {
+                                        st_auto.update(cx, |s, cx| s.set_asio_device(None, cx));
+                                    }),
+                            );
+                            menu = menu.separator();
+                            if drivers.is_empty() {
+                                menu = menu.item(
+                                    PopupMenuItem::new(t!("settings.asio_no_drivers"))
+                                        .disabled(true),
+                                );
+                            } else {
+                                for drv in drivers {
+                                    let st = state_dev.clone();
+                                    let name = drv.name.clone();
+                                    let checked = current_asio.as_deref() == Some(name.as_str());
+                                    menu = menu.item(
+                                        PopupMenuItem::new(drv.name).checked(checked).on_click(
+                                            move |_, _, cx| {
+                                                let name = name.clone();
+                                                st.update(cx, |s, cx| {
+                                                    s.set_asio_device(Some(name), cx)
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                            }
+                            menu
+                        }),
+                )
+                .into_any_element()
+        } else {
+            let device_btn_label = active_device
+                .clone()
+                .or_else(|| output_choice.clone())
+                .unwrap_or_else(|| t!("settings.output_device_system").into_owned());
+            let state_dev = self.state.clone();
+            let current_choice = output_choice.clone();
+            Button::new("sp-device-picker")
+                .xsmall()
+                .outline()
+                .icon(lucide("volume-2"))
+                .label(device_btn_label)
+                .max_w(sz(178.))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                    let devices = mono_audio::list_output_devices();
+                    let st_sys = state_dev.clone();
+                    let mut menu = menu.item(
+                        PopupMenuItem::new(t!("settings.output_device_system"))
+                            .checked(current_choice.is_none())
+                            .on_click(move |_, _, cx| {
+                                st_sys.update(cx, |s, cx| s.set_output_device(None, cx));
+                            }),
+                    );
+                    if !devices.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for dev in devices {
+                        let st = state_dev.clone();
+                        let name = dev.name.clone();
+                        let label = if dev.is_default {
+                            t!("settings.output_device_default_tag", name = dev.name).into_owned()
+                        } else {
+                            dev.name
+                        };
+                        let checked = current_choice.as_deref() == Some(name.as_str());
+                        menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                            move |_, _, cx| {
+                                let name = name.clone();
+                                st.update(cx, |s, cx| s.set_output_device(Some(name), cx));
+                            },
+                        ));
+                    }
+                    menu
+                })
+                .into_any_element()
+        };
+        (out_dot, out_title, out_sub, output_control)
+    }
 }
 
 impl Render for SignalPathView {
@@ -235,10 +541,6 @@ impl Render for SignalPathView {
         let wasapi_supported = mono_audio::supports_wasapi_exclusive();
         let asio_supported = mono_audio::supports_asio();
         let volume = s.settings.volume;
-        let output_choice = s.settings.output_device.clone();
-        let asio_choice = s.settings.asio_device.clone();
-        let active_device = s.active_output_device();
-
         // Semantic audiophile palette (calm studio blue for active DSP, never red!)
         let emerald = theme.success;
         let dsp_blue = hsla(211. / 360., 0.85, 0.52, 1.0);
@@ -404,314 +706,23 @@ impl Render for SignalPathView {
                 .into_owned(),
             ),
         };
-        let rg_control = h_flex()
-            .p(sz(2.))
-            .gap(sz(2.))
-            .rounded(theme.radius)
-            .bg(theme.secondary.opacity(0.75))
-            .children(ReplayGainMode::ALL.into_iter().map(|mode| {
-                let state = self.state.clone();
-                let selected = rg_mode == mode;
-                let key = match mode {
-                    ReplayGainMode::Off => "off",
-                    ReplayGainMode::Track => "track",
-                    ReplayGainMode::Album => "album",
-                };
-                Button::new(SharedString::from(format!("sp-rg-{key}")))
-                    .xsmall()
-                    .label(replay_gain_short_label(mode))
-                    .selected(selected)
-                    .when(selected, |b| b.outline().bg(theme.background))
-                    .when(!selected, |b| b.ghost().text_color(muted))
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_replay_gain_mode(mode, cx));
-                    })
-            }))
-            .into_any_element();
+        let rg_control = self.replay_gain_control(
+            rg_mode,
+            theme.radius,
+            theme.secondary,
+            theme.background,
+            muted,
+        );
 
         // ---- Row 3: Parametric EQ (interactive preset + on/off) ----
-        let active_bands = eq_cfg
-            .bands
-            .iter()
-            .filter(|b| b.gain_db.abs() > 0.01)
-            .count();
-        let preset_name = eq_cfg
-            .preset
-            .as_deref()
-            .map(eq_preset_label)
-            .unwrap_or_else(|| t!("signal_path.eq_custom").into_owned());
-        let (eq_dot, eq_sub) = if sp.eq_active {
-            (
-                dsp_blue,
-                t!(
-                    "signal_path.eq_active_compact",
-                    preset = preset_name,
-                    bands = active_bands,
-                    preamp = format!("{:+.1}", eq_cfg.preamp_db)
-                )
-                .into_owned(),
-            )
-        } else if eq_cfg.enabled {
-            (emerald, t!("signal_path.eq_flat_active").into_owned())
-        } else {
-            (emerald, t!("signal_path.bypass_clean").into_owned())
-        };
-        let eq_control = {
-            let state_preset = self.state.clone();
-            let state_toggle = self.state.clone();
-            let cur_preset = eq_cfg.preset.clone();
-            let eq_on = eq_cfg.enabled;
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .child(
-                    Button::new("sp-eq-preset")
-                        .xsmall()
-                        .outline()
-                        .label(preset_name)
-                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-                            for p in EQ_PRESETS {
-                                let st = state_preset.clone();
-                                let id = p.id;
-                                menu = menu.item(
-                                    PopupMenuItem::new(eq_preset_label(id))
-                                        .checked(cur_preset.as_deref() == Some(id))
-                                        .on_click(move |_, _, cx| {
-                                            st.update(cx, |s, cx| {
-                                                s.apply_eq_preset(id, cx);
-                                                if id != "flat" {
-                                                    s.set_eq_enabled(true, cx);
-                                                }
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                )
-                .child(
-                    Button::new("sp-eq-toggle")
-                        .xsmall()
-                        .label(if eq_on {
-                            t!("common.on")
-                        } else {
-                            t!("settings.eq_bypass")
-                        })
-                        .when(eq_on, |b| {
-                            b.outline()
-                                .border_color(dsp_blue.opacity(0.6))
-                                .text_color(dsp_blue)
-                        })
-                        .when(!eq_on, |b| b.ghost().text_color(muted))
-                        .on_click(move |_, _, cx| {
-                            state_toggle.update(cx, |s, cx| s.set_eq_enabled(!eq_on, cx));
-                        }),
-                )
-                .into_any_element()
-        };
+        let (eq_dot, eq_sub, eq_control) =
+            self.eq_row(&eq_cfg, sp.eq_active, emerald, dsp_blue, muted);
 
         // ---- Row 4: Gapless / Crossfade & Speed (interactive) ----
-        let engine_dot = if speed_active || crossfade_ms > 0 {
-            dsp_blue
-        } else {
-            emerald
-        };
-        let engine_sub = {
-            let trans = if crossfade_ms > 0 {
-                t!(
-                    "signal_path.crossfade_desc",
-                    secs = format!("{:.1}", crossfade_ms as f32 / 1000.0)
-                )
-                .into_owned()
-            } else {
-                t!("signal_path.gapless_desc").into_owned()
-            };
-            if speed_active {
-                format!("{trans} · {speed:.2}x")
-            } else {
-                trans
-            }
-        };
-        let engine_control = {
-            let state_xf = self.state.clone();
-            let state_sp = self.state.clone();
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .when(speed_active, |h| {
-                    h.child(
-                        Button::new("sp-reset-speed")
-                            .xsmall()
-                            .outline()
-                            .label(format!("{speed:.2}x → 1x"))
-                            .on_click(move |_, _, cx| {
-                                state_sp.update(cx, |s, cx| s.set_speed(1.0, cx));
-                            }),
-                    )
-                })
-                .child(
-                    Button::new("sp-crossfade-pick")
-                        .xsmall()
-                        .outline()
-                        .label(format_crossfade_short(crossfade_ms))
-                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-                            for ms in CROSSFADE_OPTIONS {
-                                let st = state_xf.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(format_crossfade_short(ms))
-                                        .checked(crossfade_ms == ms)
-                                        .on_click(move |_, _, cx| {
-                                            st.update(cx, |s, cx| s.set_crossfade_ms(ms, cx));
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
-                )
-                .into_any_element()
-        };
-
-        // ---- Row 5: Hardware Output & Device Picker (interactive) ----
-        let out_title = match sp.output_mode {
-            OutputMode::Asio => t!("signal_path.mode_asio").into_owned(),
-            OutputMode::WasapiExclusive => t!("signal_path.mode_exclusive").into_owned(),
-            OutputMode::Shared => t!("signal_path.mode_shared").into_owned(),
-        };
-        let out_dot = if sp.bit_perfect {
-            emerald
-        } else if sp.resampled {
-            amber
-        } else if is_exclusive {
-            dsp_blue
-        } else {
-            muted
-        };
-        let out_sub = if out_flow.is_empty() {
-            t!("signal_path.idle").into_owned()
-        } else if sp.resampled {
-            format!("{out_flow} · {}", t!("signal_path.resampled"))
-        } else {
-            out_flow.clone()
-        };
-        let output_control: AnyElement = if output_mode_req == OutputMode::Asio {
-            let state_dev = self.state.clone();
-            let state_panel = self.state.clone();
-            let current_asio = asio_choice.clone();
-            let asio_btn_label = if sp.output_mode == OutputMode::Asio {
-                active_device
-                    .clone()
-                    .or_else(|| asio_choice.clone())
-                    .unwrap_or_else(|| t!("settings.asio_device_auto").into_owned())
-            } else {
-                asio_choice
-                    .clone()
-                    .unwrap_or_else(|| t!("settings.asio_device_auto").into_owned())
-            };
-            h_flex()
-                .gap_1p5()
-                .items_center()
-                .when(sp.output_mode == OutputMode::Asio, |h| {
-                    h.child(
-                        Button::new("sp-asio-panel")
-                            .xsmall()
-                            .ghost()
-                            .icon(lucide("sliders-horizontal"))
-                            .tooltip(t!("settings.asio_control_panel"))
-                            .on_click(move |_, _, cx| {
-                                state_panel.read(cx).open_asio_control_panel();
-                            }),
-                    )
-                })
-                .child(
-                    Button::new("sp-asio-picker")
-                        .xsmall()
-                        .outline()
-                        .icon(lucide("volume-2"))
-                        .label(asio_btn_label)
-                        .max_w(sz(178.))
-                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                            let drivers = mono_audio::list_asio_devices();
-                            let st_auto = state_dev.clone();
-                            let mut menu = menu.item(
-                                PopupMenuItem::new(t!("settings.asio_device_auto"))
-                                    .checked(current_asio.is_none())
-                                    .on_click(move |_, _, cx| {
-                                        st_auto.update(cx, |s, cx| s.set_asio_device(None, cx));
-                                    }),
-                            );
-                            menu = menu.separator();
-                            if drivers.is_empty() {
-                                menu = menu.item(
-                                    PopupMenuItem::new(t!("settings.asio_no_drivers"))
-                                        .disabled(true),
-                                );
-                            } else {
-                                for drv in drivers {
-                                    let st = state_dev.clone();
-                                    let name = drv.name.clone();
-                                    let checked = current_asio.as_deref() == Some(name.as_str());
-                                    menu = menu.item(
-                                        PopupMenuItem::new(drv.name).checked(checked).on_click(
-                                            move |_, _, cx| {
-                                                let name = name.clone();
-                                                st.update(cx, |s, cx| {
-                                                    s.set_asio_device(Some(name), cx)
-                                                });
-                                            },
-                                        ),
-                                    );
-                                }
-                            }
-                            menu
-                        }),
-                )
-                .into_any_element()
-        } else {
-            let device_btn_label = active_device
-                .clone()
-                .or_else(|| output_choice.clone())
-                .unwrap_or_else(|| t!("settings.output_device_system").into_owned());
-            let state_dev = self.state.clone();
-            let current_choice = output_choice.clone();
-            Button::new("sp-device-picker")
-                .xsmall()
-                .outline()
-                .icon(lucide("volume-2"))
-                .label(device_btn_label)
-                .max_w(sz(178.))
-                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                    let devices = mono_audio::list_output_devices();
-                    let st_sys = state_dev.clone();
-                    let mut menu = menu.item(
-                        PopupMenuItem::new(t!("settings.output_device_system"))
-                            .checked(current_choice.is_none())
-                            .on_click(move |_, _, cx| {
-                                st_sys.update(cx, |s, cx| s.set_output_device(None, cx));
-                            }),
-                    );
-                    if !devices.is_empty() {
-                        menu = menu.separator();
-                    }
-                    for dev in devices {
-                        let st = state_dev.clone();
-                        let name = dev.name.clone();
-                        let label = if dev.is_default {
-                            t!("settings.output_device_default_tag", name = dev.name).into_owned()
-                        } else {
-                            dev.name
-                        };
-                        let checked = current_choice.as_deref() == Some(name.as_str());
-                        menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                            move |_, _, cx| {
-                                let name = name.clone();
-                                st.update(cx, |s, cx| s.set_output_device(Some(name), cx));
-                            },
-                        ));
-                    }
-                    menu
-                })
-                .into_any_element()
-        };
+        let (engine_dot, engine_sub, engine_control) =
+            self.engine_row(speed_active, speed, crossfade_ms, emerald, dsp_blue);
+        let (out_dot, out_title, out_sub, output_control) =
+            self.output_row(s, emerald, dsp_blue, amber, muted, &out_flow);
 
         let state_mode = self.state.clone();
         let state_direct = self.state.clone();
