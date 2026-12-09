@@ -13,11 +13,11 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
 
 use gpui_kit::*;
 
 use crate::theme::MonoTheme;
+use crate::ui::motion::{FrameClock, exponential_smooth, reduced_motion};
 
 #[derive(Default)]
 struct Inner {
@@ -25,7 +25,7 @@ struct Inner {
     remaining: Point<f32>,
     position: Point<Pixels>,
     modifiers: Modifiers,
-    last_step: Option<Instant>,
+    clock: FrameClock,
     running: bool,
     /// True while we dispatch our own synthetic events.
     replaying: bool,
@@ -58,7 +58,10 @@ impl SmoothScroll {
         let ScrollDelta::Lines(lines) = event.delta else {
             return; // precise (touchpad) or synthetic pixel deltas pass through
         };
-        if event.source != ScrollSource::Pointer || MonoTheme::get(cx).scroll_smoothness <= 0.0 {
+        if reduced_motion()
+            || event.source != ScrollSource::Pointer
+            || MonoTheme::get(cx).scroll_smoothness <= 0.0
+        {
             return;
         }
         let mut s = self.0.borrow_mut();
@@ -82,7 +85,7 @@ impl SmoothScroll {
         s.modifiers = event.modifiers;
         if !s.running {
             s.running = true;
-            s.last_step = Some(Instant::now());
+            s.clock.reset();
             drop(s);
             self.schedule(window);
         }
@@ -97,15 +100,13 @@ impl SmoothScroll {
         let tau = MonoTheme::get(cx).scroll_smoothness.max(0.001);
         let (delta, position, modifiers, done) = {
             let mut s = self.0.borrow_mut();
-            let now = Instant::now();
-            let dt = s
-                .last_step
-                .map_or(0.016, |t| now.duration_since(t).as_secs_f32())
-                .clamp(0.001, 0.05);
-            s.last_step = Some(now);
-            // Exponential approach: frame-rate independent, eases out naturally.
-            let k = 1.0 - (-dt / tau).exp();
-            let mut d = point(s.remaining.x * k, s.remaining.y * k);
+            let dt = s.clock.tick();
+            // Exponential approach with the real delta time: identical glide
+            // at 60, 120 or 240 Hz, with no fixed per-frame increment.
+            let mut d = point(
+                s.remaining.x - exponential_smooth(s.remaining.x, 0.0, 1.0 / tau, dt),
+                s.remaining.y - exponential_smooth(s.remaining.y, 0.0, 1.0 / tau, dt),
+            );
             let left = point(s.remaining.x - d.x, s.remaining.y - d.y);
             let done = left.x.abs() < 0.5 && left.y.abs() < 0.5;
             if done {

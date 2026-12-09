@@ -1,6 +1,5 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui_kit::base::slider::{Slider as BaseSlider, SliderIndicator, SliderTrack};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,8 +15,8 @@ use mono_core::{PlayMode, Track, format_duration};
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::motion::{SPRING_GLIDE, SPRING_SILK, SPRING_TACTILE, out_expo, out_quint};
-use super::widgets::{LONG_AUDIO_MS, album_link, cover, lucide, own_icon, sz};
+use super::motion::{SPRING_GLIDE, SPRING_SILK, SPRING_TACTILE, duration, out_expo, out_quint};
+use super::widgets::{LONG_AUDIO_MS, album_link, blend, cover, lucide, own_icon, sz};
 use crate::assets::own;
 use crate::state::{AppState, Route};
 
@@ -153,18 +152,6 @@ pub fn player_bar_height() -> Pixels {
 }
 
 /// Linear blend of two colors (in RGB space), `t` in 0..=1.
-fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
-    let t = t.clamp(0., 1.);
-    let (a, b) = (a.to_rgb(), b.to_rgb());
-    let l = |x: f32, y: f32| x + (y - x) * t;
-    Hsla::from(Rgba {
-        r: l(a.r, b.r),
-        g: l(a.g, b.g),
-        b: l(a.b, b.b),
-        a: l(a.a, b.a),
-    })
-}
-
 /// Unified pill button for left-side track actions (like / comments).
 /// Icons remain razor-sharp at fixed integer size; motion lives in the smooth
 /// background blend and optional `OutExpo` click halo.
@@ -213,7 +200,7 @@ fn action_pill(
                     .border_color(color)
                     .with_animation(
                         (SharedString::from(format!("{id}-halo")), seq as usize),
-                        Animation::new(Duration::from_millis(380)).with_easing(out_expo),
+                        Animation::new(duration::HALO).with_easing(out_expo),
                         |ring, t| {
                             let pad = -7. * t;
                             ring.top(sz(pad))
@@ -699,7 +686,7 @@ impl MonoApp {
                                                 )
                                                 .with_animation(
                                                     ("bar-track-enter", track_anim_key),
-                                                    Animation::new(Duration::from_millis(280))
+                                                    Animation::new(duration::ROW_ENTER)
                                                         .with_easing(out_quint),
                                                     |el, t| {
                                                         el.top(sz(5. * (1. - t))).opacity(t)
@@ -1050,7 +1037,7 @@ impl MonoApp {
                                                 .border_color(accent)
                                                 .with_animation(
                                                     ("play-halo", play_pulse as usize),
-                                                    Animation::new(Duration::from_millis(420))
+                                                    Animation::new(duration::PULSE)
                                                         .with_easing(out_expo),
                                                     |ring, t| {
                                                         let size_px = 44. + 18. * t;
@@ -1099,10 +1086,8 @@ impl MonoApp {
                                                                         usize::from(playing) * 2
                                                                             + usize::from(loading),
                                                                     ),
-                                                                    Animation::new(
-                                                                        Duration::from_millis(180),
-                                                                    )
-                                                                    .with_easing(out_quint),
+                                                                    Animation::new(duration::GLYPH)
+                                                                        .with_easing(out_quint),
                                                                     |g, t| g.opacity(0.35 + 0.65 * t),
                                                                 )
                                                                 .child(if playing && !loading {

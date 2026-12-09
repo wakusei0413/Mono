@@ -8,9 +8,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::theme::MonoTheme;
 
-/// Global UI zoom factor (`Settings::ui_scale`). Rendering is single
-/// threaded; the atomic just makes the global safe to share.
-static SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
 /// Display scale factor (physical px per logical px), updated every frame.
 static DEVICE_SCALE: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0f32
 
@@ -22,17 +19,28 @@ pub fn device_scale() -> f32 {
     f32::from_bits(DEVICE_SCALE.load(Ordering::Relaxed))
 }
 
-pub fn set_scale(scale: f32) {
-    SCALE.store(scale.to_bits(), Ordering::Relaxed);
-}
-
+/// UI zoom owned by the theme module; the view layer only reads it.
 pub fn scale() -> f32 {
-    f32::from_bits(SCALE.load(Ordering::Relaxed))
+    crate::theme::ui_scale()
 }
 
 /// A design-size length in px, multiplied by the UI scale.
 pub fn sz(v: f32) -> Pixels {
     px(v * scale())
+}
+
+/// Blend two colors in RGB space. Shared by the player bar and the audio
+/// popover: both animate hover/press states with the same color arithmetic.
+pub fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0., 1.);
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    Hsla::from(Rgba {
+        r: l(a.r, b.r),
+        g: l(a.g, b.g),
+        b: l(a.b, b.b),
+        a: l(a.a, b.a),
+    })
 }
 
 /// Format a remote cover URL with provider-aware resizing.

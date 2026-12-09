@@ -21,8 +21,8 @@ use super::widgets::{
 use crate::state::{AppState, Load, NowTab};
 use crate::theme::MonoTheme;
 
-const OPEN_DURATION: Duration = Duration::from_millis(420);
-const CLOSE_DURATION: Duration = Duration::from_millis(320);
+use super::motion::{FrameClock, PlaybackClock, Smoother, Tween, duration, ease, lerp, out_quart};
+
 pub(super) const BIG_COVER: f32 = 490.;
 
 fn artwork_shadow(progress: f32) -> Vec<BoxShadow> {
@@ -53,47 +53,69 @@ pub fn measure_bar(cell: BarCoverCell) -> impl IntoElement {
     .size_full()
 }
 
-/// Opening / closing transition of the lyrics page.
+/// Opening / closing transition of the lyrics page and the queue drawer.
+///
+/// Backed by an interruptible [`Tween`]: a second toggle while the page is
+/// mid-flight continues from the fraction actually on screen (and inherits its
+/// velocity) instead of restarting from a hard 0/1 endpoint. That is what makes
+/// rapid open/close taps read as one continuous motion with no flash or jump.
 pub struct LyricsAnim {
-    start: Instant,
+    tween: Tween,
     opening: bool,
-    open: Duration,
-    close: Duration,
+    /// Full page reveal vs. compact side drawer.
+    drawer: bool,
 }
 
 impl LyricsAnim {
     pub fn new(opening: bool) -> Self {
-        Self {
-            start: Instant::now(),
-            opening,
-            open: OPEN_DURATION,
-            close: CLOSE_DURATION,
-        }
+        Self::make(opening, false)
     }
 
     /// Shorter timing for side drawers.
     pub fn drawer(opening: bool) -> Self {
+        Self::make(opening, true)
+    }
+
+    fn make(opening: bool, drawer: bool) -> Self {
+        let (from, to, dur) = Self::legs(opening, drawer);
         Self {
-            start: Instant::now(),
+            tween: Tween::new(from, to, dur, ease),
             opening,
-            open: Duration::from_millis(260),
-            close: Duration::from_millis(200),
+            drawer,
         }
     }
 
-    /// `(visible fraction 0..=1, finished)`.
-    pub fn progress(&self) -> (f32, bool) {
-        let total = if self.opening { self.open } else { self.close };
-        let t = (self.start.elapsed().as_secs_f32() / total.as_secs_f32()).min(1.0);
-        // The shared transition curve: fast start, soft landing.
-        let e = super::motion::ease(t);
-        let p = if self.opening { e } else { 1.0 - e };
-        (p, t >= 1.0)
+    fn legs(opening: bool, drawer: bool) -> (f32, f32, Duration) {
+        if drawer {
+            if opening {
+                (0., 1., duration::DRAWER_OPEN)
+            } else {
+                (1., 0., duration::DRAWER_CLOSE)
+            }
+        } else if opening {
+            (0., 1., duration::LYRICS_OPEN)
+        } else {
+            (1., 0., duration::LYRICS_CLOSE)
+        }
     }
-}
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+    /// Reverse or redirect the transition without a positional jump.
+    pub fn retarget(&mut self, opening: bool) {
+        if self.opening == opening {
+            return;
+        }
+        self.opening = opening;
+        let (_, to, dur) = Self::legs(opening, self.drawer);
+        // Use a fast but decisive curve on reversal: the incoming motion
+        // already has energy, so a quint tail lands precisely without feeling
+        // like the animation is "restarting".
+        self.tween.retarget(to, dur, out_quart);
+    }
+
+    /// `(visible fraction 0..=1, finished)`.
+    pub fn progress(&mut self) -> (f32, bool) {
+        self.tween.sample()
+    }
 }
 
 /// How long auto-follow pauses after the user scrolls the lyrics manually.
@@ -105,13 +127,16 @@ pub struct LyricsScroll {
     last_set: Option<Pixels>,
     user_scrolled_at: Option<Instant>,
     track_id: Option<String>,
-    /// Last polled playback timestamp + wall-clock instant for smooth 60/120fps
-    /// word-by-word interpolation between 100ms audio status ticks.
-    clock_pos_ms: u64,
-    clock_at: Instant,
-    /// Monotonic smoothed position so tiny audio-poll jitter never pulls a
-    /// sweeping syllable backward.
-    last_smooth_ms: u64,
+    /// Smooth 60/120 fps playback clock shared with the floating desktop
+    /// lyrics, so both windows land on the same syllable.
+    playback_clock: PlaybackClock,
+    /// Real delta-time clock for follow motion. The old per-frame
+    /// `current += delta * stiffness` made following 2.4x faster on 144 Hz;
+    /// this makes the same setting feel identical at every refresh rate.
+    clock: FrameClock,
+    /// Owns the follow value so retargeting (track change, stiffness edit)
+    /// cannot introduce a positional jump.
+    smoother: Smoother,
 }
 
 impl Default for LyricsScroll {
@@ -121,40 +146,26 @@ impl Default for LyricsScroll {
             last_set: None,
             user_scrolled_at: None,
             track_id: None,
-            clock_pos_ms: 0,
-            clock_at: Instant::now(),
-            last_smooth_ms: 0,
+            playback_clock: PlaybackClock::default(),
+            clock: FrameClock::new(),
+            smoother: Smoother::new(0., 8.),
         }
     }
 }
 
 impl LyricsScroll {
-    fn smooth_position_ms(&mut self, status_pos_ms: u64, playing: bool, speed: f32) -> u64 {
-        if !playing {
-            self.clock_pos_ms = status_pos_ms;
-            self.clock_at = Instant::now();
-            self.last_smooth_ms = status_pos_ms;
-            return status_pos_ms;
-        }
-        if status_pos_ms != self.clock_pos_ms {
-            self.clock_pos_ms = status_pos_ms;
-            self.clock_at = Instant::now();
-        }
-        let extra =
-            ((self.clock_at.elapsed().as_secs_f64() * speed as f64 * 1000.0) as u64).min(480);
-        let raw = self.clock_pos_ms + extra;
-        // Snap immediately on seek/restart (>350ms jump); otherwise stay monotonic.
-        let smooth = if raw.abs_diff(self.last_smooth_ms) > 350 {
-            raw
-        } else {
-            raw.max(self.last_smooth_ms)
-        };
-        self.last_smooth_ms = smooth;
-        smooth
-    }
-    /// Spring the scroll offset towards centering line `active`.
+    /// Follow the active lyric line with frame-rate-independent exponential
+    /// smoothing. `stiffness` is the user-facing 0.04..=0.40 feel knob; it is
+    /// converted once into a rate (1/s) that reproduces the old 60 Hz response
+    /// exactly, then integrated against the real delta time.
     fn follow(&mut self, active: Option<usize>, stiffness: f32, window: &mut Window) {
+        let dt = self.clock.tick();
         let current = self.handle.offset().y;
+        // Keep the smoother anchored to the real scroll offset: a user drag or
+        // a viewport resize can change it without going through the smoother.
+        if (self.smoother.value() - current.as_f32()).abs() > sz(1.).as_f32() {
+            self.smoother = Smoother::new(current.as_f32(), 8.);
+        }
         if let Some(last) = self.last_set
             && (last - current).abs() > sz(1.)
         {
@@ -179,10 +190,14 @@ impl LyricsScroll {
         let max = self.handle.max_offset().y;
         let target = (anchor - (line.top() + line.size.height / 2.)).clamp(-max, sz(0.));
         let delta = target - current;
-        let next = if delta.abs() < sz(0.5) {
+        let next = if delta.abs() < sz(0.5) || super::motion::reduced_motion() {
             target
         } else {
-            current + delta * stiffness.clamp(0.02, 1.0)
+            // Solve k so a 60 Hz step is identical to the legacy
+            // `current + delta * stiffness`, then integrate with real dt.
+            let s = stiffness.clamp(0.02, 0.98);
+            self.smoother.set_rate(-60.0 * (1.0 - s).ln());
+            px(self.smoother.advance(target.as_f32(), dt))
         };
         if next != current {
             self.handle.set_offset(point(sz(0.), next));
@@ -274,15 +289,16 @@ impl MonoApp {
             self.lyrics.track_id = Some(track.id().to_string());
             self.lyrics.user_scrolled_at = None;
             self.lyrics.last_set = None;
-            self.lyrics.clock_pos_ms = status_pos_ms;
-            self.lyrics.clock_at = Instant::now();
-            self.lyrics.last_smooth_ms = status_pos_ms;
+            self.lyrics.playback_clock.reset(status_pos_ms);
+            self.lyrics.clock.reset();
+            self.lyrics.smoother = Smoother::new(0., 8.);
             self.lyrics.handle.set_offset(point(sz(0.), sz(0.)));
         }
 
-        let smooth_ms = self
-            .lyrics
-            .smooth_position_ms(status_pos_ms, playing, speed);
+        let smooth_ms =
+            self.lyrics
+                .playback_clock
+                .smooth_position_ms(status_pos_ms, playing, speed);
         let has_words = !transcript_mode && lyrics.ready().is_some_and(|l| l.has_word_timing());
         // Line-level LRC feels snappier ~150ms ahead; word-by-word YRC/QRC is
         // already syllable-accurate so keep a tiny 40ms audio-buffer compensation.

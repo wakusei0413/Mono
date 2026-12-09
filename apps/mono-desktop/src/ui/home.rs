@@ -15,6 +15,7 @@ use mono_core::{HomeSection, PlaylistSummary, ProviderId, Track, format_count, f
 use rust_i18n::t;
 
 use super::MonoApp;
+use super::motion::lerp;
 use super::widgets::{cover, cover_frame, cover_image, lucide, own_icon, scale, sz};
 use crate::assets::own;
 use crate::state::{AppState, Load, Route};
@@ -50,10 +51,6 @@ pub(super) fn grid_metrics(window: &Window) -> (usize, f32) {
 /// Width of the padded content column in design units.
 fn content_width(window: &Window) -> f32 {
     (window.viewport_size().width - super::sidebar::sidebar_width()).as_f32() / scale() - 64.
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
 }
 
 /// Pointer tracking for the hover springs (`MonoApp::home_hover`).

@@ -1,5 +1,7 @@
 //! Appearance, color, typography, and motion preferences stored in `Settings`.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use gpui_kit::component::{Colorize, Theme, ThemeMode};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -65,6 +67,10 @@ pub struct MonoTheme {
     pub scroll_smoothness: f32,
     /// Mouse-wheel distance per notch, relative to the system setting.
     pub scroll_wheel_distance: f32,
+    /// Accessibility: replace non-essential motion with its end state.
+    /// Mirrored into GPUI's own `App::reduce_motion` and Mono's frame-driven
+    /// tweens/springs so *all* animations honour the same switch.
+    pub reduce_motion: bool,
 }
 
 impl Default for MonoTheme {
@@ -79,6 +85,7 @@ impl Default for MonoTheme {
             lyric_scroll_stiffness: 0.14,
             scroll_smoothness: 0.045,
             scroll_wheel_distance: 2.0,
+            reduce_motion: false,
         }
     }
 }
@@ -126,6 +133,7 @@ impl MonoTheme {
             && (self.lyric_scroll_stiffness - def.lyric_scroll_stiffness).abs() < 0.001
             && (self.scroll_smoothness - def.scroll_smoothness).abs() < 0.0005
             && (self.scroll_wheel_distance - def.scroll_wheel_distance).abs() < 0.01
+            && self.reduce_motion == def.reduce_motion
     }
 }
 
@@ -171,8 +179,12 @@ pub fn apply(t: &MonoTheme, window: Option<&mut Window>, cx: &mut App) {
     };
     let accent = t.accent();
     let accent_fg = accent_foreground(accent);
-    let scale = crate::ui::widgets::scale();
+    let scale = ui_scale();
     cx.set_global(t.clone());
+    // One switch for every animation source: GPUI's element animations and
+    // springs, plus Mono's own clock-driven tweens / scroll smoothers.
+    cx.set_reduce_motion(t.reduce_motion);
+    crate::ui::motion::set_reduced_motion(t.reduce_motion);
     Theme::change(mode, window, cx);
     Theme::update(cx, |theme| {
         theme.radius = px(t.radius * scale);
@@ -227,13 +239,25 @@ pub fn migrate_legacy_theme_file(
     false
 }
 
+/// Current UI zoom factor. Owned here (not in the UI layer) so the state
+/// controller can update it without depending on any view module.
+static UI_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0f32
+
+pub fn set_ui_scale(scale: f32) {
+    UI_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+}
+
+pub fn ui_scale() -> f32 {
+    f32::from_bits(UI_SCALE.load(Ordering::Relaxed))
+}
+
 /// Load persisted theme settings before the first window opens.
 pub fn init(cx: &mut App) {
     let db = mono_core::Database::shared();
     let mut settings: crate::state::Settings =
         db.kv_get(crate::state::SETTINGS_KV_KEY).unwrap_or_default();
     migrate_legacy_theme_file(&db, &mut settings);
-    crate::ui::widgets::set_scale(settings.ui_scale.clamp(0.8, 1.6) * crate::state::UI_BASE);
+    set_ui_scale(settings.ui_scale.clamp(0.8, 1.6) * crate::state::UI_BASE);
     apply(&settings.theme, None, cx);
 }
 
@@ -260,6 +284,7 @@ mod tests {
             lyric_scroll_stiffness: 2.0,
             scroll_smoothness: 0.001,
             scroll_wheel_distance: 10.0,
+            reduce_motion: true,
         }
         .sanitized();
         assert_eq!(t.accent, DEFAULT_ACCENT);
@@ -270,6 +295,8 @@ mod tests {
         assert_eq!(t.lyric_scroll_stiffness, 0.40);
         assert_eq!(t.scroll_smoothness, 0.0);
         assert_eq!(t.scroll_wheel_distance, 4.0);
+        assert!(t.reduce_motion);
+        assert!(!t.is_default());
     }
 
     #[test]

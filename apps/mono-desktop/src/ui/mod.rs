@@ -7,7 +7,7 @@ mod home;
 mod login;
 mod lyrics;
 mod mini;
-mod motion;
+pub(crate) mod motion;
 mod player_bar;
 mod playlist_picker;
 mod queue;
@@ -280,6 +280,9 @@ pub struct MonoApp {
     /// Cover-derived color-blended ambient backdrop for the now-playing page.
     backdrop: crate::backdrop::BackdropController,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
+    /// Per-frame pacing telemetry (dev only, gated by `MONO_DEV_PERF=1`).
+    frame_stats: motion::FrameStats,
+    perf_hud: bool,
     /// Open standalone Settings window, if any (single-instance).
     settings_window: Rc<Cell<Option<AnyWindowHandle>>>,
     main_window: AnyWindowHandle,
@@ -538,6 +541,8 @@ impl MonoApp {
             image_cache: crate::image_cache::LruImageCache::new(cx),
             backdrop: crate::backdrop::BackdropController::with_frost(true),
             smooth_scroll: Default::default(),
+            frame_stats: motion::FrameStats::new(),
+            perf_hud: std::env::var_os("MONO_DEV_PERF").is_some(),
             settings_window,
             main_window,
             mini_window,
@@ -1149,9 +1154,13 @@ impl MonoApp {
         div()
             .size_full()
             .child(page)
+            // GPUI's `with_animation` already honours `App::reduce_motion`; the
+            // routed page is a new element per route, so this fade cannot pile
+            // up across rapid navigation (no overlapping timers).
             .with_animation(
                 page_id,
-                Animation::new(motion::PAGE_DURATION).with_easing(motion::ease),
+                Animation::new(motion::spec::PAGE.duration())
+                    .with_easing(motion::spec::PAGE.easing),
                 |el, t| el.opacity(t),
             )
             .into_any_element()
@@ -1166,6 +1175,36 @@ impl Focusable for MonoApp {
 
 impl Render for MonoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Dev-only frame pacing. `record()` only reads a monotonic clock, so
+        // this never adds a frame or a timer of its own.
+        if let Some(s) = self.frame_stats.record() {
+            log::info!(
+                "frame pacing: n={} avg={:.2}ms p50={:.2} p95={:.2} p99={:.2} max={:.2} >16.7ms={} >8.3ms={} >4.2ms={}",
+                s.count,
+                s.avg_ms,
+                s.p50_ms,
+                s.p95_ms,
+                s.p99_ms,
+                s.max_ms,
+                s.over_16_7,
+                s.over_8_3,
+                s.over_4_2
+            );
+        }
+        let perf_hud = if self.perf_hud {
+            let s = self.frame_stats.summary();
+            if s.count > 0 {
+                Some(format!(
+                    "avg {:.1} · p95 {:.1} · p99 {:.1} · max {:.1} ms  (n={}, slow={})",
+                    s.avg_ms, s.p95_ms, s.p99_ms, s.max_ms, s.count, s.over_16_7
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let (show_lyrics, show_queue, current_ix) = {
             let s = self.state.read(cx);
             (
@@ -1175,26 +1214,28 @@ impl Render for MonoApp {
             )
         };
 
-        // Queue drawer slide.
+        // Queue drawer slide. Re-direction goes through `retarget` so a quick
+        // close during the open (or vice versa) keeps the current position.
         if show_queue != self.queue_shown {
             self.queue_shown = show_queue;
-            self.queue_anim = Some(lyrics::LyricsAnim::drawer(show_queue));
+            if let Some(anim) = self.queue_anim.as_mut() {
+                anim.retarget(show_queue);
+            } else {
+                self.queue_anim = Some(lyrics::LyricsAnim::drawer(show_queue));
+            }
             if show_queue && let Some(ix) = current_ix {
                 self.queue_scroll.scroll_to_item(ix);
             }
         }
-        let queue_progress = match &self.queue_anim {
-            Some(anim) => {
-                let (p, done) = anim.progress();
-                if done {
-                    self.queue_anim = None;
-                } else {
-                    window.request_animation_frame();
-                }
-                p
-            }
-            None => f32::from(u8::from(show_queue)),
+        let (queue_progress, queue_done) = match self.queue_anim.as_mut() {
+            Some(anim) => anim.progress(),
+            None => (f32::from(u8::from(show_queue)), true),
         };
+        if queue_done {
+            self.queue_anim = None;
+        } else {
+            window.request_animation_frame();
+        }
         let queue_mounted = show_queue || self.queue_anim.is_some();
 
         // UI scale + base font size: rem-based sizes (text, components) follow theme.font_size.
@@ -1250,23 +1291,25 @@ impl Render for MonoApp {
             |this| &mut this.backdrop,
         );
 
-        // Lyrics page transition: start one whenever visibility flips.
+        // Lyrics page transition: retarget the in-flight one on every flip so
+        // the cover flight and the page never snap to a preset endpoint.
         if show_lyrics != self.lyrics_shown {
             self.lyrics_shown = show_lyrics;
-            self.lyrics_anim = Some(lyrics::LyricsAnim::new(show_lyrics));
-        }
-        let lyrics_progress = match &self.lyrics_anim {
-            Some(anim) => {
-                let (p, done) = anim.progress();
-                if done {
-                    self.lyrics_anim = None;
-                } else {
-                    window.request_animation_frame();
-                }
-                p
+            if let Some(anim) = self.lyrics_anim.as_mut() {
+                anim.retarget(show_lyrics);
+            } else {
+                self.lyrics_anim = Some(lyrics::LyricsAnim::new(show_lyrics));
             }
-            None => f32::from(u8::from(show_lyrics)),
+        }
+        let (lyrics_progress, lyrics_done) = match self.lyrics_anim.as_mut() {
+            Some(anim) => anim.progress(),
+            None => (f32::from(u8::from(show_lyrics)), true),
         };
+        if lyrics_done {
+            self.lyrics_anim = None;
+        } else {
+            window.request_animation_frame();
+        }
         let lyrics_mounted = show_lyrics || self.lyrics_anim.is_some();
         let flight = self
             .lyrics_anim
@@ -1354,6 +1397,19 @@ impl Render for MonoApp {
             })
             .children(flight)
             .children(search_dropdown)
+            .when_some(perf_hud, |this, text| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .p_2()
+                        .bg(cx.theme().background.opacity(0.85))
+                        .rounded(cx.theme().radius)
+                        .text_xs()
+                        .child(text),
+                )
+            })
     }
 }
 

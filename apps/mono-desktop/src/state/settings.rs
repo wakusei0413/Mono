@@ -61,7 +61,7 @@ impl AppState {
 
     pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
         self.settings.ui_scale = scale.clamp(0.8, 1.6);
-        crate::ui::widgets::set_scale(self.settings.ui_scale * UI_BASE);
+        crate::theme::set_ui_scale(self.settings.ui_scale * UI_BASE);
         crate::theme::apply(&self.settings.theme, None, cx);
         self.save_settings();
         cx.notify();

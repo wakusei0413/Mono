@@ -6,7 +6,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
 
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +14,7 @@ use mono_audio::PlaybackState;
 use rust_i18n::t;
 
 use super::MonoApp;
+use super::motion::PlaybackClock;
 use super::widgets::{lucide, own_icon};
 use crate::assets::own;
 use crate::state::AppState;
@@ -192,9 +192,9 @@ pub struct DesktopLyricsWindow {
     hovered: bool,
     hover_watch: Option<Task<()>>,
     track_id: Option<String>,
-    clock_pos_ms: u64,
-    clock_at: Instant,
-    last_smooth_ms: u64,
+    /// Same playback clock as the now-playing page, so both windows show the
+    /// same line at the same time.
+    playback_clock: PlaybackClock,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -224,9 +224,7 @@ impl DesktopLyricsWindow {
             hovered: false,
             hover_watch: None,
             track_id: None,
-            clock_pos_ms: 0,
-            clock_at: Instant::now(),
-            last_smooth_ms: 0,
+            playback_clock: PlaybackClock::default(),
             _subscriptions: vec![sub],
         }
     }
@@ -278,31 +276,6 @@ impl DesktopLyricsWindow {
         // The watcher thread applies the click-through style.
         self.pass.set_locked(locked);
         cx.notify();
-    }
-
-    fn smooth_position_ms(&mut self, status_pos_ms: u64, playing: bool, speed: f32) -> u64 {
-        if !playing {
-            self.clock_pos_ms = status_pos_ms;
-            self.clock_at = Instant::now();
-            self.last_smooth_ms = status_pos_ms;
-            return status_pos_ms;
-        }
-        let now = Instant::now();
-        if status_pos_ms != self.clock_pos_ms {
-            let backwards = status_pos_ms + 300 < self.last_smooth_ms;
-            let jumped_ahead = status_pos_ms > self.last_smooth_ms + 400;
-            self.clock_pos_ms = status_pos_ms;
-            self.clock_at = now;
-            if backwards || jumped_ahead {
-                self.last_smooth_ms = status_pos_ms;
-            }
-        }
-        let extra =
-            (now.duration_since(self.clock_at).as_secs_f64() * speed as f64 * 1000.0) as u64;
-        let est = self.clock_pos_ms.saturating_add(extra);
-        let smooth = est.max(self.last_smooth_ms);
-        self.last_smooth_ms = smooth;
-        smooth
     }
 
     fn show_main(&self, cx: &mut App) {
@@ -577,12 +550,12 @@ impl Render for DesktopLyricsWindow {
         let cur_id = track.as_ref().map(|t| t.id().to_string());
         if self.track_id != cur_id {
             self.track_id = cur_id;
-            self.clock_pos_ms = status_pos_ms;
-            self.clock_at = Instant::now();
-            self.last_smooth_ms = status_pos_ms;
+            self.playback_clock.reset(status_pos_ms);
         }
 
-        let smooth_ms = self.smooth_position_ms(status_pos_ms, playing, speed);
+        let smooth_ms = self
+            .playback_clock
+            .smooth_position_ms(status_pos_ms, playing, speed);
         let has_words = lyrics.ready().is_some_and(|l| l.has_word_timing());
         let lead_ms = if has_words { 40 } else { 150 };
         let position_ms =
