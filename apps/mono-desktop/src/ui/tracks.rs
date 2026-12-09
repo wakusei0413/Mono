@@ -24,12 +24,15 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::widgets::{
-    cover, cover_round, own_icon, provider_icon, source_label, source_pill, suppress_autoscroll, sz,
+    LONG_AUDIO_MS, album_link, artist_links, cover, cover_round, own_icon, provider_icon,
+    source_label, source_pill, suppress_autoscroll, sz,
 };
 use crate::assets::own;
 use crate::state::{AppState, ArtistTab, Load, LocalLibraryView, Route, TrackPage};
 
 const ROW_HEIGHT: f32 = 64.;
+const RANKED_ROW_HEIGHT: f32 = 48.;
+pub(super) const SONG_ALBUM_WIDTH: f32 = 220.;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum EditablePlaylist {
@@ -1239,7 +1242,7 @@ fn sortable_column_header(app: &Entity<MonoApp>, sort: TrackSort, cx: &App) -> i
         .child(
             div()
                 .id("col-sort-album")
-                .w(sz(240.))
+                .w(sz(SONG_ALBUM_WIDTH))
                 .cursor_pointer()
                 .when(sort.col == SortCol::Album, |d| {
                     d.text_color(theme.foreground).font_medium()
@@ -1287,7 +1290,7 @@ pub(super) fn column_header(cx: &App) -> impl IntoElement {
         .border_color(theme.border)
         .child(div().w(sz(36.)).text_center().child("#"))
         .child(div().flex_1().child(t!("tracks.col_title")))
-        .child(div().w(sz(240.)).child(t!("tracks.col_album")))
+        .child(div().w(sz(SONG_ALBUM_WIDTH)).child(t!("tracks.col_album")))
         .child(div().w(sz(40.)).text_center().child(t!("tracks.col_liked")))
         .child(
             div()
@@ -1300,7 +1303,7 @@ pub(super) fn column_header(cx: &App) -> impl IntoElement {
 
 /// Shared track action menu used by both the row's `···` ("更多") button and right-click.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_track_menu(
+fn build_track_menu(
     mut menu: gpui_kit::component::menu::PopupMenu,
     app: &Entity<MonoApp>,
     state: &Entity<AppState>,
@@ -1466,64 +1469,117 @@ fn track_row_inner(
     editable_playlist: Option<EditablePlaylist>,
     show_provider_badge: bool,
     cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
+) -> AnyElement {
     let Some(track) = tracks.get(ix) else {
         return div().into_any_element();
     };
+    let play_state = state.clone();
+    let play_tracks = tracks.clone();
+    song_row(
+        app,
+        state,
+        track,
+        SongRowLayout {
+            index: ix,
+            rank: None,
+            trend: None,
+            show_provider_badge,
+        },
+        editable_playlist,
+        move |cx| play_state.update(cx, |s, cx| s.play_list(&play_tracks, ix, cx)),
+        cx,
+    )
+}
+
+pub(super) struct SongRowLayout {
+    pub index: usize,
+    pub rank: Option<u32>,
+    pub trend: Option<AnyElement>,
+    pub show_provider_badge: bool,
+}
+
+pub(super) fn song_row(
+    app: &Entity<MonoApp>,
+    state: &Entity<AppState>,
+    track: &Track,
+    layout: SongRowLayout,
+    editable_playlist: Option<EditablePlaylist>,
+    play: impl Fn(&mut App) + Clone + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
     let s = state.read(cx);
     let pid = track.key.provider;
     let caps = s.provider_caps(pid);
     let is_current = s.current_track().is_some_and(|t| t.key == track.key);
     let playing = is_current && s.is_playing();
     let liked = s.is_liked(track);
-    let progress_pct = s.track_progress_pct(&track.key);
+    let progress_pct = (track.duration_ms > LONG_AUDIO_MS)
+        .then(|| s.track_progress_pct(&track.key))
+        .flatten();
     let can_like = caps.has(Capability::Like);
     let can_playlist_write = caps.has(Capability::PlaylistWrite);
     let can_radio = caps.has(Capability::Radio);
-    let cur_editable_pl: Option<EditablePlaylist> = match editable_playlist {
-        Some(EditablePlaylist::Hybrid(id)) => Some(EditablePlaylist::Hybrid(id)),
-        Some(EditablePlaylist::Provider(p, id)) if p == pid => {
-            Some(EditablePlaylist::Provider(p, id))
-        }
-        _ => None,
-    };
+    let editable_playlist = editable_playlist.filter(|target| match target {
+        EditablePlaylist::Provider(provider, _) => *provider == pid,
+        EditablePlaylist::Hybrid(_) => true,
+    });
     let accent = theme.primary;
-    let row_id = SharedString::from(format!("row-{}-{}-{}", pid.key(), ix, track.id()));
-
-    let play = {
-        let state = state.clone();
-        let tracks = tracks.clone();
-        move |cx: &mut App| state.update(cx, |s, cx| s.play_list(&tracks, ix, cx))
+    let ix = layout.index;
+    let row_id = SharedString::from(format!("song-row-{}-{}-{}", pid.key(), ix, track.id()));
+    let rank_color = match layout.rank {
+        _ if is_current => accent,
+        Some(1) => accent,
+        Some(2) => accent.opacity(0.8),
+        Some(3) => accent.opacity(0.62),
+        _ => theme.muted_foreground,
     };
+    let ranked = layout.rank.is_some();
+    let row_height = if ranked {
+        RANKED_ROW_HEIGHT
+    } else {
+        ROW_HEIGHT
+    };
+    let cover_size = if ranked { 36. } else { 44. };
+
     let play_row = play.clone();
-    let play_btn = play.clone();
-    let play_ctx = play.clone();
+    let play_index = play.clone();
     let like = {
         let state = state.clone();
         let track = track.clone();
         move |cx: &mut App| state.update(cx, |s, cx| s.toggle_like(&track, cx))
     };
     let like_btn = like.clone();
-    let like_ctx = like.clone();
-
-    let btn_app = app.clone();
-    let btn_state = state.clone();
-    let btn_track = track.clone();
-    let btn_cur_pl = cur_editable_pl.clone();
-
-    let ctx_app = app.clone();
-    let ctx_state = state.clone();
-    let ctx_track = track.clone();
-    let ctx_cur_pl = cur_editable_pl.clone();
+    let track_menu = {
+        let app = app.clone();
+        let state = state.clone();
+        let track = track.clone();
+        move |menu| {
+            build_track_menu(
+                menu,
+                &app,
+                &state,
+                &track,
+                play.clone(),
+                like.clone(),
+                can_like,
+                liked,
+                can_playlist_write,
+                can_radio,
+                editable_playlist.clone(),
+            )
+        }
+    };
+    let context_menu = track_menu.clone();
 
     div()
+        .w_full()
         .px_8()
         .child(
             h_flex()
                 .id(row_id)
-                .group("row")
-                .h(sz(ROW_HEIGHT))
+                .group("song-row")
+                .h(sz(row_height))
                 .px_2()
                 .gap_4()
                 .items_center()
@@ -1532,226 +1588,187 @@ fn track_row_inner(
                 .hover(|r| r.bg(theme.list_hover))
                 .cursor_pointer()
                 .on_click(move |ev, _, cx| {
-                    // Single click plays; ignore the 2nd click of a double click.
                     if ev.click_count() <= 1 {
                         play_row(cx);
                     }
                 })
-                // Index / play button
                 .child(
                     div()
-                        .id("ix")
+                        .id("song-index")
+                        .relative()
                         .w(sz(36.))
+                        .flex_none()
                         .flex()
                         .justify_center()
+                        .items_center()
                         .text_sm()
-                        .text_color(if is_current {
-                            accent
-                        } else {
-                            theme.muted_foreground
-                        })
-                        .cursor_pointer()
+                        .text_color(rank_color)
+                        .when(layout.rank.is_some_and(|rank| rank <= 3), |d| d.font_bold())
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            play(cx);
+                            play_index(cx);
                         })
-                        .child(div().group_hover("row", |s| s.invisible()).map(|d| {
-                            if playing {
-                                d.child(lucide("volume-2").small().text_color(accent))
-                            } else {
-                                d.child(format!("{:02}", ix + 1))
-                            }
-                        }))
+                        .child(
+                            div()
+                                .group_hover("song-row", |d| d.invisible())
+                                .child(if playing {
+                                    lucide("volume-2").small().into_any_element()
+                                } else {
+                                    let number = layout.rank.map_or(ix + 1, |rank| rank as usize);
+                                    div().child(format!("{number:02}")).into_any_element()
+                                }),
+                        )
                         .child(
                             div()
                                 .absolute()
                                 .invisible()
-                                .group_hover("row", |s| s.visible())
+                                .group_hover("song-row", |d| d.visible())
                                 .text_color(theme.foreground)
                                 .child(own_icon(own::PLAY).small()),
-                        )
-                        .relative(),
-                )
-                .child(cover(track.album.cover_url.as_deref(), 44., cx))
-                // Title + artists
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .truncate()
-                                        .when(is_current, |d| d.text_color(accent))
-                                        .child(track.name.clone()),
-                                )
-                                .when_some(track.alias.clone(), |h, alias| {
-                                    h.child(
-                                        div()
-                                            .text_sm()
-                                            .truncate()
-                                            .text_color(theme.muted_foreground)
-                                            .child(alias),
-                                    )
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .min_w_0()
-                                .items_center()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .when(show_provider_badge, |h| {
-                                    h.child(
-                                        provider_icon(pid)
-                                            .size(sz(12.))
-                                            .text_color(rgb(pid.color())),
-                                    )
-                                })
-                                .when(track.vip, |h| {
-                                    h.child(Tag::danger().outline().xsmall().child("VIP"))
-                                })
-                                .when_some(progress_pct, |h, pct| {
-                                    h.child(
-                                        Tag::secondary().outline().xsmall().child(
-                                            t!("tracks.progress_pct", pct = pct).into_owned(),
-                                        ),
-                                    )
-                                })
-                                .child({
-                                    let state = state.clone();
-                                    let artist = track.artists.first().map(|a| a.id.clone());
-                                    let provider = track.key.provider;
-                                    div()
-                                        .id("artist")
-                                        .truncate()
-                                        .when(artist.as_ref().is_some_and(|a| !a.is_empty()), |d| {
-                                            d.cursor_pointer()
-                                                .hover(|d| d.text_color(theme.foreground))
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(id) =
-                                                artist.clone().filter(|a| !a.is_empty())
-                                            {
-                                                cx.stop_propagation();
-                                                state.update(cx, |s, cx| {
-                                                    s.navigate(Route::Artist(provider, id), cx)
-                                                });
-                                            }
-                                        })
-                                        .child(track.artist_names())
-                                }),
                         ),
                 )
-                .child({
-                    let state = state.clone();
-                    let album = track.album.id.clone();
-                    let provider = track.key.provider;
-                    div().w(sz(240.)).min_w_0().child(
-                        div()
-                            .id("album")
-                            .text_sm()
-                            .truncate()
-                            .text_color(theme.muted_foreground)
-                            .when(!album.is_empty(), |d| {
-                                d.cursor_pointer().hover(|d| d.text_color(theme.foreground))
-                            })
-                            .on_click(move |_, _, cx| {
-                                if !album.is_empty() {
-                                    cx.stop_propagation();
-                                    let id = album.clone();
-                                    state.update(cx, |s, cx| {
-                                        s.navigate(Route::Album(provider, id), cx)
-                                    });
-                                }
-                            })
-                            .child(track.album.name.clone()),
-                    )
-                })
+                .children(layout.trend)
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_3()
+                        .child(cover(track.album.cover_url.as_deref(), cover_size, cx))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_medium()
+                                                .min_w_0()
+                                                .truncate()
+                                                .when(is_current, |d| d.text_color(accent))
+                                                .child(track.name.clone()),
+                                        )
+                                        .when(track.vip, |d| {
+                                            d.child(div().flex_none().child(
+                                                Tag::danger().outline().xsmall().child("VIP"),
+                                            ))
+                                        })
+                                        .when(layout.show_provider_badge, |d| {
+                                            d.child(
+                                                div().flex_none().child(
+                                                    provider_icon(pid)
+                                                        .size(sz(12.))
+                                                        .text_color(rgb(pid.color())),
+                                                ),
+                                            )
+                                        })
+                                        .when_some(track.alias.clone(), |d, alias| {
+                                            d.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(alias),
+                                            )
+                                        }),
+                                )
+                                .child(div().min_w_0().text_xs().child(artist_links(
+                                    state,
+                                    track,
+                                    theme.muted_foreground,
+                                    theme.foreground,
+                                ))),
+                        ),
+                )
                 .child(
                     div()
-                        .id("like")
+                        .w(sz(SONG_ALBUM_WIDTH))
+                        .flex_none()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(album_link(
+                            state,
+                            track,
+                            "song-album",
+                            track.album.name.clone(),
+                            theme.foreground,
+                        )),
+                )
+                .child(
+                    div()
                         .w(sz(40.))
+                        .flex_none()
                         .flex()
                         .justify_center()
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            like(cx);
-                        })
-                        .child(if liked {
-                            own_icon(own::HEART_FILL).text_color(accent)
+                        .when(can_like, |d| {
+                            d.child(
+                                Button::new("song-like")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if liked {
+                                        own_icon(own::HEART_FILL).text_color(accent)
+                                    } else {
+                                        Icon::new(IconName::Heart)
+                                            .text_color(theme.muted_foreground)
+                                    })
+                                    .tooltip(if liked {
+                                        t!("player.unlike")
+                                    } else {
+                                        t!("player.like")
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        like_btn(cx);
+                                    }),
+                            )
+                        }),
+                )
+                .child(
+                    v_flex()
+                        .w(sz(52.))
+                        .flex_none()
+                        .text_right()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(if track.duration_ms == 0 {
+                            "—".into()
                         } else {
-                            Icon::new(IconName::Heart).text_color(theme.muted_foreground)
+                            format_duration(track.duration_ms)
+                        })
+                        .when_some(progress_pct, |d, pct| {
+                            d.child(
+                                div()
+                                    .text_size(sz(9.))
+                                    .truncate()
+                                    .child(t!("tracks.progress_pct", pct = pct)),
+                            )
                         }),
                 )
                 .child(
                     div()
-                        .w(sz(52.))
-                        .text_right()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format_duration(track.duration_ms)),
-                )
-                .child(
-                    div()
                         .w(sz(32.))
+                        .flex_none()
                         .flex()
                         .justify_center()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            Button::new(SharedString::from(format!(
-                                "row-more-{}-{ix}-{}",
-                                pid.key(),
-                                track.id()
-                            )))
-                            .ghost()
-                            .xsmall()
-                            .icon(lucide("ellipsis"))
-                            .tooltip(t!("player.more"))
-                            .dropdown_menu_with_anchor(
-                                Anchor::BottomRight,
-                                move |menu, _, _| {
-                                    build_track_menu(
-                                        menu,
-                                        &btn_app,
-                                        &btn_state,
-                                        &btn_track,
-                                        play_btn.clone(),
-                                        like_btn.clone(),
-                                        can_like,
-                                        liked,
-                                        can_playlist_write,
-                                        can_radio,
-                                        btn_cur_pl.clone(),
-                                    )
-                                },
-                            ),
+                            Button::new("song-more")
+                                .ghost()
+                                .xsmall()
+                                .icon(lucide("ellipsis"))
+                                .tooltip(t!("player.more"))
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomRight,
+                                    move |menu, _, _| track_menu(menu),
+                                ),
                         ),
                 )
-                .context_menu(move |menu, _, _| {
-                    build_track_menu(
-                        menu,
-                        &ctx_app,
-                        &ctx_state,
-                        &ctx_track,
-                        play_ctx.clone(),
-                        like_ctx.clone(),
-                        can_like,
-                        liked,
-                        can_playlist_write,
-                        can_radio,
-                        ctx_cur_pl.clone(),
-                    )
-                }),
+                .context_menu(move |menu, _, _| context_menu(menu)),
         )
         .into_any_element()
 }

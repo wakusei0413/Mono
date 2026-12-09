@@ -3,32 +3,24 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::tag::Tag;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{
-    Capability, Chart, ChartEntry, ChartSummary, ProviderId, RankTrend, format_count,
-    format_duration,
-};
+use mono_core::{Chart, ChartEntry, ChartSummary, ProviderId, RankTrend, format_count};
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::tracks::build_track_menu;
-use super::widgets::{
-    album_link, artist_links, cover, lucide, own_icon, provider_icon, source_pill, sz,
-};
+use super::tracks::{SONG_ALBUM_WIDTH, SongRowLayout, song_row};
+use super::widgets::{cover, lucide, own_icon, provider_icon, source_pill, sz};
 use crate::assets::own;
 use crate::state::{AppState, Load};
 use crate::theme::MonoTheme;
-
-const ROW_HEIGHT: f32 = 64.;
 
 pub struct ChartsListState {
     list: ListState,
@@ -128,18 +120,27 @@ impl MonoApp {
                     cx,
                 );
             }
-            if let Some(chart) = &ready_chart
-                && !chart.entries.is_empty()
+            if let Some(entry) = ready_chart
+                .as_ref()
+                .and_then(|chart| chart.entries.get(ix - 1))
                 && let Some(cid) = active_chart_id.as_deref()
             {
-                return chart_track_row(
+                let state_play = state.clone();
+                let cid = cid.to_string();
+                return song_row(
                     &app,
                     &state,
-                    active_pid,
-                    cid,
-                    chart,
-                    ix - 1,
-                    has_trends,
+                    &entry.track,
+                    SongRowLayout {
+                        index: ix - 1,
+                        rank: Some(entry.rank),
+                        trend: has_trends.then(|| trend_cell(entry, cx)),
+                        show_provider_badge: false,
+                    },
+                    None,
+                    move |cx| {
+                        state_play.update(cx, |s, cx| s.play_chart(active_pid, &cid, ix - 1, cx))
+                    },
                     cx,
                 );
             }
@@ -162,53 +163,16 @@ fn page_header(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let accent = MonoTheme::get(cx).accent();
 
-    // ---- 1. Title & Refresh
-    let title_row = {
-        let state_refresh = state.clone();
-        h_flex()
-            .items_center()
-            .justify_between()
-            .child(
-                v_flex()
-                    .gap(sz(4.))
-                    .child(
-                        h_flex()
-                            .gap(sz(10.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_color(accent)
-                                    .child(lucide("flame").size(sz(24.))),
-                            )
-                            .child(div().text_2xl().font_bold().child(t!("charts.title"))),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(t!("charts.subtitle")),
-                    ),
-            )
-            .child(
-                Button::new("charts-page-refresh")
-                    .outline()
-                    .small()
-                    .icon(lucide("refresh-cw"))
-                    .label(t!("charts.refresh"))
-                    .on_click(move |_, _, cx| {
-                        state_refresh.update(cx, |s, cx| s.refresh_active_chart(cx));
-                    }),
-            )
-    };
-
-    // ---- 2. Platform switcher pills (matching Mono's `source_pill` language)
-    let platform_pills = {
-        let mut row = h_flex().gap_2().flex_wrap();
-        for &pid in platforms {
+    let platform_pills = h_flex()
+        .id("chart-platforms")
+        .flex_1()
+        .min_w_0()
+        .gap_1p5()
+        .overflow_x_scroll()
+        .children(platforms.iter().copied().map(|pid| {
             let state = state.clone();
-            row = row.child(source_pill(
+            source_pill(
                 format!("charts-plat-{}", pid.key()),
                 pid.name().into_owned(),
                 Some(pid),
@@ -217,30 +181,57 @@ fn page_header(
                 move |_, _, cx| {
                     state.update(cx, |s, cx| s.select_chart_provider(pid, cx));
                 },
-            ));
-        }
-        row
-    };
+            )
+            .flex_none()
+        }));
+    let state_refresh = state.clone();
+    let title_row = h_flex()
+        .gap_3()
+        .items_center()
+        .child(
+            div()
+                .text_lg()
+                .font_bold()
+                .flex_none()
+                .child(t!("charts.title")),
+        )
+        .child(platform_pills)
+        .child(
+            Button::new("charts-page-refresh")
+                .ghost()
+                .xsmall()
+                .flex_none()
+                .icon(lucide("refresh-cw"))
+                .tooltip(t!("charts.refresh"))
+                .on_click(move |_, _, cx| {
+                    state_refresh.update(cx, |s, cx| s.refresh_active_chart(cx));
+                }),
+        );
 
-    // ---- 3. Chart selector cards for the active platform
     let charts_strip: AnyElement = match list_load {
-        Load::Ready(charts) if !charts.is_empty() => {
-            let mut row = div().flex().flex_wrap().gap(sz(10.));
-            for c in charts {
+        Load::Ready(charts) if !charts.is_empty() => h_flex()
+            .id(SharedString::from(format!(
+                "chart-strip-{}",
+                active_pid.key()
+            )))
+            .w_full()
+            .gap_1p5()
+            .overflow_x_scroll()
+            .children(charts.iter().map(|c| {
                 let selected = active_chart_id == Some(c.id.as_str());
-                row = row.child(chart_selector_card(state, active_pid, c, selected, cx));
-            }
-            row.into_any_element()
-        }
+                chart_selector_card(state, active_pid, c, selected, cx)
+            }))
+            .into_any_element(),
         Load::Idle | Load::Loading => h_flex()
-            .gap(sz(10.))
-            .flex_wrap()
-            .children((0..6).map(|_| Skeleton::new().h(sz(58.)).w(sz(184.)).rounded_lg()))
+            .id("chart-strip-loading")
+            .w_full()
+            .gap_1p5()
+            .overflow_hidden()
+            .children((0..6).map(|_| Skeleton::new().h(sz(34.)).w(sz(126.)).rounded_lg()))
             .into_any_element(),
         _ => div().into_any_element(),
     };
 
-    // ---- 4. Active chart summary bar (cover + title + meta + Play All / Shuffle)
     let active_summary: Option<ChartSummary> = list_load.ready().and_then(|list| {
         active_chart_id
             .and_then(|id| list.iter().find(|c| c.id == id))
@@ -274,7 +265,7 @@ fn page_header(
             .map(|d| d.lines().next().unwrap_or("").trim())
             .filter(|s| !s.is_empty());
 
-        let mut meta_parts = vec![active_pid.name().into_owned()];
+        let mut meta_parts = Vec::new();
         if let Some(hint) = update_hint.filter(|s| !s.is_empty()) {
             meta_parts.push(hint.to_string());
         }
@@ -297,36 +288,39 @@ fn page_header(
         let empty = track_count == 0;
 
         h_flex()
-            .p(sz(16.))
-            .gap(sz(18.))
+            .px(sz(8.))
+            .py(sz(5.))
+            .gap(sz(8.))
             .items_center()
-            .rounded(sz(14.))
+            .rounded(sz(10.))
             .bg(theme.secondary.opacity(0.45))
             .border_1()
             .border_color(theme.border.opacity(0.65))
-            .child(cover(cover_url.as_deref(), 88., cx))
+            .child(cover(cover_url.as_deref(), 34., cx))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(sz(6.))
-                    .child(div().text_xl().font_bold().truncate().child(title))
                     .child(
                         div()
+                            .id("active-chart-title")
                             .text_sm()
+                            .font_semibold()
+                            .truncate()
+                            .child(title)
+                            .when_some(description.map(str::to_string), |d, desc| {
+                                d.tooltip(move |window, cx| {
+                                    Tooltip::new(desc.clone()).build(window, cx)
+                                })
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
                             .text_color(theme.muted_foreground)
                             .truncate()
                             .child(meta_parts.join(" · ")),
-                    )
-                    .when_some(description, |d, desc| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground.opacity(0.85))
-                                .truncate()
-                                .child(desc.to_string()),
-                        )
-                    }),
+                    ),
             )
             .child(
                 h_flex()
@@ -336,6 +330,7 @@ fn page_header(
                     .child(
                         Button::new("charts-hero-play")
                             .primary()
+                            .xsmall()
                             .icon(own_icon(own::PLAY))
                             .label(t!("charts.play_all"))
                             .disabled(empty)
@@ -347,6 +342,7 @@ fn page_header(
                     .child(
                         Button::new("charts-hero-shuffle")
                             .outline()
+                            .xsmall()
                             .icon(lucide("shuffle"))
                             .label(t!("tracks.shuffle"))
                             .disabled(empty)
@@ -360,17 +356,15 @@ fn page_header(
             .into_any_element()
     });
 
-    // ---- 5. Column header (only when tracks are loaded)
     let show_cols = ready_chart.is_some_and(|c| !c.entries.is_empty());
 
     v_flex()
         .w_full()
         .px_8()
-        .pt_6()
-        .pb_2()
-        .gap(sz(16.))
+        .pt_3()
+        .pb_1()
+        .gap(sz(6.))
         .child(title_row)
-        .child(platform_pills)
         .child(charts_strip)
         .when_some(hero_bar, |d, bar| d.child(bar))
         .when(show_cols, |d| d.child(charts_column_header(has_trends, cx)))
@@ -391,17 +385,17 @@ fn chart_selector_card(
     let cid = chart.id.clone();
 
     let thumb: AnyElement = match chart.cover_url.as_deref() {
-        Some(url) => cover(Some(url), 40., cx),
+        Some(url) => cover(Some(url), 22., cx),
         None => div()
-            .size(sz(40.))
+            .size(sz(22.))
             .flex_none()
-            .rounded(sz(7.))
+            .rounded(sz(5.))
             .bg(brand_color.opacity(0.14))
             .text_color(brand_color)
             .flex()
             .items_center()
             .justify_center()
-            .child(provider_icon(pid).size(sz(18.)))
+            .child(provider_icon(pid).size(sz(12.)))
             .into_any_element(),
     };
 
@@ -411,10 +405,11 @@ fn chart_selector_card(
             pid.key(),
             chart.id
         )))
-        .w(sz(196.))
-        .h(sz(58.))
-        .px(sz(10.))
-        .gap(sz(10.))
+        .w(sz(126.))
+        .h(sz(34.))
+        .flex_none()
+        .px(sz(7.))
+        .gap(sz(6.))
         .items_center()
         .rounded(sz(10.))
         .cursor_pointer()
@@ -435,36 +430,17 @@ fn chart_selector_card(
             let cid = cid.clone();
             state.update(cx, |s, cx| s.select_chart(pid, cid, cx));
         })
+        .tooltip({
+            let label = chart.name.clone();
+            move |window, cx| Tooltip::new(label.clone()).build(window, cx)
+        })
         .child(thumb)
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(sz(2.))
-                .child(
-                    div()
-                        .text_sm()
-                        .truncate()
-                        .when(selected, |d| d.font_semibold().text_color(accent))
-                        .when(!selected, |d| d.font_medium())
-                        .child(chart.name.clone()),
-                )
-                .when_some(
-                    chart
-                        .update_hint
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string),
-                    |d, hint| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(hint),
-                        )
-                    },
-                ),
+            div()
+                .text_xs()
+                .truncate()
+                .when(selected, |d| d.font_semibold().text_color(accent))
+                .child(chart.name.clone()),
         )
         .into_any_element()
 }
@@ -473,7 +449,7 @@ fn charts_column_header(has_trends: bool, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     h_flex()
         .w_full()
-        .h_9()
+        .h(sz(26.))
         .px_2()
         .gap_4()
         .items_center()
@@ -481,7 +457,7 @@ fn charts_column_header(has_trends: bool, cx: &App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .border_b_1()
         .border_color(theme.border)
-        .child(div().w(sz(38.)).flex_none().text_center().child("#"))
+        .child(div().w(sz(36.)).flex_none().text_center().child("#"))
         .when(has_trends, |d| {
             d.child(
                 div()
@@ -492,7 +468,12 @@ fn charts_column_header(has_trends: bool, cx: &App) -> impl IntoElement {
             )
         })
         .child(div().flex_1().min_w_0().child(t!("tracks.col_title")))
-        .child(div().w(sz(220.)).flex_none().child(t!("tracks.col_album")))
+        .child(
+            div()
+                .w(sz(SONG_ALBUM_WIDTH))
+                .flex_none()
+                .child(t!("tracks.col_album")),
+        )
         .child(
             div()
                 .w(sz(40.))
@@ -508,267 +489,6 @@ fn charts_column_header(has_trends: bool, cx: &App) -> impl IntoElement {
                 .child(t!("tracks.col_duration")),
         )
         .child(div().w(sz(32.)).flex_none())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn chart_track_row(
-    app: &Entity<MonoApp>,
-    state: &Entity<AppState>,
-    pid: ProviderId,
-    chart_id: &str,
-    chart: &Arc<Chart>,
-    ix: usize,
-    has_trends: bool,
-    cx: &App,
-) -> AnyElement {
-    let Some(entry) = chart.entries.get(ix) else {
-        return div().into_any_element();
-    };
-    let theme = cx.theme();
-    let accent = MonoTheme::get(cx).accent();
-    let track = &entry.track;
-    let s = state.read(cx);
-    let caps = s.provider_caps(pid);
-    let is_current = s.current_track().is_some_and(|t| t.key == track.key);
-    let playing = is_current && s.is_playing();
-    let liked = s.is_liked(track);
-    let can_like = caps.has(Capability::Like);
-    let can_playlist_write = caps.has(Capability::PlaylistWrite);
-    let can_radio = caps.has(Capability::Radio);
-
-    let play = {
-        let state = state.clone();
-        let cid = chart_id.to_string();
-        move |cx: &mut App| {
-            let cid = cid.clone();
-            state.update(cx, |s, cx| s.play_chart(pid, &cid, ix, cx));
-        }
-    };
-    let play_row = play.clone();
-    let play_btn = play.clone();
-    let play_ctx = play.clone();
-    let like = {
-        let state = state.clone();
-        let track = track.clone();
-        move |cx: &mut App| state.update(cx, |s, cx| s.toggle_like(&track, cx))
-    };
-    let like_btn = like.clone();
-    let like_menu = like.clone();
-    let like_ctx = like.clone();
-
-    let btn_app = app.clone();
-    let btn_state = state.clone();
-    let btn_track = track.clone();
-    let ctx_app = app.clone();
-    let ctx_state = state.clone();
-    let ctx_track = track.clone();
-
-    let row_id = SharedString::from(format!(
-        "chart-track-{}-{}-{}-{}",
-        pid.key(),
-        chart_id,
-        ix,
-        track.id()
-    ));
-
-    let rank_color = if is_current {
-        accent
-    } else {
-        match entry.rank {
-            1 => accent,
-            2 => accent.opacity(0.8),
-            3 => accent.opacity(0.62),
-            _ => theme.muted_foreground,
-        }
-    };
-    let rank_bold = entry.rank <= 3 || is_current;
-
-    div()
-        .w_full()
-        .px_8()
-        .child(
-            h_flex()
-                .w_full()
-                .id(row_id)
-                .group("chart-row")
-                .h(sz(ROW_HEIGHT))
-                .px_2()
-                .gap_4()
-                .items_center()
-                .rounded(theme.radius)
-                .when(is_current, |r| r.bg(theme.list_active))
-                .hover(|r| r.bg(theme.list_hover))
-                .cursor_pointer()
-                .on_click(move |ev, _, cx| {
-                    if ev.click_count() <= 1 {
-                        play_row(cx);
-                    }
-                })
-                // Rank numeral / playing indicator
-                .child(
-                    div()
-                        .w(sz(38.))
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .text_color(rank_color)
-                        .when(entry.rank <= 3, |d| d.text_base())
-                        .when(entry.rank > 3, |d| d.text_sm())
-                        .when(rank_bold, |d| d.font_bold())
-                        .child(if is_current {
-                            own_icon(if playing { own::PAUSE } else { own::PLAY })
-                                .size(sz(14.))
-                                .into_any_element()
-                        } else {
-                            div().child(format!("{:02}", entry.rank)).into_any_element()
-                        }),
-                )
-                // Optional trend column
-                .when(has_trends, |r| r.child(trend_cell(entry, cx)))
-                // Cover + title + VIP + artists
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_3()
-                        .items_center()
-                        .child(cover(track.album.cover_url.as_deref(), 44., cx))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_medium()
-                                                .when(is_current, |d| d.text_color(accent))
-                                                .child(track.name.clone()),
-                                        )
-                                        .when(track.vip, |d| {
-                                            d.child(Tag::danger().xsmall().outline().child("VIP"))
-                                        }),
-                                )
-                                .child(div().text_xs().min_w_0().child(artist_links(
-                                    state,
-                                    track,
-                                    theme.muted_foreground,
-                                    theme.foreground,
-                                ))),
-                        ),
-                )
-                // Album column
-                .child(
-                    div()
-                        .w(sz(220.))
-                        .flex_none()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(album_link(
-                            state,
-                            track,
-                            "chart-album",
-                            track.album.name.clone(),
-                            theme.foreground,
-                        )),
-                )
-                // Like heart
-                .child(
-                    div()
-                        .w(sz(40.))
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .when(can_like, |d| {
-                            d.child(
-                                Button::new(SharedString::from(format!(
-                                    "chart-like-{ix}-{}",
-                                    track.id()
-                                )))
-                                .ghost()
-                                .small()
-                                .icon(if liked {
-                                    own_icon(own::HEART_FILL).text_color(accent)
-                                } else {
-                                    Icon::new(IconName::Heart)
-                                })
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    like_btn(cx);
-                                }),
-                            )
-                        }),
-                )
-                // Duration
-                .child(
-                    div()
-                        .w(sz(52.))
-                        .flex_none()
-                        .text_right()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(if track.duration_ms > 0 {
-                            format_duration(track.duration_ms)
-                        } else {
-                            "—".into()
-                        }),
-                )
-                // More button
-                .child(
-                    div()
-                        .w(sz(32.))
-                        .flex_none()
-                        .flex()
-                        .justify_center()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new(SharedString::from(format!(
-                                "chart-more-{ix}-{}",
-                                track.id()
-                            )))
-                            .with_variant(ButtonVariant::Ghost)
-                            .small()
-                            .icon(lucide("ellipsis"))
-                            .dropdown_menu(move |menu, _, _| {
-                                build_track_menu(
-                                    menu,
-                                    &btn_app,
-                                    &btn_state,
-                                    &btn_track,
-                                    play_btn.clone(),
-                                    like_menu.clone(),
-                                    can_like,
-                                    liked,
-                                    can_playlist_write,
-                                    can_radio,
-                                    None,
-                                )
-                            }),
-                        ),
-                )
-                .context_menu(move |menu, _, _| {
-                    build_track_menu(
-                        menu,
-                        &ctx_app,
-                        &ctx_state,
-                        &ctx_track,
-                        play_ctx.clone(),
-                        like_ctx.clone(),
-                        can_like,
-                        liked,
-                        can_playlist_write,
-                        can_radio,
-                        None,
-                    )
-                }),
-        )
-        .into_any_element()
 }
 
 fn trend_cell(entry: &ChartEntry, cx: &App) -> AnyElement {

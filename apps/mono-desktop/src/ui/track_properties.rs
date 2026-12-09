@@ -14,7 +14,7 @@ use mono_audio::{AudioSignalPath, EQ_PRESETS, OutputMode};
 use mono_core::{ProviderId, ReplayGainMode, Track, format_duration};
 use rust_i18n::t;
 
-use crate::state::{AppState, LocalTakeoverInfo};
+use crate::state::AppState;
 
 use super::MonoApp;
 use super::widgets::{cover, lucide, provider_icon, sz};
@@ -29,17 +29,6 @@ pub(super) fn format_sample_rate(hz: u32) -> String {
         format!("{} kHz", hz / 1000)
     } else {
         format!("{:.1} kHz", hz as f64 / 1000.0)
-    }
-}
-
-pub(super) fn format_sample_rate_short(hz: u32) -> String {
-    if hz == 0 {
-        return String::new();
-    }
-    if hz.is_multiple_of(1000) {
-        format!("{}k", hz / 1000)
-    } else {
-        format!("{:.1}k", hz as f64 / 1000.0)
     }
 }
 
@@ -104,37 +93,6 @@ pub(super) fn eq_preset_label(id: &str) -> String {
 }
 
 /// Compact pill text shown on the player bar next to the quality selector.
-pub(super) fn signal_path_short_badge(
-    sp: &AudioSignalPath,
-    takeover: Option<&LocalTakeoverInfo>,
-) -> String {
-    if sp.bit_perfect {
-        return if sp.output_mode == OutputMode::Asio {
-            "ASIO BP".into()
-        } else {
-            "BP".into()
-        };
-    }
-    if sp.output_mode == OutputMode::Asio {
-        return "ASIO".into();
-    }
-    if let Some(sr) = sp.source_sample_rate {
-        let rate = format_sample_rate_short(sr);
-        if let Some(bd) = sp.source_bit_depth {
-            return format!("{rate}/{bd}b");
-        }
-        return rate;
-    }
-    if takeover.is_some() {
-        return t!("signal_path.local_short").into_owned();
-    }
-    sp.source_format
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase())
-        .unwrap_or_else(|| "PCM".into())
-}
-
 fn kv_row(label: impl Into<String>, value: impl Into<String>, cx: &App) -> Div {
     let theme = cx.theme();
     h_flex()
