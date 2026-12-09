@@ -946,6 +946,8 @@ impl SettingsWindow {
         let s = self.state.read(cx);
         let update_channel = s.settings.update_channel;
         let auto_check_updates = s.settings.auto_check_updates;
+        let auto_start = s.settings.auto_start;
+        let auto_update = s.settings.auto_update;
         let update_installed = s.update.installed;
         let update_effective_channel = s.update.effective_channel(update_channel);
         let update_status = s.update.status.clone();
@@ -975,7 +977,7 @@ impl SettingsWindow {
                             state.update(cx, |s, cx| s.set_update_channel(ch, cx))
                         })
                 }));
-        let auto_update_toggle = h_flex()
+        let auto_check_toggle = h_flex()
             .gap_2()
             .child({
                 let state = state.clone();
@@ -997,6 +999,50 @@ impl SettingsWindow {
                     .when(auto_check_updates, |b| b.outline())
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_auto_check_updates(false, cx))
+                    })
+            });
+
+        let auto_start_toggle = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("auto-start-on")
+                    .label(t!("common.on"))
+                    .selected(auto_start)
+                    .when(auto_start, |b| b.primary())
+                    .when(!auto_start, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_start(true, cx)))
+            })
+            .child({
+                let state = state.clone();
+                Button::new("auto-start-off")
+                    .label(t!("common.off"))
+                    .selected(!auto_start)
+                    .when(!auto_start, |b| b.primary())
+                    .when(auto_start, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_start(false, cx)))
+            });
+
+        let auto_update_toggle = h_flex()
+            .gap_2()
+            .child({
+                let state = state.clone();
+                Button::new("auto-install-on")
+                    .label(t!("common.on"))
+                    .selected(auto_update)
+                    .when(auto_update, |b| b.primary())
+                    .when(!auto_update, |b| b.outline())
+                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_update(true, cx)))
+            })
+            .child({
+                let state = state.clone();
+                Button::new("auto-install-off")
+                    .label(t!("common.off"))
+                    .selected(!auto_update)
+                    .when(!auto_update, |b| b.primary())
+                    .when(auto_update, |b| b.outline())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.set_auto_update(false, cx))
                     })
             });
 
@@ -1231,6 +1277,18 @@ impl SettingsWindow {
             .child(settings_row(
                 t!("updater.auto_check_title").as_ref(),
                 t!("updater.auto_check_hint").as_ref(),
+                auto_check_toggle.into_any_element(),
+                cx,
+            ))
+            .child(settings_row(
+                t!("updater.auto_start_title").as_ref(),
+                t!("updater.auto_start_hint").as_ref(),
+                auto_start_toggle.into_any_element(),
+                cx,
+            ))
+            .child(settings_row(
+                t!("updater.auto_update_title").as_ref(),
+                t!("updater.auto_update_hint").as_ref(),
                 auto_update_toggle.into_any_element(),
                 cx,
             ))

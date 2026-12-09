@@ -34,17 +34,54 @@ impl AppState {
         cx.notify();
     }
 
+    /// Enable / disable launch-at-Windows-sign-in. The registry is updated
+    /// immediately so the change takes effect on the next sign-in.
+    pub fn set_auto_start(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.auto_start == enabled {
+            return;
+        }
+        match crate::autostart::sync(enabled) {
+            Ok(()) => {
+                self.settings.auto_start = enabled;
+                self.save_settings();
+                cx.notify();
+            }
+            Err(err) => {
+                log::warn!("autostart: failed to set enabled={enabled}: {err}");
+                cx.emit(AppEvent::Error(
+                    t!("updater.autostart_failed", error = err).into_owned(),
+                ));
+            }
+        }
+    }
+
+    /// Enable / disable automatic download + staged install of updates found
+    /// by the silent background checker.
+    pub fn set_auto_update(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.auto_update == enabled {
+            return;
+        }
+        self.settings.auto_update = enabled;
+        self.save_settings();
+        cx.notify();
+    }
+
     pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
         use crate::updater::{CheckOutcome, UpdateStatus};
 
         if self.update.status.is_busy() {
             return;
         }
+        // Background checks must be silent: no toasts and no "Checking" badge.
+        let silent = !manual;
         let installed = self.update.installed;
         let pref = self.settings.update_channel;
+        let auto_update = self.settings.auto_update;
         let installed_channel = self.update.installed_channel.clone();
-        self.update.status = UpdateStatus::Checking;
-        cx.notify();
+        if !silent {
+            self.update.status = UpdateStatus::Checking;
+            cx.notify();
+        }
 
         let task = cx.background_executor().spawn(async move {
             crate::updater::check_blocking(installed, pref, installed_channel.as_deref())
@@ -67,15 +104,21 @@ impl AppState {
                         notes,
                         info,
                     }) => {
-                        let ver_toast = version.clone();
+                        if manual {
+                            cx.emit(AppEvent::Notify(
+                                t!("updater.available_toast", version = version.clone())
+                                    .into_owned(),
+                            ));
+                        }
                         this.update.status = UpdateStatus::Available {
                             version,
                             notes,
                             info,
                         };
-                        cx.emit(AppEvent::Notify(
-                            t!("updater.available_toast", version = ver_toast).into_owned(),
-                        ));
+                        // Auto-update only makes sense for a Velopack install.
+                        if auto_update && installed {
+                            this.download_update_inner(true, cx);
+                        }
                     }
                     Ok(CheckOutcome::ManualAvailable {
                         version,
@@ -110,7 +153,15 @@ impl AppState {
         .detach();
     }
 
+    /// Manual download from Settings (shows progress and toasts).
     pub fn download_update(&mut self, cx: &mut Context<Self>) {
+        self.download_update_inner(false, cx);
+    }
+
+    /// `silent` is set by the automatic background updater: no toasts, and the
+    /// downloaded package is staged so Velopack installs it on the app's next
+    /// clean exit (and again on startup via `set_auto_apply_on_startup`).
+    fn download_update_inner(&mut self, silent: bool, cx: &mut Context<Self>) {
         use crate::updater::UpdateStatus;
         use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -179,18 +230,36 @@ impl AppState {
                         this.update.status = UpdateStatus::ReadyToRestart {
                             version,
                             notes,
-                            asset,
+                            asset: asset.clone(),
                         };
-                        cx.emit(AppEvent::Notify(
-                            t!("updater.ready_toast", version = ver_toast).into_owned(),
-                        ));
+                        if silent {
+                            match crate::updater::stage_apply_and_restart(&asset, true) {
+                                Ok(()) => {
+                                    this.update.auto_staged = true;
+                                    log::info!(
+                                        "updater: auto-staged v{ver_toast}; install will apply on next restart"
+                                    );
+                                }
+                                Err(err) => {
+                                    // Non-fatal: the package is downloaded, so the user can
+                                    // still apply it from the "Restart to Update" button.
+                                    log::warn!("updater: failed to auto-stage v{ver_toast}: {err}");
+                                }
+                            }
+                        } else {
+                            cx.emit(AppEvent::Notify(
+                                t!("updater.ready_toast", version = ver_toast).into_owned(),
+                            ));
+                        }
                     }
                     Err(err) => {
                         log::warn!("updater: download failed: {err}");
                         this.update.status = UpdateStatus::Error(err.clone());
-                        cx.emit(AppEvent::Error(
-                            t!("updater.download_failed", error = err).into_owned(),
-                        ));
+                        if !silent {
+                            cx.emit(AppEvent::Error(
+                                t!("updater.download_failed", error = err).into_owned(),
+                            ));
+                        }
                     }
                 }
                 cx.notify();
@@ -212,7 +281,15 @@ impl AppState {
         };
         cx.notify();
 
-        match crate::updater::stage_apply_and_restart(&asset) {
+        // Auto-update already staged the package; the updater helper is waiting
+        // for this process to exit, so just quit and let it install + relaunch.
+        if self.update.auto_staged {
+            log::info!("updater: update already auto-staged, quitting to apply");
+            cx.emit(AppEvent::QuitForUpdate);
+            return;
+        }
+
+        match crate::updater::stage_apply_and_restart(&asset, false) {
             Ok(()) => {
                 cx.emit(AppEvent::QuitForUpdate);
             }

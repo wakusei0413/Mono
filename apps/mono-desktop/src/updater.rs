@@ -222,6 +222,9 @@ pub struct UpdateState {
     pub installed_channel: Option<String>,
     pub status: UpdateStatus,
     pub last_checked_at: Option<Instant>,
+    /// True after auto-update staged a package with Velopack's updater helper
+    /// (which then waits for this process to exit before applying + relaunching).
+    pub auto_staged: bool,
 }
 
 impl UpdateState {
@@ -240,6 +243,7 @@ impl UpdateState {
             installed_channel,
             status,
             last_checked_at: None,
+            auto_staged: false,
         }
     }
 
@@ -753,15 +757,15 @@ where
 /// Spawn Velopack's updater helper (`Update.exe` / `UpdateMac` / `UpdateNix`)
 /// instructing it to wait for the current process to exit gracefully, swap in
 /// the downloaded package, and relaunch Mono.
-pub fn stage_apply_and_restart(asset: &VelopackAsset) -> Result<(), String> {
+pub fn stage_apply_and_restart(asset: &VelopackAsset, silent: bool) -> Result<(), String> {
     let um = UpdateManager::new(NoneSource {}, None, None)
         .map_err(|e| format!("Updater init failed: {e}"))?;
     log::info!(
-        "updater: staging apply & restart for {} (pid={})",
+        "updater: staging apply & restart for {} (silent={silent}, pid={})",
         asset.Version,
         std::process::id()
     );
-    um.wait_exit_then_apply_updates(asset, false, true, Vec::<String>::new())
+    um.wait_exit_then_apply_updates(asset, silent, true, Vec::<String>::new())
         .map_err(|e| e.to_string())
 }
 

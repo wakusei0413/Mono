@@ -273,6 +273,11 @@ impl AppState {
         crate::theme::migrate_legacy_theme_file(&db, &mut settings);
         settings.theme = settings.theme.sanitized();
         settings.language.apply();
+        // Keep the Run key in sync with the persisted preference (creates it on
+        // first run and refreshes the command after an update moves the exe).
+        if let Err(err) = crate::autostart::sync(settings.auto_start) {
+            log::warn!("autostart: failed to sync startup setting: {err}");
+        }
         if !accounts
             .get(&settings.primary)
             .is_some_and(|a| a.provider.capabilities().has(Capability::Home))

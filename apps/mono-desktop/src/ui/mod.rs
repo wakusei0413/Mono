@@ -552,6 +552,12 @@ impl MonoApp {
         // Sync restored playback progress into the slider right away, and
         // surface any one-shot SQLite corruption recovery / fallback warning.
         cx.defer_in(window, |this, window, cx| {
+            // Launched at sign-in: start quietly in the tray instead of opening
+            // a window on the user's desktop.
+            if crate::autostart::launched_at_boot() && this.tray.is_some() {
+                hide_window_to_tray(window, cx);
+                this.window_hidden.set(true);
+            }
             this.sync_progress(window, cx);
             if let Some(warning) = this.state.read(cx).take_db_startup_warning() {
                 match warning {

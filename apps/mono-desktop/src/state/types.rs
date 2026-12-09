@@ -268,6 +268,10 @@ pub struct Settings {
     pub update_channel: crate::updater::UpdateChannel,
     /// Check GitHub Releases automatically on startup and periodically in the background.
     pub auto_check_updates: bool,
+    /// Launch Mono automatically at Windows sign-in (registry Run key).
+    pub auto_start: bool,
+    /// Silently download background-detected updates and stage them for install.
+    pub auto_update: bool,
     /// Show the translation / secondary line in desktop lyrics.
     pub desktop_lyrics_translation: bool,
     /// Show lyric translations on the full now-playing page.
@@ -321,6 +325,8 @@ impl Default for Settings {
             language: crate::i18n::Language::Auto,
             update_channel: crate::updater::UpdateChannel::default(),
             auto_check_updates: true,
+            auto_start: true,
+            auto_update: true,
             desktop_lyrics_translation: true,
             show_lyric_translation: true,
             show_lyric_romaji: true,
@@ -547,6 +553,17 @@ mod settings_tests {
     fn missing_language_defaults_to_auto() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.language, crate::i18n::Language::Auto);
+    }
+
+    #[test]
+    fn startup_and_update_features_are_enabled_by_default() {
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.auto_start, "launch at sign-in must default to on");
+        assert!(
+            settings.auto_check_updates,
+            "silent background checks must default to on"
+        );
+        assert!(settings.auto_update, "automatic updates must default to on");
     }
 
     #[test]

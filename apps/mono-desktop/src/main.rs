@@ -4,6 +4,7 @@
 
 mod app_identity;
 mod assets;
+mod autostart;
 mod backdrop;
 mod hotkeys;
 mod i18n;
@@ -83,15 +84,20 @@ fn main() {
                 app_owns_titlebar_drag: true,
                 ..Default::default()
             };
+            let launched_at_boot = autostart::launched_at_boot();
             let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 let view = cx.new(|cx| ui::MonoApp::new(window, cx));
-                view.read(cx).focus_handle(cx).focus(window, cx);
+                if !launched_at_boot {
+                    view.read(cx).focus_handle(cx).focus(window, cx);
+                }
                 view
             });
             if let Err(e) = opened {
                 log::error!("failed to open window: {e}");
                 cx.quit();
             }
-            cx.activate(true);
+            if !launched_at_boot {
+                cx.activate(true);
+            }
         });
 }
