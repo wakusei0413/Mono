@@ -675,38 +675,14 @@ fn flatten_folder_tree<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn header(
+fn local_header_actions(
     app: &Entity<MonoApp>,
     state: &Entity<AppState>,
     route: &Route,
     page: &Arc<TrackPage>,
-    displayed_tracks: &Arc<Vec<Track>>,
-    filter_input: &Entity<InputState>,
-    filter_query: &str,
-    sort: TrackSort,
     local_view: LocalLibraryView,
-    selected_folder: Option<&std::path::Path>,
     cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let collect = collect_button(state, route, page, cx);
-    let artist_tab = matches!(route, Route::Artist(..)).then(|| state.read(cx).artist_tab);
-    let album_count = match route {
-        Route::Artist(pid, id) => state
-            .read(cx)
-            .artist_albums(*pid, id)
-            .ready()
-            .map(|l| l.len()),
-        _ => None,
-    };
-    let clear_recent = (route == &Route::Recent && !page.tracks.is_empty()).then(|| {
-        let state = state.clone();
-        Button::new("clear-recent")
-            .icon(lucide("trash"))
-            .label(t!("tracks.clear_recent"))
-            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_recent(cx)))
-    });
-
+) -> Vec<AnyElement> {
     // Local music header actions: folder picker / rescan on "全部歌曲", rename / delete on custom local playlists.
     let mut local_actions: Vec<AnyElement> = Vec::new();
     let is_local_all =
@@ -859,6 +835,47 @@ fn header(
                 .into_any_element(),
         );
     }
+    local_actions
+}
+
+#[allow(clippy::too_many_arguments)]
+fn header(
+    app: &Entity<MonoApp>,
+    state: &Entity<AppState>,
+    route: &Route,
+    page: &Arc<TrackPage>,
+    displayed_tracks: &Arc<Vec<Track>>,
+    filter_input: &Entity<InputState>,
+    filter_query: &str,
+    sort: TrackSort,
+    local_view: LocalLibraryView,
+    selected_folder: Option<&std::path::Path>,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let collect = collect_button(state, route, page, cx);
+    let artist_tab = matches!(route, Route::Artist(..)).then(|| state.read(cx).artist_tab);
+    let album_count = match route {
+        Route::Artist(pid, id) => state
+            .read(cx)
+            .artist_albums(*pid, id)
+            .ready()
+            .map(|l| l.len()),
+        _ => None,
+    };
+    let clear_recent = (route == &Route::Recent && !page.tracks.is_empty()).then(|| {
+        let state = state.clone();
+        Button::new("clear-recent")
+            .icon(lucide("trash"))
+            .label(t!("tracks.clear_recent"))
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_recent(cx)))
+    });
+
+    let is_local_all =
+        matches!(route, Route::Playlist(ProviderId::Local, id) if id == LOCAL_ALL_ID);
+    let local_scanning = state.read(cx).local_scanning;
+    let has_local_folders = !state.read(cx).local_folders.is_empty();
+    let local_actions = local_header_actions(app, state, route, page, local_view, cx);
 
     // 我喜欢的音乐 / 每日推荐 on several platforms: switch with pills (no
     // merged "all" view, so each platform's list stays its own).
