@@ -3,6 +3,7 @@
 //! user-visible change is applied optimistically before any I/O finishes.
 
 mod accounts;
+mod cache;
 mod charts;
 mod comments;
 mod library;
@@ -75,12 +76,6 @@ const KEEP_ALIVE_EVERY_TICKS: u32 = 15 * 60;
 
 /// Minimum gap between background library syncs (playlists, likes, albums…).
 const LIBRARY_SYNC_GAP: Duration = Duration::from_secs(15);
-
-/// Upper bounds for in-memory view caches (SQLite retains full offline caches).
-const MAX_CACHED_PAGES: usize = 12;
-const MAX_CACHED_SEARCHES: usize = 12;
-const MAX_CACHED_CHARTS: usize = 6;
-const MAX_CACHED_ARTIST_ALBUMS: usize = 12;
 
 pub struct AppState {
     /// Local-First SQLite database shared across desktop and providers.
@@ -300,7 +295,7 @@ impl AppState {
         let local_folders = local.folders();
         let local_track_count = local.track_count();
         let local_playlists = local.custom_playlists();
-        crate::ui::widgets::set_scale(settings.ui_scale * UI_BASE);
+        crate::theme::set_ui_scale(settings.ui_scale * UI_BASE);
         crate::theme::apply(&settings.theme, None, cx);
         let audio_cache = Arc::new(AudioCache::new(settings.audio_cache_mb));
         let engine: Arc<dyn PlaybackBackend> = Arc::new(Player::with_cache(audio_cache.clone()));
@@ -732,105 +727,5 @@ impl AppState {
         self.suggestions.shrink_to_fit();
 
         self.db.shrink_memory();
-    }
-
-    pub(super) fn prune_pages(&mut self) {
-        if self.pages.len() <= MAX_CACHED_PAGES {
-            return;
-        }
-        let keep_daily = (self.route == Route::Home).then(|| Route::Daily(self.primary()));
-        let mut candidates: Vec<(Route, Instant)> = self
-            .pages
-            .keys()
-            .filter(|r| **r != self.route && !keep_daily.as_ref().is_some_and(|d| d == *r))
-            .map(|r| {
-                let ts = self
-                    .page_accessed_at
-                    .get(r)
-                    .or_else(|| self.page_loaded_at.get(r))
-                    .copied()
-                    .unwrap_or_else(Instant::now);
-                (r.clone(), ts)
-            })
-            .collect();
-        candidates.sort_by_key(|(_, t)| *t);
-        let drop_n = self.pages.len().saturating_sub(MAX_CACHED_PAGES);
-        for (route, _) in candidates.into_iter().take(drop_n) {
-            self.pages.remove(&route);
-            self.page_loaded_at.remove(&route);
-            self.page_accessed_at.remove(&route);
-        }
-    }
-
-    pub(super) fn prune_searches(&mut self) {
-        if self.searches.len() <= MAX_CACHED_SEARCHES {
-            return;
-        }
-        let active_kw = match &self.route {
-            Route::Search(kw) => Some(kw.clone()),
-            _ => None,
-        };
-        let to_remove: Vec<_> = self
-            .searches
-            .keys()
-            .filter(|(_, kw, _)| active_kw.as_deref() != Some(kw.as_str()))
-            .take(self.searches.len().saturating_sub(MAX_CACHED_SEARCHES))
-            .cloned()
-            .collect();
-        for key in to_remove {
-            self.searches.remove(&key);
-            self.search_exhausted.remove(&key);
-        }
-    }
-
-    pub(super) fn prune_charts(&mut self) {
-        if self.chart_details.len() <= MAX_CACHED_CHARTS {
-            return;
-        }
-        let pid = self.chart_provider;
-        let sel = self.selected_chart_id(pid);
-        let mut candidates: Vec<((ProviderId, String), Instant)> = self
-            .chart_details
-            .keys()
-            .filter(|(p, id)| !(*p == pid && sel.as_deref() == Some(id.as_str())))
-            .map(|k| {
-                let ts = self
-                    .chart_loaded_at
-                    .get(k)
-                    .copied()
-                    .unwrap_or_else(Instant::now);
-                (k.clone(), ts)
-            })
-            .collect();
-        candidates.sort_by_key(|(_, t)| *t);
-        let drop_n = self.chart_details.len().saturating_sub(MAX_CACHED_CHARTS);
-        for (key, _) in candidates.into_iter().take(drop_n) {
-            self.chart_details.remove(&key);
-            self.chart_loaded_at.remove(&key);
-        }
-    }
-
-    pub(super) fn prune_artist_albums(&mut self) {
-        if self.artist_albums.len() <= MAX_CACHED_ARTIST_ALBUMS {
-            return;
-        }
-        let active = match &self.route {
-            Route::Artist(pid, id) => Some((*pid, id.clone())),
-            _ => None,
-        };
-        let to_remove: Vec<_> = self
-            .artist_albums
-            .keys()
-            .filter(|k| active.as_ref() != Some(*k))
-            .take(
-                self.artist_albums
-                    .len()
-                    .saturating_sub(MAX_CACHED_ARTIST_ALBUMS),
-            )
-            .cloned()
-            .collect();
-        for key in to_remove {
-            self.artist_albums.remove(&key);
-        }
     }
 }

@@ -1,4 +1,4 @@
-//! Now-playing overlays, track comments, comment likes, and posting.
+//! Track comments, comment likes, and posting. Overlay/tab state lives in `navigation`.
 
 use std::collections::HashSet;
 
@@ -6,52 +6,9 @@ use gpui_kit::*;
 use mono_core::{Capability, Track};
 use rust_i18n::t;
 
-use super::{AppEvent, AppState, CommentView, Load, NowTab};
+use super::{AppEvent, AppState, Load, NowTab};
 
 impl AppState {
-    // -------------------------------------------------------------- comments
-
-    /// Comments live on the now-playing page: open it on the 评论 tab, or
-    /// close it when that is already what is showing.
-    pub fn toggle_comments(&mut self, cx: &mut Context<Self>) {
-        if self.current_track().is_none() {
-            return;
-        }
-        if self.show_lyrics && self.now_tab == NowTab::Comments {
-            self.show_lyrics = false;
-        } else {
-            self.show_lyrics = true;
-            self.now_tab = NowTab::Comments;
-            self.show_queue = false;
-        }
-        cx.notify();
-    }
-
-    pub fn set_now_tab(&mut self, tab: NowTab, cx: &mut Context<Self>) {
-        self.now_tab = tab;
-        cx.notify();
-    }
-
-    pub fn set_comment_view(&mut self, view: CommentView, cx: &mut Context<Self>) {
-        self.comment_view = view;
-        cx.notify();
-    }
-
-    pub fn toggle_queue(&mut self, cx: &mut Context<Self>) {
-        self.show_queue = !self.show_queue;
-        cx.notify();
-    }
-
-    /// Esc: close the top-most overlay (queue drawer, then now-playing page).
-    pub fn close_overlay(&mut self, cx: &mut Context<Self>) {
-        if self.show_queue {
-            self.show_queue = false;
-        } else if self.show_lyrics {
-            self.show_lyrics = false;
-        }
-        cx.notify();
-    }
-
     pub(super) fn load_track_social(&mut self, token: u64, track: &Track, cx: &mut Context<Self>) {
         let Some(p) = self.provider(track.key.provider) else {
             return;

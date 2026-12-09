@@ -73,30 +73,6 @@ impl AppState {
         cx.notify();
     }
 
-    fn invalidate_local_pages(&mut self, cx: &mut Context<Self>) {
-        self.pages.retain(|r, _| {
-            !matches!(
-                r,
-                Route::Playlist(ProviderId::Local, _)
-                    | Route::Album(ProviderId::Local, _)
-                    | Route::Artist(ProviderId::Local, _)
-            )
-        });
-        self.searches
-            .retain(|(pid, _, _), _| *pid != ProviderId::Local);
-        self.artist_albums
-            .retain(|(pid, _), _| *pid != ProviderId::Local);
-        let cur = self.route.clone();
-        if matches!(
-            cur,
-            Route::Playlist(ProviderId::Local, _)
-                | Route::Album(ProviderId::Local, _)
-                | Route::Artist(ProviderId::Local, _)
-        ) {
-            self.ensure_loaded(&cur, true, cx);
-        }
-    }
-
     pub(super) fn sync_local_account(&mut self, cx: &mut Context<Self>) {
         self.local_playlists = self.local.custom_playlists();
         let Some(p) = self.provider(ProviderId::Local) else {
