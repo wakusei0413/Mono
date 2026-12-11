@@ -115,6 +115,7 @@ impl Render for MiniWindow {
         let playing = s.status.state == PlaybackState::Playing;
         let pos_ms = s.status.position.as_millis() as u64;
         let dur_ms = s.status.duration.as_millis() as u64;
+        let expired_progress = s.expired_progress_fraction();
         let ratio = if dur_ms > 0 {
             (pos_ms as f32 / dur_ms as f32).clamp(0.0, 1.0)
         } else {
@@ -430,7 +431,17 @@ impl Render for MiniWindow {
                                             .w(relative(ratio))
                                             .rounded_full()
                                             .bg(theme.primary),
-                                    ),
+                                    )
+                                    .children(expired_progress.map(|left| {
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(relative(left))
+                                            .ml(px(-1.))
+                                            .w(px(2.))
+                                            .h_full()
+                                            .bg(muted_fg)
+                                    })),
                             ),
                     ),
             )

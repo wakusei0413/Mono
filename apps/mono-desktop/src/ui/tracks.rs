@@ -1163,32 +1163,41 @@ fn artist_tabs(
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
+    let selection = super::selection::Selection::default();
     let tab = |tab: ArtistTab, label: String| {
         let active = tab == current;
         let state = state.clone();
         v_flex()
-            .id(SharedString::from(format!("artist-tab-{label}")))
+            .id(if tab == ArtistTab::Songs {
+                "artist-songs"
+            } else {
+                "artist-albums"
+            })
+            .relative()
             .items_center()
             .gap(sz(6.))
             .cursor_pointer()
             .text_lg()
-            .when(active, |d| d.font_bold().text_color(theme.foreground))
+            .font_semibold()
+            .when(active, |d| {
+                d.text_color(theme.foreground).child(selection.target())
+            })
             .when(!active, |d| {
                 d.text_color(theme.muted_foreground)
                     .hover(|d| d.text_color(theme.foreground))
             })
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_artist_tab(tab, cx)))
             .child(label)
-            .child(
-                div()
-                    .h(sz(3.))
-                    .w(sz(20.))
-                    .rounded_full()
-                    .when(active, |d| d.bg(theme.primary)),
-            )
+            .child(div().h(sz(3.)).w(sz(20.)))
     };
     h_flex()
+        .relative()
         .gap(sz(36.))
+        .child(selection.indicator(
+            "artist-tab-indicator",
+            super::selection::Marker::Underline,
+            theme.primary,
+        ))
         .child(tab(
             ArtistTab::Songs,
             t!("tracks.hot_songs", count = songs).into_owned(),

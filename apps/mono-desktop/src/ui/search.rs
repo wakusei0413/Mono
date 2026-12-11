@@ -15,6 +15,7 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::home::{GAP, grid_metrics, page_error, playlist_card};
+use super::selection::{Marker, Selection};
 use super::tracks::{column_header, track_row};
 use super::widgets::{cover, cover_round, own_icon, provider_icon, source_pill, sz};
 use crate::assets::own;
@@ -332,31 +333,32 @@ fn header(
                 )
             }));
 
+    let selection = Selection::default();
     let tabs = h_flex()
+        .relative()
         .gap(sz(36.))
+        .child(selection.indicator("search-kind-indicator", Marker::Underline, theme.primary))
         .children(SearchKind::ALL.into_iter().map(|k| {
             let active = k == kind;
             let state = state.clone();
             v_flex()
                 .id(SharedString::from(format!("tab-{}", k.label())))
+                .relative()
                 .items_center()
                 .gap(sz(6.))
                 .cursor_pointer()
                 .text_lg()
-                .when(active, |d| d.font_bold().text_color(theme.foreground))
+                .font_semibold()
+                .when(active, |d| {
+                    d.text_color(theme.foreground).child(selection.target())
+                })
                 .when(!active, |d| {
                     d.text_color(theme.muted_foreground)
                         .hover(|d| d.text_color(theme.foreground))
                 })
                 .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_search_kind(k, cx)))
                 .child(k.label())
-                .child(
-                    div()
-                        .h(sz(3.))
-                        .w(sz(20.))
-                        .rounded_full()
-                        .when(active, |d| d.bg(theme.primary)),
-                )
+                .child(div().h(sz(3.)).w(sz(20.)))
         }));
 
     let summary = match (source, total) {

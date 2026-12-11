@@ -182,7 +182,6 @@ fn page_header(
                     state.update(cx, |s, cx| s.select_chart_provider(pid, cx));
                 },
             )
-            .flex_none()
         }));
     let state_refresh = state.clone();
     let title_row = h_flex()

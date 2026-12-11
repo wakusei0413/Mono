@@ -15,7 +15,7 @@ use mono_core::{PlayMode, Track, format_duration};
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::motion::{SPRING_GLIDE, SPRING_SILK, SPRING_TACTILE, duration, out_expo, out_quint};
+use super::motion::{SPRING_GLIDE, SPRING_SILK, duration, out_expo, out_quint};
 use super::widgets::{LONG_AUDIO_MS, album_link, blend, cover, lucide, own_icon, sz};
 use crate::assets::own;
 use crate::state::{AppState, Route};
@@ -24,8 +24,7 @@ use crate::state::{AppState, Route};
 struct BarMotion {
     hover: Option<&'static str>,
     pressed: Option<&'static str>,
-    /// Incremented on Play/Like click to fire a crisp osu!-style `OutExpo` halo.
-    play_pulse: u32,
+    /// Incremented on Like click to play the halo.
     like_pulse: u32,
     /// Normalized cursor X (`0..=1`) over the top progress rail for the
     /// cursor-following timestamp preview pill.
@@ -385,6 +384,7 @@ impl MonoApp {
             .map(|c| mono_core::format_compact(c.total));
         let has_track = track.is_some();
         let chapters = s.chapters.clone();
+        let expired_progress = s.expired_progress_fraction();
         let pos_ms = status.position.as_millis() as u64;
         let dur_ms = status.duration.as_millis() as u64;
         let long_form = !chapters.is_empty()
@@ -407,7 +407,7 @@ impl MonoApp {
         );
         let state = self.state.clone();
         let app = cx.entity().clone();
-        let cover_in_flight = self.lyrics_anim.is_some();
+        let cover_in_flight = self.lyrics_reveal.is_moving();
         let bar_cover_bounds = self.bar_cover_bounds.clone();
         // 0 = normal bar, 1 = fully immersed in the lyrics page.
         let p = self.lyrics_progress;
@@ -904,12 +904,26 @@ impl MonoApp {
                                 this.child(actions)
                             })
                             .when(!has_track, |this| {
-                                this.child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .child(t!("player.brand")),
-                                )
+                                this.child(cover(None, super::widgets::BAR_COVER, cx))
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .truncate()
+                                                    .child(t!("tray.nothing_playing")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    .truncate()
+                                                    .child(t!("player.choose_track")),
+                                            ),
+                                    )
                             }),
                     )
                     // Center: dead-center transport controls
@@ -925,8 +939,11 @@ impl MonoApp {
                         };
                         let play_fg = blend(theme.primary_foreground, rgb(0x151719).into(), p);
                         let play_bg_hover = blend(theme.primary_hover, white().opacity(0.92), p);
-                        let motion_play = motion_state.clone();
-                        let play_pulse = motion.play_pulse;
+                        let play_pressure = self.play_button_spring.sample(play_target, window);
+                        let hover_t = play_pressure.clamp(0., 1.);
+                        let press_t = (-play_pressure).clamp(0., 1.);
+                        let play_size = sz(44. + 1.4 * hover_t - 3. * press_t);
+                        let pause_alpha = self.play_glyph_spring.sample(f32::from(playing), window).clamp(0., 1.);
 
                         h_flex()
                             .flex_none()
@@ -1017,101 +1034,34 @@ impl MonoApp {
                                     })
                                     .on_click({
                                         let state = state.clone();
-                                        move |_, _, cx| {
-                                            motion_play.update(cx, |m, cx| {
-                                                let mut cur = m.get();
-                                                cur.play_pulse = cur.play_pulse.wrapping_add(1);
-                                                m.set(cur);
-                                                cx.notify();
-                                            });
-                                            state.update(cx, |s, cx| s.toggle_play(cx))
-                                        }
-                                    })
-                                    // Crisp osu! `OutExpo` click halo ring.
-                                    .when(play_pulse > 0, |d| {
-                                        d.child(
-                                            div()
-                                                .absolute()
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(accent)
-                                                .with_animation(
-                                                    ("play-halo", play_pulse as usize),
-                                                    Animation::new(duration::PULSE)
-                                                        .with_easing(out_expo),
-                                                    |ring, t| {
-                                                        let size_px = 44. + 18. * t;
-                                                        let off = (48. - size_px) * 0.5;
-                                                        ring.top(sz(off))
-                                                            .left(sz(off))
-                                                            .size(sz(size_px))
-                                                            .opacity(0.42 * (1. - t))
-                                                    },
-                                                ),
-                                        )
+                                        move |_, _, cx| state.update(cx, |s, cx| s.toggle_play(cx))
                                     })
                                     .child(
                                         div()
                                             .rounded_full()
+                                            .relative()
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .text_color(play_fg)
-                                            .with_spring(
-                                                "play-btn-spring",
-                                                SpringAnimation::new(SPRING_TACTILE)
-                                                    .to(play_target)
-                                                    .with_epsilon(0.004),
-                                                move |el, s| {
-                                                    let d = (44. + 2.0 * s).clamp(40.5, 46.5);
-                                                    let hover_t = s.clamp(0., 1.);
-                                                    el.size(sz(d))
-                                                        .bg(blend(accent, play_bg_hover, hover_t))
-                                                        .shadow(vec![BoxShadow {
-                                                            color: black()
-                                                                .opacity(0.09 + 0.06 * hover_t),
-                                                            offset: point(px(0.), sz(2.)),
-                                                            blur_radius: sz(8. + 4. * hover_t),
-                                                            spread_radius: sz(-2.),
-                                                            inset: false,
-                                                        }])
-                                                        .child(
-                                                            div()
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_center()
-                                                                .with_animation(
-                                                                    (
-                                                                        "play-glyph",
-                                                                        usize::from(playing) * 2
-                                                                            + usize::from(loading),
-                                                                    ),
-                                                                    Animation::new(duration::GLYPH)
-                                                                        .with_easing(out_quint),
-                                                                    |g, t| g.opacity(0.35 + 0.65 * t),
-                                                                )
-                                                                .child(if playing && !loading {
-                                                                    own_icon(own::PAUSE)
-                                                                        .size(sz(18.))
-                                                                        .into_any_element()
-                                                                } else if loading {
-                                                                    Icon::new(
-                                                                        IconName::LoaderCircle,
-                                                                    )
-                                                                    .size(sz(18.))
-                                                                    .into_any_element()
-                                                                } else {
-                                                                    div()
-                                                                        .ml(sz(2.))
-                                                                        .child(
-                                                                            own_icon(own::PLAY)
-                                                                                .size(sz(18.)),
-                                                                        )
-                                                                        .into_any_element()
-                                                                }),
-                                                        )
-                                                },
-                                            ),
+                                            .size(play_size)
+                                            .bg(blend(accent, play_bg_hover, hover_t))
+                                            .shadow(vec![BoxShadow {
+                                                color: black().opacity(0.09 + 0.06 * hover_t),
+                                                offset: point(px(0.), sz(2.)),
+                                                blur_radius: sz(8. + 4. * hover_t),
+                                                spread_radius: sz(-2.),
+                                                inset: false,
+                                            }])
+                                            .when(loading, |d| d.child(Icon::new(IconName::LoaderCircle).size(sz(18.))))
+                                            .when(!loading && pause_alpha > 0., |d| {
+                                                d.child(div().absolute().inset_0().flex().items_center().justify_center()
+                                                    .opacity(pause_alpha).child(own_icon(own::PAUSE).size(sz(18.))))
+                                            })
+                                            .when(!loading && pause_alpha < 1., |d| {
+                                                d.child(div().absolute().inset_0().flex().items_center().justify_center()
+                                                    .opacity(1. - pause_alpha).pl(sz(2.)).child(own_icon(own::PLAY).size(sz(18.))))
+                                            }),
                                     ),
                             )
                             .child(transport_btn(
@@ -1453,6 +1403,17 @@ impl MonoApp {
                                                                 },
                                                             )),
                                                     )
+                                                    .children(expired_progress.map(|left| {
+                                                        div()
+                                                            .absolute()
+                                                            .top_0()
+                                                            .left(relative(left))
+                                                            .ml(sz(-1.))
+                                                            .w(sz(2.))
+                                                            .h(sz(rail_h + 4.))
+                                                            .rounded_full()
+                                                            .bg(muted)
+                                                    }))
                                                     .when(has_track && thumb_d > 0.5, |d| {
                                                         d.child(
                                                             div()

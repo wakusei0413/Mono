@@ -22,6 +22,7 @@ mono-provider-local.workspace = true
 mono-provider-bilibili.workspace = true
 
 gpui-kit.workspace = true
+gpui-motion = { git = "https://github.com/AprilNEA/gpui-motion", rev = "b41d1da1b40a35b10361565d9ae4c9f094806a82", default-features = false }
 reqwest_client.workspace = true
 
 anyhow.workspace = true

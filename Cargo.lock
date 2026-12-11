@@ -3153,6 +3153,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui-motion"
+version = "0.1.0"
+source = "git+https://github.com/AprilNEA/gpui-motion?rev=b41d1da1b40a35b10361565d9ae4c9f094806a82#b41d1da1b40a35b10361565d9ae4c9f094806a82"
+
+[[package]]
 name = "gpui-pre"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5259,6 +5264,7 @@ dependencies = [
  "env_logger",
  "global-hotkey",
  "gpui-kit",
+ "gpui-motion",
  "gpui-pre-reqwest-client",
  "image",
  "log",

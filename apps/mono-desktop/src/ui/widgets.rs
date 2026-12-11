@@ -1,6 +1,6 @@
 //! Small presentational helpers shared by several views.
 
-use gpui_kit::component::{ActiveTheme, Icon};
+use gpui_kit::component::{ActiveTheme, Colorize, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -235,6 +235,54 @@ pub fn own_icon(path: &'static str) -> Icon {
     Icon::empty().path(path)
 }
 
+/// A glyph carved *into* the surface, not a glyph inside a recessed box.
+///
+/// GPUI rasterizes SVGs into a monochrome alpha mask (`render_alpha_mask` +
+/// `MonochromeSprite`), so an SVG `<filter>` with two shadow colours would be
+/// flattened. Instead the same single-colour glyph is painted three times with
+/// sub-pixel offsets: a light edge down/right, a dark edge up/left, and the
+/// surface colour on top to leave only the two bevel slivers visible.
+///
+/// `offset` should scale with the icon size (~size/12, min 1px).
+#[allow(dead_code)]
+pub fn engraved_icon(path: &'static str, size: Pixels, offset: Pixels, cx: &App) -> AnyElement {
+    let surface = cx.theme().background;
+    let d = offset.max(px(1.));
+    div()
+        .relative()
+        .size(size)
+        .flex_none()
+        // Light edge first (bottom of the stack) — peeks out down/right.
+        .child(
+            Icon::empty()
+                .path(path)
+                .size(size)
+                .text_color(surface.lighten(0.85))
+                .absolute()
+                .left(d)
+                .top(d),
+        )
+        // Dark edge — peeks out up/left.
+        .child(
+            Icon::empty()
+                .path(path)
+                .size(size)
+                .text_color(surface.darken(0.30))
+                .absolute()
+                .left(-d)
+                .top(-d),
+        )
+        // Surface-coloured face covers the middle; only the bevel remains.
+        .child(
+            Icon::empty()
+                .path(path)
+                .size(size)
+                .text_color(surface)
+                .absolute(),
+        )
+        .into_any_element()
+}
+
 /// Artist names, each linking to its artist page, separated by " / ".
 pub fn artist_links(
     state: &Entity<crate::state::AppState>,
@@ -371,11 +419,19 @@ pub fn source_pill(
     active: bool,
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
+) -> AnyElement {
     let theme = cx.theme();
+    let id = id.into();
+    let accent = theme.primary;
+    let border = theme.border;
+    let muted = theme.muted_foreground;
+    let foreground = theme.primary_foreground;
     div()
-        .id(id.into())
+        .id(id.clone())
+        .role(Role::Button)
+        .aria_selected(active)
         .flex()
+        .flex_none()
         .flex_row()
         .gap_1()
         .items_center()
@@ -385,20 +441,24 @@ pub fn source_pill(
         .text_sm()
         .cursor_pointer()
         .border_1()
-        .when(active, |d| {
-            d.bg(theme.primary)
-                .border_color(theme.primary)
-                .text_color(theme.primary_foreground)
-                .font_weight(FontWeight::SEMIBOLD)
-        })
+        .font_weight(FontWeight::MEDIUM)
         .when(!active, |d| {
-            d.border_color(theme.border)
-                .text_color(theme.muted_foreground)
-                .hover(|d| d.bg(theme.secondary).text_color(theme.foreground))
+            d.hover(|d| d.bg(theme.secondary).text_color(theme.foreground))
         })
         .on_click(on_click)
         .when_some(icon, |d, pid| d.child(provider_icon(pid).size(sz(14.))))
         .child(label.into())
+        .with_spring(
+            id,
+            SpringAnimation::new(super::motion::SPRING_SILK).to(f32::from(active)),
+            move |pill, t| {
+                let t = t.clamp(0., 1.);
+                pill.bg(accent.opacity(t))
+                    .border_color(blend(border, accent, t))
+                    .text_color(blend(muted, foreground, t))
+            },
+        )
+        .into_any_element()
 }
 
 /// Wraps an element and discards any `window.request_autoscroll(...)` call

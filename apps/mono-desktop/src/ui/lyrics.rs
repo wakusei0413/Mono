@@ -15,13 +15,14 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::player_bar::player_bar_height;
+use super::selection::{Marker, Selection};
 use super::widgets::{
     BAR_COVER, album_link, artist_links, cover_frame, cover_image, layered_cover, sz,
 };
 use crate::state::{AppState, Load, NowTab};
 use crate::theme::MonoTheme;
 
-use super::motion::{FrameClock, PlaybackClock, Smoother, Tween, duration, ease, lerp, out_quart};
+use super::motion::{FrameClock, PlaybackClock, Smoother, lerp};
 
 pub(super) const BIG_COVER: f32 = 490.;
 
@@ -51,71 +52,6 @@ pub fn measure_bar(cell: BarCoverCell) -> impl IntoElement {
     .top_0()
     .left_0()
     .size_full()
-}
-
-/// Opening / closing transition of the lyrics page and the queue drawer.
-///
-/// Backed by an interruptible [`Tween`]: a second toggle while the page is
-/// mid-flight continues from the fraction actually on screen (and inherits its
-/// velocity) instead of restarting from a hard 0/1 endpoint. That is what makes
-/// rapid open/close taps read as one continuous motion with no flash or jump.
-pub struct LyricsAnim {
-    tween: Tween,
-    opening: bool,
-    /// Full page reveal vs. compact side drawer.
-    drawer: bool,
-}
-
-impl LyricsAnim {
-    pub fn new(opening: bool) -> Self {
-        Self::make(opening, false)
-    }
-
-    /// Shorter timing for side drawers.
-    pub fn drawer(opening: bool) -> Self {
-        Self::make(opening, true)
-    }
-
-    fn make(opening: bool, drawer: bool) -> Self {
-        let (from, to, dur) = Self::legs(opening, drawer);
-        Self {
-            tween: Tween::new(from, to, dur, ease),
-            opening,
-            drawer,
-        }
-    }
-
-    fn legs(opening: bool, drawer: bool) -> (f32, f32, Duration) {
-        if drawer {
-            if opening {
-                (0., 1., duration::DRAWER_OPEN)
-            } else {
-                (1., 0., duration::DRAWER_CLOSE)
-            }
-        } else if opening {
-            (0., 1., duration::LYRICS_OPEN)
-        } else {
-            (1., 0., duration::LYRICS_CLOSE)
-        }
-    }
-
-    /// Reverse or redirect the transition without a positional jump.
-    pub fn retarget(&mut self, opening: bool) {
-        if self.opening == opening {
-            return;
-        }
-        self.opening = opening;
-        let (_, to, dur) = Self::legs(opening, self.drawer);
-        // Use a fast but decisive curve on reversal: the incoming motion
-        // already has energy, so a quint tail lands precisely without feeling
-        // like the animation is "restarting".
-        self.tween.retarget(to, dur, out_quart);
-    }
-
-    /// `(visible fraction 0..=1, finished)`.
-    pub fn progress(&mut self) -> (f32, bool) {
-        self.tween.sample()
-    }
 }
 
 /// How long auto-follow pauses after the user scrolls the lyrics manually.
@@ -565,7 +501,7 @@ impl MonoApp {
         // Full window: the player bar overlays the frosted bottom of the mesh.
         let page_h = window.viewport_size().height;
         let offset = page_h * (1.0 - progress);
-        let in_flight = self.lyrics_anim.is_some();
+        let in_flight = self.lyrics_reveal.is_moving();
         let cover_cell = self.lyrics_cover_bounds.clone();
         let backdrop_layer = self.backdrop.render(window);
         let glass_layer = self.backdrop.render_glass(window);
@@ -739,16 +675,28 @@ impl MonoApp {
                                     .flex_1()
                                     .min_h_0()
                                     .mt_2()
-                                    .child(match active_tab {
-                                        NowTab::Lyrics => lines,
-                                        NowTab::Chapters => render_chapters_column(
-                                            &state,
-                                            &chapters,
-                                            active_chapter_idx,
-                                            accent,
-                                        ),
-                                        NowTab::Comments => self.render_comments_column(cx),
-                                    })
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .child(match active_tab {
+                                                NowTab::Lyrics => lines,
+                                                NowTab::Chapters => render_chapters_column(
+                                                    &state,
+                                                    &chapters,
+                                                    active_chapter_idx,
+                                                    accent,
+                                                ),
+                                                NowTab::Comments => self.render_comments_column(cx),
+                                            })
+                                            .with_animation(
+                                                ("now-tab-content", active_tab as usize),
+                                                Animation::new(
+                                                    super::motion::spec::PAGE.duration(),
+                                                )
+                                                .with_easing(super::motion::spec::PAGE.easing),
+                                                |content, t| content.opacity(lerp(0.78, 1., t)),
+                                            ),
+                                    )
                                     .when(active_tab == NowTab::Lyrics && has_lyrics, |d| {
                                         d.child(lyric_tools(
                                             &state,
@@ -805,20 +753,22 @@ fn now_header_bar(
     comments: Option<u64>,
     chapter_count: Option<usize>,
 ) -> impl IntoElement {
+    let tab_selection = Selection::default();
+    let mode_selection = Selection::default();
     let tab = |id: &'static str, t: NowTab, label: String| {
         let state = state.clone();
         let active = t == current;
         div()
             .id(id)
+            .relative()
             .px_4()
             .py_1p5()
             .rounded_full()
             .text_sm()
             .cursor_pointer()
+            .font_semibold()
             .when(active, |d| {
-                d.bg(white().opacity(0.18))
-                    .text_color(white())
-                    .font_semibold()
+                d.text_color(white()).child(tab_selection.target())
             })
             .when(!active, |d| {
                 d.text_color(white().opacity(0.6))
@@ -833,15 +783,15 @@ fn now_header_bar(
         let active = transcript_mode == mode_val;
         div()
             .id(id)
+            .relative()
             .px_3()
             .py_1()
             .rounded_full()
             .text_xs()
             .cursor_pointer()
+            .font_semibold()
             .when(active, |d| {
-                d.bg(white().opacity(0.18))
-                    .text_color(white())
-                    .font_semibold()
+                d.text_color(white()).child(mode_selection.target())
             })
             .when(!active, |d| {
                 d.text_color(white().opacity(0.55))
@@ -859,10 +809,16 @@ fn now_header_bar(
         .gap_3()
         .child(if show_main_tabs {
             h_flex()
+                .relative()
                 .p_1()
                 .gap_1()
                 .rounded_full()
                 .bg(white().opacity(0.08))
+                .child(tab_selection.indicator(
+                    "now-tab-indicator",
+                    Marker::Pill,
+                    white().opacity(0.18),
+                ))
                 .child(tab(
                     "tab-lyrics",
                     NowTab::Lyrics,
@@ -896,11 +852,17 @@ fn now_header_bar(
         .when(current == NowTab::Lyrics, |d| {
             d.child(
                 h_flex()
+                    .relative()
                     .flex_none()
                     .p_1()
                     .gap_0p5()
                     .rounded_full()
                     .bg(white().opacity(0.08))
+                    .child(mode_selection.indicator(
+                        "lyrics-mode-indicator",
+                        Marker::Pill,
+                        white().opacity(0.18),
+                    ))
                     .child(mode_btn(
                         "mode-lyrics",
                         false,

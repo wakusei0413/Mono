@@ -19,7 +19,10 @@ use crate::state::AppState;
 
 const CARD_W: f32 = 380.;
 const MARGIN: f32 = 12.;
+const LIST_PADDING: Pixels = px(8.);
+const CARD_BORDER: Pixels = px(1.);
 
+#[derive(Clone, Copy)]
 struct Palette {
     bg: Hsla,
     fg: Hsla,
@@ -73,6 +76,8 @@ fn row(
     let (fg, muted) = (p.fg, p.muted);
     h_flex()
         .id(SharedString::from(format!("q-{i}-{}", t.id())))
+        // Virtual rows are independent layout roots and need a definite width.
+        .w(sz(CARD_W) - (LIST_PADDING + CARD_BORDER) * 2.)
         .group("qrow")
         .relative()
         .px_3()
@@ -116,10 +121,11 @@ fn row(
                         .gap_1p5()
                         .min_w_0()
                         .when(is_current && playing, |h| {
-                            h.child(lucide("volume-2").xsmall().text_color(accent))
+                            h.child(lucide("volume-2").xsmall().text_color(accent).flex_none())
                         })
                         .child(
                             div()
+                                .min_w_0()
                                 .text_sm()
                                 .truncate()
                                 .when(is_current, |d| d.text_color(accent).font_semibold())
@@ -136,6 +142,7 @@ fn row(
         )
         .child(
             div()
+                .flex_none()
                 .text_xs()
                 .text_color(muted)
                 .group_hover("qrow", |d| d.invisible())
@@ -171,12 +178,19 @@ impl MonoApp {
     ) -> impl IntoElement {
         let theme = cx.theme();
         let s = self.state.read(cx);
-        let tracks = s.queue.tracks().to_vec();
+        let count = s.queue.tracks().len();
         let current = s.queue.current_index();
         let playing = s.is_playing();
         let autoplay = s.settings.autoplay;
         let state = self.state.clone();
         let accent = theme.primary;
+
+        // Keep the virtual list's item count in step with the queue. Only the
+        // rows inside the viewport are built each frame, so the drawer's slide
+        // animation never has to rebuild a long queue from scratch.
+        if self.queue_list.item_count() != count {
+            self.queue_list.reset_with_uniform_height(count, sz(64.));
+        }
 
         let p = if dark {
             Palette {
@@ -201,7 +215,6 @@ impl MonoApp {
         };
         // Slide fully off-screen (card + margin) when closed.
         let offset = sz(CARD_W + MARGIN * 2.) * (1.0 - progress);
-        let count = tracks.len();
 
         div()
             .id("queue-layer")
@@ -232,12 +245,12 @@ impl MonoApp {
                     .bottom(sz(MARGIN))
                     .right(sz(MARGIN) - offset)
                     .w(sz(CARD_W))
-                    .opacity(progress.clamp(0.0, 1.0))
+                    .opacity(super::motion::lerp(0.84, 1., progress))
                     .rounded(sz(16.))
                     .overflow_hidden()
                     .bg(p.bg)
                     .text_color(p.fg)
-                    .border_1()
+                    .border(CARD_BORDER)
                     .border_color(p.border)
                     .shadow_2xl()
                     // Header: title + count left, actions right, one baseline.
@@ -305,9 +318,7 @@ impl MonoApp {
                             .id("queue-scroll")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.queue_scroll)
-                            .px_2()
+                            .px(LIST_PADDING)
                             .py_2()
                             .when(count == 0, |d| {
                                 d.child(
@@ -320,9 +331,29 @@ impl MonoApp {
                                         .child(div().text_sm().child(t!("queue.empty"))),
                                 )
                             })
-                            .children(tracks.iter().enumerate().map(|(i, t)| {
-                                row(&state, i, t, current == Some(i), playing, accent, &p, cx)
-                            })),
+                            .child(
+                                list(self.queue_list.clone(), {
+                                    let state = state.clone();
+                                    move |ix, _, cx| {
+                                        let Some(track) = state.read(cx).queue.tracks().get(ix)
+                                        else {
+                                            return div().into_any_element();
+                                        };
+                                        row(
+                                            &state,
+                                            ix,
+                                            track,
+                                            current == Some(ix),
+                                            playing,
+                                            accent,
+                                            &p,
+                                            cx,
+                                        )
+                                        .into_any_element()
+                                    }
+                                })
+                                .size_full(),
+                            ),
                     )
                     // Footer: continue with similar songs when the queue ends.
                     .child(div().h(px(1.)).mx_5().bg(p.border))

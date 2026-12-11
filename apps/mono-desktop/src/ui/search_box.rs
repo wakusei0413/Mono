@@ -11,6 +11,7 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::lyrics::BoundsCell;
+use super::motion::SpringValue;
 use super::widgets::sz;
 use crate::state::{Load, Route};
 
@@ -20,14 +21,26 @@ const DEBOUNCE: Duration = Duration::from_millis(180);
 /// (which blurs the input first) still lands.
 const BLUR_GRACE: Duration = Duration::from_millis(160);
 
-#[derive(Default)]
 pub struct SearchBox {
     open: bool,
+    reveal: SpringValue,
     /// Keyword the dropdown currently shows (trimmed input text).
     keyword: String,
     /// Input bounds, written while painting the title bar.
     pub bounds: BoundsCell,
     _pending: Option<Task<()>>,
+}
+
+impl Default for SearchBox {
+    fn default() -> Self {
+        Self {
+            open: false,
+            reveal: SpringValue::critically_damped(42.),
+            keyword: String::new(),
+            bounds: Default::default(),
+            _pending: None,
+        }
+    }
 }
 
 impl MonoApp {
@@ -91,11 +104,17 @@ impl MonoApp {
         cx.notify();
     }
 
-    pub(super) fn render_search_dropdown(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.search_box.open {
+    pub(super) fn render_search_dropdown(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let bounds = self.search_box.bounds.get()?;
+        let closing_progress =
+            (!self.search_box.open).then(|| self.search_box.reveal.sample(0., window));
+        if closing_progress.is_some() && !self.search_box.reveal.is_moving() {
             return None;
         }
-        let bounds = self.search_box.bounds.get()?;
         let s = self.state.read(cx);
         let kw = self.search_box.keyword.clone();
         let hot = kw.is_empty();
@@ -107,7 +126,11 @@ impl MonoApp {
         };
         // No hot searches: no dropdown. (A typed keyword always offers
         // "搜索 …", even without suggestions.)
-        if hot && items.as_ref().is_some_and(|l| l.is_empty()) {
+        let open = self.search_box.open && !(hot && items.as_ref().is_some_and(Vec::is_empty));
+        let progress = closing_progress
+            .unwrap_or_else(|| self.search_box.reveal.sample(f32::from(open), window))
+            .clamp(0., 1.);
+        if !open && !self.search_box.reveal.is_moving() {
             return None;
         }
         let theme = cx.theme();
@@ -120,15 +143,17 @@ impl MonoApp {
                 .px_3()
                 .py(sz(7.))
                 .rounded(sz(6.))
-                .cursor_pointer()
-                .hover(|d| d.bg(theme.secondary))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.pick_suggestion(kw.clone(), window, cx)
-                    }),
-                )
+                .when(open, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(theme.secondary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.pick_suggestion(kw.clone(), window, cx)
+                            }),
+                        )
+                })
         };
 
         let mut list = v_flex().gap(sz(2.));
@@ -193,16 +218,17 @@ impl MonoApp {
             }
         }
 
+        let top = bounds.origin.y + bounds.size.height + sz(6.);
         Some(
             div()
                 .id("search-dropdown")
-                .occlude()
+                .when(open, |d| d.occlude().overflow_y_scroll())
                 .absolute()
                 .left(bounds.origin.x)
-                .top(bounds.origin.y + bounds.size.height + sz(6.))
+                .top(top - sz(6.) * (1. - progress))
+                .opacity(progress)
                 .w(bounds.size.width)
                 .max_h(sz(420.))
-                .overflow_y_scroll()
                 .p_1()
                 .rounded(sz(10.))
                 .border_1()

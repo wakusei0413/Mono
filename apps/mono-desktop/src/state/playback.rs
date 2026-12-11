@@ -10,7 +10,8 @@ use mono_audio::{
 };
 use mono_core::{
     BackendKind, Capability, DelegatedPlayback, MusicProvider, PlayMode, PlaybackRoute, ProviderId,
-    SearchKind, SearchPage, SearchResults, StreamSource, Track, TrackKey,
+    SearchKind, SearchPage, SearchResults, StreamSource, Track, TrackKey, db::SavedPosition,
+    now_ms,
 };
 use rust_i18n::t;
 
@@ -21,32 +22,61 @@ use super::{
     RESUME_DONE_PERCENT, RESUME_MIN_MS, RadioSession, Route, SleepTimer,
 };
 
+const RESUME_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+fn resume_is_fresh(updated_at_ms: u64, now_ms: u64) -> bool {
+    updated_at_ms != 0
+        && now_ms
+            .checked_sub(updated_at_ms)
+            .is_some_and(|elapsed| elapsed < RESUME_WINDOW_MS)
+}
+
+fn reached_end(position: SavedPosition) -> bool {
+    position.duration_ms > 0
+        && (position.position_ms.saturating_mul(100)
+            >= position.duration_ms.saturating_mul(RESUME_DONE_PERCENT)
+            || position.duration_ms.saturating_sub(position.position_ms) <= 3_000)
+}
+
 impl AppState {
-    /// Save or clear the current track's resume position according to rule B:
-    /// remember positions >= 5s and < 95% (and > 3s before end); clear otherwise.
+    fn playback_position(&self) -> SavedPosition {
+        SavedPosition {
+            position_ms: self.status.position.as_millis() as u64,
+            duration_ms: self.status.duration.as_millis() as u64,
+            updated_at_ms: self.position_updated_at_ms,
+        }
+    }
+
+    fn remember_track_position(&mut self, key: TrackKey, position: SavedPosition) {
+        let _ = self.db.save_track_position(key.provider, &key.id, position);
+        self.track_positions.insert(key, position);
+    }
+
+    /// Record a play or seek, keeping an expired marker through a restart.
     fn record_current_position(&mut self) {
         let Some(track) = self.queue.current() else {
             return;
         };
-        let key = track.key.clone();
-        let pos_ms = self.status.position.as_millis() as u64;
-        let dur_ms = (self.status.duration.as_millis() as u64).max(track.duration_ms);
-        let finished = dur_ms > 0
-            && (pos_ms.saturating_mul(100) >= dur_ms.saturating_mul(RESUME_DONE_PERCENT)
-                || dur_ms.saturating_sub(pos_ms) <= 3_000);
-        if pos_ms < RESUME_MIN_MS || finished {
-            if self.track_positions.remove(&key).is_some() {
-                let _ = self.db.clear_track_position(key.provider, &key.id);
-            }
-        } else {
-            self.track_positions.insert(key.clone(), (pos_ms, dur_ms));
-            let _ = self
-                .db
-                .save_track_position(key.provider, &key.id, pos_ms, dur_ms);
+        self.position_updated_at_ms = now_ms();
+        let mut position = self.playback_position();
+        position.duration_ms = position.duration_ms.max(track.duration_ms);
+        if reached_end(position)
+            || (position.position_ms < RESUME_MIN_MS && self.expired_position_ms.is_none())
+        {
+            self.clear_current_position();
+        } else if position.position_ms >= RESUME_MIN_MS {
+            self.remember_track_position(track.key.clone(), position);
+        }
+    }
+
+    fn record_playing_position(&mut self) {
+        if self.status.state == PlaybackState::Playing {
+            self.record_current_position();
         }
     }
 
     fn clear_current_position(&mut self) {
+        self.expired_position_ms = None;
         let Some(track) = self.queue.current() else {
             return;
         };
@@ -56,27 +86,67 @@ impl AppState {
         }
     }
 
-    fn saved_resume_position(&self, track: &Track) -> Duration {
-        let Some(&(pos_ms, saved_dur)) = self.track_positions.get(&track.key) else {
-            return Duration::ZERO;
-        };
-        let dur_ms = saved_dur.max(track.duration_ms);
-        if pos_ms < RESUME_MIN_MS {
-            return Duration::ZERO;
-        }
-        if dur_ms > 0
-            && (pos_ms.saturating_mul(100) >= dur_ms.saturating_mul(RESUME_DONE_PERCENT)
-                || dur_ms.saturating_sub(pos_ms) <= 3_000)
+    fn saved_track_position(&self) -> Option<SavedPosition> {
+        let track = self.queue.current()?;
+        let mut saved = *self.track_positions.get(&track.key)?;
+        saved.duration_ms = saved.duration_ms.max(track.duration_ms);
+        (saved.position_ms >= RESUME_MIN_MS && !reached_end(saved)).then_some(saved)
+    }
+
+    pub(super) fn restore_playback_position(&mut self) {
+        self.expired_position_ms = self
+            .saved_track_position()
+            .filter(|saved| !resume_is_fresh(saved.updated_at_ms, now_ms()))
+            .map(|saved| saved.position_ms);
+        self.expire_paused_position();
+    }
+
+    fn expire_paused_position(&mut self) -> bool {
+        if self.status.state != PlaybackState::Paused
+            || self.status.position.is_zero()
+            || resume_is_fresh(self.position_updated_at_ms, now_ms())
         {
-            return Duration::ZERO;
+            return false;
         }
-        Duration::from_millis(pos_ms)
+        let position = self.playback_position();
+        if position.position_ms >= RESUME_MIN_MS
+            && !reached_end(position)
+            && let Some(track) = self.queue.current()
+        {
+            self.expired_position_ms = Some(position.position_ms);
+            // Older queue snapshots can exist without a per-track position.
+            if self
+                .track_positions
+                .get(&track.key)
+                .is_none_or(|saved| saved.updated_at_ms < position.updated_at_ms)
+            {
+                self.remember_track_position(track.key.clone(), position);
+            }
+        }
+        self.play_token += 1;
+        self.clear_prefetch();
+        if self.loaded_generation.take().is_some() {
+            self.backend().stop();
+        }
+        self.current_stream = None;
+        self.status.position = Duration::ZERO;
+        self.status.buffered = 0.0;
+        self.position_updated_at_ms = 0;
+        true
+    }
+
+    pub fn expired_progress_fraction(&self) -> Option<f32> {
+        let position_ms = self.expired_position_ms?;
+        let duration_ms = self.status.duration.as_millis() as u64;
+        (position_ms > self.status.position.as_millis() as u64 && position_ms < duration_ms)
+            .then(|| position_ms as f32 / duration_ms as f32)
     }
 
     /// Saved listening progress for `key` as an integer percentage `1..=94`,
     /// when the track has an unfinished resume point.
     pub fn track_progress_pct(&self, key: &TrackKey) -> Option<u8> {
-        let &(pos_ms, dur_ms) = self.track_positions.get(key)?;
+        let saved = self.track_positions.get(key)?;
+        let (pos_ms, dur_ms) = (saved.position_ms, saved.duration_ms);
         if pos_ms < RESUME_MIN_MS || dur_ms == 0 {
             return None;
         }
@@ -97,14 +167,13 @@ impl AppState {
             let _ = self.db.clear_playback();
             return;
         }
-        self.record_current_position();
-        let pos_ms = self.status.position.as_millis() as u64;
-        let dur_ms = self.status.duration.as_millis() as u64;
-        let _ = self.db.save_playback_full(&self.queue, pos_ms, dur_ms);
+        let _ = self
+            .db
+            .save_playback_full(&self.queue, self.playback_position());
     }
 
-    /// Persist playback progress so restarting resumes right where the listener
-    /// left off. Uses a fast single-row SQLite update unless the queue changed.
+    /// Persist the playhead and its activity time. Queue edits and shutdown
+    /// while paused keep that time intact.
     pub fn save_playback(&mut self) {
         self.last_playback_save = Instant::now();
         if self.queue.is_empty() {
@@ -112,16 +181,14 @@ impl AppState {
             let _ = self.db.clear_playback();
             return;
         }
+        self.record_playing_position();
         if self.queue_dirty {
             self.save_playback_queue();
             return;
         }
-        self.record_current_position();
-        let pos_ms = self.status.position.as_millis() as u64;
-        let dur_ms = self.status.duration.as_millis() as u64;
         if !self
             .db
-            .save_playback_position(pos_ms, dur_ms)
+            .save_playback_position(self.playback_position())
             .unwrap_or(false)
         {
             self.save_playback_queue();
@@ -185,7 +252,7 @@ impl AppState {
             }
             return;
         }
-        self.record_current_position();
+        self.record_playing_position();
         self.queue
             .replace(tracks.to_vec(), start.min(tracks.len() - 1));
         self.radio = self.radio_for_list(tracks);
@@ -329,7 +396,7 @@ impl AppState {
             .map(|d| d.subsec_nanos() as usize)
             .unwrap_or(0))
             % tracks.len();
-        self.record_current_position();
+        self.record_playing_position();
         self.queue.replace(tracks.to_vec(), start);
         self.radio = self.radio_for_list(tracks);
         self.failures = 0;
@@ -337,7 +404,7 @@ impl AppState {
     }
 
     pub fn play_queue_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.record_current_position();
+        self.record_playing_position();
         if self.queue.jump_to(index).is_some() {
             self.failures = 0;
             self.start_current(cx);
@@ -360,6 +427,9 @@ impl AppState {
 
     pub fn remove_from_queue(&mut self, index: usize, cx: &mut Context<Self>) {
         let was_current = self.queue.current_index() == Some(index);
+        if was_current {
+            self.record_playing_position();
+        }
         self.queue.remove(index);
         self.clear_prefetch();
         if was_current {
@@ -387,6 +457,7 @@ impl AppState {
     }
 
     pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
+        self.record_playing_position();
         self.queue.clear();
         self.radio = None;
         self.clear_prefetch();
@@ -414,7 +485,6 @@ impl AppState {
     }
 
     fn stop_playback(&mut self) {
-        self.record_current_position();
         self.clear_prefetch();
         self.backend().stop();
         self.current_stream = None;
@@ -422,13 +492,15 @@ impl AppState {
         self.bypass_local_takeover = None;
         self.play_token += 1;
         self.loaded_generation = None;
+        self.position_updated_at_ms = 0;
+        self.expired_position_ms = None;
         self.status = Status::default();
         self.lyrics = Load::Idle;
         self.chapters.clear();
     }
 
     pub fn next(&mut self, cx: &mut Context<Self>) {
-        self.record_current_position();
+        self.record_playing_position();
         if self.queue.advance(false).is_some() {
             self.start_current(cx);
         }
@@ -440,7 +512,7 @@ impl AppState {
             self.seek(Duration::ZERO, cx);
             return;
         }
-        self.record_current_position();
+        self.record_playing_position();
         if self.queue.back().is_some() {
             self.start_current(cx);
         }
@@ -461,12 +533,14 @@ impl AppState {
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
         match self.status.state {
             PlaybackState::Playing | PlaybackState::Loading => {
+                self.record_playing_position();
                 self.backend().pause();
                 self.status.state = PlaybackState::Paused;
                 self.save_playback();
             }
             PlaybackState::Paused => {
-                // Restored session (not yet loaded into the audio engine): load at saved position.
+                self.expire_paused_position();
+                // Restored or expired sessions need a new engine load.
                 if self.loaded_generation.is_none() && self.queue.current().is_some() {
                     let at = self.status.position;
                     self.load_current(at, true, LoadKind::Resume, cx);
@@ -501,6 +575,9 @@ impl AppState {
             self.backend().seek(to);
         }
         self.status.position = to;
+        if self.status.state != PlaybackState::Playing {
+            self.record_current_position();
+        }
         self.save_playback();
         cx.notify();
     }
@@ -671,12 +748,18 @@ impl AppState {
     }
 
     fn start_current(&mut self, cx: &mut Context<Self>) {
-        let resume = self
-            .queue
-            .current()
-            .map(|t| self.saved_resume_position(t))
-            .unwrap_or(Duration::ZERO);
-        self.load_current(resume, true, LoadKind::Fresh, cx);
+        self.position_updated_at_ms = 0;
+        self.expired_position_ms = None;
+        let mut start_at = Duration::ZERO;
+        if let Some(saved) = self.saved_track_position() {
+            if resume_is_fresh(saved.updated_at_ms, now_ms()) {
+                self.position_updated_at_ms = saved.updated_at_ms;
+                start_at = Duration::from_millis(saved.position_ms);
+            } else {
+                self.expired_position_ms = Some(saved.position_ms);
+            }
+        }
+        self.load_current(start_at, true, LoadKind::Fresh, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1230,6 +1313,9 @@ impl AppState {
 
     pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
         self.check_sleep_timer(cx);
+        if self.expire_paused_position() {
+            cx.notify();
+        }
         let Some(generation) = self.loaded_generation else {
             let st = self.backend().status();
             let dev_changed = st.output_device != self.status.output_device;
@@ -1291,6 +1377,11 @@ impl AppState {
             let queued = self.queued_next.take().unwrap();
             self.clear_current_position();
             self.queue.advance(true);
+            self.position_updated_at_ms = 0;
+            self.expired_position_ms = self
+                .saved_track_position()
+                .filter(|saved| !resume_is_fresh(saved.updated_at_ms, now_ms()))
+                .map(|saved| saved.position_ms);
             self.play_token += 1;
             let token = self.play_token;
             self.loaded_generation = Some(next_gen);
@@ -1311,13 +1402,13 @@ impl AppState {
             self.record_recent(&queued.track);
             self.load_track_social(token, &queued.track, cx);
             self.load_track_aux(token, &queued.track, cx);
-            self.save_playback_queue();
             let s = self.backend().status();
             let prev_dev = self.status.output_device.clone();
             self.status = s;
             if self.status.duration.is_zero() && queued.track.duration_ms > 0 {
                 self.status.duration = Duration::from_millis(queued.track.duration_ms);
             }
+            self.save_playback_queue();
             if self.status.output_device != prev_dev {
                 self.on_active_output_device_changed(self.status.output_device.clone(), cx);
             }
@@ -1376,5 +1467,19 @@ impl AppState {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RESUME_WINDOW_MS, resume_is_fresh};
+
+    #[test]
+    fn resume_window_expires_at_the_boundary() {
+        let now = 2 * RESUME_WINDOW_MS;
+        assert!(resume_is_fresh(now - RESUME_WINDOW_MS + 1, now));
+        assert!(!resume_is_fresh(now - RESUME_WINDOW_MS, now));
+        assert!(!resume_is_fresh(0, now));
+        assert!(!resume_is_fresh(now + 1, now));
     }
 }

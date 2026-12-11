@@ -1186,10 +1186,11 @@ fn audio_panel(
             Animation::new(duration::LIST).with_easing(out_quint),
             move |el, t| {
                 let rem = 1.0 - t;
+                let opacity = super::motion::lerp(0.72, 1., t);
                 match dir {
-                    1 => el.left(sz(18. * rem)).opacity(t),
-                    -1 => el.left(sz(-18. * rem)).opacity(t),
-                    _ => el.top(sz(8. * rem)).opacity(t),
+                    1 => el.left(sz(12. * rem)).opacity(opacity),
+                    -1 => el.left(sz(-12. * rem)).opacity(opacity),
+                    _ => el.top(sz(5. * rem)).opacity(opacity),
                 }
             },
         ))

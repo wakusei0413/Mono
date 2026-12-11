@@ -13,6 +13,7 @@ mod playlist_picker;
 mod queue;
 mod search;
 mod search_box;
+mod selection;
 mod settings;
 mod sidebar;
 mod title_bar;
@@ -245,20 +246,22 @@ pub struct MonoApp {
     search_list: search::SearchListState,
     search_box: search_box::SearchBox,
     lyrics: lyrics::LyricsScroll,
-    /// Lyrics page slide / cover transition in progress.
-    lyrics_anim: Option<lyrics::LyricsAnim>,
-    /// Whether the lyrics page was shown on the previous frame.
-    lyrics_shown: bool,
+    lyrics_reveal: motion::SpringValue,
     bar_cover_bounds: lyrics::BarCoverCell,
     /// Visible fraction of the lyrics page this frame (drives the player bar's
     /// immersive styling).
     lyrics_progress: f32,
     lyrics_cover_bounds: lyrics::BoundsCell,
-    queue_scroll: ScrollHandle,
+    /// Virtualized queue rows. The drawer slides every frame, which changes
+    /// the scroll container's bounds and invalidates GPUI's cached scroll
+    /// layer; without virtualization every queued track would be rebuilt and
+    /// repainted on each frame of the open/close animation.
+    queue_list: ListState,
     comments_scroll: ScrollHandle,
-    /// Queue drawer slide in progress, and whether it was open last frame.
-    queue_anim: Option<lyrics::LyricsAnim>,
+    queue_reveal: motion::SpringValue,
     queue_shown: bool,
+    play_button_spring: motion::SpringValue,
+    play_glyph_spring: motion::SpringValue,
     /// System media controls (SMTC on Windows); `None` if unavailable.
     media: Option<crate::media::MediaKeys>,
     /// System tray icon + context menu; `None` if unavailable.
@@ -521,15 +524,16 @@ impl MonoApp {
             search_list: search::SearchListState::default(),
             search_box: Default::default(),
             lyrics: lyrics::LyricsScroll::default(),
-            lyrics_anim: None,
-            lyrics_shown: false,
+            lyrics_reveal: motion::SpringValue::critically_damped(23.),
             bar_cover_bounds: Default::default(),
             lyrics_progress: 0.,
             lyrics_cover_bounds: Default::default(),
-            queue_scroll: ScrollHandle::new(),
+            queue_list: ListState::new(0, ListAlignment::Top, sz(80.)),
             comments_scroll: ScrollHandle::new(),
-            queue_anim: None,
+            queue_reveal: motion::SpringValue::critically_damped(30.),
             queue_shown: false,
+            play_button_spring: motion::SpringValue::critically_damped(39.),
+            play_glyph_spring: motion::SpringValue::critically_damped(62.),
             media: crate::media::MediaKeys::new(window),
             tray,
             hotkeys: crate::hotkeys::GlobalHotkeys::new(global_hotkeys_enabled),
@@ -1154,14 +1158,11 @@ impl MonoApp {
         div()
             .size_full()
             .child(page)
-            // GPUI's `with_animation` already honours `App::reduce_motion`; the
-            // routed page is a new element per route, so this fade cannot pile
-            // up across rapid navigation (no overlapping timers).
             .with_animation(
                 page_id,
                 Animation::new(motion::spec::PAGE.duration())
                     .with_easing(motion::spec::PAGE.easing),
-                |el, t| el.opacity(t),
+                |el, t| el.opacity(motion::lerp(0.86, 1., t)),
             )
             .into_any_element()
     }
@@ -1214,29 +1215,18 @@ impl Render for MonoApp {
             )
         };
 
-        // Queue drawer slide. Re-direction goes through `retarget` so a quick
-        // close during the open (or vice versa) keeps the current position.
-        if show_queue != self.queue_shown {
-            self.queue_shown = show_queue;
-            if let Some(anim) = self.queue_anim.as_mut() {
-                anim.retarget(show_queue);
-            } else {
-                self.queue_anim = Some(lyrics::LyricsAnim::drawer(show_queue));
-            }
-            if show_queue && let Some(ix) = current_ix {
-                self.queue_scroll.scroll_to_item(ix);
-            }
+        if show_queue
+            && !self.queue_shown
+            && let Some(ix) = current_ix
+        {
+            self.queue_list.scroll_to_reveal_item(ix);
         }
-        let (queue_progress, queue_done) = match self.queue_anim.as_mut() {
-            Some(anim) => anim.progress(),
-            None => (f32::from(u8::from(show_queue)), true),
-        };
-        if queue_done {
-            self.queue_anim = None;
-        } else {
-            window.request_animation_frame();
-        }
-        let queue_mounted = show_queue || self.queue_anim.is_some();
+        self.queue_shown = show_queue;
+        let queue_progress = self
+            .queue_reveal
+            .sample(f32::from(show_queue), window)
+            .clamp(0., 1.);
+        let queue_mounted = show_queue || self.queue_reveal.is_moving();
 
         // UI scale + base font size: rem-based sizes (text, components) follow theme.font_size.
         window.set_rem_size(cx.theme().font_size);
@@ -1291,32 +1281,19 @@ impl Render for MonoApp {
             |this| &mut this.backdrop,
         );
 
-        // Lyrics page transition: retarget the in-flight one on every flip so
-        // the cover flight and the page never snap to a preset endpoint.
-        if show_lyrics != self.lyrics_shown {
-            self.lyrics_shown = show_lyrics;
-            if let Some(anim) = self.lyrics_anim.as_mut() {
-                anim.retarget(show_lyrics);
-            } else {
-                self.lyrics_anim = Some(lyrics::LyricsAnim::new(show_lyrics));
-            }
-        }
-        let (lyrics_progress, lyrics_done) = match self.lyrics_anim.as_mut() {
-            Some(anim) => anim.progress(),
-            None => (f32::from(u8::from(show_lyrics)), true),
-        };
-        if lyrics_done {
-            self.lyrics_anim = None;
+        let lyrics_progress = self
+            .lyrics_reveal
+            .sample(f32::from(show_lyrics), window)
+            .clamp(0., 1.);
+        let lyrics_moving = self.lyrics_reveal.is_moving();
+        let lyrics_mounted = show_lyrics || lyrics_moving;
+        let flight = if lyrics_moving {
+            self.render_cover_flight(lyrics_progress, window, cx)
         } else {
-            window.request_animation_frame();
-        }
-        let lyrics_mounted = show_lyrics || self.lyrics_anim.is_some();
-        let flight = self
-            .lyrics_anim
-            .as_ref()
-            .and_then(|_| self.render_cover_flight(lyrics_progress, window, cx));
+            None
+        };
         self.lyrics_progress = lyrics_progress;
-        let search_dropdown = self.render_search_dropdown(cx);
+        let search_dropdown = self.render_search_dropdown(window, cx);
         v_flex_full()
             .image_cache(self.image_cache.clone())
             .id("mono-app")

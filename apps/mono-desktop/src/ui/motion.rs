@@ -26,7 +26,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::SpringConfig;
+use gpui_kit::{SpringConfig, Window};
+use gpui_motion::{ChannelTransitions, MotionState, Transition};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Accessibility: reduced motion
@@ -42,6 +43,57 @@ pub fn set_reduced_motion(reduced: bool) {
 
 pub fn reduced_motion() -> bool {
     REDUCED_MOTION.load(Ordering::Relaxed)
+}
+
+/// A scalar spring driven by GPUI's frame clock. The calculation core of
+/// gpui-motion works with Mono's existing GPUI backend.
+pub struct SpringValue {
+    state: MotionState,
+    transition: Transition,
+}
+
+impl SpringValue {
+    /// `response` is the natural angular frequency in radians per second.
+    pub fn critically_damped(response: f32) -> Self {
+        Self {
+            state: MotionState::new(&[0.], &[0.]),
+            transition: gpui_motion::Spring::new(response * response, 2. * response)
+                .rest(0.004, 0.045)
+                .into(),
+        }
+    }
+
+    pub fn sample(&mut self, target: f32, window: &Window) -> f32 {
+        let value = self.sample_at(target, Instant::now(), reduced_motion());
+        if self.is_moving() {
+            window.request_animation_frame();
+        }
+        value
+    }
+
+    fn sample_at(&mut self, target: f32, now: Instant, reduced: bool) -> f32 {
+        advance_spring(&mut self.state, &self.transition, &[target], now, reduced);
+        self.state.current()[0]
+    }
+
+    pub fn is_moving(&self) -> bool {
+        !self.state.settled()
+    }
+}
+
+pub(super) fn advance_spring(
+    state: &mut MotionState,
+    transition: &Transition,
+    target: &[f32],
+    now: Instant,
+    reduced: bool,
+) {
+    // Apply elapsed time to the old target before changing direction.
+    state.tick(now, ChannelTransitions::Uniform(transition));
+    state.retarget_if_needed(target);
+    if reduced {
+        state.snap();
+    }
 }
 
 /// Linear interpolation between two scalars. Shared by the home cover deck
@@ -140,21 +192,14 @@ pub mod duration {
     pub const RELEASE: Duration = Duration::from_millis(140);
     pub const SELECT: Duration = Duration::from_millis(200);
     pub const LIST: Duration = Duration::from_millis(240);
-    pub const PAGE: Duration = Duration::from_millis(220);
+    pub const PAGE: Duration = Duration::from_millis(160);
     pub const SIDEBAR: Duration = Duration::from_millis(280);
     pub const DIALOG_IN: Duration = Duration::from_millis(200);
     pub const DIALOG_OUT: Duration = Duration::from_millis(140);
     pub const TOOLTIP: Duration = Duration::from_millis(100);
-    /// Full lyrics page reveal — large spatial move, still quick to establish.
-    pub const LYRICS_OPEN: Duration = Duration::from_millis(420);
-    pub const LYRICS_CLOSE: Duration = Duration::from_millis(300);
-    pub const DRAWER_OPEN: Duration = Duration::from_millis(260);
-    pub const DRAWER_CLOSE: Duration = Duration::from_millis(200);
-    /// Decorative click halos and glyph crossfades.
+    /// Decorative click halo.
     pub const HALO: Duration = Duration::from_millis(380);
-    pub const PULSE: Duration = Duration::from_millis(420);
     pub const ROW_ENTER: Duration = Duration::from_millis(280);
-    pub const GLYPH: Duration = Duration::from_millis(180);
 }
 
 /// Legacy alias used by the routed page fade.
@@ -774,13 +819,33 @@ pub const SPRING_SILK: SpringConfig = SpringConfig::new(420., 40., 1.);
 /// (scrubber preview pill, rail expansion, cover lift).
 pub const SPRING_GLIDE: SpringConfig = SpringConfig::new(320., 35., 1.);
 
-/// Subtle elastic settle reserved solely for intentional tactile beats
-/// (like-heart toggle, play-button press release).
-pub const SPRING_TACTILE: SpringConfig = SpringConfig::new(480., 34., 1.);
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spring_value_keeps_momentum_when_reversed_after_idle() {
+        let mut spring = SpringValue::critically_damped(30.);
+        let start = Instant::now() + Duration::from_secs(5);
+        let frame = Duration::from_millis(16);
+        assert_eq!(spring.sample_at(1., start, false), 0.);
+
+        let before = spring.sample_at(1., start + frame, false);
+        assert!(before > 0. && before < 1.);
+        assert_eq!(spring.sample_at(0., start + frame, false), before);
+        assert!(spring.sample_at(0., start + frame * 2, false) > before);
+        assert_eq!(
+            spring.sample_at(0., start + Duration::from_secs(1), false),
+            0.
+        );
+        assert!(!spring.is_moving());
+
+        assert_eq!(
+            spring.sample_at(1., start + Duration::from_secs(2), true),
+            1.
+        );
+        assert!(!spring.is_moving());
+    }
 
     #[test]
     fn curves_hit_endpoints_and_are_monotonic() {

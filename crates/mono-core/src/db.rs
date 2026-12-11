@@ -28,8 +28,25 @@ const TRACK_POSITIONS_MAX: usize = 2000;
 #[derive(Debug, Clone)]
 pub struct PlaybackRecord {
     pub queue: PlayQueue,
+    pub progress: SavedPosition,
+}
+
+/// A playback position and the time the listener last used it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedPosition {
     pub position_ms: u64,
     pub duration_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+impl SavedPosition {
+    fn from_row(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            position_ms: row.get::<_, i64>(start)?.max(0) as u64,
+            duration_ms: row.get::<_, i64>(start + 1)?.max(0) as u64,
+            updated_at_ms: row.get::<_, i64>(start + 2)?.max(0) as u64,
+        })
+    }
 }
 
 /// Cached lyrics entry alongside metadata for staleness/upgrade checks.
@@ -371,19 +388,18 @@ impl Database {
 
     pub fn load_playback(&self) -> Option<PlaybackRecord> {
         let conn = self.conn.lock();
-        let state: (String, Option<i64>, i64, i64) = conn
+        let (mode, cursor, progress): (String, Option<i64>, SavedPosition) = conn
             .query_row(
-                "SELECT mode, cursor, position_ms, duration_ms FROM playback_state WHERE id = 1",
+                "SELECT mode, cursor, position_ms, duration_ms, updated_at_ms
+                 FROM playback_state WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, SavedPosition::from_row(r, 2)?)),
             )
             .optional()
             .ok()??;
 
-        let mode = decode_play_mode(&state.0);
-        let cursor = state.1.and_then(|c| usize::try_from(c).ok());
-        let position_ms = state.2.max(0) as u64;
-        let duration_ms = state.3.max(0) as u64;
+        let mode = decode_play_mode(&mode);
+        let cursor = cursor.and_then(|c| usize::try_from(c).ok());
 
         let mut stmt = conn
             .prepare("SELECT order_idx, track_json FROM playback_queue ORDER BY idx ASC")
@@ -404,22 +420,12 @@ impl Database {
             return None;
         }
         let queue = PlayQueue::from_parts(tracks, order, cursor, mode);
-        Some(PlaybackRecord {
-            queue,
-            position_ms,
-            duration_ms,
-        })
+        Some(PlaybackRecord { queue, progress })
     }
 
     /// Persist both the full queue and playback state atomically.
     /// Call when queue contents, order, mode, or current track change.
-    pub fn save_playback_full(
-        &self,
-        queue: &PlayQueue,
-        position_ms: u64,
-        duration_ms: u64,
-    ) -> Result<()> {
-        let ts = now_ms() as i64;
+    pub fn save_playback_full(&self, queue: &PlayQueue, progress: SavedPosition) -> Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         if queue.is_empty() {
@@ -440,9 +446,9 @@ impl Database {
             params![
                 encode_play_mode(queue.mode()),
                 queue.cursor().map(|c| c as i64),
-                position_ms as i64,
-                duration_ms as i64,
-                ts,
+                progress.position_ms as i64,
+                progress.duration_ms as i64,
+                progress.updated_at_ms as i64,
             ],
         )?;
         tx.execute("DELETE FROM playback_queue", [])?;
@@ -464,14 +470,17 @@ impl Database {
 
     /// Lightweight single-row update for periodic playback progress saves.
     /// Does not touch `playback_queue`.
-    pub fn save_playback_position(&self, position_ms: u64, duration_ms: u64) -> Result<bool> {
-        let ts = now_ms() as i64;
+    pub fn save_playback_position(&self, progress: SavedPosition) -> Result<bool> {
         let conn = self.conn.lock();
         let updated = conn.execute(
             "UPDATE playback_state
              SET position_ms = ?1, duration_ms = ?2, updated_at_ms = ?3
              WHERE id = 1",
-            params![position_ms as i64, duration_ms as i64, ts],
+            params![
+                progress.position_ms as i64,
+                progress.duration_ms as i64,
+                progress.updated_at_ms as i64,
+            ],
         )?;
         Ok(updated > 0)
     }
@@ -492,10 +501,8 @@ impl Database {
         &self,
         provider: ProviderId,
         track_id: &str,
-        position_ms: u64,
-        duration_ms: u64,
+        progress: SavedPosition,
     ) -> Result<()> {
-        let ts = now_ms() as i64;
         let conn = self.conn.lock();
         conn.execute(
             "INSERT INTO track_positions (provider, track_id, position_ms, duration_ms, updated_at_ms)
@@ -507,9 +514,9 @@ impl Database {
             params![
                 provider.key(),
                 track_id,
-                position_ms as i64,
-                duration_ms as i64,
-                ts,
+                progress.position_ms as i64,
+                progress.duration_ms as i64,
+                progress.updated_at_ms as i64,
             ],
         )?;
         conn.execute(
@@ -523,18 +530,17 @@ impl Database {
         Ok(())
     }
 
-    pub fn load_track_position(&self, provider: ProviderId, track_id: &str) -> Option<(u64, u64)> {
+    pub fn load_track_position(
+        &self,
+        provider: ProviderId,
+        track_id: &str,
+    ) -> Option<SavedPosition> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT position_ms, duration_ms FROM track_positions
+            "SELECT position_ms, duration_ms, updated_at_ms FROM track_positions
              WHERE provider = ?1 AND track_id = ?2",
             params![provider.key(), track_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?.max(0) as u64,
-                    r.get::<_, i64>(1)?.max(0) as u64,
-                ))
-            },
+            |r| SavedPosition::from_row(r, 0),
         )
         .optional()
         .ok()
@@ -550,10 +556,10 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_track_positions(&self) -> HashMap<(ProviderId, String), (u64, u64)> {
+    pub fn list_track_positions(&self) -> HashMap<(ProviderId, String), SavedPosition> {
         let conn = self.conn.lock();
         let Ok(mut stmt) = conn
-            .prepare("SELECT provider, track_id, position_ms, duration_ms FROM track_positions")
+            .prepare("SELECT provider, track_id, position_ms, duration_ms, updated_at_ms FROM track_positions")
         else {
             return HashMap::new();
         };
@@ -561,16 +567,15 @@ impl Database {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?.max(0) as u64,
-                r.get::<_, i64>(3)?.max(0) as u64,
+                SavedPosition::from_row(r, 2)?,
             ))
         }) else {
             return HashMap::new();
         };
         let mut out = HashMap::new();
-        for (prov, tid, pos, dur) in rows.flatten() {
+        for (prov, tid, progress) in rows.flatten() {
             if let Some(pid) = ProviderId::from_key(&prov) {
-                out.insert((pid, tid), (pos, dur));
+                out.insert((pid, tid), progress);
             }
         }
         out
@@ -1395,9 +1400,17 @@ impl Database {
             return;
         };
         legacy.queue.sanitize();
-        if let Err(e) =
-            self.save_playback_full(&legacy.queue, legacy.position_ms, legacy.duration_ms)
-        {
+        let updated_at_ms = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |age| age.as_millis() as u64);
+        let progress = SavedPosition {
+            position_ms: legacy.position_ms,
+            duration_ms: legacy.duration_ms,
+            updated_at_ms,
+        };
+        if let Err(e) = self.save_playback_full(&legacy.queue, progress) {
             log::warn!("failed migrating playback.json to SQLite: {e}");
             return;
         }
@@ -1807,12 +1820,21 @@ mod tests {
         let expected_order = q.order().to_vec();
         let expected_cursor = q.cursor();
 
-        db.save_playback_full(&q, 12_345, 210_000).unwrap();
-        assert!(db.save_playback_position(54_321, 210_000).unwrap());
+        let initial = SavedPosition {
+            position_ms: 12_345,
+            duration_ms: 210_000,
+            updated_at_ms: 42,
+        };
+        let progress = SavedPosition {
+            position_ms: 54_321,
+            ..initial
+        };
+        db.save_playback_full(&q, initial).unwrap();
+        assert_eq!(db.load_playback().unwrap().progress, initial);
+        assert!(db.save_playback_position(progress).unwrap());
 
         let loaded = db.load_playback().unwrap();
-        assert_eq!(loaded.position_ms, 54_321);
-        assert_eq!(loaded.duration_ms, 210_000);
+        assert_eq!(loaded.progress, progress);
         assert_eq!(loaded.queue.mode(), PlayMode::Shuffle);
         assert_eq!(loaded.queue.order(), expected_order.as_slice());
         assert_eq!(loaded.queue.cursor(), expected_cursor);
@@ -1820,23 +1842,28 @@ mod tests {
 
         db.clear_playback().unwrap();
         assert!(db.load_playback().is_none());
-        assert!(!db.save_playback_position(1_000, 2_000).unwrap());
+        assert!(!db.save_playback_position(progress).unwrap());
     }
 
     #[test]
     fn track_positions_round_trip() {
         let db = Database::open_in_memory().unwrap();
         assert_eq!(db.load_track_position(ProviderId::Bilibili, "BV1abc"), None);
-        db.save_track_position(ProviderId::Bilibili, "BV1abc", 45_000, 300_000)
+        let progress = SavedPosition {
+            position_ms: 45_000,
+            duration_ms: 300_000,
+            updated_at_ms: 42,
+        };
+        db.save_track_position(ProviderId::Bilibili, "BV1abc", progress)
             .unwrap();
         assert_eq!(
             db.load_track_position(ProviderId::Bilibili, "BV1abc"),
-            Some((45_000, 300_000))
+            Some(progress)
         );
         let all = db.list_track_positions();
         assert_eq!(
             all.get(&(ProviderId::Bilibili, "BV1abc".into())),
-            Some(&(45_000, 300_000))
+            Some(&progress)
         );
         db.clear_track_position(ProviderId::Bilibili, "BV1abc")
             .unwrap();
@@ -2032,7 +2059,7 @@ mod tests {
         assert_eq!(recent[1].id(), "20");
 
         let pb = db.load_playback().unwrap();
-        assert_eq!(pb.position_ms, 42_000);
+        assert_eq!(pb.progress.position_ms, 42_000);
         assert_eq!(pb.queue.current().unwrap().id(), "20");
 
         assert_eq!(db.local_folders(), vec![PathBuf::from("D:/Songs")]);

@@ -1,5 +1,6 @@
 //! Standalone settings window and music-source (account + local folder) management.
 
+use super::selection::AnimatedButtonExt as _;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
@@ -676,9 +677,7 @@ impl SettingsWindow {
                 let selected = mono.mode == mode;
                 Button::new(SharedString::from(format!("theme-mode-{}", mode.key())))
                     .label(mode_label(mode))
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
+                    .animated_selection(selected, cx)
                     .on_click(move |_, window, cx| {
                         state.update(cx, |s, cx| s.set_theme_mode(mode, Some(window), cx))
                     })
@@ -1013,9 +1012,7 @@ impl SettingsWindow {
                     let selected = update_channel == ch;
                     Button::new(SharedString::from(format!("upd-ch-{}", ch.key())))
                         .label(update_channel_label(ch))
-                        .selected(selected)
-                        .when(selected, |b| b.primary())
-                        .when(!selected, |b| b.outline())
+                        .animated_selection(selected, cx)
                         .on_click(move |_, _, cx| {
                             state.update(cx, |s, cx| s.set_update_channel(ch, cx))
                         })
@@ -1026,9 +1023,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("auto-upd-on")
                     .label(t!("common.on"))
-                    .selected(auto_check_updates)
-                    .when(auto_check_updates, |b| b.primary())
-                    .when(!auto_check_updates, |b| b.outline())
+                    .animated_selection(auto_check_updates, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_auto_check_updates(true, cx))
                     })
@@ -1037,9 +1032,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("auto-upd-off")
                     .label(t!("common.off"))
-                    .selected(!auto_check_updates)
-                    .when(!auto_check_updates, |b| b.primary())
-                    .when(auto_check_updates, |b| b.outline())
+                    .animated_selection(!auto_check_updates, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_auto_check_updates(false, cx))
                     })
@@ -1051,18 +1044,14 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("auto-start-on")
                     .label(t!("common.on"))
-                    .selected(auto_start)
-                    .when(auto_start, |b| b.primary())
-                    .when(!auto_start, |b| b.outline())
+                    .animated_selection(auto_start, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_start(true, cx)))
             })
             .child({
                 let state = state.clone();
                 Button::new("auto-start-off")
                     .label(t!("common.off"))
-                    .selected(!auto_start)
-                    .when(!auto_start, |b| b.primary())
-                    .when(auto_start, |b| b.outline())
+                    .animated_selection(!auto_start, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_start(false, cx)))
             });
 
@@ -1072,18 +1061,14 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("auto-install-on")
                     .label(t!("common.on"))
-                    .selected(auto_update)
-                    .when(auto_update, |b| b.primary())
-                    .when(!auto_update, |b| b.outline())
+                    .animated_selection(auto_update, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_update(true, cx)))
             })
             .child({
                 let state = state.clone();
                 Button::new("auto-install-off")
                     .label(t!("common.off"))
-                    .selected(!auto_update)
-                    .when(!auto_update, |b| b.primary())
-                    .when(auto_update, |b| b.outline())
+                    .animated_selection(!auto_update, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_auto_update(false, cx))
                     })
@@ -1378,18 +1363,14 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("eq-on")
                     .label(t!("common.on"))
-                    .selected(eq.enabled)
-                    .when(eq.enabled, |b| b.primary())
-                    .when(!eq.enabled, |b| b.outline())
+                    .animated_selection(eq.enabled, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_eq_enabled(true, cx)))
             })
             .child({
                 let state = state.clone();
                 Button::new("eq-off")
                     .label(t!("settings.eq_bypass"))
-                    .selected(!eq.enabled)
-                    .when(!eq.enabled, |b| b.primary())
-                    .when(eq.enabled, |b| b.outline())
+                    .animated_selection(!eq.enabled, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_eq_enabled(false, cx)))
             });
 
@@ -1399,9 +1380,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("eq-dev-auto-on")
                     .label(t!("common.on"))
-                    .selected(auto_dev)
-                    .when(auto_dev, |b| b.primary())
-                    .when(!auto_dev, |b| b.outline())
+                    .animated_selection(auto_dev, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_auto_switch_device_eq(true, cx))
                     })
@@ -1410,9 +1389,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("eq-dev-auto-off")
                     .label(t!("common.off"))
-                    .selected(!auto_dev)
-                    .when(!auto_dev, |b| b.primary())
-                    .when(auto_dev, |b| b.outline())
+                    .animated_selection(!auto_dev, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_auto_switch_device_eq(false, cx))
                     })
@@ -1441,9 +1418,7 @@ impl SettingsWindow {
                 Button::new(SharedString::from(format!("eq-preset-{id}")))
                     .small()
                     .label(super::audio_controls::eq_preset_label(id))
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
+                    .animated_selection(selected, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.apply_eq_preset(id, cx));
                     })
@@ -2272,9 +2247,7 @@ impl SettingsWindow {
                 Button::new(SharedString::from(format!("xfade-{ms}")))
                     .small()
                     .label(label.clone())
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
+                    .animated_selection(selected, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_crossfade_ms(ms, cx)))
             }),
         );
@@ -2293,9 +2266,7 @@ impl SettingsWindow {
                     };
                     Button::new(SharedString::from(format!("rg-{key}")))
                         .label(super::audio_controls::replay_gain_mode_label(mode))
-                        .selected(selected)
-                        .when(selected, |b| b.primary())
-                        .when(!selected, |b| b.outline())
+                        .animated_selection(selected, cx)
                         .on_click(move |_, _, cx| {
                             state.update(cx, |s, cx| s.set_replay_gain_mode(mode, cx))
                         })
@@ -2307,9 +2278,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("takeover-on")
                     .label(t!("common.on"))
-                    .selected(prefer_local_lossless)
-                    .when(prefer_local_lossless, |b| b.primary())
-                    .when(!prefer_local_lossless, |b| b.outline())
+                    .animated_selection(prefer_local_lossless, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_prefer_local_lossless(true, cx))
                     })
@@ -2318,9 +2287,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("takeover-off")
                     .label(t!("common.off"))
-                    .selected(!prefer_local_lossless)
-                    .when(!prefer_local_lossless, |b| b.primary())
-                    .when(prefer_local_lossless, |b| b.outline())
+                    .animated_selection(!prefer_local_lossless, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_prefer_local_lossless(false, cx))
                     })
@@ -2333,9 +2300,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new(SharedString::from(format!("q-{}", q.label())))
                     .label(q.label())
-                    .selected(q == quality)
-                    .when(q == quality, |b| b.primary())
-                    .when(q != quality, |b| b.outline())
+                    .animated_selection(q == quality, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_quality(q, cx)))
             }));
 
@@ -2368,9 +2333,7 @@ impl SettingsWindow {
                 Button::new(SharedString::from(format!("cache-{mb}")))
                     .label(label.clone())
                     .small()
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
+                    .animated_selection(selected, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_audio_cache_mb(mb, cx))
                     })
@@ -2444,9 +2407,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("close-tray")
                     .label(t!("settings.minimize_to_tray"))
-                    .selected(close_to_tray)
-                    .when(close_to_tray, |b| b.primary())
-                    .when(!close_to_tray, |b| b.outline())
+                    .animated_selection(close_to_tray, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_close_to_tray(true, cx))
                     })
@@ -2455,9 +2416,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("close-quit")
                     .label(t!("settings.quit_directly"))
-                    .selected(!close_to_tray)
-                    .when(!close_to_tray, |b| b.primary())
-                    .when(close_to_tray, |b| b.outline())
+                    .animated_selection(!close_to_tray, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_close_to_tray(false, cx))
                     })
@@ -2469,9 +2428,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("hotkeys-on")
                     .label(t!("common.on"))
-                    .selected(global_hotkeys)
-                    .when(global_hotkeys, |b| b.primary())
-                    .when(!global_hotkeys, |b| b.outline())
+                    .animated_selection(global_hotkeys, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_global_hotkeys(true, cx))
                     })
@@ -2480,9 +2437,7 @@ impl SettingsWindow {
                 let state = state.clone();
                 Button::new("hotkeys-off")
                     .label(t!("common.off"))
-                    .selected(!global_hotkeys)
-                    .when(!global_hotkeys, |b| b.primary())
-                    .when(global_hotkeys, |b| b.outline())
+                    .animated_selection(!global_hotkeys, cx)
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_global_hotkeys(false, cx))
                     })
@@ -2575,9 +2530,7 @@ impl SettingsWindow {
                 let selected = (v - ui_scale).abs() < 0.01;
                 Button::new(SharedString::from(format!("scale-{label}")))
                     .label(label)
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
+                    .animated_selection(selected, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_ui_scale(v, cx)))
             }));
         let language_row = h_flex()
@@ -2588,9 +2541,7 @@ impl SettingsWindow {
                 let selected = language == lang;
                 Button::new(SharedString::from(format!("lang-{}", lang.key())))
                     .label(lang.label())
-                    .selected(selected)
-                    .when(selected, |b| b.primary())
-                    .when(!selected, |b| b.outline())
+                    .animated_selection(selected, cx)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
             }));
 

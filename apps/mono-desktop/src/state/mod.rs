@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use gpui_kit::*;
 use mono_audio::{AudioCache, PlaybackBackend, PlaybackState, Player, Status};
+use mono_core::db::SavedPosition;
 use mono_core::{
     AlbumSummary, ArtistSummary, BackendKind, Capability, Chapter, Chart, ChartSummary,
     CommentPage, Database, HomeSection, HybridPlaylistRecord, Lyrics, MusicProvider, PlayQueue,
@@ -107,6 +108,10 @@ pub struct AppState {
     last_eq_device: Option<String>,
     /// Last time playback position was written to SQLite (throttles periodic saves).
     last_playback_save: Instant,
+    /// Time of the last playback activity at the current position.
+    position_updated_at_ms: u64,
+    /// Previous listening position shown on the current track's timeline.
+    expired_position_ms: Option<u64>,
     /// Queue structure/cursor/mode changed since last full `playback_queue` write.
     queue_dirty: bool,
 
@@ -168,8 +173,7 @@ pub struct AppState {
     pub lyric_offset_ms: i64,
     /// Titled sections of the current track (e.g. Bilibili 分段章节).
     pub chapters: Vec<Chapter>,
-    /// Saved resume positions per track (`(position_ms, duration_ms)`).
-    track_positions: HashMap<TrackKey, (u64, u64)>,
+    track_positions: HashMap<TrackKey, SavedPosition>,
     pub settings: Settings,
     pub update: crate::updater::UpdateState,
     /// Quality actually delivered for the current track.
@@ -328,8 +332,9 @@ impl AppState {
         }
         engine.set_eq(settings.eq.clone());
 
-        // Restore saved playback queue and progress (paused at last position).
+        // Restore the saved queue and decide whether to resume its position.
         let dev_autoplay = std::env::var("MONO_DEV_PLAY").is_ok_and(|v| v == "1");
+        let mut position_updated_at_ms = 0;
         let (queue, status, restored_session, queue_dirty) =
             if !dev_autoplay && let Some(mut snap) = db.load_playback() {
                 snap.queue.sanitize();
@@ -339,11 +344,12 @@ impl AppState {
                         snap.queue.set_mode(settings.mode);
                         dirty = true;
                     }
-                    let dur_ms = snap.duration_ms.max(track_dur_ms);
+                    position_updated_at_ms = snap.progress.updated_at_ms;
+                    let dur_ms = snap.progress.duration_ms.max(track_dur_ms);
                     let pos_ms = if dur_ms > 0 {
-                        snap.position_ms.min(dur_ms)
+                        snap.progress.position_ms.min(dur_ms)
                     } else {
-                        snap.position_ms
+                        snap.progress.position_ms
                     };
                     let st = Status {
                         state: PlaybackState::Paused,
@@ -457,7 +463,7 @@ impl AppState {
             .current()
             .map(|t| db.load_lyric_offset(&t.key))
             .unwrap_or(0);
-        let track_positions: HashMap<TrackKey, (u64, u64)> = db
+        let track_positions = db
             .list_track_positions()
             .into_iter()
             .map(|((provider, id), pos)| (TrackKey { provider, id }, pos))
@@ -478,6 +484,8 @@ impl AppState {
             bypass_local_takeover: None,
             last_eq_device: initial_device,
             last_playback_save: Instant::now(),
+            position_updated_at_ms,
+            expired_position_ms: None,
             queue_dirty,
             home: cached_home,
             chart_provider,
@@ -547,6 +555,7 @@ impl AppState {
         };
         this.bootstrap(cx);
         if restored_session {
+            this.restore_playback_position();
             this.restore_track_metadata(cx);
         }
         this.apply_dev_start(cx);

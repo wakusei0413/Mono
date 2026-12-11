@@ -17,6 +17,7 @@ use rust_i18n::t;
 use super::MonoApp;
 use super::home::{GAP, grid_metrics};
 use super::search::{album_card, artist_card};
+use super::selection::{Marker, Selection};
 use super::widgets::{cover, own_icon, provider_icon, source_label, source_pill, sz};
 use crate::assets::own;
 use crate::state::{AppState, PlaylistTab, Route};
@@ -194,47 +195,54 @@ impl MonoApp {
 
         // 创建的 / 收藏的 sub-page tabs (same style as the search tabs).
         let tabs = tab_counts.map(|(created, collected)| {
-            h_flex().gap(sz(36.)).children(
-                [
-                    (PlaylistTab::Created, t!("library.created"), created),
-                    (PlaylistTab::Collected, t!("library.saved"), collected),
-                ]
-                .into_iter()
-                .map(|(t, label, n)| {
-                    let active = t == tab;
-                    let state = state.clone();
-                    v_flex()
-                        .id(SharedString::from(format!("lib-tab-{label}")))
-                        .items_center()
-                        .gap(sz(6.))
-                        .cursor_pointer()
-                        .text_lg()
-                        .when(active, |d| d.font_bold().text_color(theme.foreground))
-                        .when(!active, |d| {
-                            d.text_color(theme.muted_foreground)
-                                .hover(|d| d.text_color(theme.foreground))
-                        })
-                        .on_click(move |_, _, cx| {
-                            state.update(cx, |s, cx| s.set_playlist_tab(t, cx))
-                        })
-                        .child(
-                            h_flex().gap_1().items_baseline().child(label).child(
-                                div()
-                                    .text_xs()
-                                    .font_normal()
-                                    .text_color(theme.muted_foreground)
-                                    .child(n.to_string()),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .h(sz(3.))
-                                .w(sz(20.))
-                                .rounded_full()
-                                .when(active, |d| d.bg(theme.primary)),
-                        )
-                }),
-            )
+            let selection = Selection::default();
+            h_flex()
+                .relative()
+                .gap(sz(36.))
+                .child(selection.indicator(
+                    "library-tab-indicator",
+                    Marker::Underline,
+                    theme.primary,
+                ))
+                .children(
+                    [
+                        (PlaylistTab::Created, t!("library.created"), created),
+                        (PlaylistTab::Collected, t!("library.saved"), collected),
+                    ]
+                    .into_iter()
+                    .map(|(t, label, n)| {
+                        let active = t == tab;
+                        let state = state.clone();
+                        v_flex()
+                            .id(SharedString::from(format!("lib-tab-{label}")))
+                            .relative()
+                            .items_center()
+                            .gap(sz(6.))
+                            .cursor_pointer()
+                            .text_lg()
+                            .font_semibold()
+                            .when(active, |d| {
+                                d.text_color(theme.foreground).child(selection.target())
+                            })
+                            .when(!active, |d| {
+                                d.text_color(theme.muted_foreground)
+                                    .hover(|d| d.text_color(theme.foreground))
+                            })
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |s, cx| s.set_playlist_tab(t, cx))
+                            })
+                            .child(
+                                h_flex().gap_1().items_baseline().child(label).child(
+                                    div()
+                                        .text_xs()
+                                        .font_normal()
+                                        .text_color(theme.muted_foreground)
+                                        .child(n.to_string()),
+                                ),
+                            )
+                            .child(div().h(sz(3.)).w(sz(20.)))
+                    }),
+                )
         });
 
         // Source filter pills: only when the page mixes platforms.
@@ -369,19 +377,33 @@ impl MonoApp {
                     )
                     .children(tabs)
                     .children(source_bar)
-                    .when(cards.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .py_16()
-                                .text_center()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(empty_hint),
-                        )
-                    })
-                    .when(!cards.is_empty(), |d| {
-                        d.child(div().flex().flex_wrap().gap(sz(GAP)).children(cards))
-                    }),
+                    .child(
+                        div()
+                            .w_full()
+                            .when(cards.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .py_16()
+                                        .text_center()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .child(empty_hint),
+                                )
+                            })
+                            .when(!cards.is_empty(), |d| {
+                                d.child(div().flex().flex_wrap().gap(sz(GAP)).children(cards))
+                            })
+                            .with_animation(
+                                (
+                                    "library-grid",
+                                    (tab as usize)
+                                        | (filter.map_or(0, |pid| pid as usize + 1) << 1),
+                                ),
+                                Animation::new(super::motion::spec::PAGE.duration())
+                                    .with_easing(super::motion::spec::PAGE.easing),
+                                |grid, t| grid.opacity(super::motion::lerp(0.74, 1., t)),
+                            ),
+                    ),
             )
             .into_any_element()
     }
