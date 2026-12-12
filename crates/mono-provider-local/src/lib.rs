@@ -6,8 +6,13 @@
 //! covers/lyrics inside Mono's own data directory without modifying user files.
 
 pub mod cue;
+mod playlist_file;
+mod query;
+pub use query::LibraryQuery;
 mod scanner;
 mod store;
+mod tag_edit;
+pub use tag_edit::TagPatch;
 mod watcher;
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -326,6 +331,30 @@ impl LocalProvider {
     }
 
     pub fn create_playlist(&self, name: &str) -> Result<LocalPlaylist> {
+        self.insert_playlist(name, None, Vec::new())
+    }
+
+    pub fn create_smart_playlist(&self, name: &str, query: &str) -> Result<LocalPlaylist> {
+        LibraryQuery::parse(query)?;
+        self.insert_playlist(name, Some(query.trim().to_owned()), Vec::new())
+    }
+
+    pub fn query_track_ids(&self, query: &LibraryQuery) -> HashSet<String> {
+        self.inner
+            .read()
+            .tracks
+            .iter()
+            .filter(|st| query.matches(st))
+            .map(|st| st.track.id().to_owned())
+            .collect()
+    }
+
+    fn insert_playlist(
+        &self,
+        name: &str,
+        query: Option<String>,
+        track_ids: Vec<String>,
+    ) -> Result<LocalPlaylist> {
         let name = name.trim();
         if name.is_empty() {
             bail!(t!("error.playlist_name_empty").into_owned());
@@ -333,12 +362,13 @@ impl LocalProvider {
         let mut inner = self.inner.write();
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
         let pl = LocalPlaylist {
             id: format!("local-pl-{ts}"),
             name: name.to_string(),
-            track_ids: Vec::new(),
+            track_ids,
+            query,
         };
         inner.store.create_playlist(&self.db, pl.clone())?;
         Ok(pl)
@@ -381,6 +411,23 @@ impl LocalProvider {
     }
 
     // ----------------------------------------------------------- view helpers
+
+    fn playlist_members<'a>(
+        inner: &'a Inner,
+        pl: &'a LocalPlaylist,
+    ) -> Box<dyn Iterator<Item = &'a ScannedTrack> + 'a> {
+        if let Some(query) = &pl.query {
+            return match LibraryQuery::parse(query) {
+                Ok(query) => Box::new(inner.tracks.iter().filter(move |st| query.matches(st))),
+                Err(_) => Box::new(std::iter::empty()),
+            };
+        }
+        Box::new(
+            pl.track_ids
+                .iter()
+                .filter_map(move |id| inner.by_id.get(id).map(|&i| &inner.tracks[i])),
+        )
+    }
 
     fn resolved_track(inner: &Inner, st: &ScannedTrack) -> Track {
         let mut t = st.track.clone();
@@ -704,20 +751,11 @@ impl LocalProvider {
 
         // Custom local playlists.
         for pl in &inner.store.playlists {
-            let count = pl
-                .track_ids
-                .iter()
-                .filter(|id| inner.by_id.contains_key(*id))
-                .count() as u64;
-            let cover = pl
-                .track_ids
-                .iter()
-                .find_map(|id| inner.by_id.get(id))
-                .and_then(|&ix| {
-                    Self::resolved_track(inner, &inner.tracks[ix])
-                        .album
-                        .cover_url
-                });
+            let mut members = Self::playlist_members(inner, pl);
+            let cover = members
+                .next()
+                .and_then(|st| Self::resolved_track(inner, st).album.cover_url);
+            let count = Self::playlist_members(inner, pl).count() as u64;
             out.push(PlaylistSummary {
                 id: pl.id.clone(),
                 name: pl.name.clone(),
@@ -828,11 +866,8 @@ impl MusicProvider for LocalProvider {
             .iter()
             .find(|p| p.id == id)
             .ok_or_else(|| anyhow!(t!("error.playlist_missing").into_owned()))?;
-        let tracks: Vec<Track> = pl
-            .track_ids
-            .iter()
-            .filter_map(|tid| inner.by_id.get(tid))
-            .map(|&ix| Self::resolved_track(&inner, &inner.tracks[ix]))
+        let tracks: Vec<Track> = Self::playlist_members(&inner, pl)
+            .map(|st| Self::resolved_track(&inner, st))
             .collect();
         let cover_url = tracks.iter().find_map(|t| t.album.cover_url.clone());
         Ok(Playlist {
@@ -1262,6 +1297,53 @@ fn version_flags(s: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_files_and_smart_rules_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let provider = LocalProvider::with_db(db.clone());
+        provider.add_folders(vec![dir.path().to_owned()]);
+        let a = dir.path().join("Artist - Alpha.flac");
+        std::fs::write(&a, []).unwrap();
+        assert_eq!(provider.rescan_blocking(), 1);
+        let rule = provider
+            .create_smart_playlist("Dynamic", "%format% IS flac")
+            .unwrap();
+        assert!(
+            provider
+                .add_track_to_playlist(&rule.id, provider.all_tracks()[0].id())
+                .is_err()
+        );
+        let list = dir.path().join("source.m3u8");
+        std::fs::write(
+            &list,
+            "#EXTM3U\nArtist - Alpha.flac\nhttps://example.invalid/audio\n",
+        )
+        .unwrap();
+        let (imported, skipped) = provider.import_playlist(&list).unwrap();
+        assert_eq!((imported.track_ids.len(), skipped), (1, 1));
+        let dest = dir.path().join("export.pls");
+        assert_eq!(
+            provider.export_playlist(&imported.id, &dest).unwrap(),
+            (1, 0)
+        );
+        assert!(provider.export_playlist(&imported.id, &dest).is_err());
+        assert_eq!(
+            provider.import_playlist(&dest).unwrap().0.track_ids,
+            imported.track_ids
+        );
+        let reopened = LocalProvider::with_db(db);
+        assert!(reopened.custom_playlists().iter().any(|p| p == &rule));
+        std::fs::write(dir.path().join("Artist - Beta.flac"), []).unwrap();
+        assert_eq!(reopened.rescan_blocking(), 2);
+        assert_eq!(
+            reopened
+                .export_playlist(&rule.id, &dir.path().join("dynamic.m3u8"))
+                .unwrap(),
+            (2, 0)
+        );
+    }
 
     #[test]
     fn loudness_scan_persists_without_changing_audio() {

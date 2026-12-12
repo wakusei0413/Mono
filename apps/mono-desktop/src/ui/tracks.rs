@@ -287,7 +287,13 @@ impl MonoApp {
         // Editable user-owned playlist (Mono hybrid, Local custom, or NetEase / QQ own non-liked playlist).
         let editable_pl: Option<EditablePlaylist> = match &route {
             Route::HybridPlaylist(id) => Some(EditablePlaylist::Hybrid(id.clone())),
-            Route::Playlist(ProviderId::Local, id) if AppState::is_custom_local_playlist(id) => {
+            Route::Playlist(ProviderId::Local, id)
+                if AppState::is_custom_local_playlist(id)
+                    && !s
+                        .local_playlists
+                        .iter()
+                        .any(|p| p.id == *id && p.query.is_some()) =>
+            {
                 Some(EditablePlaylist::Provider(ProviderId::Local, id.clone()))
             }
             Route::Playlist(pid, id)
@@ -338,7 +344,20 @@ impl MonoApp {
         match s.page(&route) {
             Load::Ready(page) => {
                 let source_tracks = folder_tracks.as_ref().unwrap_or(&page.tracks);
-                let displayed_tracks = filter_and_sort_tracks(source_tracks, &filter_query, sort);
+                let advanced = (is_local_all && filter_query.trim_start().starts_with('%'))
+                    .then(|| s.local_query_ids(&filter_query));
+                let displayed_tracks = if let Some(result) = &advanced {
+                    let matched = Arc::new(
+                        source_tracks
+                            .iter()
+                            .filter(|t| result.as_ref().is_ok_and(|ids| ids.contains(t.id())))
+                            .cloned()
+                            .collect(),
+                    );
+                    filter_and_sort_tracks(&matched, "", sort)
+                } else {
+                    filter_and_sort_tracks(source_tracks, &filter_query, sort)
+                };
                 let filtering = !filter_query.trim().is_empty();
                 let show_artist_more = !filtering && artist_more.is_some();
                 let body_items = match &albums {
@@ -690,6 +709,26 @@ fn local_header_actions(
     let local_scanning = state.read(cx).local_scanning;
     let has_local_folders = !state.read(cx).local_folders.is_empty();
     if is_local_all {
+        let import_state = state.clone();
+        let smart_app = app.clone();
+        local_actions.push(
+            Button::new("playlist-import")
+                .outline()
+                .label(t!("tracks.playlist_import"))
+                .on_click(move |_, _, cx| {
+                    super::local_tools::import_playlist(import_state.clone(), cx)
+                })
+                .into_any_element(),
+        );
+        local_actions.push(
+            Button::new("smart-playlist")
+                .outline()
+                .label(t!("tracks.smart_playlist"))
+                .on_click(move |_, window, cx| {
+                    smart_app.update(cx, |app, cx| app.open_smart_playlist(window, cx))
+                })
+                .into_any_element(),
+        );
         let app_pick = app.clone();
         local_actions.push(
             Button::new("local-header-add")
@@ -750,6 +789,17 @@ fn local_header_actions(
     } else if let Route::Playlist(ProviderId::Local, id) = route
         && AppState::is_custom_local_playlist(id)
     {
+        let export_state = state.clone();
+        let export_id = id.clone();
+        local_actions.push(
+            Button::new("playlist-export")
+                .outline()
+                .label(t!("tracks.playlist_export"))
+                .on_click(move |_, _, cx| {
+                    super::local_tools::export_playlist(export_state.clone(), export_id.clone(), cx)
+                })
+                .into_any_element(),
+        );
         let app_ren = app.clone();
         let ren_id = id.clone();
         let cur_title = page.title.raw().unwrap_or_default().to_string();
@@ -886,7 +936,22 @@ fn header(
         matches!(route, Route::Playlist(ProviderId::Local, id) if id == LOCAL_ALL_ID);
     let local_scanning = state.read(cx).local_scanning;
     let has_local_folders = !state.read(cx).local_folders.is_empty();
-    let local_actions = local_header_actions(app, state, route, page, local_view, cx);
+    let mut local_actions = local_header_actions(app, state, route, page, local_view, cx);
+    if is_local_all && !filter_query.trim().is_empty() && !displayed_tracks.is_empty() {
+        let app = app.clone();
+        let tracks = displayed_tracks.clone();
+        local_actions.push(
+            Button::new("batch-edit-tags")
+                .outline()
+                .label(t!("tracks.edit_tags"))
+                .disabled(local_scanning)
+                .on_click(move |_, window, cx| {
+                    let ids = tracks.iter().map(|t| t.id().to_owned()).collect();
+                    app.update(cx, |app, cx| app.open_tag_editor(ids, window, cx));
+                })
+                .into_any_element(),
+        );
+    }
 
     // 我喜欢的音乐 / 每日推荐 on several platforms: switch with pills (no
     // merged "all" view, so each platform's list stays its own).
@@ -1471,6 +1536,17 @@ fn build_track_menu(
         );
     }
     if pid == ProviderId::Local {
+        let editor = app.clone();
+        let tag_id = track.id().to_owned();
+        menu = menu.item(
+            PopupMenuItem::new(t!("tracks.edit_tags"))
+                .icon(lucide("pencil"))
+                .on_click(move |_, window, cx| {
+                    editor.update(cx, |app, cx| {
+                        app.open_tag_editor(vec![tag_id.clone()], window, cx)
+                    })
+                }),
+        );
         let state = state.clone();
         let id = track.id().to_string();
         menu = menu.item(

@@ -19,7 +19,7 @@ use crate::{
 };
 
 const DB_FILE: &str = "mono.db";
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const PAGE_CACHE_MAX: usize = 200;
 const LYRICS_CACHE_MAX: usize = 2000;
 const TRACK_POSITIONS_MAX: usize = 2000;
@@ -97,6 +97,8 @@ pub struct LocalPlaylistRecord {
     pub name: String,
     #[serde(default)]
     pub track_ids: Vec<String>,
+    #[serde(default)]
+    pub query: Option<String>,
 }
 
 /// Persisted cross-platform Mono hybrid playlist (may mix tracks from any provider).
@@ -297,6 +299,9 @@ impl Database {
         }
         if version < 4 {
             tx.execute_batch(SCHEMA_V4)?;
+        }
+        if version < 5 {
+            tx.execute_batch("ALTER TABLE local_playlists ADD COLUMN query TEXT;")?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
@@ -980,22 +985,27 @@ impl Database {
 
     pub fn local_playlists(&self) -> Vec<LocalPlaylistRecord> {
         let conn = self.conn.lock();
-        let Ok(mut pl_stmt) =
-            conn.prepare("SELECT id, name FROM local_playlists ORDER BY created_at_ms ASC")
-        else {
+        let Ok(mut pl_stmt) = conn.prepare(
+            "SELECT id, name, query FROM local_playlists ORDER BY created_at_ms ASC, id ASC",
+        ) else {
             return Vec::new();
         };
-        let Ok(pl_rows) =
-            pl_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-        else {
+        let Ok(pl_rows) = pl_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        }) else {
             return Vec::new();
         };
         let mut playlists: Vec<LocalPlaylistRecord> = pl_rows
             .flatten()
-            .map(|(id, name)| LocalPlaylistRecord {
+            .map(|(id, name, query)| LocalPlaylistRecord {
                 id,
                 name,
                 track_ids: Vec::new(),
+                query,
             })
             .collect();
 
@@ -1018,13 +1028,32 @@ impl Database {
     }
 
     pub fn local_create_playlist(&self, id: &str, name: &str) -> Result<()> {
+        self.local_insert_playlist(&LocalPlaylistRecord {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            track_ids: Vec::new(),
+            query: None,
+        })
+    }
+
+    pub fn local_insert_playlist(&self, playlist: &LocalPlaylistRecord) -> Result<()> {
         let ts = now_ms() as i64;
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO local_playlists (id, name, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?3)",
-            params![id, name, ts],
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO local_playlists (id, name, created_at_ms, updated_at_ms, query)
+             VALUES (?1, ?2, ?3, ?3, ?4)",
+            params![playlist.id, playlist.name, ts, playlist.query],
         )?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO local_playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+            )?;
+            for (index, id) in playlist.track_ids.iter().enumerate() {
+                insert.execute(params![playlist.id, id, index as i64])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

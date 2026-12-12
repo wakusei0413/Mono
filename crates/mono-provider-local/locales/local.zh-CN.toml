@@ -1,6 +1,13 @@
 _version = 1
 
 [error]
+library_query = '查询语法无效。示例：%artist% HAS "Miles Davis" AND %samplerate% GREATER 44100'
+smart_read_only = "智能歌单的歌曲由查询规则决定"
+tag_not_writable = "此文件或标签格式不可写"
+tag_changed = "编辑标签时文件已被其他程序修改"
+playlist_no_matches = "没有歌单条目匹配已索引的本地歌曲"
+playlist_format = "请选择 M3U、M3U8 或 PLS 歌单"
+playlist_path = "歌单包含无法导出的路径"
 playlist_name_empty = "歌单名称不能为空"
 playlist_missing = "本地歌单不存在"
 track_already_in_playlist = "歌曲已在歌单中"

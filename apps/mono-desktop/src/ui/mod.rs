@@ -4,6 +4,7 @@ mod collection;
 mod comments;
 mod desktop_lyrics;
 mod home;
+mod local_tools;
 mod login;
 mod lyrics;
 mod mini;

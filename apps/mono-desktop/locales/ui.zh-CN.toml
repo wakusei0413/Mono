@@ -137,6 +137,17 @@ count = "%{count} 首"
 empty = "队列是空的，去挑点想听的吧"
 
 [tracks]
+edit_tags = "编辑标签"
+tag_title = "标题"
+tag_artist = "艺术家"
+tag_album = "专辑"
+tag_genre = "流派"
+tag_write_warning = "保存会尝试改写 %{count} 个源文件。留空的字段不变，跳过 CUE 分轨。"
+smart_playlist = "新建智能歌单"
+query_example = '%artist% HAS "Miles Davis" AND %samplerate% GREATER 44100'
+playlist_import = "导入歌单"
+playlist_export = "导出歌单"
+playlist_transferred = "已处理 %{count} 首，跳过 %{skipped} 首"
 similar_radio = "相似内容电台"
 clear_recent = "清空记录"
 add_folder = "添加文件夹"

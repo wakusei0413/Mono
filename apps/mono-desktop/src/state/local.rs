@@ -15,6 +15,88 @@ use super::{AppEvent, AppState, Route};
 impl AppState {
     // ---------------------------------------------------------- local library
 
+    pub fn save_smart_playlist(&mut self, name: &str, query: &str, cx: &mut Context<Self>) -> bool {
+        match self.local.create_smart_playlist(name, query) {
+            Ok(pl) => {
+                self.sync_local_account(cx);
+                self.navigate(Route::Playlist(ProviderId::Local, pl.id), cx);
+                true
+            }
+            Err(e) => {
+                cx.emit(AppEvent::Error(e.to_string()));
+                false
+            }
+        }
+    }
+
+    pub fn local_query_ids(&self, input: &str) -> Result<std::collections::HashSet<String>> {
+        let query = mono_provider_local::LibraryQuery::parse(input)?;
+        Ok(self.local.query_track_ids(&query))
+    }
+
+    pub fn import_local_playlist(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let local = self.local.clone();
+        self.io(
+            cx,
+            async move { tokio::task::spawn_blocking(move || local.import_playlist(&path)).await? },
+            |this, result, cx| match result {
+                Ok((pl, skipped)) => {
+                    cx.emit(AppEvent::Notify(
+                        t!(
+                            "tracks.playlist_transferred",
+                            count = pl.track_ids.len(),
+                            skipped = skipped
+                        )
+                        .into_owned(),
+                    ));
+                    this.sync_local_account(cx);
+                    this.navigate(Route::Playlist(ProviderId::Local, pl.id), cx);
+                }
+                Err(e) => cx.emit(AppEvent::Error(e.to_string())),
+            },
+        );
+    }
+
+    pub fn edit_local_tags(
+        &mut self,
+        ids: Vec<String>,
+        patch: mono_provider_local::TagPatch,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.local_scanning {
+            return false;
+        }
+        self.local_scanning = true;
+        let local = self.local.clone();
+        self.io(cx, async move { Ok(tokio::task::spawn_blocking(move || local.edit_tags(&ids, &patch)).await?) }, |this, result, cx| {
+            this.local_scanning = false;
+            match result {
+                Ok((count, skipped, error)) => {
+                    cx.emit(AppEvent::Notify(t!("tracks.playlist_transferred", count = count, skipped = skipped).into_owned()));
+                    if let Some(error) = error { cx.emit(AppEvent::Error(error)); }
+                    if count > 0 { this.rescan_local(cx); }
+                }
+                Err(e) => cx.emit(AppEvent::Error(e.to_string())),
+            }
+            cx.notify();
+        });
+        cx.notify();
+        true
+    }
+
+    pub fn export_local_playlist(&mut self, id: String, mut path: PathBuf, cx: &mut Context<Self>) {
+        if path.extension().is_none() {
+            path.set_extension("m3u8");
+        }
+        let local = self.local.clone();
+        self.io(cx, async move { tokio::task::spawn_blocking(move || local.export_playlist(&id, &path)).await? }, |_, result, cx| {
+            match result {
+                Ok((count, skipped)) => cx.emit(AppEvent::Notify(t!("tracks.playlist_transferred", count = count, skipped = skipped).into_owned())),
+                Err(e) => cx.emit(AppEvent::Error(e.to_string())),
+            }
+        });
+    }
+
     pub fn add_local_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
         if folders.is_empty() {
             return;

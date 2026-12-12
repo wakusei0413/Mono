@@ -79,7 +79,7 @@ impl LibraryStore {
     }
 
     pub fn create_playlist(&mut self, db: &Database, pl: LocalPlaylist) -> Result<()> {
-        db.local_create_playlist(&pl.id, &pl.name)?;
+        db.local_insert_playlist(&pl)?;
         self.playlists.push(pl);
         Ok(())
     }
@@ -107,6 +107,9 @@ impl LibraryStore {
         let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) else {
             return Ok(None);
         };
+        if pl.query.is_some() {
+            anyhow::bail!(rust_i18n::t!("error.smart_read_only").into_owned());
+        }
         if pl.track_ids.iter().any(|id| id == track_id) {
             return Ok(Some(false));
         }

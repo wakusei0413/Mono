@@ -137,6 +137,17 @@ count = "%{count} tracks"
 empty = "The queue is empty. Pick something to listen to!"
 
 [tracks]
+edit_tags = "Edit tags"
+tag_title = "Title"
+tag_artist = "Artist"
+tag_album = "Album"
+tag_genre = "Genre"
+tag_write_warning = "Save changes to %{count} source files. Blank fields stay unchanged; CUE tracks are skipped."
+smart_playlist = "New smart playlist"
+query_example = '%artist% HAS "Miles Davis" AND %samplerate% GREATER 44100'
+playlist_import = "Import playlist"
+playlist_export = "Export playlist"
+playlist_transferred = "%{count} tracks, %{skipped} skipped"
 similar_radio = "Similar radio"
 clear_recent = "Clear History"
 add_folder = "Add Folder"

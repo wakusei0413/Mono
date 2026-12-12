@@ -3,6 +3,13 @@ _version = 1
 [error]
 playlist_name_empty = "Playlist name cannot be empty"
 playlist_missing = "Local playlist not found"
+library_query = 'Invalid query. Example: %artist% HAS "Miles Davis" AND %samplerate% GREATER 44100'
+smart_read_only = "Smart playlist membership is controlled by its query"
+tag_not_writable = "This file or tag format is not writable"
+tag_changed = "The file changed while its tags were being edited"
+playlist_no_matches = "No playlist entries matched indexed local tracks"
+playlist_format = "Choose an M3U, M3U8, or PLS playlist"
+playlist_path = "This playlist contains a path that cannot be exported"
 track_already_in_playlist = "Track is already in the playlist"
 album_empty = "No tracks in this album"
 album_missing = "Local album not found"
