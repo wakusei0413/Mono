@@ -207,8 +207,9 @@ fn resolve_audio_file(dir: &Path, filename: &str) -> Option<PathBuf> {
         return Some(direct);
     }
     let stem = Path::new(filename).file_stem()?.to_str()?;
-    const CANDIDATES: [&str; 8] = ["flac", "wav", "mp3", "m4a", "ogg", "opus", "aiff", "aac"];
-    for ext in CANDIDATES {
+    const CANDIDATES: &[&str] = &["flac", "wav", "mp3", "m4a", "ogg", "opus", "aiff", "aac"];
+    let candidates = || CANDIDATES.iter().chain(mono_core::ffmpeg::AUDIO_EXTENSIONS);
+    for ext in candidates() {
         let candidate = dir.join(format!("{stem}.{ext}"));
         if candidate.is_file() {
             return Some(candidate);
@@ -225,7 +226,7 @@ fn resolve_audio_file(dir: &Path, filename: &str) -> Option<PathBuf> {
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if !CANDIDATES.iter().any(|c| c.eq_ignore_ascii_case(ext)) {
+            if !candidates().any(|c| c.eq_ignore_ascii_case(ext)) {
                 continue;
             }
             if path

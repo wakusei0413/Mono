@@ -48,6 +48,7 @@ use rodio::cpal::SampleFormat;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::mixer::Mixer;
 use rodio::{Decoder, OutputStream, OutputStreamBuilder, Sink, Source};
+mod ffmpeg;
 use serde::{Deserialize, Serialize};
 
 use eq::{EqSource, SharedEq};
@@ -1035,14 +1036,31 @@ fn spawn_file_probe(
             };
             let file_len = file.metadata().ok().map(|m| m.len());
             let reader = AudioReader::File(BufReader::new(file));
-            match open_source(
-                reader,
-                file_len,
-                req.format.as_deref(),
-                req.decrypt,
-                req.body_offset,
-            ) {
-                Ok(source) => {
+            let native = || {
+                open_source(
+                    reader,
+                    file_len,
+                    req.format.as_deref(),
+                    req.decrypt,
+                    req.body_offset,
+                )
+            };
+            let extended = || {
+                let dir = mono_core::ffmpeg::tools_dir()
+                    .ok_or_else(|| t!("playback.ffmpeg_missing").into_owned())?;
+                ffmpeg::FfmpegSource::open(dir, &path)
+                    .map(|source| Box::new(source) as BoxedSource)
+                    .map_err(|error| format!("FFmpeg: {error}"))
+            };
+            let source = if req.decrypt.is_some() || req.body_offset > 0 {
+                native()
+            } else if mono_core::ffmpeg::handles(&path) {
+                extended()
+            } else {
+                native().or_else(|error| extended().map_err(|_| error))
+            };
+            match source {
+                Ok(mut source) => {
                     let meta = build_meta(&req, generation, &source);
                     let cmd = if for_next {
                         Command::NextReady {

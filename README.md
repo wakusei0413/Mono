@@ -16,10 +16,12 @@ as the first source.
   - My playlists, liked songs (with optimistic like / unlike), and search
   - Stream URLs at Standard / Higher / Lossless / Hi-Res quality (Lossless and above need a membership)
   - Lyrics with translations
-- **Audio engine**: progressive HTTP streaming into rodio / symphonia, so playback starts after the first few KB. Supports seeking, volume, gapless decoding, and MP3 / FLAC / AAC.
+- The **audio engine** streams MP3, FLAC, AAC and other formats over HTTP via rodio / Symphonia, with seeking, volume and gapless playback. The local library also scans and plays APE, WavPack, DSD (DSF and DFF, decoded to PCM), Musepack, TAK, WMA, AC-3, E-AC-3 and DTS through FFmpeg.
 - **Play queue**: repeat all / repeat one / shuffle, play next, and remove or clear items.
 - **UI**: sidebar, virtualized track lists, a player bar, and a full-window lyrics page. The lyrics page has spring-animated scrolling and an ambient cover backdrop.
 - **Live appearance & motion settings**: adjust appearance mode, accent color, corner radii, font sizes, lyric scroll spring, and smooth mouse-wheel scrolling in Settings with instant preview.
+
+Windows installers and portable builds include the FFmpeg helpers. When running Mono from source, install [FFmpeg](https://ffmpeg.org/download.html) and put both `ffmpeg` and `ffprobe` on `PATH`, or place them in a directory called `ffmpeg` next to the Mono executable.
 
 ## Layout
 

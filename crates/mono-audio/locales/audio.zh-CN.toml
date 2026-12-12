@@ -1,6 +1,7 @@
 _version = 1
 
 [playback]
+ffmpeg_missing = "此格式需要 ffmpeg 和 ffprobe，请安装后将它们所在的目录加入 PATH。"
 open_local_failed = "无法打开本地文件: %{error}"
 decode_failed = "无法解码音频: %{error}"
 device_failed = "无法打开音频设备: %{error}"

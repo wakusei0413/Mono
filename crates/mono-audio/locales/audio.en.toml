@@ -1,6 +1,7 @@
 _version = 1
 
 [playback]
+ffmpeg_missing = "This format requires ffmpeg and ffprobe. Install them and add their directory to PATH."
 open_local_failed = "Could not open the local file: %{error}"
 decode_failed = "Could not decode the audio: %{error}"
 device_failed = "Could not open the audio device: %{error}"

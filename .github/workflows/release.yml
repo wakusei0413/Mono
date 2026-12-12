@@ -378,6 +378,16 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      - name: Set up MinGW for the local audio decoder
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: curl make mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm
+
+      - name: Build FFmpeg audio helpers
+        shell: msys2 {0}
+        run: bash compat/ffmpeg/build.sh
+
       - name: Install Velopack CLI (vpk)
         shell: pwsh
         run: |
@@ -397,6 +407,7 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path stage, dist, upload | Out-Null
           Copy-Item "target/release/mono.exe" "stage/mono.exe"
+          Copy-Item "target/ffmpeg-dist/ffmpeg" "stage/ffmpeg" -Recurse
 
           # Pull the previous release for this channel so Velopack generates a small delta patch.
           $dlArgs = @(
@@ -439,12 +450,13 @@ jobs:
 
           # Collect only the newly built artifacts + updated channel feed for this GitHub Release.
           Copy-Item "dist/releases.$vpkChannel.json" "upload/"
+          Copy-Item "target/ffmpeg-dist/ffmpeg-*-source.tar.gz" "upload/"
           Get-ChildItem -Path dist -Filter "*-Setup.exe" | Copy-Item -Destination "upload/"
           Get-ChildItem -Path dist -Filter "*-Portable.zip" | Copy-Item -Destination "upload/"
           Get-ChildItem -Path dist -Filter "Mono-$appVersion-*.nupkg" | Copy-Item -Destination "upload/"
 
           $checksumLines = Get-ChildItem -Path upload -File |
-            Where-Object { $_.Extension -in ".exe", ".zip", ".nupkg" } |
+            Where-Object { $_.Extension -in ".exe", ".zip", ".nupkg", ".gz" } |
             Sort-Object Name |
             ForEach-Object {
               $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()

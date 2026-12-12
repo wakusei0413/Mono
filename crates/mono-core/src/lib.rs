@@ -5,6 +5,7 @@
 
 pub mod cookies;
 pub mod db;
+pub mod ffmpeg;
 pub mod lyrics;
 pub mod model;
 pub mod provider;

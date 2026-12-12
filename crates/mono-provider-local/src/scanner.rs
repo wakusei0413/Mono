@@ -9,8 +9,9 @@ use lofty::config::ParseOptions;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::probe::Probe;
 use lofty::tag::ItemKey;
+use lofty::wavpack::WavPackFile;
 use mono_core::db::LocalTrackRecord;
-use mono_core::{Album, Artist, ProviderId, Quality, Track, TrackKey, storage};
+use mono_core::{Album, Artist, ProviderId, Quality, Track, TrackKey, ffmpeg, storage};
 use sha2::{Digest, Sha256};
 
 use crate::cue;
@@ -171,6 +172,7 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
     }
 
     let mut folder_covers: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let ffmpeg_available = ffmpeg::tools_dir().is_some();
     let mut cue_claimed: HashSet<PathBuf> = HashSet::new();
     let mut results = Vec::new();
     let mut reused = 0usize;
@@ -183,7 +185,7 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
 
         if let Some(group) = cached_cues.get(&cue_key)
             && !group.is_empty()
-            && cue_group_unchanged(group, cue_mtime, &mut folder_covers)
+            && cue_group_unchanged(group, cue_mtime, &mut folder_covers, ffmpeg_available)
         {
             for st in group {
                 cue_claimed.insert(canonical_key(&st.path));
@@ -269,7 +271,7 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
             continue;
         }
         if let Some(prev) = cached_standalone.get(&key)
-            && standalone_unchanged(&audio_path, prev, &mut folder_covers)
+            && standalone_unchanged(&audio_path, prev, &mut folder_covers, ffmpeg_available)
         {
             results.push((*prev).clone());
             reused += 1;
@@ -331,9 +333,11 @@ fn cue_group_unchanged(
     group: &[&ScannedTrack],
     cue_mtime: u64,
     folder_covers: &mut HashMap<PathBuf, Option<String>>,
+    ffmpeg_available: bool,
 ) -> bool {
     group.iter().all(|st| {
         st.cue_mtime_ms == Some(cue_mtime)
+            && !(ffmpeg_available && st.range_end_ms.is_none() && ffmpeg::handles(&st.path))
             && file_mtime_and_size(&st.path) == Some((st.file_mtime_ms, st.file_size))
             && cover_still_valid(st, &st.path, folder_covers)
     })
@@ -343,7 +347,11 @@ fn standalone_unchanged(
     audio_path: &Path,
     prev: &ScannedTrack,
     folder_covers: &mut HashMap<PathBuf, Option<String>>,
+    ffmpeg_available: bool,
 ) -> bool {
+    if ffmpeg_available && prev.track.duration_ms == 0 && ffmpeg::handles(audio_path) {
+        return false;
+    }
     if file_mtime_and_size(audio_path) != Some((prev.file_mtime_ms, prev.file_size)) {
         return false;
     }
@@ -385,7 +393,9 @@ fn walk_dir(
             let lower = ext.to_ascii_lowercase();
             if lower == "cue" {
                 cue_files.push(path);
-            } else if AUDIO_EXTS.contains(&lower.as_str()) {
+            } else if AUDIO_EXTS.contains(&lower.as_str())
+                || ffmpeg::AUDIO_EXTENSIONS.contains(&lower.as_str())
+            {
                 audio_files.push(path);
             }
         }
@@ -424,10 +434,19 @@ fn probe_backing(
             }
         }
     }
+    if total_ms == 0
+        && let Some(info) = probe_extended(path)
+    {
+        total_ms = info.duration.map_or(0, |d| d.as_millis() as u64);
+        bitrate = info.bitrate.unwrap_or(bitrate);
+        bit_depth = bit_depth.or(info.bit_depth);
+        sample_rate = sample_rate.or(Some(info.sample_rate));
+        channels = channels.or(u8::try_from(info.channels).ok());
+    }
     if cover_url.is_none() {
         cover_url = find_folder_cover(path.parent(), folder_covers);
     }
-    let quality = infer_quality(&format, bitrate, bit_depth, sample_rate);
+    let quality = infer_quality(path, &format, bitrate, bit_depth, sample_rate);
     BackingInfo {
         total_ms,
         bitrate,
@@ -502,6 +521,28 @@ fn scan_single_file(
         }
     }
 
+    if duration_ms == 0
+        && let Some(info) = probe_extended(path)
+    {
+        duration_ms = info.duration.map_or(0, |d| d.as_millis() as u64);
+        bitrate = info.bitrate.unwrap_or(bitrate);
+        bit_depth = bit_depth.or(info.bit_depth);
+        sample_rate = sample_rate.or(Some(info.sample_rate));
+        channels = channels.or(u8::try_from(info.channels).ok());
+        let tag = |key| {
+            info.tags
+                .get(key)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        title = title.or_else(|| tag("title"));
+        artist_raw = artist_raw.or_else(|| tag("artist").or_else(|| tag("album_artist")));
+        album_name = album_name.or_else(|| tag("album"));
+        embedded_lyrics =
+            embedded_lyrics.or_else(|| tag("lyrics").or_else(|| tag("unsyncedlyrics")));
+    }
+
     // Filename fallback (`Artist - Title.ext` or `Title.ext`).
     let stem = path
         .file_stem()
@@ -543,7 +584,7 @@ fn scan_single_file(
         .map(|a| a.name.as_str())
         .unwrap_or("未知歌手");
     let album_id = slug_id("alb", &format!("{primary_artist}::{album_str}"));
-    let quality = infer_quality(&format, bitrate, bit_depth, sample_rate);
+    let quality = infer_quality(path, &format, bitrate, bit_depth, sample_rate);
 
     Some(ScannedTrack {
         track: Track {
@@ -676,8 +717,16 @@ pub(crate) struct ProbedAudioProps {
 
 /// Live-probe audio properties & ReplayGain tags for a file when needed.
 pub(crate) fn probe_audio_props(path: &Path) -> Option<ProbedAudioProps> {
-    let probe = Probe::open(path).ok()?;
-    let tagged = probe.options(ParseOptions::new()).read().ok()?;
+    let tagged = Probe::open(path).and_then(|probe| probe.options(ParseOptions::new()).read());
+    let Ok(tagged) = tagged else {
+        let info = probe_extended(path)?;
+        return Some(ProbedAudioProps {
+            sample_rate: Some(info.sample_rate),
+            bit_depth: info.bit_depth,
+            channels: u8::try_from(info.channels).ok(),
+            replay_gain: ReplayGainTags::default(),
+        });
+    };
     let props = tagged.properties();
     let replay_gain = tagged
         .primary_tag()
@@ -690,6 +739,13 @@ pub(crate) fn probe_audio_props(path: &Path) -> Option<ProbedAudioProps> {
         channels: props.channels(),
         replay_gain,
     })
+}
+
+fn probe_extended(path: &Path) -> Option<ffmpeg::AudioInfo> {
+    if !ffmpeg::handles(path) {
+        return None;
+    }
+    ffmpeg::probe(&ffmpeg::tools_dir()?, path).ok()
 }
 
 fn find_sidecar_lrc(audio_path: &Path) -> Option<PathBuf> {
@@ -815,12 +871,20 @@ fn ext_format(path: &Path) -> String {
 }
 
 fn infer_quality(
+    path: &Path,
     format: &str,
     bitrate: u64,
     bit_depth: Option<u8>,
     sample_rate: Option<u32>,
 ) -> Quality {
-    let lossless = matches!(format, "flac" | "wav" | "alac" | "aiff" | "aif");
+    let lossless = matches!(
+        format,
+        "flac" | "wav" | "alac" | "aiff" | "aif" | "ape" | "tak" | "dsf" | "dff"
+    ) || (format == "wv"
+        && std::fs::File::open(path).ok().is_some_and(|mut file| {
+            WavPackFile::read_from(&mut file, ParseOptions::new().read_tags(false))
+                .is_ok_and(|wv| wv.properties().is_lossless())
+        }));
     if lossless {
         if bit_depth.is_some_and(|b| b >= 24) || sample_rate.is_some_and(|sr| sr > 48_000) {
             return Quality::HiRes;

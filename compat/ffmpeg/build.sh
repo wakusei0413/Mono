@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Run in MSYS2 MINGW64 for Windows, or on Linux to test the decoder build.
+set -euo pipefail
+
+script="$(realpath "${BASH_SOURCE[0]}")"
+dist="$PWD/target/ffmpeg-dist"
+version=8.1.2
+archive="ffmpeg-$version-source.tar.gz"
+checksum=9fd092511605bbebafe095ea6d38d9e40f34d12f7386e1258372df8be0576eb7
+mkdir -p "$dist/ffmpeg"
+cd "$dist"
+
+if [[ ! -f "$archive" ]]; then
+    curl --fail --location --retry 3 \
+        "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n$version" \
+        --output "$archive.tmp"
+    mv "$archive.tmp" "$archive"
+fi
+echo "$checksum  $archive" | sha256sum --check
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
+tar -xzf "$archive" -C "$work" --strip-components=1
+cd "$work"
+
+platform_flags=()
+extension=
+if [[ "${MSYSTEM:-}" == MINGW64 ]]; then
+    # Keep the helpers self-contained and use MINGW64's msvcrt target.
+    platform_flags+=(--extra-ldflags=-static)
+    extension=.exe
+fi
+./configure \
+    --disable-everything --disable-autodetect --disable-network --disable-doc \
+    --disable-gpl --disable-ffplay --disable-debug \
+    --enable-protocol=file,pipe \
+    --enable-demuxer=ape,wv,dsf,iff,mpc,mpc8,tak,asf,asf_o,ac3,eac3,dts,dtshd,spdif,wav,aiff \
+    --enable-decoder=ape,wavpack,dsd_lsbf,dsd_lsbf_planar,dsd_msbf,dsd_msbf_planar,dst,mpc7,mpc8,tak,wmav1,wmav2,wmapro,wmalossless,wmavoice,ac3,eac3,dca \
+    --enable-parser=ac3,dca,tak \
+    --enable-filter=aresample,atrim \
+    --enable-encoder=pcm_f32le --enable-muxer=pcm_f32le \
+    "${platform_flags[@]}" "$@" | tee configure.log
+if grep -E '^WARNING: Option .* did not match' configure.log; then
+    exit 1
+fi
+make -j "${FFMPEG_BUILD_JOBS:-4}"
+for tool in ffmpeg ffprobe; do
+    "./$tool$extension" -version
+    cp "$tool$extension" "$dist/ffmpeg/"
+done
+cp COPYING.LGPLv2.1 COPYING.LGPLv3 "$script" "$dist/ffmpeg/"
+cat > "$dist/ffmpeg/README.txt" <<EOF
+FFmpeg $version, built for Mono's local audio decoder under LGPL.
+FFmpeg project: https://ffmpeg.org/
+Corresponding source: $archive, available as an asset alongside this Mono release.
+Build configuration and steps: build.sh in this directory.
+EOF
