@@ -425,7 +425,7 @@ fn write_channel_samples(
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 2) };
             for i in 0..frames {
                 let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = (s * 32_767.0).round() as i16;
+                let v = crate::pcm(s as f64, 16) as i16;
                 out[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -433,15 +433,15 @@ fn write_channel_samples(
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 2) };
             for i in 0..frames {
                 let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = (s * 32_767.0).round() as i16;
+                let v = crate::pcm(s as f64, 16) as i16;
                 out[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
             }
         }
         AsioSampleType::Int24Lsb => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 3) };
             for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                let v = (s * 8_388_607.0).round() as i32;
+                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
+                let v = crate::pcm(s as f64, 24);
                 let b = v.to_le_bytes();
                 out[i * 3] = b[0];
                 out[i * 3 + 1] = b[1];
@@ -451,8 +451,8 @@ fn write_channel_samples(
         AsioSampleType::Int24Msb => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 3) };
             for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                let v = (s * 8_388_607.0).round() as i32;
+                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
+                let v = crate::pcm(s as f64, 24);
                 let b = v.to_be_bytes();
                 out[i * 3] = b[1];
                 out[i * 3 + 1] = b[2];
@@ -462,16 +462,16 @@ fn write_channel_samples(
         AsioSampleType::Int32Lsb => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
             for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                let v = (s * 2_147_483_647.0).round() as i32;
+                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
+                let v = crate::pcm(s as f64, 32);
                 out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
         AsioSampleType::Int32Msb => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
             for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                let v = (s * 2_147_483_647.0).round() as i32;
+                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
+                let v = crate::pcm(s as f64, 32);
                 out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
             }
         }
@@ -479,31 +479,31 @@ fn write_channel_samples(
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
             for i in 0..frames {
                 let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = (s * 32_767.0).round() as i32;
+                let v = crate::pcm(s as f64, 16);
                 out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
         AsioSampleType::Int32Lsb18 => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
             for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                let v = (s * 131_071.0).round() as i32;
+                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
+                let v = crate::pcm(s as f64, 18);
                 out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
         AsioSampleType::Int32Lsb20 => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
             for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                let v = (s * 524_287.0).round() as i32;
+                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
+                let v = crate::pcm(s as f64, 20);
                 out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
         AsioSampleType::Int32Lsb24 => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
             for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                let v = (s * 8_388_607.0).round() as i32;
+                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
+                let v = crate::pcm(s as f64, 24);
                 out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
@@ -1316,7 +1316,7 @@ mod tests {
             2,
         );
         assert_eq!(i16::from_le_bytes([buf16[0], buf16[1]]), 32_767);
-        assert_eq!(i16::from_le_bytes([buf16[2], buf16[3]]), -32_767);
+        assert_eq!(i16::from_le_bytes([buf16[2], buf16[3]]), i16::MIN);
 
         let mut buf24 = [0u8; 6];
         write_channel_samples(
@@ -1328,7 +1328,7 @@ mod tests {
             2,
         );
         assert_eq!([buf24[0], buf24[1], buf24[2]], [0xFF, 0xFF, 0x7F]);
-        assert_eq!([buf24[3], buf24[4], buf24[5]], [0x01, 0x00, 0x80]);
+        assert_eq!([buf24[3], buf24[4], buf24[5]], [0x00, 0x00, 0x80]);
 
         let mut buf32 = [0u8; 8];
         write_channel_samples(
@@ -1345,7 +1345,7 @@ mod tests {
         );
         assert_eq!(
             i32::from_le_bytes(buf32[4..8].try_into().unwrap()),
-            -2_147_483_647
+            i32::MIN
         );
 
         let mut buff32 = [0u8; 8];

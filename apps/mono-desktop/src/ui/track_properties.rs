@@ -548,7 +548,7 @@ impl Render for SignalPathView {
         let muted = theme.muted_foreground;
 
         let is_exclusive = sp.output_mode.is_exclusive();
-        let speed_active = (speed - 1.0).abs() >= 0.01;
+        let speed_active = speed != 1.0;
         let volume_attenuated = is_exclusive
             && !sp.bit_perfect
             && sp.source_sample_rate.is_some()
@@ -557,7 +557,7 @@ impl Render for SignalPathView {
             && !sp.speed_active
             && sp.replay_gain_db.is_none()
             && sp.crossfade_ms == 0
-            && volume < 0.995;
+            && volume < 1.0;
 
         let already_direct = (!(wasapi_supported || asio_supported)
             || output_mode_req.is_exclusive())

@@ -36,6 +36,31 @@ impl AppState {
         cx.notify();
     }
 
+    pub fn scan_local_loudness(&mut self, cx: &mut Context<Self>) {
+        if self.local_scanning {
+            return;
+        }
+        self.local_scanning = true;
+        let local = self.local.clone();
+        self.io(
+            cx,
+            async move { tokio::task::spawn_blocking(move || local.scan_loudness()).await? },
+            |this, res, cx| {
+                this.local_scanning = false;
+                match res {
+                    Ok((done, skipped)) => cx.emit(AppEvent::Notify(
+                        t!("state.loudness_scanned", done = done, skipped = skipped).into_owned(),
+                    )),
+                    Err(e) => cx.emit(AppEvent::Error(
+                        t!("state.local_scan_failed", error = e).into_owned(),
+                    )),
+                }
+                this.rescan_local(cx);
+            },
+        );
+        cx.notify();
+    }
+
     pub fn rescan_local(&mut self, cx: &mut Context<Self>) {
         if self.local_scanning {
             return;

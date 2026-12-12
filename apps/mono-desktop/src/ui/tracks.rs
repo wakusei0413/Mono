@@ -721,6 +721,17 @@ fn local_header_actions(
                     })
                     .into_any_element(),
             );
+            let state_gain = state.clone();
+            local_actions.push(
+                Button::new("local-header-loudness")
+                    .label(t!("tracks.scan_gain"))
+                    .outline()
+                    .disabled(local_scanning)
+                    .on_click(move |_, _, cx| {
+                        state_gain.update(cx, |s, cx| s.scan_local_loudness(cx))
+                    })
+                    .into_any_element(),
+            );
             let state_scan = state.clone();
             local_actions.push(
                 Button::new("local-header-scan")

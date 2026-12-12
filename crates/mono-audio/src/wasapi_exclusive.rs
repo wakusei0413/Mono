@@ -555,23 +555,23 @@ unsafe fn write_samples(
         ExclusiveWireFormat::Int32 => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut i32, count) };
             for slot in out {
-                let s = source.next().unwrap_or(0.0).clamp(-1.0, 1.0) as f64;
-                *slot = (s * 2_147_483_647.0).round() as i32;
+                let s = source.next().unwrap_or(0.0).clamp(-1.0, 1.0);
+                *slot = crate::pcm(s as f64, 32);
             }
         }
         ExclusiveWireFormat::Int24In32 => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut i32, count) };
             for slot in out {
-                let s = source.next().unwrap_or(0.0).clamp(-1.0, 1.0) as f64;
-                let v24 = (s * 8_388_607.0).round() as i32;
+                let s = source.next().unwrap_or(0.0).clamp(-1.0, 1.0);
+                let v24 = crate::pcm(s as f64, 24);
                 *slot = v24 << 8;
             }
         }
         ExclusiveWireFormat::Int24Packed => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst, count * 3) };
             for i in 0..count {
-                let s = source.next().unwrap_or(0.0).clamp(-1.0, 1.0) as f64;
-                let v24 = (s * 8_388_607.0).round() as i32;
+                let s = source.next().unwrap_or(0.0).clamp(-1.0, 1.0);
+                let v24 = crate::pcm(s as f64, 24);
                 let bytes = v24.to_le_bytes();
                 let off = i * 3;
                 out[off] = bytes[0];
@@ -582,8 +582,8 @@ unsafe fn write_samples(
         ExclusiveWireFormat::Int16 => {
             let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut i16, count) };
             for slot in out {
-                let s = source.next().unwrap_or(0.0).clamp(-1.0, 1.0) as f64;
-                *slot = (s * 32_767.0).round() as i16;
+                let s = source.next().unwrap_or(0.0).clamp(-1.0, 1.0);
+                *slot = crate::pcm(s as f64, 16) as i16;
             }
         }
     }

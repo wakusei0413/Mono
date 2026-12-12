@@ -202,9 +202,13 @@ impl SeamlessSource {
     }
 
     fn current_reached_range_end(&self) -> bool {
-        self.current_meta
-            .range_end
-            .is_some_and(|end| self.current_clock.position() >= end)
+        self.current_meta.range_end.is_some_and(|end| {
+            self.sample_in_frame == 0
+                && match &self.current {
+                    ActiveStream::Direct(s) => s.reached(end),
+                    ActiveStream::Adapted(_) => self.current_clock.position() >= end,
+                }
+        })
     }
 
     fn current_remaining(&self) -> Option<Duration> {
@@ -267,12 +271,9 @@ impl SeamlessSource {
         if rem > cf_dur || self.current_meta.duration < cf_dur.saturating_mul(2) {
             return;
         }
-        let Some(mut next) = self.take_compatible_next() else {
+        let Some(next) = self.take_compatible_next() else {
             return;
         };
-        if next.meta.range_start > Duration::from_millis(50) {
-            let _ = next.source.try_seek(next.meta.range_start);
-        }
         next.clock.set_speed(self.current_clock.speed());
         let adapted = UniformSourceIterator::new(next.source, self.channels, self.sample_rate);
         let fade_dur = rem.min(cf_dur).max(Duration::from_millis(200));
@@ -290,10 +291,7 @@ impl SeamlessSource {
     }
 
     fn try_gapless_handoff(&mut self) -> Option<f32> {
-        let mut next = self.take_compatible_next()?;
-        if next.meta.range_start > Duration::from_millis(50) {
-            let _ = next.source.try_seek(next.meta.range_start);
-        }
+        let next = self.take_compatible_next()?;
         let same_fmt =
             next.meta.sample_rate == self.sample_rate && next.meta.channels == self.channels;
         self.promote_meta(next.meta, next.clock);
@@ -492,6 +490,28 @@ mod tests {
             clock: clock.clone(),
             source: Stretch::new(src, clock, Duration::ZERO),
         }
+    }
+
+    #[test]
+    fn cue_handoff_preserves_stereo_frames_and_switches_gain() {
+        let mut first = make_prepared(1, 0.25, 1024, 44100);
+        first.meta.range_end = Some(Duration::from_millis(10));
+        let mut second = make_prepared(2, 0.0, 3, 44100);
+        second.meta.gain = 0.5;
+        second.meta.range_start = Duration::from_millis(10);
+        second.meta.range_end = Some(Duration::from_millis(20));
+        let samples: Vec<f32> = (0..1200).map(|i| (i as f32 - 600.0) / 1024.0).collect();
+        second.source = Stretch::new(
+            Box::new(rodio::buffer::SamplesBuffer::new(2, 44100, samples.clone())),
+            second.clock.clone(),
+            second.meta.range_start,
+        );
+        let shared = Arc::new(SeamlessShared::new(&first, 0, true));
+        shared.set_next(Some(second));
+        let out: Vec<_> = SeamlessSource::new(first, shared).collect();
+        assert_eq!(out.len(), 1764);
+        assert_eq!(&out[..882], &[0.25; 882]);
+        assert!(out[882..].iter().zip(samples).all(|(a, b)| *a == b * 0.5));
     }
 
     #[test]

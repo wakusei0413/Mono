@@ -208,6 +208,69 @@ impl LocalProvider {
         count
     }
 
+    /// Scan offline and commit the results atomically. Never rewrite audio files.
+    pub fn scan_loudness(&self) -> Result<(usize, usize)> {
+        use mono_audio::loudness::{gain, measure};
+        let mut tracks = self.inner.read().tracks.clone();
+        let mut albums = HashMap::new();
+        for (i, t) in tracks.iter().enumerate() {
+            albums
+                .entry(t.track.album.id.clone())
+                .or_insert_with(Vec::new)
+                .push(i);
+        }
+        let mut done = 0;
+        for ids in albums.values() {
+            let mut meters = Vec::new();
+            let mut valid = Vec::new();
+            for &i in ids {
+                let t = &tracks[i];
+                match measure(&t.path, t.range_start_ms.unwrap_or(0), t.range_end_ms) {
+                    Ok(m) => {
+                        meters.push(m);
+                        valid.push(i);
+                    }
+                    Err(e) => log::warn!("ReplayGain: {}: {e}", t.path.display()),
+                }
+            }
+            // Never claim album gain for a partially decoded album.
+            let album = if meters.len() == ids.len() {
+                gain(&meters)
+            } else {
+                None
+            };
+            for (i, m) in valid.into_iter().zip(&meters) {
+                let t = &mut tracks[i];
+                if let Some((db, peak)) = gain(std::slice::from_ref(m)) {
+                    t.rg_track_gain_mb = Some(db);
+                    t.rg_track_peak_ppm = Some(peak);
+                    done += 1;
+                }
+                if let Some((db, peak)) = album {
+                    t.rg_album_gain_mb = Some(db);
+                    t.rg_album_peak_ppm = Some(peak);
+                }
+            }
+        }
+        let records: Vec<_> = tracks.iter().map(ScannedTrack::to_record).collect();
+        let mut inner = self.inner.write();
+        anyhow::ensure!(
+            inner.tracks.len() == tracks.len()
+                && inner
+                    .tracks
+                    .iter()
+                    .zip(&tracks)
+                    .all(|(a, b)| a.track.id() == b.track.id()
+                        && a.file_mtime_ms == b.file_mtime_ms
+                        && a.file_size == b.file_size
+                        && a.cue_mtime_ms == b.cue_mtime_ms),
+            "Library changed during analysis"
+        );
+        self.db.local_replace_tracks(&records)?;
+        inner.tracks = tracks;
+        Ok((done, inner.tracks.len() - done))
+    }
+
     /// Returns `true` if the folder watcher observed settled changes.
     pub fn take_watch_dirty(&self) -> bool {
         self.inner.read().watcher.take_ready()
@@ -1199,6 +1262,48 @@ fn version_flags(s: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loudness_scan_persists_without_changing_audio() {
+        let root = std::env::temp_dir().join(format!(
+            "mono-rg-{}-{}",
+            std::process::id(),
+            mono_core::now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("Artist - Tone.wav");
+        let mut wav = b"RIFF".to_vec();
+        wav.extend(96036u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend([1, 0, 1, 0]);
+        wav.extend(48000u32.to_le_bytes());
+        wav.extend(96000u32.to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend(96000u32.to_le_bytes());
+        for i in 0..48000 {
+            wav.extend(
+                (((i as f64 * std::f64::consts::TAU / 48.0).sin() * 16384.0) as i16).to_le_bytes(),
+            );
+        }
+        std::fs::write(&path, &wav).unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let provider = LocalProvider::with_db(db.clone());
+        provider.add_folders(vec![root.clone()]);
+        assert_eq!(provider.rescan_blocking(), 1);
+        assert_eq!(provider.scan_loudness().unwrap(), (1, 0));
+        assert_eq!(std::fs::read(&path).unwrap(), wav);
+        let reopened = LocalProvider::with_db(db);
+        reopened.rescan_blocking();
+        let inner = reopened.inner.read();
+        let t = &inner.tracks[0];
+        assert!((-920..=-870).contains(&t.rg_track_gain_mb.unwrap()));
+        assert!((499900..=510000).contains(&t.rg_track_peak_ppm.unwrap()));
+        assert_eq!(t.rg_album_gain_mb, t.rg_track_gain_mb);
+        assert!(build_stream_source(t).gain_mb.is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn sqlite_persists_tracks_playlists_and_incremental_scan() {

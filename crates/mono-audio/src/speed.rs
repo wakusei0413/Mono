@@ -108,7 +108,7 @@ impl<S: Source<Item = f32>> Stretch<S> {
             hann,
             frames_out: 0,
             sample_in_frame: 0,
-            base_frame: (start.as_secs_f64() * rate as f64) as u64,
+            base_frame: (start.as_secs_f64() * rate as f64).round() as u64,
             input: VecDeque::new(),
             input_start: 0,
             inner_done: false,
@@ -118,6 +118,15 @@ impl<S: Source<Item = f32>> Stretch<S> {
             out: VecDeque::new(),
             active: false,
         }
+    }
+
+    // The UI clock is only published every 256 frames. CUE boundaries
+    // must use the exact count of completed frames at normal speed.
+    pub(crate) fn reached(&self, end: Duration) -> bool {
+        if self.active {
+            return self.clock.position() >= end;
+        }
+        self.base_frame + self.frames_out >= (end.as_secs_f64() * self.rate as f64).round() as u64
     }
 
     fn publish(&self, frame: u64) {
@@ -350,7 +359,7 @@ impl<S: Source<Item = f32>> Source for Stretch<S> {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.inner.try_seek(pos)?;
-        self.reset((pos.as_secs_f64() * self.rate as f64) as u64);
+        self.reset((pos.as_secs_f64() * self.rate as f64).round() as u64);
         Ok(())
     }
 }

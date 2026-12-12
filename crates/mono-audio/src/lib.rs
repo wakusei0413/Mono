@@ -18,7 +18,36 @@ pub mod cache;
 mod decrypt;
 pub mod eq;
 mod fmp4;
+pub mod loudness;
+mod resample;
 pub mod seamless;
+
+// PCM decoders normalize by 2^(bits-1). Saturate the positive endpoint
+// before packing so +1.0 cannot wrap around to negative full scale.
+#[cfg(any(windows, test))]
+#[inline]
+fn pcm(sample: f64, bits: u8) -> i32 {
+    let scale = (1_u64 << (bits - 1)) as f64;
+    (sample * scale).round().clamp(-scale, scale - 1.0) as i32
+}
+
+#[test]
+fn pcm_roundtrip_and_saturation() {
+    for bits in [16, 18, 20, 24, 32] {
+        let scale = 1_i64 << (bits - 1);
+        assert_eq!(pcm(1.0, bits) as i64, scale - 1);
+        assert_eq!(pcm(-1.0, bits) as i64, -scale);
+        if bits <= 24 {
+            for n in (-scale..scale)
+                .step_by(if bits == 16 { 1 } else { 97 })
+                .chain([scale - 1, -scale + 1])
+            {
+                let decoded = n as f32 / scale as f32;
+                assert_eq!(pcm(decoded as f64, bits) as i64, n);
+            }
+        }
+    }
+}
 pub mod speed;
 mod stream;
 #[cfg(target_os = "windows")]
@@ -1063,6 +1092,13 @@ fn spawn_file_probe(
                 Ok(mut source) => {
                     let meta = build_meta(&req, generation, &source);
                     let cmd = if for_next {
+                        // Seek while preloading, never in the device callback.
+                        if !meta.range_start.is_zero()
+                            && let Err(err) = source.try_seek(meta.range_start)
+                        {
+                            log::warn!("Cannot preload segment: {err}");
+                            return;
+                        }
                         Command::NextReady {
                             generation,
                             source,
@@ -1110,9 +1146,16 @@ fn spawn_http_probe(
                 req.decrypt,
                 req.body_offset,
             ) {
-                Ok(source) => {
+                Ok(mut source) => {
                     let meta = build_meta(&req, generation, &source);
                     let cmd = if for_next {
+                        // Seek while preloading, never in the device callback.
+                        if !meta.range_start.is_zero()
+                            && let Err(err) = source.try_seek(meta.range_start)
+                        {
+                            log::warn!("Cannot preload segment: {err}");
+                            return;
+                        }
                         Command::NextReady {
                             generation,
                             source,
@@ -1230,16 +1273,27 @@ fn build_signal_path(
         (Some(sr), Some(or)) => sr != or,
         _ => false,
     };
-    let speed_active = (speed - 1.0).abs() >= 0.01;
+    let speed_active = speed != 1.0;
     let replay_gain_db = meta.and_then(|m| m.replay_gain_db);
     let bit_perfect = output_mode.is_exclusive()
-        && source_rate.is_some()
+        && meta.zip(output).is_some_and(|(m, out)| {
+            m.gain == 1.0
+                && m.channels == out.channels()
+                && m.bit_depth
+                    .is_some_and(|bits| matches!(bits, 16 | 24) && bits <= out.bit_depth())
+                && m.format.as_deref().is_some_and(|fmt| {
+                    matches!(
+                        fmt.to_ascii_lowercase().as_str(),
+                        "flac" | "wav" | "aiff" | "aif" | "alac" | "ape" | "tak"
+                    )
+                })
+        })
         && !resampled
         && !eq_active
         && !speed_active
         && replay_gain_db.is_none()
         && crossfade_ms == 0
-        && volume >= 0.995;
+        && volume == 1.0;
 
     AudioSignalPath {
         source_format: meta.and_then(|m| m.format.clone()),
@@ -1569,7 +1623,17 @@ fn audio_thread(
                     let shared_ctrl = Arc::new(SeamlessShared::new(&prepared, cf_ms, lock_fmt));
                     let seamless_src = SeamlessSource::new(prepared, shared_ctrl.clone());
                     let eq_src = EqSource::new(seamless_src, eq.clone());
-                    sink.append(eq_src);
+                    if eq_src.sample_rate() == out.sample_rate() {
+                        sink.append(eq_src);
+                    } else {
+                        match resample::DeviceResampler::new(eq_src, out.sample_rate()) {
+                            Ok(source) => sink.append(source),
+                            Err(source) => {
+                                log::warn!("Sinc resampler unavailable; using mixer conversion");
+                                sink.append(source);
+                            }
+                        }
+                    }
                     seamless_ctrl = Some(shared_ctrl);
                     source_loaded = true;
 
@@ -1577,7 +1641,7 @@ fn audio_thread(
                         .take()
                         .unwrap_or_else(|| status.lock().position);
                     let abs_pos = meta.range_start + rel_pos;
-                    if abs_pos > Duration::from_millis(50)
+                    if !abs_pos.is_zero()
                         && let Err(e) = sink.try_seek(abs_pos)
                     {
                         log::warn!("initial seek to {abs_pos:?} failed: {e}");
@@ -1602,7 +1666,7 @@ fn audio_thread(
                     let speed = f32::from_bits(speed_bits.load(Ordering::Relaxed));
                     let clock = Arc::new(Clock::default());
                     clock.set_speed(speed);
-                    let stretched = Stretch::new(source, clock.clone(), Duration::ZERO);
+                    let stretched = Stretch::new(source, clock.clone(), meta.range_start);
                     ctrl.set_next(Some(PreparedTrack {
                         meta,
                         clock,
