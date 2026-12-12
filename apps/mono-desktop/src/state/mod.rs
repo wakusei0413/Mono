@@ -169,6 +169,7 @@ pub struct AppState {
     pub queue: PlayQueue,
     pub status: Status,
     pub lyrics: Load<Lyrics>,
+    pub chorus_ms: Vec<u64>,
     /// Per-track lyric timing offset in milliseconds (`+` shifts lyrics earlier).
     pub lyric_offset_ms: i64,
     /// Titled sections of the current track (e.g. Bilibili 分段章节).
@@ -519,6 +520,7 @@ impl AppState {
             queue,
             status,
             lyrics: Load::Idle,
+            chorus_ms: Vec::new(),
             lyric_offset_ms: initial_lyric_offset,
             chapters: Vec::new(),
             track_positions,

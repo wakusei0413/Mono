@@ -387,6 +387,12 @@ impl MonoApp {
         let expired_progress = s.expired_progress_fraction();
         let pos_ms = status.position.as_millis() as u64;
         let dur_ms = status.duration.as_millis() as u64;
+        let chorus_ms = if has_track && s.lyrics.ready().is_some() {
+            s.chorus_ms.clone()
+        } else {
+            Vec::new()
+        };
+        let lyric_offset = s.lyric_offset_ms;
         let long_form = !chapters.is_empty()
             || track
                 .as_ref()
@@ -1403,6 +1409,20 @@ impl MonoApp {
                                                                 },
                                                             )),
                                                     )
+                                                    .children(chorus_ms.iter().filter_map(|time| {
+                                                        let ms = time.saturating_add_signed(-lyric_offset);
+                                                        if ms == 0 || ms >= dur_ms {
+                                                            return None;
+                                                        }
+                                                        Some(div()
+                                                            .absolute()
+                                                            .left(relative(ms as f32 / dur_ms as f32))
+                                                            .ml(sz(-3.))
+                                                            .top(sz((rail_h - 6.) / 2.))
+                                                            .size(sz(6.))
+                                                            .rounded_full()
+                                                            .bg(if ms <= pos_ms { tick_base } else { accent }))
+                                                    }))
                                                     .children(expired_progress.map(|left| {
                                                         div()
                                                             .absolute()

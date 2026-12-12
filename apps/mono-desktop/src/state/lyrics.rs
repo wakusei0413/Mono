@@ -12,6 +12,11 @@ use super::matching::{pick_lyric_fallback, pick_strict_lyric_match};
 use super::{AppState, LYRICS_CACHE_TTL_MS, Load};
 
 impl AppState {
+    fn set_lyrics(&mut self, lyrics: Lyrics) {
+        self.chorus_ms = chorus_starts(&lyrics);
+        self.lyrics = Load::Ready(lyrics);
+    }
+
     pub fn adjust_lyric_offset(&mut self, delta_ms: i64, cx: &mut Context<Self>) {
         let Some(key) = self.queue.current().map(|t| t.key.clone()) else {
             return;
@@ -99,7 +104,7 @@ impl AppState {
             && let Some(cached) = self.db.load_lyrics(track.key.provider, track.id())
             && !cached.lyrics.is_empty()
         {
-            self.lyrics = Load::Ready(cached.lyrics.clone());
+            self.set_lyrics(cached.lyrics.clone());
             let fresh = now_ms().saturating_sub(cached.updated_at_ms) < LYRICS_CACHE_TTL_MS;
             if cached.has_word_timing || fresh {
                 return;
@@ -139,7 +144,7 @@ impl AppState {
                         let should_upgrade = !l.has_word_timing()
                             && l.lines.len() >= 3
                             && track_for_upgrade.key.provider != ProviderId::Bilibili;
-                        this.lyrics = Load::Ready(l.clone());
+                        this.set_lyrics(l.clone());
                         if should_upgrade {
                             this.maybe_upgrade_word_lyrics(token, track_for_upgrade, l, cx);
                         }
@@ -151,7 +156,7 @@ impl AppState {
                         ) {
                             this.load_fallback_lyrics(token, track_for_upgrade, cx);
                         } else {
-                            this.lyrics = Load::Ready(Lyrics::default());
+                            this.set_lyrics(Lyrics::default());
                         }
                     }
                     Err(e) => {
@@ -175,7 +180,7 @@ impl AppState {
             .filter(|p| p.capabilities().has(Capability::Lyrics))
             .collect();
         if candidates.is_empty() {
-            self.lyrics = Load::Ready(Lyrics::default());
+            self.set_lyrics(Lyrics::default());
             return;
         }
         let query = match track.artists.first() {
@@ -213,7 +218,7 @@ impl AppState {
                 if !lyrics.is_empty() && track_provider != ProviderId::Local {
                     let _ = this.db.save_lyrics(track_provider, &track_id, &lyrics);
                 }
-                this.lyrics = Load::Ready(lyrics);
+                this.set_lyrics(lyrics);
                 cx.notify();
             },
         );
@@ -293,10 +298,92 @@ impl AppState {
                     if track_provider != ProviderId::Local {
                         let _ = this.db.save_lyrics(track_provider, &track_id, &upgraded);
                     }
-                    this.lyrics = Load::Ready(upgraded);
+                    this.set_lyrics(upgraded);
                     cx.notify();
                 }
             },
         );
+    }
+}
+
+// Prefer explicit labels, then find repeated three-line phrases.
+fn chorus_starts(lyrics: &Lyrics) -> Vec<u64> {
+    let mut labels = Vec::new();
+    let mut lines = Vec::new();
+    for line in &lyrics.lines {
+        let text: String = line
+            .text
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        let label = text.trim_end_matches(|c: char| c.is_ascii_digit());
+        if matches!(label, "chorus" | "refrain" | "副歌" | "サビ") {
+            labels.push(line.time_ms);
+        } else if !text.is_empty() {
+            lines.push((line.time_ms, text));
+        }
+    }
+    if !labels.is_empty() {
+        labels.sort_unstable();
+        labels.dedup();
+        return labels;
+    }
+    let mut phrases = std::collections::HashMap::new();
+    for (i, w) in lines.windows(3).enumerate() {
+        if w[0].0 < w[1].0
+            && w[1].0 < w[2].0
+            && w[2].0 - w[0].0 <= 20_000
+            && w[0].1 != w[1].1
+            && w[1].1 != w[2].1
+        {
+            phrases
+                .entry((&w[0].1, &w[1].1, &w[2].1))
+                .or_insert_with(Vec::new)
+                .push(i);
+        }
+    }
+    let mut starts = Vec::new();
+    for indices in phrases.values() {
+        let first = indices[0];
+        let last = indices[indices.len() - 1];
+        if last >= first + 3 && lines[last].0.saturating_sub(lines[first].0) >= 20_000 {
+            starts.extend(indices.iter().copied());
+        }
+    }
+    starts.sort_unstable();
+    // Adjacent matching windows belong to the same passage.
+    let mut times = Vec::new();
+    let mut previous = None;
+    for i in starts {
+        let ms = lines[i].0;
+        if previous.is_none_or(|j| i > j + 1)
+            && times.last().is_none_or(|&t| ms.saturating_sub(t) >= 20_000)
+        {
+            times.push(ms);
+        }
+        previous = Some(i);
+    }
+    times
+}
+
+#[cfg(test)]
+mod chorus_tests {
+    use super::{Lyrics, chorus_starts};
+
+    #[test]
+    fn repeated_passage_has_one_dot_per_occurrence() {
+        let lyrics = Lyrics::from_lrc(
+            "[00:10]Hello!\n[00:13]World\n[00:16]Again\n[00:19]End\n[00:45]hello\n[00:48]World\n[00:51]Again\n[00:54]End",
+            None,
+        );
+        assert_eq!(chorus_starts(&lyrics), [10000, 45000]);
+    }
+
+    #[test]
+    fn labels_and_unmatched_lines() {
+        let lyrics = Lyrics::from_lrc("[00:12]副歌\n[00:45]Chorus 2", None);
+        assert_eq!(chorus_starts(&lyrics), [12000, 45000]);
+        assert!(chorus_starts(&Lyrics::from_lrc("[00:10]A\n[00:12]B\n[00:15]C", None)).is_empty());
     }
 }
