@@ -1066,7 +1066,7 @@ impl MonoApp {
                                             })
                                             .when(!loading && pause_alpha < 1., |d| {
                                                 d.child(div().absolute().inset_0().flex().items_center().justify_center()
-                                                    .opacity(1. - pause_alpha).pl(sz(2.)).child(own_icon(own::PLAY).size(sz(18.))))
+                                                    .opacity(1. - pause_alpha).child(own_icon(own::PLAY).size(sz(18.))))
                                             }),
                                     ),
                             )
