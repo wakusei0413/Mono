@@ -107,7 +107,39 @@ pub struct LocalTakeoverMatch {
     pub stream: StreamSource,
 }
 
+// Keep the scanner cache intact so moving a different album out of a folder
+// can restore its shared artwork without re-reading tags.
+fn ambiguous_folder_art(tracks: &[ScannedTrack]) -> HashSet<String> {
+    let mut albums = HashMap::new();
+    let mut mixed = HashSet::new();
+    for st in tracks {
+        if let Some(dir) = st.path.parent() {
+            let album = st.track.album.name.as_str();
+            if albums.insert(dir, album).is_some_and(|prev| prev != album) {
+                mixed.insert(dir);
+            }
+        }
+    }
+    tracks
+        .iter()
+        .filter(|st| {
+            st.has_local_cover
+                && st.path.parent().is_some_and(|dir| {
+                    mixed.contains(dir)
+                        && st
+                            .track
+                            .album
+                            .cover_url
+                            .as_deref()
+                            .is_some_and(|url| Path::new(url).parent() == Some(dir))
+                })
+        })
+        .map(|st| st.track.id().to_owned())
+        .collect()
+}
+
 struct Inner {
+    ambiguous_art: HashSet<String>,
     store: LibraryStore,
     tracks: Vec<ScannedTrack>,
     by_id: HashMap<String, usize>,
@@ -146,6 +178,7 @@ impl LocalProvider {
         Self {
             db,
             inner: RwLock::new(Inner {
+                ambiguous_art: ambiguous_folder_art(&tracks),
                 store,
                 tracks,
                 by_id,
@@ -208,6 +241,7 @@ impl LocalProvider {
             by_id.insert(t.track.id().to_string(), i);
         }
         let mut inner = self.inner.write();
+        inner.ambiguous_art = ambiguous_folder_art(&outcome.tracks);
         inner.tracks = outcome.tracks;
         inner.by_id = by_id;
         count
@@ -431,6 +465,9 @@ impl LocalProvider {
 
     fn resolved_track(inner: &Inner, st: &ScannedTrack) -> Track {
         let mut t = st.track.clone();
+        if inner.ambiguous_art.contains(t.id()) {
+            t.album.cover_url = None;
+        }
         if t.album.cover_url.is_none()
             && let Some(cover) = inner
                 .store
@@ -527,6 +564,12 @@ impl LocalProvider {
             })
             .map(|st| Self::resolved_track(&inner, st))
             .collect()
+    }
+
+    pub fn cached_format(&self, id: &str) -> Option<String> {
+        let inner = self.inner.read();
+        let st = inner.tracks.get(*inner.by_id.get(id)?)?;
+        (!st.format.is_empty()).then(|| st.format.to_uppercase())
     }
 
     /// Full technical & file properties for a local track.
@@ -1409,6 +1452,22 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].name, "Song One");
         let track_id = tracks[0].id().to_string();
+
+        // Shared folder art is valid for one album. Preserve embedded artwork
+        // when files from a second album appear in the same directory.
+        let mut first = provider.inner.read().tracks[0].clone();
+        first.has_local_cover = true;
+        first.track.album.cover_url = Some(root.join("folder.jpg").to_string_lossy().into_owned());
+        let mut second = first.clone();
+        second.track.key.id = "another".into();
+        second.track.album.cover_url =
+            Some(root.join("cache/art.jpg").to_string_lossy().into_owned());
+        assert!(ambiguous_folder_art(&[first.clone(), second.clone()]).is_empty());
+        second.track.album.name = "Another album".into();
+        assert_eq!(
+            ambiguous_folder_art(&[first, second]),
+            HashSet::from([track_id.clone()])
+        );
 
         // Incremental scan with no filesystem changes should reuse cached entry.
         let cached = provider.inner.read().tracks.clone();

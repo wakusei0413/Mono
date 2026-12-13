@@ -24,6 +24,7 @@ struct Entry {
     item: ImageCacheItem,
     last_used: Instant,
     bytes: usize,
+    first_shown: Option<Instant>,
 }
 
 pub struct LruImageCache {
@@ -35,7 +36,34 @@ pub struct LruImageCache {
     loaded: usize,
 }
 
+// All windows share the main cover cache. Keep the same lifetime for
+// transition state as for the decoded image, including eviction.
+struct CoverCache(WeakEntity<LruImageCache>);
+impl Global for CoverCache {}
+
+fn fade_opacity(elapsed: Duration) -> f32 {
+    let t = (elapsed.as_secs_f32() / 0.2).min(1.);
+    t * t * (3. - 2. * t)
+}
+
 impl LruImageCache {
+    pub fn artwork(
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<(Arc<RenderImage>, f32), ImageCacheError>> {
+        let cache = cx.global::<CoverCache>().0.upgrade()?;
+        cache.update(cx, |cache, cx| {
+            cache.load(resource, window, cx).map(|result| {
+                result.map(|image| {
+                    let entry = cache.entries.get_mut(&hash(resource)).unwrap();
+                    let start = entry.first_shown.get_or_insert_with(Instant::now);
+                    (image, fade_opacity(start.elapsed()))
+                })
+            })
+        })
+    }
+
     pub fn new(cx: &mut App) -> Entity<Self> {
         let cache = cx.new(|cx| Self {
             entries: HashMap::new(),
@@ -44,6 +72,7 @@ impl LruImageCache {
             this: cx.weak_entity(),
             loaded: 0,
         });
+        cx.set_global(CoverCache(cache.downgrade()));
         cx.observe_release(&cache, |cache, cx| {
             for (_, e) in cache.entries.drain() {
                 if let Some(Ok(image)) = e.item.get() {
@@ -159,6 +188,7 @@ impl ImageCache for LruImageCache {
             item: ImageCacheItem::new(resource, cx),
             last_used: now,
             bytes: 0,
+            first_shown: None,
         });
         entry.last_used = now;
         let result = entry.item.use_image(window);
@@ -187,5 +217,20 @@ impl ImageCache for LruImageCache {
             });
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod fade_tests {
+    use super::{Duration, fade_opacity};
+
+    #[test]
+    fn fade_finishes_and_stays_opaque() {
+        let at = |ms| fade_opacity(Duration::from_millis(ms));
+        assert_eq!(at(0), 0.);
+        assert_eq!(at(100), 0.5);
+        assert_eq!(at(200), 1.);
+        assert_eq!(at(60_000), 1.);
+        assert!((0..200).all(|ms| at(ms) <= at(ms + 1)));
     }
 }

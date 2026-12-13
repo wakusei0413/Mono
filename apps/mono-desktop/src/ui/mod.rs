@@ -244,6 +244,7 @@ pub struct MonoApp {
     /// Ambient backdrop of the home hero, tinted by today's lead cover.
     home_backdrop: crate::backdrop::BackdropController,
     track_list: tracks::TrackListState,
+    library_grid: Option<collection::LibraryGrid>,
     search_list: search::SearchListState,
     search_box: search_box::SearchBox,
     lyrics: lyrics::LyricsScroll,
@@ -522,6 +523,7 @@ impl MonoApp {
             home_hover: None,
             home_backdrop: crate::backdrop::BackdropController::new(),
             track_list: tracks::TrackListState::default(),
+            library_grid: None,
             search_list: search::SearchListState::default(),
             search_box: Default::default(),
             lyrics: lyrics::LyricsScroll::default(),

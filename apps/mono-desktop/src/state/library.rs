@@ -637,62 +637,80 @@ impl AppState {
         out
     }
 
-    /// Playlists on the merged 歌单 page for `tab`, across every platform.
-    pub fn library_playlists(&self, tab: PlaylistTab) -> Vec<(ProviderId, PlaylistSummary)> {
+    /// Index the active tab and count both tabs in one pass. Local playlists
+    /// can be available before the account summaries have been populated.
+    pub fn library_playlists(
+        &self,
+        tab: PlaylistTab,
+    ) -> (Vec<(ProviderId, usize)>, usize, usize, bool) {
         let mut out = Vec::new();
+        let (mut created, mut collected) = (0, 0);
+        let mut local_fallback = false;
         for pid in self.library_providers(Capability::UserPlaylists) {
             let Some(a) = self.account(pid) else { continue };
-            if pid == ProviderId::Local {
-                if tab == PlaylistTab::Created {
-                    let mut list: Vec<PlaylistSummary> = a
-                        .playlists
-                        .iter()
-                        .filter(|p| !p.is_liked)
-                        .cloned()
-                        .collect();
-                    if list.is_empty() {
-                        list = self
-                            .local_playlists
-                            .iter()
-                            .map(|p| PlaylistSummary {
-                                id: p.id.clone(),
-                                name: p.name.clone(),
-                                cover_url: None,
-                                play_count: 0,
-                                track_count: p.track_ids.len() as u64,
-                                creator: None,
-                                is_liked: false,
-                            })
-                            .collect();
-                    }
-                    out.extend(list.into_iter().map(|p| (pid, p)));
+            let uid = a.user.as_ref().map(|u| u.id.as_str());
+            let before = created;
+            for (index, p) in a.playlists.iter().enumerate().filter(|(_, p)| !p.is_liked) {
+                let mine =
+                    pid == ProviderId::Local || p.creator.as_ref().map(|c| c.id.as_str()) == uid;
+                if mine {
+                    created += 1;
+                } else {
+                    collected += 1;
                 }
-                continue;
+                if mine == (tab == PlaylistTab::Created) {
+                    out.push((pid, index));
+                }
             }
-            let (mine, theirs) = a.split_playlists();
-            let list = match tab {
-                PlaylistTab::Created => mine,
-                PlaylistTab::Collected => theirs,
-            };
-            out.extend(list.into_iter().cloned().map(|p| (pid, p)));
+            if pid == ProviderId::Local && created == before {
+                local_fallback = true;
+                created += self.local_playlists.len();
+                if tab == PlaylistTab::Created {
+                    out.extend((0..self.local_playlists.len()).map(|index| (pid, index)));
+                }
+            }
         }
-        out
+        (out, created, collected, local_fallback)
     }
 
-    pub fn library_albums(&self) -> Vec<(ProviderId, AlbumSummary)> {
+    pub fn library_playlist_at(
+        &self,
+        pid: ProviderId,
+        index: usize,
+        local_fallback: bool,
+    ) -> Option<PlaylistSummary> {
+        if pid == ProviderId::Local && local_fallback {
+            let p = self.local_playlists.get(index)?;
+            Some(PlaylistSummary {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                cover_url: None,
+                play_count: 0,
+                track_count: p.track_ids.len() as u64,
+                creator: None,
+                is_liked: false,
+            })
+        } else {
+            self.account(pid)?.playlists.get(index).cloned()
+        }
+    }
+
+    pub fn library_albums(&self) -> impl Iterator<Item = (ProviderId, usize)> + '_ {
         self.library_providers(Capability::SavedAlbums)
             .into_iter()
-            .filter_map(|pid| self.account(pid).map(|a| (pid, a)))
-            .flat_map(|(pid, a)| a.saved_albums.iter().cloned().map(move |x| (pid, x)))
-            .collect()
+            .filter_map(move |pid| {
+                let n = self.account(pid)?.saved_albums.len();
+                (n > 0).then_some((pid, n))
+            })
     }
 
-    pub fn library_artists(&self) -> Vec<(ProviderId, ArtistSummary)> {
+    pub fn library_artists(&self) -> impl Iterator<Item = (ProviderId, usize)> + '_ {
         self.library_providers(Capability::FollowedArtists)
             .into_iter()
-            .filter_map(|pid| self.account(pid).map(|a| (pid, a)))
-            .flat_map(|(pid, a)| a.followed_artists.iter().cloned().map(move |x| (pid, x)))
-            .collect()
+            .filter_map(move |pid| {
+                let n = self.account(pid)?.followed_artists.len();
+                (n > 0).then_some((pid, n))
+            })
     }
 
     /// Platforms the user can create a playlist on right now.

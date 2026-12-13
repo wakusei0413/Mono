@@ -190,11 +190,9 @@ impl MonoApp {
         // (or the user can create a playlist on a signed-in platform).
         let has_playlists = online_signed_in
             || has_local_music
-            || !s
-                .library_playlists(crate::state::PlaylistTab::Created)
-                .is_empty();
-        let has_albums = !s.library_albums().is_empty();
-        let has_artists = !s.library_artists().is_empty();
+            || s.library_playlists(crate::state::PlaylistTab::Created).1 > 0;
+        let has_albums = s.library_albums().next().is_some();
+        let has_artists = s.library_artists().next().is_some();
 
         // 发现: what the platforms recommend; 我的音乐: the user's own library.
         let discover = NavigationMenu::default().child(nav(

@@ -9,14 +9,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{
-    AlbumSummary, ArtistSummary, HybridPlaylistRecord, PlaylistSummary, ProviderId, format_count,
-};
+use mono_core::{HybridPlaylistRecord, PlaylistSummary, ProviderId, format_count};
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::home::{GAP, grid_metrics};
-use super::search::{album_card, artist_card};
+use super::home::grid_metrics;
+use super::search::{album_card, artist_card, grid_row};
 use super::selection::{Marker, Selection};
 use super::widgets::{cover, own_icon, provider_icon, source_label, source_pill, sz};
 use crate::assets::own;
@@ -39,12 +37,20 @@ impl LibraryKind {
     }
 }
 
-/// One card on a library page.
-enum Item {
-    /// The playlist and whether to show its creator.
-    Playlist(PlaylistSummary, bool),
-    Album(AlbumSummary),
-    Artist(ArtistSummary),
+pub(super) struct LibraryGrid {
+    key: (LibraryKind, PlaylistTab, Option<ProviderId>, usize),
+    scroll: ListState,
+}
+
+// Resolve a merged index without flattening or cloning account collections.
+fn locate(groups: &[(ProviderId, usize)], mut index: usize) -> Option<(ProviderId, usize)> {
+    for &(pid, len) in groups {
+        if index < len {
+            return Some((pid, index));
+        }
+        index -= len;
+    }
+    None
 }
 
 /// Platform logo in a small disc, overlaid on a card when the grid mixes
@@ -77,61 +83,41 @@ impl MonoApp {
     ) -> AnyElement {
         let state = self.state.clone();
         let app = cx.entity().clone();
-        let (_, card) = grid_metrics(window);
+        let (cols, card) = grid_metrics(window);
         let s = self.state.read(cx);
-        let theme = cx.theme();
         let tab = s.playlist_tab;
-
-        let all: Vec<(ProviderId, Item)> = match kind {
-            LibraryKind::Playlists => s
-                .library_playlists(tab)
-                .into_iter()
-                .map(|(pid, p)| (pid, Item::Playlist(p, tab == PlaylistTab::Collected)))
-                .collect(),
-            LibraryKind::Albums => s
-                .library_albums()
-                .into_iter()
-                .map(|(pid, a)| (pid, Item::Album(a)))
-                .collect(),
-            LibraryKind::Artists => s
-                .library_artists()
-                .into_iter()
-                .map(|(pid, a)| (pid, Item::Artist(a)))
-                .collect(),
-        };
-        let hybrid_lists: Vec<HybridPlaylistRecord> =
-            if kind == LibraryKind::Playlists && tab == PlaylistTab::Created {
-                s.hybrid_playlists.clone()
-            } else {
-                Vec::new()
-            };
-        let hybrid_count = s.hybrid_playlists.len();
-        let tab_counts = (kind == LibraryKind::Playlists).then(|| {
-            (
-                s.library_playlists(PlaylistTab::Created).len() + hybrid_count,
-                s.library_playlists(PlaylistTab::Collected).len(),
-            )
-        });
-
-        // Sources present on this (sub-)page, in display order.
-        let mut sources: Vec<ProviderId> = Vec::new();
-        for (pid, _) in &all {
-            if !sources.contains(pid) {
-                sources.push(*pid);
+        let mut tab_counts = None;
+        let mut local_fallback = false;
+        let mut playlists = Vec::new();
+        let mut groups: Vec<(ProviderId, usize)> = match kind {
+            LibraryKind::Artists => s.library_artists().collect(),
+            LibraryKind::Albums => s.library_albums().collect(),
+            LibraryKind::Playlists => {
+                let (items, created, collected, fallback) = s.library_playlists(tab);
+                playlists = items;
+                local_fallback = fallback;
+                tab_counts = Some((created + s.hybrid_playlists.len(), collected));
+                playlists
+                    .chunk_by(|a, b| a.0 == b.0)
+                    .map(|chunk| (chunk[0].0, chunk.len()))
+                    .collect()
             }
-        }
-        // A filter that matches nothing here falls back to 全部.
+        };
+        let sources: Vec<_> = groups.iter().map(|g| g.0).collect();
         let filter = s.library_source.filter(|f| sources.contains(f));
-        let show_hybrids = filter.is_none() && !hybrid_lists.is_empty();
-        let mixed =
-            filter.is_none() && (sources.len() > 1 || (show_hybrids && !sources.is_empty()));
-        let shown: Vec<(ProviderId, Item)> = all
-            .into_iter()
-            .filter(|(pid, _)| filter.is_none_or(|f| f == *pid))
-            .collect();
-        let count = shown.len() + if show_hybrids { hybrid_lists.len() } else { 0 };
+        if let Some(pid) = filter {
+            groups.retain(|g| g.0 == pid);
+            playlists.retain(|p| p.0 == pid);
+        }
+        let hybrids =
+            if kind == LibraryKind::Playlists && tab == PlaylistTab::Created && filter.is_none() {
+                s.hybrid_playlists.len()
+            } else {
+                0
+            };
+        let mixed = filter.is_none() && (sources.len() > 1 || (hybrids > 0 && !sources.is_empty()));
+        let count = hybrids + groups.iter().map(|g| g.1).sum::<usize>();
 
-        // 新建歌单: always offer Mono cross-platform hybrid playlist plus any writable platforms.
         let creators: Vec<ProviderId> =
             if kind == LibraryKind::Playlists && tab == PlaylistTab::Created {
                 s.playlist_creators()
@@ -142,270 +128,295 @@ impl MonoApp {
                 Vec::new()
             };
 
-        let mut cards: Vec<AnyElement> = Vec::with_capacity(count);
-        if show_hybrids {
-            for pl in hybrid_lists {
-                let id = pl.id.clone();
-                let el = hybrid_playlist_card(&state, pl, card, cx).into_any_element();
-                cards.push(
-                    div()
-                        .id(SharedString::from(format!("lib-hybrid-{id}")))
-                        .relative()
-                        .child(el)
-                        .when(mixed, |d| d.child(hybrid_source_badge(cx)))
-                        .into_any_element(),
-                );
-            }
+        let key = (kind, tab, filter, cols);
+        let rows = 1 + count.div_ceil(cols);
+        if self
+            .library_grid
+            .as_ref()
+            .is_none_or(|grid| grid.key != key)
+        {
+            self.library_grid = Some(LibraryGrid {
+                key,
+                scroll: ListState::new(rows, ListAlignment::Top, sz(300.)),
+            });
         }
-        for (pid, item) in shown {
-            let (key, el) = match item {
-                Item::Playlist(p, show_creator) => (
-                    format!("pl-{}", p.id),
-                    collection_playlist_card(&state, pid, p, show_creator, card, cx)
-                        .into_any_element(),
-                ),
-                Item::Album(a) => (
-                    format!("al-{}", a.id),
-                    album_card(&state, pid, &a, card, cx).into_any_element(),
-                ),
-                Item::Artist(a) => (
-                    format!("ar-{}", a.id),
-                    artist_card(&state, pid, &a, card, cx).into_any_element(),
-                ),
-            };
-            cards.push(
-                div()
-                    .id(SharedString::from(format!("lib-{}-{key}", pid.key())))
-                    .relative()
-                    .child(el)
-                    .when(mixed, |d| d.child(source_badge(pid)))
-                    .into_any_element(),
-            );
+        let scroll = &self.library_grid.as_ref().unwrap().scroll;
+        if scroll.item_count() != rows {
+            scroll.reset(rows);
         }
-
-        let empty_hint = match (kind, tab) {
-            (LibraryKind::Playlists, PlaylistTab::Created) if !creators.is_empty() => {
-                t!("library.empty_created_playlists")
-            }
-            (LibraryKind::Playlists, PlaylistTab::Collected) => t!("library.empty_saved_playlists"),
-            (LibraryKind::Albums, _) => t!("library.empty_saved_albums"),
-            (LibraryKind::Artists, _) => t!("library.empty_followed_artists"),
-            _ => t!("library.empty"),
-        };
-
-        // 创建的 / 收藏的 sub-page tabs (same style as the search tabs).
-        let tabs = tab_counts.map(|(created, collected)| {
-            let selection = Selection::default();
-            h_flex()
-                .relative()
-                .gap(sz(36.))
-                .child(selection.indicator(
-                    "library-tab-indicator",
-                    Marker::Underline,
-                    theme.primary,
-                ))
-                .children(
-                    [
-                        (PlaylistTab::Created, t!("library.created"), created),
-                        (PlaylistTab::Collected, t!("library.saved"), collected),
-                    ]
-                    .into_iter()
-                    .map(|(t, label, n)| {
-                        let active = t == tab;
-                        let state = state.clone();
-                        v_flex()
-                            .id(SharedString::from(format!("lib-tab-{label}")))
-                            .relative()
-                            .items_center()
-                            .gap(sz(6.))
-                            .cursor_pointer()
-                            .text_lg()
-                            .font_semibold()
-                            .when(active, |d| {
-                                d.text_color(theme.foreground).child(selection.target())
-                            })
-                            .when(!active, |d| {
-                                d.text_color(theme.muted_foreground)
-                                    .hover(|d| d.text_color(theme.foreground))
-                            })
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |s, cx| s.set_playlist_tab(t, cx))
-                            })
-                            .child(
-                                h_flex().gap_1().items_baseline().child(label).child(
-                                    div()
-                                        .text_xs()
-                                        .font_normal()
-                                        .text_color(theme.muted_foreground)
-                                        .child(n.to_string()),
-                                ),
+        list(scroll.clone(), move |ix, _, cx| {
+            let s = state.read(cx);
+            if ix > 0 {
+                let start = (ix - 1) * cols;
+                return grid_row((start..count.min(start + cols)).filter_map(|i| {
+                    if i < hybrids {
+                        let pl = s.hybrid_playlists.get(i)?;
+                        return Some(
+                            div()
+                                .id(SharedString::from(format!("lib-hybrid-{}", pl.id)))
+                                .relative()
+                                .child(hybrid_playlist_card(&state, pl.clone(), card, cx))
+                                .when(mixed, |d| d.child(hybrid_source_badge(cx)))
+                                .into_any_element(),
+                        );
+                    }
+                    let index = i - hybrids;
+                    let (pid, offset) = locate(&groups, index)?;
+                    let (key, el) = match kind {
+                        LibraryKind::Playlists => {
+                            let p = s.library_playlist_at(
+                                pid,
+                                playlists.get(index)?.1,
+                                local_fallback,
+                            )?;
+                            (
+                                format!("pl-{}", p.id),
+                                collection_playlist_card(
+                                    &state,
+                                    pid,
+                                    p,
+                                    tab == PlaylistTab::Collected,
+                                    card,
+                                    cx,
+                                )
+                                .into_any_element(),
                             )
-                            .child(div().h(sz(3.)).w(sz(20.)))
-                    }),
-                )
-        });
-
-        // Source filter pills: only when the page mixes platforms.
-        let pill = |id: String, label: String, icon: Option<ProviderId>, to: Option<ProviderId>| {
-            let state = state.clone();
-            source_pill(
-                format!("lib-src-{id}"),
-                label,
-                icon,
-                filter == to,
-                cx,
-                move |_, _, cx| state.update(cx, |s, cx| s.set_library_source(to, cx)),
-            )
-        };
-        let source_bar = (sources.len() > 1).then(|| {
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .child(pill("all".into(), t!("library.all").into(), None, None))
-                .children(sources.iter().map(|&pid| {
-                    pill(
-                        pid.key().to_string(),
-                        source_label(pid),
-                        Some(pid),
-                        Some(pid),
-                    )
-                }))
-        });
-
-        let create_button = if kind == LibraryKind::Playlists && tab == PlaylistTab::Created {
-            if creators.is_empty() {
-                Some(
-                    Button::new("create-playlist")
-                        .outline()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label(t!("library.new_playlist"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_create_hybrid_playlist(None, window, cx)
-                        }))
-                        .into_any_element(),
-                )
-            } else {
-                let many = creators.clone();
-                Some(
-                    Button::new("create-playlist")
-                        .outline()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label(t!("library.new_playlist"))
-                        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                            let app_hybrid = app.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(t!("library.hybrid_playlist"))
-                                    .icon(own_icon(own::LOGO))
-                                    .on_click(move |_, window, cx| {
-                                        app_hybrid.update(cx, |this, cx| {
-                                            this.open_create_hybrid_playlist(None, window, cx)
-                                        })
-                                    }),
-                            );
-                            menu = menu.separator();
-                            for &pid in &many {
-                                let app = app.clone();
-                                let label = if pid == ProviderId::Local {
-                                    t!("library.local_playlist").into_owned()
-                                } else {
-                                    pid.name().to_string()
-                                };
-                                menu = menu.item(
-                                    PopupMenuItem::new(label).icon(provider_icon(pid)).on_click(
-                                        move |_, window, cx| {
-                                            app.update(cx, |this, cx| {
-                                                this.open_create_playlist(pid, None, window, cx)
-                                            })
-                                        },
-                                    ),
-                                );
-                            }
-                            menu
-                        })
-                        .into_any_element(),
-                )
-            }
-        } else {
-            None
-        };
-
-        let subtitle = match (filter, sources.as_slice()) {
-            (Some(pid), _) | (None, &[pid]) => t!(
-                "library.count_source",
-                count = count,
-                source = source_label(pid)
-            )
-            .into_owned(),
-            (None, []) => t!("library.count", count = count).into_owned(),
-            (None, many) => t!(
-                "library.count_platforms",
-                count = count,
-                platforms = many.len()
-            )
-            .into_owned(),
-        };
-
-        div()
-            .id(SharedString::from(format!("library-{}", kind.title())))
-            .size_full()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .px_8()
-                    .pt_4()
-                    .pb_10()
-                    .gap_5()
-                    .child(
-                        h_flex()
-                            .items_end()
-                            .justify_between()
-                            .gap_4()
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(div().text_2xl().font_bold().child(kind.title()))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child(subtitle),
-                                    ),
+                        }
+                        LibraryKind::Albums => {
+                            let a = s.account(pid)?.saved_albums.get(offset)?;
+                            (
+                                format!("al-{}", a.id),
+                                album_card(&state, pid, a, card, cx).into_any_element(),
                             )
-                            .children(create_button),
-                    )
-                    .children(tabs)
-                    .children(source_bar)
-                    .child(
+                        }
+                        LibraryKind::Artists => {
+                            let a = s.account(pid)?.followed_artists.get(offset)?;
+                            (
+                                format!("ar-{}", a.id),
+                                artist_card(&state, pid, a, card, cx).into_any_element(),
+                            )
+                        }
+                    };
+                    Some(
                         div()
-                            .w_full()
-                            .when(cards.is_empty(), |d| {
-                                d.child(
+                            .id(SharedString::from(format!("lib-{}-{key}", pid.key())))
+                            .relative()
+                            .child(el)
+                            .when(mixed, |d| d.child(source_badge(pid)))
+                            .into_any_element(),
+                    )
+                }));
+            }
+            let app = app.clone();
+            let theme = cx.theme();
+            let empty_hint = match (kind, tab) {
+                (LibraryKind::Playlists, PlaylistTab::Created) if !creators.is_empty() => {
+                    t!("library.empty_created_playlists")
+                }
+                (LibraryKind::Playlists, PlaylistTab::Collected) => {
+                    t!("library.empty_saved_playlists")
+                }
+                (LibraryKind::Albums, _) => t!("library.empty_saved_albums"),
+                (LibraryKind::Artists, _) => t!("library.empty_followed_artists"),
+                _ => t!("library.empty"),
+            };
+
+            // 创建的 / 收藏的 sub-page tabs (same style as the search tabs).
+            let tabs = tab_counts.map(|(created, collected)| {
+                let selection = Selection::default();
+                h_flex()
+                    .relative()
+                    .gap(sz(36.))
+                    .child(selection.indicator(
+                        "library-tab-indicator",
+                        Marker::Underline,
+                        theme.primary,
+                    ))
+                    .children(
+                        [
+                            (PlaylistTab::Created, t!("library.created"), created),
+                            (PlaylistTab::Collected, t!("library.saved"), collected),
+                        ]
+                        .into_iter()
+                        .map(|(t, label, n)| {
+                            let active = t == tab;
+                            let state = state.clone();
+                            v_flex()
+                                .id(SharedString::from(format!("lib-tab-{label}")))
+                                .relative()
+                                .items_center()
+                                .gap(sz(6.))
+                                .cursor_pointer()
+                                .text_lg()
+                                .font_semibold()
+                                .when(active, |d| {
+                                    d.text_color(theme.foreground).child(selection.target())
+                                })
+                                .when(!active, |d| {
+                                    d.text_color(theme.muted_foreground)
+                                        .hover(|d| d.text_color(theme.foreground))
+                                })
+                                .on_click(move |_, _, cx| {
+                                    state.update(cx, |s, cx| s.set_playlist_tab(t, cx))
+                                })
+                                .child(
+                                    h_flex().gap_1().items_baseline().child(label).child(
+                                        div()
+                                            .text_xs()
+                                            .font_normal()
+                                            .text_color(theme.muted_foreground)
+                                            .child(n.to_string()),
+                                    ),
+                                )
+                                .child(div().h(sz(3.)).w(sz(20.)))
+                        }),
+                    )
+            });
+
+            // Source filter pills: only when the page mixes platforms.
+            let pill =
+                |id: String, label: String, icon: Option<ProviderId>, to: Option<ProviderId>| {
+                    let state = state.clone();
+                    source_pill(
+                        format!("lib-src-{id}"),
+                        label,
+                        icon,
+                        filter == to,
+                        cx,
+                        move |_, _, cx| state.update(cx, |s, cx| s.set_library_source(to, cx)),
+                    )
+                };
+            let source_bar = (sources.len() > 1).then(|| {
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(pill("all".into(), t!("library.all").into(), None, None))
+                    .children(sources.iter().map(|&pid| {
+                        pill(
+                            pid.key().to_string(),
+                            source_label(pid),
+                            Some(pid),
+                            Some(pid),
+                        )
+                    }))
+            });
+
+            let create_button = if kind == LibraryKind::Playlists && tab == PlaylistTab::Created {
+                if creators.is_empty() {
+                    Some(
+                        Button::new("create-playlist")
+                            .outline()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(t!("library.new_playlist"))
+                            .on_click(move |_, window, cx| {
+                                app.update(cx, |this, cx| {
+                                    this.open_create_hybrid_playlist(None, window, cx)
+                                })
+                            })
+                            .into_any_element(),
+                    )
+                } else {
+                    let many = creators.clone();
+                    Some(
+                        Button::new("create-playlist")
+                            .outline()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label(t!("library.new_playlist"))
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                                let app_hybrid = app.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(t!("library.hybrid_playlist"))
+                                        .icon(own_icon(own::LOGO))
+                                        .on_click(move |_, window, cx| {
+                                            app_hybrid.update(cx, |this, cx| {
+                                                this.open_create_hybrid_playlist(None, window, cx)
+                                            })
+                                        }),
+                                );
+                                menu = menu.separator();
+                                for &pid in &many {
+                                    let app = app.clone();
+                                    let label = if pid == ProviderId::Local {
+                                        t!("library.local_playlist").into_owned()
+                                    } else {
+                                        pid.name().to_string()
+                                    };
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label)
+                                            .icon(provider_icon(pid))
+                                            .on_click(move |_, window, cx| {
+                                                app.update(cx, |this, cx| {
+                                                    this.open_create_playlist(pid, None, window, cx)
+                                                })
+                                            }),
+                                    );
+                                }
+                                menu
+                            })
+                            .into_any_element(),
+                    )
+                }
+            } else {
+                None
+            };
+
+            let subtitle = match (filter, sources.as_slice()) {
+                (Some(pid), _) | (None, &[pid]) => t!(
+                    "library.count_source",
+                    count = count,
+                    source = source_label(pid)
+                )
+                .into_owned(),
+                (None, []) => t!("library.count", count = count).into_owned(),
+                (None, many) => t!(
+                    "library.count_platforms",
+                    count = count,
+                    platforms = many.len()
+                )
+                .into_owned(),
+            };
+
+            v_flex()
+                .px_8()
+                .pt_4()
+                .pb_1()
+                .gap_5()
+                .child(
+                    h_flex()
+                        .items_end()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(div().text_2xl().font_bold().child(kind.title()))
+                                .child(
                                     div()
-                                        .py_16()
-                                        .text_center()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
-                                        .child(empty_hint),
-                                )
-                            })
-                            .when(!cards.is_empty(), |d| {
-                                d.child(div().flex().flex_wrap().gap(sz(GAP)).children(cards))
-                            })
-                            .with_animation(
-                                (
-                                    "library-grid",
-                                    (tab as usize)
-                                        | (filter.map_or(0, |pid| pid as usize + 1) << 1),
+                                        .child(subtitle),
                                 ),
-                                Animation::new(super::motion::spec::PAGE.duration())
-                                    .with_easing(super::motion::spec::PAGE.easing),
-                                |grid, t| grid.opacity(super::motion::lerp(0.74, 1., t)),
-                            ),
-                    ),
-            )
-            .into_any_element()
+                        )
+                        .children(create_button),
+                )
+                .children(tabs)
+                .children(source_bar)
+                .when(count == 0, |d| {
+                    d.child(
+                        div()
+                            .py_16()
+                            .text_center()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(empty_hint),
+                    )
+                })
+                .into_any_element()
+        })
+        .size_full()
+        .into_any_element()
     }
 }
 
@@ -553,4 +564,20 @@ fn hybrid_playlist_card(
                 .text_color(cx.theme().muted_foreground)
                 .child(subtitle),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProviderId, locate};
+    #[test]
+    fn merged_grid_addresses_large_collections_and_partial_rows() {
+        use ProviderId::{Bilibili, NetEase};
+        let groups = [(NetEase, 3), (Bilibili, 100_000)];
+        assert_eq!(locate(&[], 0), None);
+        assert_eq!(locate(&groups, 2), Some((NetEase, 2)));
+        assert_eq!(locate(&groups, 3), Some((Bilibili, 0)));
+        assert_eq!(locate(&groups, 100_002), Some((Bilibili, 99_999)));
+        assert_eq!(locate(&groups, 100_003), None);
+        assert_eq!(locate(&groups[1..], 0), Some((Bilibili, 0)));
+    }
 }

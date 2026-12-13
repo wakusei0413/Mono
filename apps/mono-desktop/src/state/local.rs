@@ -420,6 +420,10 @@ impl AppState {
         self.local.track_details(track_id)
     }
 
+    pub fn local_format(&self, id: &str) -> Option<String> {
+        self.local.cached_format(id)
+    }
+
     /// Reveal a local file or folder in the OS file manager.
     pub fn reveal_in_file_manager(path: &std::path::Path) {
         #[cfg(target_os = "windows")]

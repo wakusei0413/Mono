@@ -32,7 +32,7 @@ use crate::state::{AppState, ArtistTab, Load, LocalLibraryView, Route, TrackPage
 
 const ROW_HEIGHT: f32 = 64.;
 const RANKED_ROW_HEIGHT: f32 = 48.;
-pub(super) const SONG_ALBUM_WIDTH: f32 = 220.;
+pub(super) const SONG_ALBUM_WIDTH: f32 = 0.27;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum EditablePlaylist {
@@ -344,6 +344,7 @@ impl MonoApp {
         match s.page(&route) {
             Load::Ready(page) => {
                 let source_tracks = folder_tracks.as_ref().unwrap_or(&page.tracks);
+                let source_count = source_tracks.len();
                 let advanced = (is_local_all && filter_query.trim_start().starts_with('%'))
                     .then(|| s.local_query_ids(&filter_query));
                 let displayed_tracks = if let Some(result) = &advanced {
@@ -385,6 +386,7 @@ impl MonoApp {
                             &page_route,
                             &page,
                             &displayed_tracks,
+                            source_count,
                             &filter_input,
                             &filter_query,
                             sort,
@@ -699,7 +701,6 @@ fn local_header_actions(
     state: &Entity<AppState>,
     route: &Route,
     page: &Arc<TrackPage>,
-    local_view: LocalLibraryView,
     cx: &App,
 ) -> Vec<AnyElement> {
     // Local music header actions: folder picker / rescan on "全部歌曲", rename / delete on custom local playlists.
@@ -709,83 +710,74 @@ fn local_header_actions(
     let local_scanning = state.read(cx).local_scanning;
     let has_local_folders = !state.read(cx).local_folders.is_empty();
     if is_local_all {
-        let import_state = state.clone();
-        let smart_app = app.clone();
-        local_actions.push(
-            Button::new("playlist-import")
-                .outline()
-                .label(t!("tracks.playlist_import"))
-                .on_click(move |_, _, cx| {
-                    super::local_tools::import_playlist(import_state.clone(), cx)
-                })
-                .into_any_element(),
-        );
-        local_actions.push(
-            Button::new("smart-playlist")
-                .outline()
-                .label(t!("tracks.smart_playlist"))
-                .on_click(move |_, window, cx| {
-                    smart_app.update(cx, |app, cx| app.open_smart_playlist(window, cx))
-                })
-                .into_any_element(),
-        );
         let app_pick = app.clone();
-        local_actions.push(
-            Button::new("local-header-add")
-                .icon(lucide("folder-plus"))
-                .label(t!("tracks.add_folder"))
-                .outline()
-                .on_click(move |_, window, cx| {
-                    app_pick.update(cx, |this, cx| this.pick_local_folders(window, cx));
-                })
-                .into_any_element(),
-        );
-        if has_local_folders {
-            let app_view = app.clone();
-            let in_folders = local_view == LocalLibraryView::Folders;
+        if has_local_folders || !page.tracks.is_empty() {
             local_actions.push(
-                Button::new("local-header-folder-tree")
-                    .icon(lucide("folder-tree"))
-                    .label(t!("tracks.folder_tree"))
-                    .when(in_folders, |b| b.primary())
-                    .when(!in_folders, |b| b.outline())
-                    .on_click(move |_, _, cx| {
-                        app_view.update(cx, |this, cx| {
-                            this.track_list.local_view = match this.track_list.local_view {
-                                LocalLibraryView::All => LocalLibraryView::Folders,
-                                LocalLibraryView::Folders => LocalLibraryView::All,
-                            };
-                            cx.notify();
-                        });
-                    })
-                    .into_any_element(),
-            );
-            let state_gain = state.clone();
-            local_actions.push(
-                Button::new("local-header-loudness")
-                    .label(t!("tracks.scan_gain"))
+                Button::new("local-header-add")
+                    .small()
+                    .icon(lucide("folder-plus"))
+                    .label(t!("tracks.add_folder"))
                     .outline()
-                    .disabled(local_scanning)
-                    .on_click(move |_, _, cx| {
-                        state_gain.update(cx, |s, cx| s.scan_local_loudness(cx))
+                    .on_click(move |_, window, cx| {
+                        app_pick.update(cx, |this, cx| this.pick_local_folders(window, cx));
                     })
                     .into_any_element(),
             );
+        }
+        if has_local_folders {
             let state_scan = state.clone();
             local_actions.push(
                 Button::new("local-header-scan")
+                    .small()
                     .icon(lucide("refresh-cw"))
                     .label(if local_scanning {
                         t!("tracks.scanning")
                     } else {
                         t!("tracks.rescan")
                     })
-                    .outline()
+                    .ghost()
                     .disabled(local_scanning)
                     .on_click(move |_, _, cx| state_scan.update(cx, |s, cx| s.rescan_local(cx)))
                     .into_any_element(),
             );
         }
+        let state = state.clone();
+        let app = app.clone();
+        local_actions.push(
+            Button::new("local-tools")
+                .small()
+                .ghost()
+                .icon(lucide("ellipsis"))
+                .tooltip(t!("player.more"))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                    let import_state = state.clone();
+                    let smart_app = app.clone();
+                    let gain_state = state.clone();
+                    let menu = menu
+                        .item(PopupMenuItem::new(t!("tracks.playlist_import")).on_click(
+                            move |_, _, cx| {
+                                super::local_tools::import_playlist(import_state.clone(), cx)
+                            },
+                        ))
+                        .item(PopupMenuItem::new(t!("tracks.smart_playlist")).on_click(
+                            move |_, window, cx| {
+                                smart_app.update(cx, |app, cx| app.open_smart_playlist(window, cx))
+                            },
+                        ));
+                    if has_local_folders {
+                        menu.item(
+                            PopupMenuItem::new(t!("tracks.scan_gain"))
+                                .disabled(local_scanning)
+                                .on_click(move |_, _, cx| {
+                                    gain_state.update(cx, |s, cx| s.scan_local_loudness(cx))
+                                }),
+                        )
+                    } else {
+                        menu
+                    }
+                })
+                .into_any_element(),
+        );
     } else if let Route::Playlist(ProviderId::Local, id) = route
         && AppState::is_custom_local_playlist(id)
     {
@@ -906,6 +898,7 @@ fn header(
     route: &Route,
     page: &Arc<TrackPage>,
     displayed_tracks: &Arc<Vec<Track>>,
+    source_count: usize,
     filter_input: &Entity<InputState>,
     filter_query: &str,
     sort: TrackSort,
@@ -936,7 +929,7 @@ fn header(
         matches!(route, Route::Playlist(ProviderId::Local, id) if id == LOCAL_ALL_ID);
     let local_scanning = state.read(cx).local_scanning;
     let has_local_folders = !state.read(cx).local_folders.is_empty();
-    let mut local_actions = local_header_actions(app, state, route, page, local_view, cx);
+    let mut local_actions = local_header_actions(app, state, route, page, cx);
     if is_local_all && !filter_query.trim().is_empty() && !displayed_tracks.is_empty() {
         let app = app.clone();
         let tracks = displayed_tracks.clone();
@@ -994,62 +987,176 @@ fn header(
     let app_empty_pick = app.clone();
     let clear_filter_input = filter_input.clone();
 
+    let local_tabs = (is_local_all && has_local_folders).then(|| {
+        h_flex()
+            .gap_4()
+            .children(
+                [
+                    (LocalLibraryView::All, t!("tracks.all_local"), "music"),
+                    (
+                        LocalLibraryView::Folders,
+                        t!("tracks.folder_tree"),
+                        "folder",
+                    ),
+                ]
+                .into_iter()
+                .map(|(view, label, icon)| {
+                    let app = app.clone();
+                    let active = view == local_view;
+                    h_flex()
+                        .id(icon)
+                        .gap_1p5()
+                        .py_2()
+                        .text_sm()
+                        .cursor_pointer()
+                        .border_b_2()
+                        .border_color(if active {
+                            theme.primary
+                        } else {
+                            transparent_black()
+                        })
+                        .when(active, |d| d.font_semibold())
+                        .when(!active, |d| {
+                            d.text_color(theme.muted_foreground)
+                                .hover(|d| d.text_color(theme.foreground))
+                        })
+                        .child(lucide(icon).size(sz(15.)))
+                        .child(label)
+                        .on_click(move |_, _, cx| {
+                            app.update(cx, |this, cx| {
+                                this.track_list.local_view = view;
+                                cx.notify();
+                            })
+                        })
+                }),
+            )
+            .into_any_element()
+    });
+    let management = if is_local_all {
+        std::mem::take(&mut local_actions)
+    } else {
+        Vec::new()
+    };
+    let toolbar = h_flex()
+        .children(local_tabs)
+        .when(!is_local_all, |row| row.mt_6())
+        .when(is_local_all, |row| row.flex_wrap().w_full())
+        .gap_3()
+        .child(
+            Button::new("play-all")
+                .primary()
+                .icon(own_icon(own::PLAY))
+                .label(t!("search.play_all"))
+                .disabled(empty)
+                .on_click(move |_, _, cx| {
+                    state_play.update(cx, |s, cx| s.play_list(&tracks, 0, cx))
+                }),
+        )
+        .child(
+            Button::new("shuffle")
+                .icon(lucide("shuffle"))
+                .label(t!("tracks.shuffle"))
+                .disabled(empty)
+                .on_click(move |_, _, cx| {
+                    state_shuffle.update(cx, |s, cx| s.play_shuffled(&tracks2, cx))
+                }),
+        )
+        .children(collect)
+        .children(local_actions)
+        .children(clear_recent)
+        .when(show_filter_bar, |h| {
+            h.child(div().flex_1()).child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .when(filtering, |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{} / {}", displayed_tracks.len(), source_count)),
+                        )
+                    })
+                    .child(
+                        div().w(sz(210.)).child(suppress_autoscroll(
+                            Input::new(filter_input)
+                                .small()
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .cleanable(true),
+                        )),
+                    ),
+            )
+        });
+    let (inline, separate) = if is_local_all {
+        (None, Some(toolbar))
+    } else {
+        (Some(toolbar), None)
+    };
     v_flex()
         .w_full()
         .px_8()
         .pt_4()
-        .gap_6()
+        .when(is_local_all, |d| d.gap_3())
+        .when(!is_local_all, |d| d.gap_6())
         .children(feed_bar)
         .child(
             h_flex()
-                .gap_8()
-                .items_end()
-                .child(match (&page.cover_url, page.is_liked_list) {
-                    (_, true) => div()
-                        .size(sz(200.))
-                        .flex_none()
-                        .rounded(sz(16.))
-                        .bg(linear_gradient(
-                            135.,
-                            linear_color_stop(theme.primary.opacity(0.75), 0.),
-                            linear_color_stop(theme.primary, 1.),
-                        ))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(white())
-                        .child(own_icon(own::HEART_FILL).size(sz(72.)))
-                        .into_any_element(),
-                    (Some(url), _) if page.round_cover => cover_round(Some(url), 200., cx),
-                    (Some(url), _) => cover(Some(url), 200., cx),
-                    (None, _) => div()
-                        .size(sz(200.))
-                        .flex_none()
-                        .rounded(sz(16.))
-                        .bg(theme.secondary)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme.muted_foreground)
-                        .child(if is_local_all {
-                            lucide("hard-drive").size(sz(64.))
-                        } else {
-                            lucide("music").size(sz(64.))
-                        })
-                        .into_any_element(),
+                .when(is_local_all, |h| h.gap_3().items_center().flex_wrap())
+                .when(!is_local_all, |h| h.gap_8().items_end())
+                .when(!is_local_all, |h| {
+                    h.child(match (&page.cover_url, page.is_liked_list) {
+                        (_, true) => div()
+                            .size(sz(200.))
+                            .flex_none()
+                            .rounded(sz(16.))
+                            .bg(linear_gradient(
+                                135.,
+                                linear_color_stop(theme.primary.opacity(0.75), 0.),
+                                linear_color_stop(theme.primary, 1.),
+                            ))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(white())
+                            .child(own_icon(own::HEART_FILL).size(sz(72.)))
+                            .into_any_element(),
+                        (Some(url), _) if page.round_cover => cover_round(Some(url), 200., cx),
+                        (Some(url), _) => cover(Some(url), 200., cx),
+                        (None, _) => div()
+                            .size(sz(200.))
+                            .flex_none()
+                            .rounded(sz(16.))
+                            .bg(theme.secondary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(theme.muted_foreground)
+                            .child(lucide("music").size(sz(64.)))
+                            .into_any_element(),
+                    })
                 })
                 .child(
                     v_flex()
                         .flex_1()
-                        .min_w_0()
+                        .when(is_local_all, |d| d.min_w(sz(136.)))
+                        .when(!is_local_all, |d| d.min_w_0())
                         .gap_2()
                         .child(
-                            div().text_3xl().font_bold().line_clamp(2).child(
-                                selected_folder
-                                    .and_then(|p| p.file_name().and_then(|n| n.to_str()))
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| page.title.display()),
-                            ),
+                            div()
+                                .when(is_local_all, |d| d.text_xl())
+                                .when(!is_local_all, |d| d.text_3xl())
+                                .font_bold()
+                                .line_clamp(2)
+                                .child(
+                                    selected_folder
+                                        .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| page.title.display()),
+                                ),
                         )
                         .child(
                             div()
@@ -1060,79 +1167,43 @@ fn header(
                                     Some(dir) => format!(
                                         "{} · {}",
                                         dir.display(),
-                                        t!("common.track_count", count = displayed_tracks.len())
+                                        t!("common.track_count", count = source_count)
                                     ),
+                                    None if is_local_all => {
+                                        let secs =
+                                            page.tracks.iter().map(|t| t.duration_ms).sum::<u64>()
+                                                / 1000;
+                                        let duration = format!(
+                                            "{}:{:02}:{:02}",
+                                            secs / 3600,
+                                            secs / 60 % 60,
+                                            secs % 60
+                                        );
+                                        t!(
+                                            "tracks.library_summary",
+                                            count = source_count,
+                                            duration = duration,
+                                            folders = state.read(cx).local_folders.len()
+                                        )
+                                        .into_owned()
+                                    }
                                     None => page.subtitle.display(),
                                 }),
                         )
-                        .child(
-                            h_flex()
-                                .mt_6()
-                                .gap_3()
-                                .child(
-                                    Button::new("play-all")
-                                        .primary()
-                                        .icon(own_icon(own::PLAY))
-                                        .label(t!("search.play_all"))
-                                        .disabled(empty)
-                                        .on_click(move |_, _, cx| {
-                                            state_play
-                                                .update(cx, |s, cx| s.play_list(&tracks, 0, cx))
-                                        }),
-                                )
-                                .child(
-                                    Button::new("shuffle")
-                                        .icon(lucide("shuffle"))
-                                        .label(t!("tracks.shuffle"))
-                                        .disabled(empty)
-                                        .on_click(move |_, _, cx| {
-                                            state_shuffle
-                                                .update(cx, |s, cx| s.play_shuffled(&tracks2, cx))
-                                        }),
-                                )
-                                .children(collect)
-                                .children(local_actions)
-                                .children(clear_recent)
-                                .when(show_filter_bar, |h| {
-                                    h.child(div().flex_1()).child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .when(filtering, |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "{} / {}",
-                                                            displayed_tracks.len(),
-                                                            page.tracks.len()
-                                                        )),
-                                                )
-                                            })
-                                            .child(
-                                                div().w(sz(210.)).child(suppress_autoscroll(
-                                                    Input::new(filter_input)
-                                                        .small()
-                                                        .prefix(
-                                                            Icon::new(IconName::Search)
-                                                                .xsmall()
-                                                                .text_color(theme.muted_foreground),
-                                                        )
-                                                        .cleanable(true),
-                                                )),
-                                            ),
-                                    )
-                                }),
-                        ),
-                ),
+                        .children(inline),
+                )
+                .children(management),
         )
+        .when(!is_local_all || !total_empty || filtering, |d| {
+            d.children(separate)
+        })
         .when_some(artist_tab, |d, tab| {
             d.child(artist_tabs(state, tab, page.tracks.len(), album_count, cx))
         })
-        .when(artist_tab != Some(ArtistTab::Albums), |d| {
-            d.child(sortable_column_header(app, sort, cx))
-        })
+        .when(
+            artist_tab != Some(ArtistTab::Albums) && !(is_local_all && empty),
+            |d| d.child(sortable_column_header(app, sort, cx)),
+        )
         .when(empty, |this| {
             this.child(
                 v_flex()
@@ -1344,7 +1415,7 @@ fn sortable_column_header(app: &Entity<MonoApp>, sort: TrackSort, cx: &App) -> i
         .child(
             div()
                 .id("col-sort-album")
-                .w(sz(SONG_ALBUM_WIDTH))
+                .w(relative(SONG_ALBUM_WIDTH))
                 .cursor_pointer()
                 .when(sort.col == SortCol::Album, |d| {
                     d.text_color(theme.foreground).font_medium()
@@ -1392,7 +1463,11 @@ pub(super) fn column_header(cx: &App) -> impl IntoElement {
         .border_color(theme.border)
         .child(div().w(sz(36.)).text_center().child("#"))
         .child(div().flex_1().child(t!("tracks.col_title")))
-        .child(div().w(sz(SONG_ALBUM_WIDTH)).child(t!("tracks.col_album")))
+        .child(
+            div()
+                .w(relative(SONG_ALBUM_WIDTH))
+                .child(t!("tracks.col_album")),
+        )
         .child(div().w(sz(40.)).text_center().child(t!("tracks.col_liked")))
         .child(
             div()
@@ -1643,17 +1718,17 @@ pub(super) fn song_row(
     let rank_color = match layout.rank {
         _ if is_current => accent,
         Some(1) => accent,
-        Some(2) => accent.opacity(0.8),
-        Some(3) => accent.opacity(0.62),
+        Some(2 | 3) => theme.foreground,
         _ => theme.muted_foreground,
     };
     let ranked = layout.rank.is_some();
-    let row_height = if ranked {
+    let compact = ranked || pid == ProviderId::Local;
+    let row_height = if compact {
         RANKED_ROW_HEIGHT
     } else {
         ROW_HEIGHT
     };
-    let cover_size = if ranked { 36. } else { 44. };
+    let cover_size = if compact { 36. } else { 44. };
 
     let play_row = play.clone();
     let play_index = play.clone();
@@ -1765,6 +1840,17 @@ pub(super) fn song_row(
                                                 .when(is_current, |d| d.text_color(accent))
                                                 .child(track.name.clone()),
                                         )
+                                        .when(pid == ProviderId::Local, |d| {
+                                            d.when_some(s.local_format(track.id()), |d, format| {
+                                                d.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format),
+                                                )
+                                            })
+                                        })
                                         .when(track.vip, |d| {
                                             d.child(div().flex_none().child(
                                                 Tag::danger().outline().xsmall().child("VIP"),
@@ -1800,7 +1886,7 @@ pub(super) fn song_row(
                 )
                 .child(
                     div()
-                        .w(sz(SONG_ALBUM_WIDTH))
+                        .w(relative(SONG_ALBUM_WIDTH))
                         .flex_none()
                         .text_sm()
                         .text_color(theme.muted_foreground)

@@ -44,7 +44,7 @@ pub fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
 }
 
 /// Format a remote cover URL with provider-aware resizing.
-/// Local file paths are returned unchanged (use [`img_source`] for `img()`).
+/// Local file paths are returned unchanged (use [`img_resource`] for `img()`).
 pub fn thumb(url: &str, display_px: f32) -> SharedString {
     let device = f32::from_bits(DEVICE_SCALE.load(Ordering::Relaxed));
     // Round up to a multiple of 8 so tiny layout changes reuse the cache.
@@ -120,30 +120,63 @@ pub fn img_resource(url: &str, display_px: f32) -> Resource {
     std::path::PathBuf::from(url).into()
 }
 
-/// Build a GPUI `ImageSource` for either a remote URL or a local file path.
-pub fn img_source(url: &str, display_px: f32) -> ImageSource {
-    ImageSource::Resource(img_resource(url, display_px))
-}
-
 fn cover_radius(size: f32, cx: &App) -> Pixels {
     sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0))
 }
 
-pub(super) fn cover_image(url: &str, size: f32, radius: Pixels) -> Img {
-    img(img_source(url, size * scale()))
-        .absolute()
-        .inset_0()
+#[derive(IntoElement)]
+pub(super) struct CoverImage {
+    resource: Resource,
+    radius: Pixels,
+    fallback: Option<Hsla>,
+}
+
+impl RenderOnce for CoverImage {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        match crate::image_cache::LruImageCache::artwork(&self.resource, window, cx) {
+            Some(Ok((image, opacity))) => {
+                if opacity < 1. {
+                    window.request_animation_frame();
+                }
+                img(image)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .aspect_ratio(1.)
+                    .rounded(self.radius)
+                    .object_fit(ObjectFit::Cover)
+                    .opacity(opacity)
+                    .into_any_element()
+            }
+            Some(Err(_)) if let Some(fg) = self.fallback => cover_placeholder(fg),
+            _ => div().absolute().into_any_element(),
+        }
+    }
+}
+
+pub(super) fn cover_image(url: &str, size: f32, radius: Pixels) -> CoverImage {
+    CoverImage {
+        resource: img_resource(url, size * scale()),
+        radius,
+        fallback: None,
+    }
+}
+
+fn cover_placeholder(fg: Hsla) -> AnyElement {
+    div()
         .size_full()
-        // The image's intrinsic ratio belongs to the crop, not the layout box.
-        .aspect_ratio(1.)
-        .rounded(radius)
-        .object_fit(ObjectFit::Cover)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(fg)
+        .child(lucide("music"))
+        .into_any_element()
 }
 
 pub(super) fn cover_frame(
     radius: Pixels,
     background: Hsla,
-    images: impl IntoIterator<Item = Img>,
+    images: impl IntoIterator<Item = CoverImage>,
 ) -> Div {
     div()
         .relative()
@@ -165,24 +198,17 @@ pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
     let radius = cover_radius(size, cx);
     let muted = cx.theme().muted;
     let fg = cx.theme().muted_foreground;
-    let placeholder = move || {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(fg)
-            .child(lucide("music"))
-            .into_any_element()
-    };
     cover_frame(
         radius,
         muted,
-        url.map(|url| cover_image(url, size, radius).with_fallback(placeholder)),
+        url.map(|url| CoverImage {
+            fallback: Some(fg),
+            ..cover_image(url, size, radius)
+        }),
     )
     .size(sz(size))
     .flex_none()
-    .when(url.is_none(), |d| d.child(placeholder()))
+    .when(url.is_none(), |d| d.child(cover_placeholder(fg)))
     .into_any_element()
 }
 

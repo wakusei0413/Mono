@@ -314,22 +314,28 @@ impl BackdropController {
 
     /// Render the ambient backdrop layer (with smooth crossfade on track change).
     pub fn render(&mut self, window: &mut Window) -> AnyElement {
-        self.render_rounded(window, px(0.))
+        self.render_layer(window, px(0.), false, true)
     }
 
     /// [`Self::render`] for a rounded card: content masks are rectangular, so
     /// the images carry the corner radius themselves.
     pub fn render_rounded(&mut self, window: &mut Window, radius: Pixels) -> AnyElement {
-        self.render_layer(window, radius, false)
+        self.render_layer(window, radius, false, false)
     }
 
     /// The player bar sits over the same mesh as the lyrics. Paint its blurred
     /// copy at the same scale and clip it to the bar's strip in the page.
     pub fn render_glass(&mut self, window: &mut Window) -> AnyElement {
-        self.render_layer(window, px(0.), true)
+        self.render_layer(window, px(0.), true, true)
     }
 
-    fn render_layer(&mut self, window: &mut Window, radius: Pixels, glass: bool) -> AnyElement {
+    fn render_layer(
+        &mut self,
+        window: &mut Window,
+        radius: Pixels,
+        glass: bool,
+        full_bleed: bool,
+    ) -> AnyElement {
         let mut fade_alpha = 1.0_f32;
         let mut prev_img = None;
 
@@ -347,6 +353,17 @@ impl BackdropController {
         }
 
         let current = self.current.image(glass);
+        // Keep the filtered edge of the low-resolution texture outside the
+        // viewport. Both layers use the same overscan so the glass stays aligned.
+        let fit = |image: Img| {
+            if full_bleed {
+                image
+                    .left(relative(-1. / TEX_W as f32))
+                    .w(relative(1. + 2. / TEX_W as f32))
+            } else {
+                image.left_0().w_full()
+            }
+        };
         div()
             .absolute()
             .inset_0()
@@ -354,19 +371,13 @@ impl BackdropController {
             .overflow_hidden()
             .when_some(prev_img, |d, prev| {
                 d.child(
-                    img(prev)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
+                    fit(img(prev).absolute().top_0().h_full())
                         .rounded(radius)
                         .object_fit(ObjectFit::Fill),
                 )
             })
             .child(
-                img(current)
-                    .absolute()
-                    .inset_0()
-                    .size_full()
+                fit(img(current).absolute().top_0().h_full())
                     .rounded(radius)
                     .object_fit(ObjectFit::Fill)
                     .opacity(fade_alpha),

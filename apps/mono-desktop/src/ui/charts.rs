@@ -1,6 +1,7 @@
 //! 排行榜 (Charts): full-width multi-platform song popularity & heat rankings,
 //! reached from the left sidebar under 发现 -> 排行榜.
 
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,7 +18,7 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::tracks::{SONG_ALBUM_WIDTH, SongRowLayout, song_row};
-use super::widgets::{cover, lucide, own_icon, provider_icon, source_pill, sz};
+use super::widgets::{cover, lucide, own_icon, provider_icon, scale, sz};
 use crate::assets::own;
 use crate::state::{AppState, Load};
 use crate::theme::MonoTheme;
@@ -55,7 +56,7 @@ impl ChartsListState {
 impl MonoApp {
     pub(super) fn render_charts_page(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = self.state.clone();
@@ -102,6 +103,10 @@ impl MonoApp {
         self.charts_list
             .sync(active_pid, active_chart_id.clone(), body_rows);
 
+        let width = (window.viewport_size().width - super::sidebar::sidebar_width()).as_f32()
+            / scale()
+            - 64.;
+        let slots = ((width / 150.) as usize).clamp(1, 6);
         let platforms = Arc::new(platforms);
         let list_load = Arc::new(list_load);
         let detail_load = Arc::new(detail_load);
@@ -112,6 +117,7 @@ impl MonoApp {
                 return page_header(
                     &state,
                     &platforms,
+                    slots,
                     active_pid,
                     &list_load,
                     active_chart_id.as_deref(),
@@ -155,6 +161,7 @@ impl MonoApp {
 fn page_header(
     state: &Entity<AppState>,
     platforms: &[ProviderId],
+    slots: usize,
     active_pid: ProviderId,
     list_load: &Load<Vec<ChartSummary>>,
     active_chart_id: Option<&str>,
@@ -164,41 +171,99 @@ fn page_header(
 ) -> AnyElement {
     let theme = cx.theme();
 
-    let platform_pills = h_flex()
-        .id("chart-platforms")
-        .flex_1()
-        .min_w_0()
-        .gap_1p5()
-        .overflow_x_scroll()
-        .children(platforms.iter().copied().map(|pid| {
-            let state = state.clone();
-            source_pill(
-                format!("charts-plat-{}", pid.key()),
-                pid.name().into_owned(),
-                Some(pid),
-                pid == active_pid,
-                cx,
-                move |_, _, cx| {
-                    state.update(cx, |s, cx| s.select_chart_provider(pid, cx));
-                },
-            )
-        }));
+    let platform_tabs =
+        h_flex()
+            .gap_4()
+            .flex_wrap()
+            .flex_1()
+            .min_w_0()
+            .children(platforms.iter().copied().map(|pid| {
+                let state = state.clone();
+                let active = pid == active_pid;
+                h_flex()
+                    .id(SharedString::from(format!("charts-plat-{}", pid.key())))
+                    .flex_none()
+                    .gap_1p5()
+                    .py_2()
+                    .cursor_pointer()
+                    .text_sm()
+                    .border_b_2()
+                    .border_color(if active {
+                        theme.primary
+                    } else {
+                        transparent_black()
+                    })
+                    .when(active, |d| d.font_semibold().text_color(theme.foreground))
+                    .when(!active, |d| {
+                        d.text_color(theme.muted_foreground)
+                            .hover(|d| d.text_color(theme.foreground))
+                    })
+                    .child(
+                        provider_icon(pid)
+                            .size(sz(15.))
+                            .when(active, |d| d.text_color(rgb(pid.color()))),
+                    )
+                    .child(pid.name().into_owned())
+                    .on_click(move |_, _, cx| {
+                        state.update(cx, |s, cx| s.select_chart_provider(pid, cx))
+                    })
+            }));
     let state_refresh = state.clone();
     let title_row = h_flex()
         .gap_3()
         .items_center()
         .child(
             div()
-                .text_lg()
+                .text_xl()
                 .font_bold()
                 .flex_none()
                 .child(t!("charts.title")),
         )
-        .child(platform_pills)
+        .child(platform_tabs)
+        .when_some(
+            list_load.ready().filter(|charts| !charts.is_empty()),
+            |row, charts| {
+                let choices: Vec<_> = charts
+                    .iter()
+                    .map(|chart| {
+                        (
+                            chart.id.clone(),
+                            chart.name.clone(),
+                            active_chart_id == Some(chart.id.as_str()),
+                        )
+                    })
+                    .collect();
+                let state = state.clone();
+                row.child(
+                    Button::new("charts-all")
+                        .small()
+                        .ghost()
+                        .label(t!("charts.all"))
+                        .icon(lucide("chevron-down"))
+                        .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                            menu = menu.scrollable(true);
+                            for (id, name, selected) in &choices {
+                                let state = state.clone();
+                                let id = id.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(name.clone())
+                                        .checked(*selected)
+                                        .on_click(move |_, _, cx| {
+                                            state.update(cx, |s, cx| {
+                                                s.select_chart(active_pid, id.clone(), cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }),
+                )
+            },
+        )
         .child(
             Button::new("charts-page-refresh")
                 .ghost()
-                .xsmall()
+                .small()
                 .flex_none()
                 .icon(lucide("refresh-cw"))
                 .tooltip(t!("charts.refresh"))
@@ -215,8 +280,16 @@ fn page_header(
             )))
             .w_full()
             .gap_1p5()
-            .overflow_x_scroll()
-            .children(charts.iter().map(|c| {
+            .children(charts.iter().take(slots).enumerate().map(|(i, c)| {
+                let c = if i + 1 == slots {
+                    charts
+                        .iter()
+                        .skip(slots)
+                        .find(|item| Some(item.id.as_str()) == active_chart_id)
+                        .unwrap_or(c)
+                } else {
+                    c
+                };
                 let selected = active_chart_id == Some(c.id.as_str());
                 chart_selector_card(state, active_pid, c, selected, cx)
             }))
@@ -226,7 +299,7 @@ fn page_header(
             .w_full()
             .gap_1p5()
             .overflow_hidden()
-            .children((0..6).map(|_| Skeleton::new().h(sz(34.)).w(sz(126.)).rounded_lg()))
+            .children((0..slots).map(|_| Skeleton::new().h(sz(52.)).flex_1().rounded_lg()))
             .into_any_element(),
         _ => div().into_any_element(),
     };
@@ -243,11 +316,6 @@ fn page_header(
         let title = summary
             .map(|s| s.name.clone())
             .unwrap_or_else(|| active_pid.name().into_owned());
-        let cover_url = summary.and_then(|s| s.cover_url.clone()).or_else(|| {
-            ready_chart
-                .and_then(|c| c.entries.first())
-                .and_then(|e| e.track.album.cover_url.clone())
-        });
         let update_hint = summary.and_then(|s| s.update_hint.as_deref()).or_else(|| {
             active_summary
                 .as_ref()
@@ -287,23 +355,17 @@ fn page_header(
         let empty = track_count == 0;
 
         h_flex()
-            .px(sz(8.))
-            .py(sz(5.))
-            .gap(sz(8.))
+            .gap_4()
             .items_center()
-            .rounded(sz(10.))
-            .bg(theme.secondary.opacity(0.45))
-            .border_1()
-            .border_color(theme.border.opacity(0.65))
-            .child(cover(cover_url.as_deref(), 34., cx))
+            .pt_1()
             .child(
                 v_flex()
-                    .flex_1()
+                    .gap_1()
                     .min_w_0()
                     .child(
                         div()
                             .id("active-chart-title")
-                            .text_sm()
+                            .text_lg()
                             .font_semibold()
                             .truncate()
                             .child(title)
@@ -329,7 +391,7 @@ fn page_header(
                     .child(
                         Button::new("charts-hero-play")
                             .primary()
-                            .xsmall()
+                            .small()
                             .icon(own_icon(own::PLAY))
                             .label(t!("charts.play_all"))
                             .disabled(empty)
@@ -341,7 +403,7 @@ fn page_header(
                     .child(
                         Button::new("charts-hero-shuffle")
                             .outline()
-                            .xsmall()
+                            .small()
                             .icon(lucide("shuffle"))
                             .label(t!("tracks.shuffle"))
                             .disabled(empty)
@@ -360,9 +422,9 @@ fn page_header(
     v_flex()
         .w_full()
         .px_8()
-        .pt_3()
+        .pt_4()
         .pb_1()
-        .gap(sz(6.))
+        .gap_3()
         .child(title_row)
         .child(charts_strip)
         .when_some(hero_bar, |d, bar| d.child(bar))
@@ -384,9 +446,9 @@ fn chart_selector_card(
     let cid = chart.id.clone();
 
     let thumb: AnyElement = match chart.cover_url.as_deref() {
-        Some(url) => cover(Some(url), 22., cx),
+        Some(url) => cover(Some(url), 36., cx),
         None => div()
-            .size(sz(22.))
+            .size(sz(36.))
             .flex_none()
             .rounded(sz(5.))
             .bg(brand_color.opacity(0.14))
@@ -404,22 +466,23 @@ fn chart_selector_card(
             pid.key(),
             chart.id
         )))
-        .w(sz(126.))
-        .h(sz(34.))
-        .flex_none()
+        .flex_1()
+        .min_w_0()
+        .max_w(sz(218.))
+        .h(sz(52.))
         .px(sz(7.))
-        .gap(sz(6.))
+        .gap_2()
         .items_center()
         .rounded(sz(10.))
         .cursor_pointer()
         .border_1()
         .when(selected, |d| {
             d.bg(accent.opacity(0.10))
-                .border_color(accent.opacity(0.55))
+                .border_color(accent.opacity(0.42))
         })
         .when(!selected, |d| {
             d.bg(theme.secondary.opacity(0.35))
-                .border_color(theme.border.opacity(0.55))
+                .border_color(transparent_black())
                 .hover(|h| {
                     h.bg(theme.secondary.opacity(0.75))
                         .border_color(theme.border)
@@ -436,7 +499,8 @@ fn chart_selector_card(
         .child(thumb)
         .child(
             div()
-                .text_xs()
+                .text_sm()
+                .min_w_0()
                 .truncate()
                 .when(selected, |d| d.font_semibold().text_color(accent))
                 .child(chart.name.clone()),
@@ -469,7 +533,7 @@ fn charts_column_header(has_trends: bool, cx: &App) -> impl IntoElement {
         .child(div().flex_1().min_w_0().child(t!("tracks.col_title")))
         .child(
             div()
-                .w(sz(SONG_ALBUM_WIDTH))
+                .w(relative(SONG_ALBUM_WIDTH))
                 .flex_none()
                 .child(t!("tracks.col_album")),
         )
