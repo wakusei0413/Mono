@@ -3,12 +3,10 @@
 use std::sync::Arc;
 
 use gpui_kit::*;
-use mono_core::{
-    Capability, MusicProvider, ProviderCapabilities, ProviderId, UserProfile, storage,
-};
+use mono_core::{Capability, MusicProvider, ProviderCapabilities, ProviderId, UserProfile};
 use rust_i18n::t;
 
-use super::{Account, AppEvent, AppState, Load, Route, session_file};
+use super::{Account, AppEvent, AppState, Load, Route};
 
 impl AppState {
     // --------------------------------------------------------------- accounts
@@ -56,7 +54,8 @@ impl AppState {
         };
         account.restoring = true;
         let p = account.provider.clone();
-        self.io(
+        self.account_io(
+            id,
             cx,
             async move { p.current_user().await },
             move |this, res, cx| {
@@ -88,9 +87,11 @@ impl AppState {
         );
     }
 
-    /// Raise the re-login prompt for accounts whose provider flagged its
+    /// Persist any provider session that was silently renewed in memory, and
+    /// raise the re-login prompt for accounts whose provider flagged its
     /// session as rejected.
     pub(super) fn check_sessions(&mut self, cx: &mut Context<Self>) {
+        self.flush_updated_sessions();
         let newly: Vec<ProviderId> = self
             .accounts
             .iter()
@@ -104,6 +105,18 @@ impl AppState {
         for id in newly {
             log::info!("{} session rejected at runtime", id.name());
             self.mark_session_expired(id, cx);
+        }
+    }
+
+    pub(super) fn flush_updated_sessions(&mut self) {
+        for id in self.available_providers() {
+            let a = &self.accounts[&id];
+            if a.provider
+                .session_health()
+                .is_some_and(|h| h.take_updated())
+            {
+                self.persist_session(id);
+            }
         }
     }
 
@@ -131,7 +144,8 @@ impl AppState {
             .map(|(id, a)| (*id, a.provider.clone()))
             .collect();
         for (id, p) in live {
-            self.io(
+            self.account_io(
+                id,
                 cx,
                 async move { p.keep_alive().await },
                 move |this, res, cx| match res {
@@ -145,25 +159,33 @@ impl AppState {
         }
     }
 
-    fn clear_session_expired(&mut self, id: ProviderId) {
-        if let Some(a) = self.accounts.get_mut(&id) {
-            a.expired = false;
-            if let Some(h) = a.provider.session_health() {
-                h.reset();
-            }
-        }
-    }
-
-    /// Called by the login dialog once the QR code was confirmed.
-    pub fn on_login_confirmed(&mut self, id: ProviderId, cx: &mut Context<Self>) {
-        self.clear_session_expired(id);
-        self.persist_session(id);
-        let Some(p) = self.provider(id) else { return };
-        self.io(
+    pub(crate) fn verify_login(
+        &mut self,
+        id: ProviderId,
+        client: Arc<dyn MusicProvider>,
+        expected: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let p = client.clone();
+        self.account_io(
+            id,
             cx,
             async move { p.current_user().await },
             move |this, res, cx| match res {
                 Ok(Some(user)) => {
+                    if expected.as_ref().is_some_and(|uid| {
+                        *uid != user.id || !this.profiles(id).iter().any(|(u, _)| u.id == *uid)
+                    }) {
+                        cx.emit(AppEvent::Error(t!("state.login_no_account").into_owned()));
+                        return;
+                    }
+                    this.persist_session(id);
+                    if let Err(e) = this.save_profile(id, user.clone(), client.as_ref()) {
+                        cx.emit(AppEvent::Error(e.to_string()));
+                        return;
+                    }
+                    this.accounts.insert(id, Account::new(client));
+                    this.reset_library(id, cx);
                     cx.emit(AppEvent::Notify(
                         t!(
                             "state.logged_in",
@@ -181,7 +203,6 @@ impl AppState {
             },
         );
     }
-
     fn on_user(&mut self, id: ProviderId, user: UserProfile, cx: &mut Context<Self>) {
         let Some(account) = self.accounts.get_mut(&id) else {
             return;
@@ -217,7 +238,8 @@ impl AppState {
 
         let p2 = p.clone();
         let user_id = uid.clone();
-        self.io(
+        self.account_io(
+            id,
             cx,
             async move { p2.user_playlists(&user_id).await },
             move |this, res, cx| match res {
@@ -236,7 +258,8 @@ impl AppState {
             },
         );
         let p2 = p.clone();
-        self.io(
+        self.account_io(
+            id,
             cx,
             async move { p2.liked_track_ids(&uid).await },
             move |this, res, _| {
@@ -252,21 +275,28 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn logout(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+    pub(super) fn logout(&mut self, id: ProviderId, cx: &mut Context<Self>) {
         let Some(account) = self.accounts.get_mut(&id) else {
             return;
         };
         account.provider.logout();
-        account.user = None;
-        account.expired = false;
-        if let Some(h) = account.provider.session_health() {
-            h.reset();
+        if let Some(client) = Self::new_client(id) {
+            *account = Account::new(client);
         }
-        account.playlists.clear();
-        account.liked.clear();
-        account.saved_albums.clear();
-        account.followed_artists.clear();
-        storage::remove(&session_file(id));
+        self.reset_library(id, cx);
+        if id == self.primary() {
+            self.load_home(cx);
+        }
+        cx.emit(AppEvent::Notify(
+            t!("state.logged_out", provider = id.name()).into_owned(),
+        ));
+        cx.notify();
+    }
+
+    fn reset_library(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        if id == self.primary() {
+            self.home = Load::Idle;
+        }
         let _ = self.db.clear_provider_cache(id);
         self.pages.clear();
         // Leave pages that belong to the signed-out account.
@@ -286,23 +316,38 @@ impl AppState {
             self.route = Route::Home;
             cx.emit(AppEvent::Navigated);
         }
-        if id == self.primary() {
-            self.load_home(cx);
-        }
-        cx.emit(AppEvent::Notify(
-            t!("state.logged_out", provider = id.name()).into_owned(),
-        ));
-        cx.notify();
     }
 
-    pub(super) fn persist_session(&self, id: ProviderId) {
-        if let Some(s) = self
-            .accounts
-            .get(&id)
-            .and_then(|a| a.provider.export_session())
-        {
-            let _ = storage::save_secret(&session_file(id), &s);
+    pub(super) fn persist_session(&mut self, id: ProviderId) {
+        if id == ProviderId::Local {
+            return;
         }
+        if let Some(user) = self.account(id).and_then(|a| a.user.clone())
+            && let Some(p) = self.provider(id)
+            && let Err(e) = self.save_profile(id, user, p.as_ref())
+        {
+            log::error!("{}: {e}", id.key());
+        }
+    }
+
+    pub(super) fn account_io<
+        T: Send + 'static,
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    >(
+        &self,
+        id: ProviderId,
+        cx: &mut Context<Self>,
+        fut: F,
+        done: impl FnOnce(&mut Self, anyhow::Result<T>, &mut Context<Self>) + 'static,
+    ) {
+        let Some(client) = self.provider(id) else {
+            return;
+        };
+        self.io(cx, fut, move |this, result, cx| {
+            if this.provider(id).is_some_and(|p| Arc::ptr_eq(&client, &p)) {
+                done(this, result, cx);
+            }
+        });
     }
 
     /// Choose which platform drives the home page (and default search).

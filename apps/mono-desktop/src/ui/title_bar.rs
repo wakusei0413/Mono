@@ -116,6 +116,7 @@ impl MonoApp {
         let can_back = s.can_go_back();
         let update_status = s.update.status.clone();
         let in_settings = self.is_settings_open();
+        let in_accounts = self.is_accounts_open();
         let theme = cx.theme();
 
         TitleBar::new()
@@ -214,8 +215,13 @@ impl MonoApp {
                                     .py_1()
                                     .rounded(theme.radius)
                                     .cursor_pointer()
+                                    .when(in_accounts, |s| s.bg(theme.secondary_hover))
                                     .hover(|s| s.bg(theme.secondary_hover))
                                     .items_center()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new(t!("accounts.title").to_string())
+                                            .build(window, cx)
+                                    })
                                     .child(
                                         Avatar::new()
                                             .small()
@@ -224,7 +230,7 @@ impl MonoApp {
                                     )
                                     .child(div().text_sm().child(name))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_settings_window(cx);
+                                        this.open_accounts_window(cx);
                                     })),
                             ))
                         }
@@ -234,12 +240,13 @@ impl MonoApp {
                                 .label(if restoring {
                                     t!("title_bar.restoring").to_string()
                                 } else {
-                                    t!("title_bar.login", provider = primary.name()).into_owned()
+                                    t!("accounts.title").into_owned()
                                 })
                                 .ghost()
+                                .selected(in_accounts)
                                 .loading(restoring)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_login(primary, window, cx);
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_accounts_window(cx);
                                 })),
                         )),
                     })

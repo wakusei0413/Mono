@@ -1,18 +1,16 @@
 //! Standalone settings window and music-source (account + local folder) management.
 
+use std::rc::Rc;
+
 use super::selection::AnimatedButtonExt as _;
-use gpui_kit::component::avatar::Avatar;
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme, Colorize as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
-    TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,11 +21,10 @@ use rust_i18n::t;
 use crate::assets::own;
 use crate::i18n::Language;
 use crate::state::{AppEvent, AppState};
-use crate::theme::{ACCENT_PRESETS, AppearanceMode, MonoTheme, hsla_to_hex};
+use crate::theme::AppearanceMode;
 use crate::updater::{UpdateChannel, UpdateStatus};
 
-use super::login::open_login_dialog;
-use super::widgets::{lucide, own_icon, sz, thumb};
+use super::widgets::{lucide, own_icon, sz};
 use super::{CloseSettings, MonoApp};
 
 const SCALES: [(f32, &str); 5] = [
@@ -473,16 +470,9 @@ impl MonoApp {
 pub(super) struct SettingsWindow {
     state: Entity<AppState>,
     image_cache: Entity<crate::image_cache::LruImageCache>,
+    open_accounts: Rc<dyn Fn(&mut App)>,
     focus: FocusHandle,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
-    accent_picker: Entity<ColorPickerState>,
-    radius_slider: Entity<SliderState>,
-    cover_radius_slider: Entity<SliderState>,
-    font_size_slider: Entity<SliderState>,
-    lyric_font_size_slider: Entity<SliderState>,
-    lyric_stiffness_slider: Entity<SliderState>,
-    scroll_smoothness_slider: Entity<SliderState>,
-    scroll_distance_slider: Entity<SliderState>,
     _touch: Option<crate::touch::WindowsTouch>,
     _subscriptions: Vec<Subscription>,
 }
@@ -491,6 +481,7 @@ impl SettingsWindow {
     pub(super) fn new(
         state: Entity<AppState>,
         image_cache: Entity<crate::image_cache::LruImageCache>,
+        open_accounts: Rc<dyn Fn(&mut App)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -503,73 +494,6 @@ impl SettingsWindow {
         });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-
-        let initial_theme = state.read(cx).settings.theme.clone();
-        let accent_picker =
-            cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_theme.accent()));
-        let radius_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(16.0)
-                .step(1.0)
-                .default_value(initial_theme.radius)
-        });
-        let cover_radius_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(20.0)
-                .step(1.0)
-                .default_value(initial_theme.cover_radius)
-        });
-        let font_size_slider = cx.new(|_| {
-            SliderState::new()
-                .min(12.0)
-                .max(20.0)
-                .step(1.0)
-                .default_value(initial_theme.font_size)
-        });
-        let lyric_font_size_slider = cx.new(|_| {
-            SliderState::new()
-                .min(18.0)
-                .max(40.0)
-                .step(1.0)
-                .default_value(initial_theme.lyric_font_size)
-        });
-        let lyric_stiffness_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.04)
-                .max(0.40)
-                .step(0.01)
-                .default_value(initial_theme.lyric_scroll_stiffness)
-        });
-        let scroll_smoothness_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.0)
-                .max(0.15)
-                .step(0.005)
-                .default_value(initial_theme.scroll_smoothness)
-        });
-        let scroll_distance_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.5)
-                .max(4.0)
-                .step(0.1)
-                .default_value(initial_theme.scroll_wheel_distance)
-        });
-
-        let bind_slider = |cx: &mut Context<Self>,
-                           slider: &Entity<SliderState>,
-                           apply: fn(&mut MonoTheme, f32)| {
-            cx.subscribe(slider, move |this, _, event: &SliderEvent, cx| {
-                let (val, persist) = match event {
-                    SliderEvent::Change(v) => (v.end(), false),
-                    SliderEvent::Release(v) => (v.end(), true),
-                };
-                this.state.update(cx, |s, cx| {
-                    s.update_theme_field(persist, |t| apply(t, val), cx)
-                });
-            })
-        };
 
         let subscriptions = vec![
             cx.observe_in(&state, window, |_, _, _, cx| cx.notify()),
@@ -590,377 +514,104 @@ impl SettingsWindow {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(
-                &accent_picker,
-                window,
-                |this, _, event: &ColorPickerEvent, _, cx| {
-                    if let ColorPickerEvent::Change(Some(color)) = event {
-                        let hex = hsla_to_hex(*color);
-                        this.state
-                            .update(cx, |s, cx| s.set_theme_accent(hex, true, cx));
-                    }
-                },
-            ),
-            bind_slider(cx, &radius_slider, |t, v| t.radius = v),
-            bind_slider(cx, &cover_radius_slider, |t, v| t.cover_radius = v),
-            bind_slider(cx, &font_size_slider, |t, v| t.font_size = v),
-            bind_slider(cx, &lyric_font_size_slider, |t, v| t.lyric_font_size = v),
-            bind_slider(cx, &lyric_stiffness_slider, |t, v| {
-                t.lyric_scroll_stiffness = v
-            }),
-            bind_slider(cx, &scroll_smoothness_slider, |t, v| {
-                t.scroll_smoothness = v
-            }),
-            bind_slider(cx, &scroll_distance_slider, |t, v| {
-                t.scroll_wheel_distance = v
-            }),
         ];
 
         Self {
             state,
             image_cache,
+            open_accounts,
             focus,
             smooth_scroll: Default::default(),
-            accent_picker,
-            radius_slider,
-            cover_radius_slider,
-            font_size_slider,
-            lyric_font_size_slider,
-            lyric_stiffness_slider,
-            scroll_smoothness_slider,
-            scroll_distance_slider,
             _touch: crate::touch::WindowsTouch::install(window, cx),
             _subscriptions: subscriptions,
         }
-    }
-
-    fn sync_theme_controls(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let theme = self.state.read(cx).settings.theme.clone();
-        self.accent_picker
-            .update(cx, |p, cx| p.set_value(theme.accent(), window, cx));
-        self.radius_slider
-            .update(cx, |s, cx| s.set_value(theme.radius, window, cx));
-        self.cover_radius_slider
-            .update(cx, |s, cx| s.set_value(theme.cover_radius, window, cx));
-        self.font_size_slider
-            .update(cx, |s, cx| s.set_value(theme.font_size, window, cx));
-        self.lyric_font_size_slider
-            .update(cx, |s, cx| s.set_value(theme.lyric_font_size, window, cx));
-        self.lyric_stiffness_slider.update(cx, |s, cx| {
-            s.set_value(theme.lyric_scroll_stiffness, window, cx)
-        });
-        self.scroll_smoothness_slider
-            .update(cx, |s, cx| s.set_value(theme.scroll_smoothness, window, cx));
-        self.scroll_distance_slider.update(cx, |s, cx| {
-            s.set_value(theme.scroll_wheel_distance, window, cx)
-        });
     }
 
     #[inline(never)]
     fn render_appearance_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.clone();
         let mono = self.state.read(cx).settings.theme.clone();
-        let smooth_enabled = mono.scroll_smoothness > 0.0;
-
-        let mode_label = |mode: AppearanceMode| -> String {
-            match mode {
-                AppearanceMode::Light => t!("settings.theme_mode_light").into_owned(),
-                AppearanceMode::Dark => t!("settings.theme_mode_dark").into_owned(),
-                AppearanceMode::System => t!("settings.theme_mode_system").into_owned(),
-            }
-        };
-        let mode_row = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .children(AppearanceMode::ALL.iter().map(|&mode| {
-                let state = state.clone();
-                let selected = mono.mode == mode;
-                Button::new(SharedString::from(format!("theme-mode-{}", mode.key())))
-                    .label(mode_label(mode))
-                    .animated_selection(selected, cx)
-                    .on_click(move |_, window, cx| {
-                        state.update(cx, |s, cx| s.set_theme_mode(mode, Some(window), cx))
-                    })
-            }));
-
-        let featured_colors: Vec<Hsla> = ACCENT_PRESETS
-            .iter()
-            .filter_map(|hex| Hsla::parse_hex(hex).ok())
-            .collect();
-        let accent_controls = h_flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .children(ACCENT_PRESETS.iter().enumerate().map(|(i, &hex)| {
-                let color = Hsla::parse_hex(hex).unwrap_or(cx.theme().primary);
-                let selected = mono.accent.eq_ignore_ascii_case(hex);
-                let state = state.clone();
-                let picker = self.accent_picker.clone();
-                div()
-                    .id(("accent-swatch", i))
-                    .size(sz(24.))
-                    .rounded_full()
-                    .bg(color)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_2()
-                    .border_color(if selected {
-                        cx.theme().foreground
-                    } else {
-                        color.darken(0.12)
-                    })
-                    .hover(|s| s.border_color(cx.theme().foreground))
-                    .when(selected, |d| {
-                        d.child(
-                            div()
-                                .size(sz(7.))
-                                .rounded_full()
-                                .bg(cx.theme().primary_foreground),
-                        )
-                    })
-                    .on_click(move |_, window, cx| {
-                        picker.update(cx, |p, cx| p.set_value(color, window, cx));
-                        state.update(cx, |s, cx| s.set_theme_accent(hex.to_string(), true, cx));
-                    })
-            }))
-            .child(
-                div().w(sz(136.)).child(
-                    ColorSelect::new(&self.accent_picker)
-                        .small()
-                        .featured_colors(featured_colors),
-                ),
-            );
-
-        let slider_row = |label: &str,
-                          hint: &str,
-                          slider_state: &Entity<SliderState>,
-                          value_text: String,
-                          disabled: bool,
-                          divider: bool,
-                          cx: &App| {
-            let muted = cx.theme().muted_foreground;
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .flex_wrap()
-                .justify_between()
-                .items_center()
-                .gap_x_4()
-                .gap_y_2()
-                .py_3()
-                .when(divider, |d| d.border_b_1().border_color(cx.theme().border))
-                .when(disabled, |d| d.opacity(0.5))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(sz(200.))
-                        .gap_0p5()
-                        .child(div().font_semibold().child(label.to_string()))
-                        .child(
-                            div()
-                                .w_full()
-                                .text_sm()
-                                .text_color(muted)
-                                .child(hint.to_string()),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(sz(170.))
-                                .child(Slider::new(slider_state).disabled(disabled)),
-                        )
-                        .child(
-                            div()
-                                .w(sz(56.))
-                                .text_right()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(if disabled {
-                                    muted
-                                } else {
-                                    cx.theme().foreground
-                                })
-                                .child(value_text),
-                        ),
-                )
-        };
-
-        let group_card = |cx: &App| {
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .px_5()
-                .py_1()
-                .rounded(cx.theme().radius_lg)
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().background)
-        };
-
-        let shape_type_card = group_card(cx)
-            .child(slider_row(
-                t!("settings.theme_radius").as_ref(),
-                t!("settings.theme_radius_hint").as_ref(),
-                &self.radius_slider,
-                format!("{:.0} px", mono.radius),
-                false,
-                true,
-                cx,
-            ))
-            .child(slider_row(
-                t!("settings.theme_cover_radius").as_ref(),
-                t!("settings.theme_cover_radius_hint").as_ref(),
-                &self.cover_radius_slider,
-                format!("{:.0} px", mono.cover_radius),
-                false,
-                true,
-                cx,
-            ))
-            .child(slider_row(
-                t!("settings.theme_font_size").as_ref(),
-                t!("settings.theme_font_size_hint").as_ref(),
-                &self.font_size_slider,
-                format!("{:.0} px", mono.font_size),
-                false,
-                true,
-                cx,
-            ))
-            .child(slider_row(
-                t!("settings.theme_lyric_font_size").as_ref(),
-                t!("settings.theme_lyric_font_size_hint").as_ref(),
-                &self.lyric_font_size_slider,
-                format!("{:.0} px", mono.lyric_font_size),
-                false,
-                false,
-                cx,
-            ));
-
-        let smoothness_label = if smooth_enabled {
-            format!("{:.0} ms", mono.scroll_smoothness * 1000.0)
-        } else {
-            t!("common.off").into_owned()
-        };
         let muted = cx.theme().muted_foreground;
-        let motion_card = group_card(cx)
+
+        let mode_row = h_flex().flex_wrap().gap_2().children(
+            [AppearanceMode::Light, AppearanceMode::Dark]
+                .into_iter()
+                .map(|mode| {
+                    let state = state.clone();
+                    let selected = mono.mode == mode;
+                    Button::new(SharedString::from(format!("theme-mode-{}", mode.key())))
+                        .label(match mode {
+                            AppearanceMode::Light => t!("settings.theme_mode_light"),
+                            AppearanceMode::Dark => t!("settings.theme_mode_dark"),
+                        })
+                        .animated_selection(selected, cx)
+                        .on_click(move |_, window, cx| {
+                            state.update(cx, |s, cx| s.set_theme_mode(mode, Some(window), cx))
+                        })
+                }),
+        );
+
+        let motion_enabled = !mono.reduce_motion;
+        let motion_toggle = {
+            let state = state.clone();
+            div()
+                .id("motion-effects-toggle")
+                .w(sz(48.))
+                .h(sz(28.))
+                .p(sz(3.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_start()
+                .bg(if motion_enabled {
+                    cx.theme().primary
+                } else {
+                    muted
+                })
+                .child(
+                    div()
+                        .size(sz(22.))
+                        .rounded_full()
+                        .bg(cx.theme().background)
+                        .when(motion_enabled, |d| d.ml(sz(20.))),
+                )
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| {
+                        s.update_theme_field(true, |t| t.reduce_motion = !t.reduce_motion, cx)
+                    });
+                })
+        };
+
+        v_flex()
+            .w_full()
+            .min_w_0()
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .flex_wrap()
                     .justify_between()
-                    .items_center()
+                    .items_end()
                     .gap_x_4()
                     .gap_y_2()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                    .mt_8()
+                    .mb_3()
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w(sz(200.))
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .font_semibold()
-                                    .child(t!("settings.theme_reduce_motion")),
-                            )
+                            .gap_1()
+                            .child(div().font_bold().text_lg().child(t!("settings.theme")))
                             .child(
                                 div()
                                     .w_full()
                                     .text_sm()
                                     .text_color(muted)
-                                    .child(t!("settings.theme_reduce_motion_hint")),
+                                    .child(t!("settings.theme_hint")),
                             ),
-                    )
-                    .child({
-                        let state = state.clone();
-                        Switch::new("reduce-motion")
-                            .checked(mono.reduce_motion)
-                            .on_click(move |on, _, cx| {
-                                let on = *on;
-                                state.update(cx, |s, cx| {
-                                    s.update_theme_field(true, |t| t.reduce_motion = on, cx)
-                                });
-                            })
-                    }),
-            )
-            .child(slider_row(
-                t!("settings.theme_lyric_stiffness").as_ref(),
-                t!("settings.theme_lyric_stiffness_hint").as_ref(),
-                &self.lyric_stiffness_slider,
-                format!("{:.2}", mono.lyric_scroll_stiffness),
-                false,
-                true,
-                cx,
-            ))
-            .child(slider_row(
-                t!("settings.theme_scroll_smoothness").as_ref(),
-                t!("settings.theme_scroll_smoothness_hint").as_ref(),
-                &self.scroll_smoothness_slider,
-                smoothness_label,
-                false,
-                true,
-                cx,
-            ))
-            .child(slider_row(
-                t!("settings.theme_scroll_distance").as_ref(),
-                t!("settings.theme_scroll_distance_hint").as_ref(),
-                &self.scroll_distance_slider,
-                format!("{:.1}×", mono.scroll_wheel_distance),
-                !smooth_enabled,
-                false,
-                cx,
-            ));
-
-        let header = h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .justify_between()
-            .items_end()
-            .gap_x_4()
-            .gap_y_2()
-            .mt_8()
-            .mb_3()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(sz(200.))
-                    .gap_1()
-                    .child(div().font_bold().text_lg().child(t!("settings.theme")))
-                    .child(
-                        div()
-                            .w_full()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(t!("settings.theme_hint")),
                     ),
             )
-            .child(
-                Button::new("reset-theme")
-                    .small()
-                    .outline()
-                    .icon(lucide("rotate-ccw"))
-                    .label(t!("settings.theme_reset"))
-                    .disabled(mono.is_default())
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.state
-                            .update(cx, |s, cx| s.reset_theme(Some(window), cx));
-                        this.sync_theme_controls(window, cx);
-                    })),
-            );
-
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .child(header)
             .child(
                 v_flex()
                     .gap_3()
@@ -971,17 +622,14 @@ impl SettingsWindow {
                         cx,
                     ))
                     .child(settings_row(
-                        t!("settings.theme_accent").as_ref(),
-                        t!("settings.theme_accent_hint").as_ref(),
-                        accent_controls.into_any_element(),
+                        t!("settings.theme_motion").as_ref(),
+                        t!("settings.theme_motion_hint").as_ref(),
+                        motion_toggle.into_any_element(),
                         cx,
-                    ))
-                    .child(shape_type_card)
-                    .child(motion_card),
+                    )),
             )
             .into_any_element()
     }
-
     #[inline(never)]
     fn render_about_and_updates(&self, cx: &App) -> AnyElement {
         let state = self.state.clone();
@@ -1736,268 +1384,184 @@ impl SettingsWindow {
     fn render_sources_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.clone();
         let s = self.state.read(cx);
-        let primary = s.primary();
-        let available = s.available_providers();
+        let id = ProviderId::Local;
         let local_folders = s.local_folders.clone();
         let local_count = s.local_track_count;
         let local_scanning = s.local_scanning;
         let local_enriching = s.local_enriching;
         let muted = cx.theme().muted_foreground;
-        // ---- Music sources (implemented providers first, coming-soon below)
-        let mut sources = v_flex().gap_3();
-        let mut ordered_providers: Vec<ProviderId> = ProviderId::ALL.to_vec();
-        ordered_providers.sort_by_key(|id| !available.contains(id));
-        for id in ordered_providers {
-            let implemented = available.contains(&id);
-            let caps = s.provider_caps(id);
+        let online_providers: Vec<ProviderId> = s
+            .available_providers()
+            .into_iter()
+            .filter(|&pid| s.provider_caps(pid).requires_login)
+            .collect();
+        let connected_platforms = online_providers
+            .iter()
+            .filter(|&&pid| {
+                s.account(pid)
+                    .is_some_and(|a| a.user.is_some() && !a.expired)
+            })
+            .count();
+        let accounts_summary = t!(
+            "accounts.connected_summary",
+            connected = connected_platforms,
+            total = online_providers.len()
+        )
+        .into_owned();
+        let open_accounts = self.open_accounts.clone();
 
-            // Local music gets a dedicated folder-management card.
-            if id == ProviderId::Local && implemented {
-                let status_text = if local_scanning {
-                    t!("settings.scanning_folders").into_owned()
-                } else if local_enriching {
-                    t!("settings.local_scanning", count = local_count).into_owned()
-                } else if local_folders.is_empty() {
-                    t!("settings.no_folders").into_owned()
-                } else {
-                    t!(
-                        "settings.folder_summary",
-                        folders = local_folders.len(),
-                        songs = local_count
-                    )
-                    .into_owned()
-                };
+        let mut sources = v_flex().gap_3().child(
+            card(cx)
+                .justify_between()
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_4()
+                        .items_center()
+                        .child(
+                            div()
+                                .size(sz(44.))
+                                .flex_none()
+                                .rounded(sz(12.))
+                                .bg(cx.theme().secondary)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(cx.theme().foreground)
+                                .child(lucide("users").size(sz(20.))),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(div().font_semibold().child(t!("accounts.title")))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(accounts_summary),
+                                ),
+                        ),
+                )
+                .child(
+                    Button::new("open-accounts-window")
+                        .outline()
+                        .label(t!("accounts.manage_btn"))
+                        .on_click(move |_, _, cx| (open_accounts)(cx)),
+                ),
+        );
+        let status_text = if local_scanning {
+            t!("settings.scanning_folders").into_owned()
+        } else if local_enriching {
+            t!("settings.local_scanning", count = local_count).into_owned()
+        } else if local_folders.is_empty() {
+            t!("settings.no_folders").into_owned()
+        } else {
+            t!(
+                "settings.folder_summary",
+                folders = local_folders.len(),
+                songs = local_count
+            )
+            .into_owned()
+        };
 
-                let folder_rows = v_flex().gap_2().children(local_folders.iter().map(|path| {
-                    let p_remove = path.clone();
-                    let state = state.clone();
-                    let label = path.display().to_string();
+        let folder_rows = v_flex().gap_2().children(local_folders.iter().map(|path| {
+            let p_remove = path.clone();
+            let state = state.clone();
+            let label = path.display().to_string();
+            h_flex()
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().secondary)
+                .child(lucide("folder").small().text_color(muted))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
+                .child(
+                    Button::new(SharedString::from(format!("rm-dir-{}", path.display())))
+                        .icon(lucide("trash"))
+                        .ghost()
+                        .xsmall()
+                        .tooltip(t!("settings.remove_folder"))
+                        .on_click(move |_, _, cx| {
+                            let p = p_remove.clone();
+                            state.update(cx, |s, cx| s.remove_local_folder(p, cx));
+                        }),
+                )
+        }));
+
+        let state_scan = state.clone();
+        sources = sources.child(
+            v_flex()
+                .w_full()
+                .px_5()
+                .py_4()
+                .gap_4()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().background)
+                .child(
                     h_flex()
                         .w_full()
-                        .px_3()
-                        .py_2()
-                        .gap_3()
-                        .items_center()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().secondary)
-                        .child(lucide("folder").small().text_color(muted))
-                        .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
-                        .child(
-                            Button::new(SharedString::from(format!("rm-dir-{}", path.display())))
-                                .icon(lucide("trash"))
-                                .ghost()
-                                .xsmall()
-                                .tooltip(t!("settings.remove_folder"))
-                                .on_click(move |_, _, cx| {
-                                    let p = p_remove.clone();
-                                    state.update(cx, |s, cx| s.remove_local_folder(p, cx));
-                                }),
-                        )
-                }));
-
-                let state_scan = state.clone();
-                sources = sources.child(
-                    v_flex()
-                        .w_full()
-                        .px_5()
-                        .py_4()
                         .gap_4()
-                        .rounded(cx.theme().radius_lg)
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().background)
+                        .items_center()
+                        .child(badge(id))
                         .child(
-                            h_flex()
-                                .w_full()
-                                .gap_4()
-                                .items_center()
-                                .child(badge(id))
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(div().font_semibold().child(id.name()))
                                 .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_1()
-                                        .child(div().font_semibold().child(id.name()))
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(muted)
-                                                .truncate()
-                                                .child(status_text),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            Button::new("local-rescan")
-                                                .icon(lucide("refresh-cw"))
-                                                .label(t!("tracks.rescan"))
-                                                .outline()
-                                                .disabled(
-                                                    local_scanning || local_folders.is_empty(),
-                                                )
-                                                .on_click(move |_, _, cx| {
-                                                    state_scan
-                                                        .update(cx, |s, cx| s.rescan_local(cx));
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("local-add-folder")
-                                                .icon(lucide("folder-plus"))
-                                                .label(t!("tracks.add_folder"))
-                                                .primary()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    pick_local_folders_for(this.state.clone(), cx)
-                                                })),
-                                        ),
+                                    div()
+                                        .text_sm()
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(status_text),
                                 ),
                         )
-                        .when(!local_folders.is_empty(), |d| d.child(folder_rows))
-                        .when(local_folders.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(t!("settings.local_formats")),
-                            )
-                        }),
-                );
-                continue;
-            }
-
-            let account = s.account(id);
-            let user = account.and_then(|a| a.user.clone());
-            let restoring = account.is_some_and(|a| a.restoring);
-
-            let status: AnyElement = if !implemented {
-                Tag::secondary()
-                    .child(t!("settings.coming_soon"))
-                    .into_any_element()
-            } else if let Some(u) = &user {
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        Avatar::new()
-                            .small()
-                            .name(u.nickname.clone())
-                            .when_some(u.avatar_url.clone(), |a, url| a.src(thumb(&url, 28.))),
-                    )
-                    .child(div().text_sm().child(u.nickname.clone()))
-                    .child(Tag::success().small().child(t!("settings.connected")))
-                    .into_any_element()
-            } else if restoring {
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(t!("settings.restoring"))
-                    .into_any_element()
-            } else {
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(t!("settings.not_signed_in"))
-                    .into_any_element()
-            };
-
-            let mut actions = h_flex().gap_2().items_center();
-            if implemented {
-                if caps.has(mono_core::Capability::Home) {
-                    if id == primary {
-                        actions = actions.child(
-                            Tag::primary()
-                                .outline()
-                                .small()
-                                .child(t!("settings.home_source")),
-                        );
-                    } else {
-                        let state = state.clone();
-                        actions = actions.child(
-                            Button::new(SharedString::from(format!("primary-{}", id.key())))
-                                .label(t!("settings.set_home_source"))
-                                .outline()
-                                .on_click(move |_, _, cx| {
-                                    state.update(cx, |s, cx| s.set_primary(id, cx))
-                                }),
-                        );
-                    }
-                }
-                if user.is_some() {
-                    let state = state.clone();
-                    actions = actions.child(
-                        Button::new(SharedString::from(format!("logout-{}", id.key())))
-                            .label(t!("settings.logout"))
-                            .outline()
-                            .on_click(move |_, window, cx| {
-                                let state = state.clone();
-                                window.open_alert_dialog(cx, move |alert, _, _| {
-                                    let state = state.clone();
-                                    alert
-                                        .title(t!("settings.logout_title", provider = id.name()))
-                                        .description(t!("settings.logout_desc"))
-                                        .confirm()
-                                        .ok_text(t!("settings.logout"))
-                                        .ok_variant(ButtonVariant::Danger)
-                                        .on_ok(move |_, _, cx| {
-                                            state.update(cx, |s, cx| s.logout(id, cx));
-                                            true
-                                        })
-                                });
-                            }),
-                    );
-                } else if !restoring {
-                    let login_label = match caps.login_methods.first() {
-                        Some(mono_core::LoginMethod::Qr(_)) => t!("settings.qr_login"),
-                        Some(mono_core::LoginMethod::OAuthPkce) => t!("settings.browser_login"),
-                        _ => t!("settings.login_account"),
-                    };
-                    actions = actions.child(
-                        Button::new(SharedString::from(format!("login-{}", id.key())))
-                            .primary()
-                            .label(login_label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                open_login_dialog(this.state.clone(), id, window, cx)
-                            })),
-                    );
-                }
-            }
-
-            sources = sources.child(
-                card(cx)
-                    .when(!implemented, |c| c.opacity(0.6))
-                    .child(badge(id))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().font_semibold().child(id.name()))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(id.description()),
-                            ),
-                    )
-                    .child(status)
-                    .child(actions),
-            );
-        }
-
-        v_flex()
-            .child(
-                section(
-                    t!("settings.sources_title").as_ref(),
-                    Some(t!("settings.sources_hint").as_ref()),
-                    cx,
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    Button::new("local-rescan")
+                                        .icon(lucide("refresh-cw"))
+                                        .label(t!("tracks.rescan"))
+                                        .outline()
+                                        .disabled(local_scanning || local_folders.is_empty())
+                                        .on_click(move |_, _, cx| {
+                                            state_scan.update(cx, |s, cx| s.rescan_local(cx));
+                                        }),
+                                )
+                                .child(
+                                    Button::new("local-add-folder")
+                                        .icon(lucide("folder-plus"))
+                                        .label(t!("tracks.add_folder"))
+                                        .primary()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            pick_local_folders_for(this.state.clone(), cx)
+                                        })),
+                                ),
+                        ),
                 )
-                .mt_2(),
-            )
-            .child(sources)
-            .into_any_element()
+                .when(!local_folders.is_empty(), |d| d.child(folder_rows))
+                .when(local_folders.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(t!("settings.local_formats")),
+                    )
+                }),
+        );
+        sources.into_any_element()
     }
 
     fn render_playback_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2549,6 +2113,29 @@ impl SettingsWindow {
             .child(
                 v_flex()
                     .gap_3()
+                    .child(row(
+                        t!("settings.sidebar_position").as_ref(),
+                        "",
+                        h_flex()
+                            .gap_2()
+                            .children(
+                                [
+                                    (false, t!("settings.side_left")),
+                                    (true, t!("settings.side_right")),
+                                ]
+                                .into_iter()
+                                .map(|(right, label)| {
+                                    let state = state.clone();
+                                    Button::new(if right { "side-right" } else { "side-left" })
+                                        .label(label)
+                                        .animated_selection(s.settings.sidebar_right == right, cx)
+                                        .on_click(move |_, _, cx| {
+                                            state.update(cx, |s, cx| s.position_sidebar(right, cx))
+                                        })
+                                }),
+                            )
+                            .into_any_element(),
+                    ))
                     .child(row(
                         t!("settings.language").as_ref(),
                         t!("settings.language_hint").as_ref(),

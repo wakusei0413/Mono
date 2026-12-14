@@ -85,6 +85,7 @@ enum Phase {
 pub struct LoginView {
     state: Entity<AppState>,
     provider_id: ProviderId,
+    client: std::sync::Arc<dyn mono_core::MusicProvider>,
     methods: &'static [LoginMethod],
     method: LoginMethod,
     phase: Phase,
@@ -108,6 +109,7 @@ impl LoginView {
         let mut this = Self {
             state,
             provider_id,
+            client: AppState::new_client(provider_id).expect("online provider"),
             methods,
             method,
             phase: Phase::Loading,
@@ -157,9 +159,7 @@ impl LoginView {
         };
         cx.notify();
 
-        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
-            return;
-        };
+        let provider = self.client.clone();
         let provider_id = self.provider_id;
         let title = t!("login.title", provider = provider_id.name()).into_owned();
 
@@ -231,8 +231,9 @@ impl LoginView {
 
             let _ = this.update_in(cx, |v, window, cx| match res {
                 Ok(Ok(())) => {
-                    v.state
-                        .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                    v.state.update(cx, |s, cx| {
+                        s.verify_login(v.provider_id, v.client.clone(), None, cx)
+                    });
                     window.close_dialog(cx);
                 }
                 Ok(Err(e)) => {
@@ -302,10 +303,7 @@ impl LoginView {
         };
         cx.notify();
 
-        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
-            return;
-        };
-        let provider_id = self.provider_id;
+        let provider = self.client.clone();
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
             let p = provider.clone();
             let res = runtime::handle()
@@ -313,8 +311,9 @@ impl LoginView {
                 .await;
             let _ = this.update_in(cx, |v, window, cx| match res {
                 Ok(Ok(())) => {
-                    v.state
-                        .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                    v.state.update(cx, |s, cx| {
+                        s.verify_login(v.provider_id, v.client.clone(), None, cx)
+                    });
                     window.close_dialog(cx);
                 }
                 Ok(Err(e)) => {
@@ -368,10 +367,7 @@ impl LoginView {
         };
         cx.notify();
 
-        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
-            return;
-        };
-        let provider_id = self.provider_id;
+        let provider = self.client.clone();
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
             let p = provider.clone();
             let res = runtime::handle()
@@ -379,8 +375,9 @@ impl LoginView {
                 .await;
             let _ = this.update_in(cx, |v, window, cx| match res {
                 Ok(Ok(())) => {
-                    v.state
-                        .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                    v.state.update(cx, |s, cx| {
+                        s.verify_login(v.provider_id, v.client.clone(), None, cx)
+                    });
                     window.close_dialog(cx);
                 }
                 Ok(Err(e)) => {
@@ -415,12 +412,7 @@ impl LoginView {
             self.phase = Phase::Form(self.new_form(prev, window, cx));
             return;
         }
-        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
-            self.phase = Phase::Failed(
-                t!("login.unsupported", provider = self.provider_id.name()).into_owned(),
-            );
-            return;
-        };
+        let provider = self.client.clone();
         let provider_id = self.provider_id;
         let method = self.method;
         self._poll = Some(cx.spawn_in(window, async move |this, cx| {
@@ -540,8 +532,9 @@ impl LoginView {
                         .await;
                     let _ = this.update_in(cx, |v, window, cx| match res {
                         Ok(Ok(())) => {
-                            v.state
-                                .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                            v.state.update(cx, |s, cx| {
+                                s.verify_login(v.provider_id, v.client.clone(), None, cx)
+                            });
                             window.close_dialog(cx);
                         }
                         Ok(Err(e)) => {
@@ -640,8 +633,9 @@ impl LoginView {
                             }
                         }
                         LoginStatus::Confirmed => {
-                            v.state
-                                .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                            v.state.update(cx, |s, cx| {
+                                s.verify_login(v.provider_id, v.client.clone(), None, cx)
+                            });
                             window.close_dialog(cx);
                             return true;
                         }
@@ -728,9 +722,7 @@ impl LoginView {
     }
 
     fn send_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
-            return;
-        };
+        let provider = self.client.clone();
         let Phase::Form(f) = &mut self.phase else {
             return;
         };
@@ -797,11 +789,8 @@ impl LoginView {
     }
 
     fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(provider) = self.state.read(cx).provider(self.provider_id) else {
-            return;
-        };
+        let provider = self.client.clone();
         let method = self.method;
-        let provider_id = self.provider_id;
         let Phase::Form(f) = &mut self.phase else {
             return;
         };
@@ -840,8 +829,9 @@ impl LoginView {
                 .and_then(|r| r);
             let _ = this.update_in(cx, |v, window, cx| match res {
                 Ok(()) => {
-                    v.state
-                        .update(cx, |s, cx| s.on_login_confirmed(provider_id, cx));
+                    v.state.update(cx, |s, cx| {
+                        s.verify_login(v.provider_id, v.client.clone(), None, cx)
+                    });
                     window.close_dialog(cx);
                 }
                 Err(e) => {

@@ -25,7 +25,8 @@ impl AppState {
         let caps = p.capabilities();
         if caps.has(Capability::SavedAlbums) {
             let p2 = p.clone();
-            self.io(
+            self.account_io(
+                id,
                 cx,
                 async move { p2.saved_albums().await },
                 move |this, res, _| {
@@ -39,7 +40,8 @@ impl AppState {
             );
         }
         if caps.has(Capability::FollowedArtists) {
-            self.io(
+            self.account_io(
+                id,
                 cx,
                 async move { p.followed_artists().await },
                 move |this, res, _| {
@@ -64,7 +66,8 @@ impl AppState {
         ) else {
             return;
         };
-        self.io(
+        self.account_io(
+            id,
             cx,
             async move { p.user_playlists(&uid).await },
             move |this, res, _| {
@@ -161,7 +164,8 @@ impl AppState {
         cx.notify();
 
         let call_id = id.clone();
-        self.io(
+        self.account_io(
+            pid,
             cx,
             async move {
                 match route_kind {
@@ -415,7 +419,8 @@ impl AppState {
             return false;
         };
         let display_name = name.clone();
-        self.io(
+        self.account_io(
+            pid,
             cx,
             async move { p.create_playlist(&name).await },
             move |this, res, cx| match res {
@@ -477,7 +482,8 @@ impl AppState {
             .map(|pl| pl.name.clone());
         let tid = track.id().to_string();
         let pl_id = playlist_id.clone();
-        self.io(
+        self.account_io(
+            pid,
             cx,
             async move { p.add_to_playlist(&pl_id, &tid).await },
             move |this, res, cx| match res {
@@ -532,7 +538,8 @@ impl AppState {
 
         let pl_id = playlist_id.clone();
         let tid = track_id.clone();
-        self.io(
+        self.account_io(
+            pid,
             cx,
             async move { p.remove_from_playlist(&pl_id, &tid).await },
             move |this, res, cx| match res {
@@ -604,7 +611,8 @@ impl AppState {
             return;
         }
         let p = account.provider.clone();
-        self.io(
+        self.account_io(
+            id,
             cx,
             async move { p.liked_track_ids(&uid).await },
             move |this, res, _| {
@@ -779,7 +787,8 @@ impl AppState {
         cx.notify();
 
         let rollback_key = like_key;
-        self.io(
+        self.account_io(
+            pid,
             cx,
             async move { p.set_liked(&id, like).await },
             move |this, res, cx| match res {

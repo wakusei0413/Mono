@@ -1,3 +1,4 @@
+mod accounts;
 mod audio_controls;
 mod charts;
 mod collection;
@@ -52,6 +53,7 @@ actions!(
         FocusSearch,
         OpenSettings,
         CloseSettings,
+        CloseAccounts,
         QuitApp
     ]
 );
@@ -75,6 +77,12 @@ pub fn bind_keys(cx: &mut App) {
             "escape",
             CloseSettings,
             Some("SettingsWindow && !Input && !PopupMenu"),
+        ),
+        KeyBinding::new("ctrl-w", CloseAccounts, Some("AccountsWindow")),
+        KeyBinding::new(
+            "escape",
+            CloseAccounts,
+            Some("AccountsWindow && !Input && !PopupMenu"),
         ),
     ]);
 }
@@ -290,6 +298,8 @@ pub struct MonoApp {
     perf_hud: bool,
     /// Open standalone Settings window, if any (single-instance).
     settings_window: Rc<Cell<Option<AnyWindowHandle>>>,
+    /// Open standalone Accounts window, if any (single-instance).
+    accounts_window: Rc<Cell<Option<AnyWindowHandle>>>,
     main_window: AnyWindowHandle,
     /// Open floating Mini Player window, if any.
     mini_window: Rc<Cell<Option<AnyWindowHandle>>>,
@@ -306,12 +316,6 @@ impl MonoApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::instance::register_main_window(window);
         let state = cx.new(AppState::new);
-        {
-            let theme = state.read(cx).settings.theme.clone();
-            if theme.mode == crate::theme::AppearanceMode::System {
-                crate::theme::apply(&theme, Some(window), cx);
-            }
-        }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search.placeholder")));
         let comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("comments.input_placeholder")));
@@ -331,6 +335,7 @@ impl MonoApp {
         let force_quit = Rc::new(Cell::new(false));
         let window_hidden = Rc::new(Cell::new(false));
         let settings_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
+        let accounts_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
         let main_window = window.window_handle();
         let mini_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
         let desktop_lyrics_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
@@ -349,6 +354,7 @@ impl MonoApp {
             let force_quit_close = force_quit.clone();
             let hidden_close = window_hidden.clone();
             let settings_close = settings_window.clone();
+            let accounts_close = accounts_window.clone();
             let mini_close = mini_window.clone();
             let lyrics_close = desktop_lyrics_window.clone();
             window.on_window_should_close(cx, move |window, cx| {
@@ -362,7 +368,7 @@ impl MonoApp {
                     return false;
                 }
                 state_close.update(cx, |s, _| s.prepare_for_quit());
-                for slot in [&settings_close, &mini_close, &lyrics_close] {
+                for slot in [&settings_close, &accounts_close, &mini_close, &lyrics_close] {
                     if let Some(handle) = slot.take() {
                         let _ = handle.update(cx, |_, w, _| w.remove_window());
                     }
@@ -375,12 +381,6 @@ impl MonoApp {
         }
 
         let subscriptions = vec![
-            cx.observe_window_appearance(window, |this, window, cx| {
-                let theme = this.state.read(cx).settings.theme.clone();
-                if theme.mode == crate::theme::AppearanceMode::System {
-                    crate::theme::apply(&theme, Some(window), cx);
-                }
-            }),
             // Back in the foreground: pick up library changes made in other
             // clients (likes, collected playlists / albums …).
             cx.observe_window_activation(window, |this, window, cx| {
@@ -551,6 +551,7 @@ impl MonoApp {
             frame_stats: motion::FrameStats::new(),
             perf_hud: std::env::var_os("MONO_DEV_PERF").is_some(),
             settings_window,
+            accounts_window,
             main_window,
             mini_window,
             desktop_lyrics_window,
@@ -597,9 +598,13 @@ impl MonoApp {
             }
         });
 
-        // Dev shortcut: `MONO_DEV_ROUTE=settings` opens the standalone settings window.
-        if std::env::var("MONO_DEV_ROUTE").is_ok_and(|v| v == "settings") {
-            cx.defer_in(window, |this, _, cx| this.open_settings_window(cx));
+        // Dev shortcuts: `MONO_DEV_ROUTE=settings|accounts` open the standalone windows.
+        if let Ok(route) = std::env::var("MONO_DEV_ROUTE") {
+            match route.as_str() {
+                "settings" => cx.defer_in(window, |this, _, cx| this.open_settings_window(cx)),
+                "accounts" => cx.defer_in(window, |this, _, cx| this.open_accounts_window(cx)),
+                _ => {}
+            }
         }
 
         // Dev shortcut: `MONO_DEV_SUGGEST=<keyword>` (or `=` for hot searches)
@@ -725,6 +730,10 @@ impl MonoApp {
 
         let state = self.state.clone();
         let image_cache = self.image_cache.clone();
+        let app_weak = cx.entity().downgrade();
+        let open_accounts: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+            let _ = app_weak.update(cx, |this, cx| this.open_accounts_window(cx));
+        });
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(820.), px(700.)), cx)),
             window_min_size: Some(size(px(640.), px(520.))),
@@ -737,7 +746,9 @@ impl MonoApp {
         };
 
         match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| settings::SettingsWindow::new(state, image_cache, window, cx))
+            cx.new(|cx| {
+                settings::SettingsWindow::new(state, image_cache, open_accounts, window, cx)
+            })
         }) {
             Ok((handle, view)) => {
                 self.settings_window.set(Some(handle));
@@ -754,6 +765,63 @@ impl MonoApp {
 
     fn close_settings_window(&self, cx: &mut App) {
         if let Some(handle) = self.settings_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    pub(super) fn is_accounts_open(&self) -> bool {
+        self.accounts_window.get().is_some()
+    }
+
+    pub(super) fn open_accounts_window(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.open_accounts_window_now(cx));
+        })
+        .detach();
+    }
+
+    fn open_accounts_window_now(&self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.accounts_window.get() {
+            let brought = handle.update(cx, |_, window, cx| {
+                show_window_from_tray(window, cx);
+            });
+            if brought.is_ok() {
+                return;
+            }
+            self.accounts_window.set(None);
+        }
+
+        let state = self.state.clone();
+        let image_cache = self.image_cache.clone();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(780.), px(540.)), cx)),
+            window_min_size: Some(size(px(640.), px(440.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("Mono - {}", t!("accounts.title")).into()),
+                ..gpui_kit::component::TitleBar::title_bar_options()
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        };
+
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| accounts::AccountsWindow::new(state, image_cache, window, cx))
+        }) {
+            Ok((handle, view)) => {
+                self.accounts_window.set(Some(handle));
+                cx.observe_release(&view, |this, _, cx| {
+                    this.accounts_window.set(None);
+                    cx.notify();
+                })
+                .detach();
+                cx.notify();
+            }
+            Err(e) => log::error!("failed to open accounts window: {e}"),
+        }
+    }
+
+    fn close_accounts_window(&self, cx: &mut App) {
+        if let Some(handle) = self.accounts_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
@@ -976,6 +1044,7 @@ impl MonoApp {
         self.state.update(cx, |s, _| s.prepare_for_quit());
         self.force_quit.set(true);
         self.close_settings_window(cx);
+        self.close_accounts_window(cx);
         self.close_floating_windows(cx);
         // Drop tray & hotkeys cleanly before quitting.
         self.hotkeys = None;
@@ -1357,6 +1426,9 @@ impl Render for MonoApp {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .when(self.state.read(cx).settings.sidebar_right, |row| {
+                        row.flex_row_reverse()
+                    })
                     .child(self.render_sidebar(window, cx))
                     .child(
                         div()

@@ -19,6 +19,8 @@ gpui_kit::assets::icon_assets!(
         Volume2,
         VolumeX,
         House,
+        Users,
+        Settings,
         Clock,
         Disc3,
         Library,
@@ -117,6 +119,14 @@ const OWN: &[(&str, &[u8])] = &[
 ];
 
 pub struct Assets;
+
+#[test]
+fn provider_panel_icons_are_available() {
+    for name in ["users", "settings", "house", "plus", "trash", "ellipsis", "log-out"] {
+        let path = format!("icons/{name}.svg");
+        assert!(Assets.load(&path).unwrap().is_some_and(|data| !data.is_empty()), "missing {path}");
+    }
+}
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {

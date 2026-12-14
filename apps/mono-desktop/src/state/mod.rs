@@ -6,12 +6,14 @@ mod accounts;
 mod cache;
 mod charts;
 mod comments;
+mod imports;
 mod library;
 mod local;
 mod lyrics;
 mod matching;
 mod navigation;
 mod playback;
+mod profiles;
 mod search;
 mod settings;
 mod types;
@@ -23,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow};
 use gpui_kit::*;
@@ -72,8 +74,9 @@ const RADIO_RETRY: Duration = Duration::from_secs(30);
 
 /// How often provider session flags are checked.
 const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
-/// Session renewal cadence, in [`SESSION_CHECK_INTERVAL`] ticks (30 min).
-const KEEP_ALIVE_EVERY_TICKS: u32 = 15 * 60;
+/// Session renewal cadence, measured in wall-clock time so sleep / hibernate
+/// wakeups trigger a renewal promptly instead of waiting another 30 minutes.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// Minimum gap between background library syncs (playlists, likes, albums…).
 const LIBRARY_SYNC_GAP: Duration = Duration::from_secs(15);
@@ -84,6 +87,7 @@ pub struct AppState {
     /// Implemented providers. Platforms in `ProviderId::ALL` that are
     /// missing here are shown as "coming soon" in settings.
     accounts: BTreeMap<ProviderId, Account>,
+    profiles: BTreeMap<ProviderId, profiles::Profiles>,
     local: Arc<LocalProvider>,
     /// Disk LRU cache shared with the rodio engine.
     audio_cache: Arc<AudioCache>,
@@ -159,6 +163,7 @@ pub struct AppState {
     pub local_track_count: usize,
     pub local_playlists: Vec<LocalPlaylist>,
     pub local_scanning: bool,
+    pub importing_audio: bool,
     pub local_enriching: bool,
     /// Mono cross-platform hybrid playlists stored locally in SQLite.
     pub hybrid_playlists: Vec<HybridPlaylistRecord>,
@@ -223,29 +228,30 @@ impl AppState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let db = Database::shared();
         let mut accounts = BTreeMap::new();
-        let netease: Arc<dyn MusicProvider> = Arc::new(NetEaseProvider::new());
-        let qqmusic: Arc<dyn MusicProvider> = Arc::new(QqMusicProvider::new());
-        let ytmusic: Arc<dyn MusicProvider> = Arc::new(YouTubeMusicProvider::new());
-        let spotify: Arc<dyn MusicProvider> = Arc::new(SpotifyProvider::new());
-        let applemusic: Arc<dyn MusicProvider> = Arc::new(AppleMusicProvider::new());
-        let bilibili: Arc<dyn MusicProvider> = Arc::new(BilibiliProvider::new());
+        let mut profiles = BTreeMap::new();
+        for &id in ProviderId::ALL.iter() {
+            if let Some(client) = Self::new_client(id) {
+                accounts.insert(id, Account::new(client));
+            }
+        }
         let local = Arc::new(LocalProvider::with_db(db.clone()));
         let local_provider: Arc<dyn MusicProvider> = local.clone();
-        accounts.insert(ProviderId::NetEase, Account::new(netease));
-        accounts.insert(ProviderId::QqMusic, Account::new(qqmusic));
-        accounts.insert(ProviderId::YouTubeMusic, Account::new(ytmusic));
-        accounts.insert(ProviderId::Spotify, Account::new(spotify));
-        accounts.insert(ProviderId::AppleMusic, Account::new(applemusic));
-        accounts.insert(ProviderId::Bilibili, Account::new(bilibili));
         accounts.insert(ProviderId::Local, Account::new(local_provider));
         for (id, account) in &mut accounts {
-            if account.provider.capabilities().requires_login
-                && let Some(session) = storage::load_secret_and_migrate(&session_file(*id))
-            {
-                account.provider.import_session(&session);
-                // Local-First hydration: populate cached profile & library immediately
-                // while `restore_account` verifies and refreshes in the background.
-                if let Some(user) = db.load_account_profile(*id) {
+            if !account.provider.capabilities().requires_login {
+                continue;
+            }
+            let list = match profiles::Profiles::load(*id, &db) {
+                Ok(list) => list,
+                Err(e) => {
+                    log::error!("{}: {e}", id.key());
+                    continue;
+                }
+            };
+            if let Some((user, session)) = list.current() {
+                account.provider.import_session(session);
+                account.user = Some(user.clone());
+                if let Some(user) = db.load_account_profile(*id).filter(|u| u.id == user.id) {
                     account.user = Some(user);
                     if let Some(playlists) =
                         db.load_collection::<Vec<PlaylistSummary>>(*id, "playlists")
@@ -266,7 +272,10 @@ impl AppState {
                         account.followed_artists = artists;
                     }
                 }
+            } else if let Some(session) = storage::load_secret(&session_file(*id)) {
+                account.provider.import_session(&session);
             }
+            profiles.insert(*id, list);
         }
 
         let mut settings: Settings = db.kv_get(SETTINGS_KV_KEY).unwrap_or_default();
@@ -438,14 +447,26 @@ impl AppState {
             }
         });
 
-        // Session health: notice rejected sessions within a couple of seconds,
-        // and renew sessions (QQ musickey, NetEase token) every half hour.
+        // Session health: notice rejected / silently renewed sessions within a
+        // couple of seconds, and renew sessions (QQ musickey, NetEase token)
+        // every half hour (using wall-clock time so sleep/hibernate wakes up
+        // straight into a renewal).
         let session_watch = cx.spawn(async move |this, cx| {
-            let mut ticks: u32 = 0;
+            let mut last_keep_alive = SystemTime::now();
             loop {
                 cx.background_executor().timer(SESSION_CHECK_INTERVAL).await;
-                ticks = ticks.wrapping_add(1);
-                let renew = ticks.is_multiple_of(KEEP_ALIVE_EVERY_TICKS);
+                let now = SystemTime::now();
+                let renew = match now.duration_since(last_keep_alive) {
+                    Ok(elapsed) => elapsed >= KEEP_ALIVE_INTERVAL,
+                    // System clock jumped backwards: reset anchor without skipping forever.
+                    Err(_) => {
+                        last_keep_alive = now;
+                        false
+                    }
+                };
+                if renew {
+                    last_keep_alive = now;
+                }
                 let ok = this.update(cx, |this, cx| {
                     this.check_sessions(cx);
                     if renew {
@@ -472,6 +493,7 @@ impl AppState {
         let mut this = Self {
             db,
             accounts,
+            profiles,
             local,
             audio_cache,
             backends: vec![engine],
@@ -513,6 +535,7 @@ impl AppState {
             local_track_count,
             local_playlists,
             local_scanning: false,
+            importing_audio: false,
             local_enriching: false,
             hybrid_playlists,
             route: Route::Home,
@@ -680,6 +703,7 @@ impl AppState {
 
     /// Save playback state and cleanly stop playback backends right before the process exits.
     pub fn prepare_for_quit(&mut self) {
+        self.flush_updated_sessions();
         self.save_playback();
         for backend in &self.backends {
             backend.shutdown();
