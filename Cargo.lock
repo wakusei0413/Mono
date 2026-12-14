@@ -5244,7 +5244,7 @@ dependencies = [
 
 [[package]]
 name = "mono-audio"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aes",
  "anyhow",
@@ -5265,7 +5265,7 @@ dependencies = [
 
 [[package]]
 name = "mono-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5281,7 +5281,7 @@ dependencies = [
 
 [[package]]
 name = "mono-desktop"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -5305,6 +5305,7 @@ dependencies = [
  "qrcode",
  "raw-window-handle",
  "reqwest",
+ "roxmltree 0.21.2",
  "rust-i18n",
  "semver",
  "serde",
@@ -5323,7 +5324,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-applemusic"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5342,7 +5343,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-bilibili"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5361,7 +5362,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-local"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5383,7 +5384,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-netease"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "aes",
  "anyhow",
@@ -5408,7 +5409,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-qqmusic"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5431,7 +5432,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-spotify"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5455,7 +5456,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-ytmusic"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",

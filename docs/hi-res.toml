@@ -1,0 +1,2 @@
+name = "Hi-Res"
+query = "%samplerate% GREATER 48000"
