@@ -242,6 +242,8 @@ fn track_count(n: usize) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub sidebar_right: bool,
+    pub library_extensions: Vec<(String, String)>,
     /// When the queue runs out, keep playing similar songs.
     pub autoplay: bool,
     /// Loudness normalization from the platforms' gain data.
@@ -317,6 +319,8 @@ impl Default for Settings {
             quality: Quality::Higher,
             mode: PlayMode::RepeatAll,
             ui_scale: 1.0,
+            sidebar_right: false,
+            library_extensions: Vec::new(),
             primary: ProviderId::NetEase,
             sidebar_toggled: BTreeSet::new(),
             close_to_tray: true,

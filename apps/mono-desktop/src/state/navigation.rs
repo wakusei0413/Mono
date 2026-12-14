@@ -282,7 +282,8 @@ impl AppState {
             return;
         };
         cx.notify();
-        self.io(
+        self.account_io(
+            pid,
             cx,
             async move { p.artist_tracks(&id, offset, 50).await },
             move |this, res, cx| {
@@ -344,7 +345,8 @@ impl AppState {
             ) && let Some(p) = self.provider(pid)
             {
                 self.artist_albums.insert(key.clone(), Load::Loading);
-                self.io(
+                self.account_io(
+                    pid,
                     cx,
                     async move { p.artist_albums(&id).await },
                     move |this, res, _| {
@@ -379,21 +381,26 @@ impl AppState {
             }
         }
         let had_home = matches!(self.home, Load::Ready(_));
-        self.io(cx, async move { p.home().await }, move |this, res, _| {
-            if this.primary() != primary {
-                return;
-            }
-            match res {
-                Ok(s) => {
-                    let _ = this.db.save_collection(primary, "home", &s);
-                    this.home = Load::Ready(s);
+        self.account_io(
+            primary,
+            cx,
+            async move { p.home().await },
+            move |this, res, _| {
+                if this.primary() != primary {
+                    return;
                 }
-                Err(_) if had_home && matches!(this.home, Load::Ready(_)) => {}
-                Err(e) => {
-                    this.home = Load::Failed(e.to_string());
+                match res {
+                    Ok(s) => {
+                        let _ = this.db.save_collection(primary, "home", &s);
+                        this.home = Load::Ready(s);
+                    }
+                    Err(_) if had_home && matches!(this.home, Load::Ready(_)) => {}
+                    Err(e) => {
+                        this.home = Load::Failed(e.to_string());
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     pub(super) fn ensure_loaded(&mut self, route: &Route, force: bool, cx: &mut Context<Self>) {
@@ -487,7 +494,8 @@ impl AppState {
             | Route::FollowedArtists
             | Route::HybridPlaylist(_)
             | Route::Recent => {}
-            Route::Daily(_) => self.io(
+            Route::Daily(_) => self.account_io(
+                provider_id,
                 cx,
                 async move {
                     let tracks = p.daily_tracks().await?;
@@ -504,7 +512,8 @@ impl AppState {
                 },
                 done,
             ),
-            Route::Radio(_) => self.io(
+            Route::Radio(_) => self.account_io(
+                provider_id,
                 cx,
                 async move {
                     // Stations hand out a few tracks per call: fill a screen.
@@ -532,7 +541,8 @@ impl AppState {
                 },
                 done,
             ),
-            Route::Playlist(pid, id) => self.io(
+            Route::Playlist(pid, id) => self.account_io(
+                provider_id,
                 cx,
                 async move {
                     let pl = p.playlist(&id).await?;
@@ -563,7 +573,8 @@ impl AppState {
                 let kind = self.search_kind;
                 self.load_search(keyword, kind, force, cx);
             }
-            Route::Album(_, id) => self.io(
+            Route::Album(_, id) => self.account_io(
+                provider_id,
                 cx,
                 async move {
                     let (album, tracks) = p.album(&id).await?;
@@ -584,7 +595,8 @@ impl AppState {
             Route::Artist(pid, id) => {
                 self.artist_loading_more.remove(&(pid, id.clone()));
                 self.artist_exhausted.remove(&(pid, id.clone()));
-                self.io(
+                self.account_io(
+                    provider_id,
                     cx,
                     async move {
                         let (artist, tracks) = p.artist(&id).await?;

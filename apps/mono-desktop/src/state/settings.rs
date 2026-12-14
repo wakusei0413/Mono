@@ -67,40 +67,18 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_theme(
-        &mut self,
-        theme: crate::theme::MonoTheme,
-        persist: bool,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let next = theme.sanitized();
-        let changed = self.settings.theme != next;
-        if changed {
-            self.settings.theme = next;
-            crate::theme::apply(&self.settings.theme, window, cx);
-            cx.notify();
-        }
-        if persist {
-            self.save_settings();
-        }
-    }
-
     pub fn set_theme_mode(
         &mut self,
         mode: crate::theme::AppearanceMode,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let mut next = self.settings.theme.clone();
-        next.mode = mode;
-        self.set_theme(next, true, window, cx);
-    }
-
-    pub fn set_theme_accent(&mut self, accent: String, persist: bool, cx: &mut Context<Self>) {
-        let mut next = self.settings.theme.clone();
-        next.accent = accent;
-        self.set_theme(next, persist, None, cx);
+        if self.settings.theme.mode != mode {
+            self.settings.theme.mode = mode;
+            crate::theme::apply(&self.settings.theme, window, cx);
+            self.save_settings();
+            cx.notify();
+        }
     }
 
     pub fn update_theme_field(
@@ -109,13 +87,12 @@ impl AppState {
         edit: impl FnOnce(&mut crate::theme::MonoTheme),
         cx: &mut Context<Self>,
     ) {
-        let mut next = self.settings.theme.clone();
-        edit(&mut next);
-        self.set_theme(next, persist, None, cx);
-    }
-
-    pub fn reset_theme(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.set_theme(crate::theme::MonoTheme::default(), true, window, cx);
+        edit(&mut self.settings.theme);
+        crate::theme::apply(&self.settings.theme, None, cx);
+        if persist {
+            self.save_settings();
+        }
+        cx.notify();
     }
 
     pub fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
