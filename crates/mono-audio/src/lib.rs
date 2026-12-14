@@ -850,9 +850,28 @@ fn open_shared_stream(wanted: Option<&str>) -> Result<(ActiveOutput, Option<Stri
         return Ok((ActiveOutput::Shared(stream), Some(target.to_string())));
     }
     let default_name = host.default_output_device().and_then(|d| d.name().ok());
-    let mut stream = OutputStreamBuilder::from_default_device()
-        .and_then(|b| b.open_stream_or_fallback())
-        .map_err(|e| e.to_string())?;
+    let open = || OutputStreamBuilder::from_default_device().and_then(|b| b.open_stream_or_fallback());
+    let mut stream = match open() {
+        Ok(stream) => stream,
+        Err(first) => {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Ok(stream) = open() {
+                stream
+            } else {
+                for dev in host.output_devices().into_iter().flatten() {
+                    let name = dev.name().ok();
+                    if let Ok(mut stream) = OutputStreamBuilder::from_device(dev)
+                        .and_then(|b| b.open_stream_or_fallback())
+                    {
+                        log::warn!("Default output unavailable: {first}; using {name:?}");
+                        stream.log_on_drop(false);
+                        return Ok((ActiveOutput::Shared(stream), name));
+                    }
+                }
+                return Err(first.to_string());
+            }
+        }
+    };
     stream.log_on_drop(false);
     Ok((ActiveOutput::Shared(stream), default_name))
 }
