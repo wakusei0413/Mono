@@ -6,10 +6,7 @@ use mono_core::{
     Lyrics, MusicProvider, PlaybackRoute, ProviderId, Quality, SearchKind, SearchResults, Track,
 };
 
-pub(super) fn pick_best_online_match<'a>(
-    local: &Track,
-    candidates: &'a [Track],
-) -> Option<&'a Track> {
+pub fn pick_best_online_match<'a>(local: &Track, candidates: &'a [Track]) -> Option<&'a Track> {
     let norm = |s: &str| {
         s.chars()
             .filter(|c| !c.is_whitespace())
@@ -60,10 +57,7 @@ pub(super) fn pick_best_online_match<'a>(
 /// A lyrics source for `target` on another platform: a strict match, or the
 /// exact same title with a duration within two seconds (catches artist names
 /// written differently, e.g. 周杰倫 / 周杰伦 / Jay Chou).
-pub(super) fn pick_lyric_fallback<'a>(
-    target: &Track,
-    candidates: &'a [Track],
-) -> Option<&'a Track> {
+pub fn pick_lyric_fallback<'a>(target: &Track, candidates: &'a [Track]) -> Option<&'a Track> {
     if let Some(t) = pick_strict_lyric_match(target, candidates) {
         return Some(t);
     }
@@ -85,7 +79,7 @@ pub(super) fn pick_lyric_fallback<'a>(
 }
 
 /// Platforms tried, in order, for a track its own platform can't play.
-pub(super) const SUBSTITUTE_ORDER: [ProviderId; 4] = [
+pub const SUBSTITUTE_ORDER: [ProviderId; 4] = [
     ProviderId::NetEase,
     ProviderId::QqMusic,
     ProviderId::YouTubeMusic,
@@ -94,7 +88,7 @@ pub(super) const SUBSTITUTE_ORDER: [ProviderId; 4] = [
 
 /// The same recording of `target` on one of `providers`, with a full-length
 /// stream: same title, artist, version and duration (within 5 s).
-pub(super) async fn find_substitute(
+pub async fn find_substitute(
     target: &Track,
     providers: Vec<(ProviderId, Arc<dyn MusicProvider>)>,
     quality: Quality,
@@ -134,10 +128,7 @@ pub(super) async fn find_substitute(
     None
 }
 
-pub(super) fn pick_strict_lyric_match<'a>(
-    target: &Track,
-    candidates: &'a [Track],
-) -> Option<&'a Track> {
+pub fn pick_strict_lyric_match<'a>(target: &Track, candidates: &'a [Track]) -> Option<&'a Track> {
     let norm = |s: &str| {
         s.chars()
             .filter(|c| !c.is_whitespace())
@@ -213,7 +204,7 @@ pub(super) fn pick_strict_lyric_match<'a>(
         })
 }
 
-pub(super) fn serialize_lyrics_lrc(lyrics: &Lyrics) -> (String, Option<String>) {
+pub fn serialize_lyrics_lrc(lyrics: &Lyrics) -> (String, Option<String>) {
     let fmt_stamp = |ms: u64| {
         let mins = ms / 60_000;
         let secs = (ms % 60_000) / 1000;

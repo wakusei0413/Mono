@@ -265,9 +265,9 @@ pub struct Settings {
     /// Disk budget for cached audio streams in MiB (0 disables caching).
     pub audio_cache_mb: u64,
     /// UI language; `Auto` follows the system language.
-    pub language: crate::i18n::Language,
+    pub language: crate::preferences::Language,
     /// Preferred Velopack release channel (`Stable` or `Nightly`).
-    pub update_channel: crate::updater::UpdateChannel,
+    pub update_channel: crate::preferences::UpdateChannel,
     /// Check GitHub Releases automatically on startup and periodically in the background.
     pub auto_check_updates: bool,
     /// Launch Mono automatically at Windows sign-in (registry Run key).
@@ -307,7 +307,7 @@ pub struct Settings {
     /// Automatically switch EQ profile when the active output device changes.
     pub auto_switch_device_eq: bool,
     /// Visual appearance, colors, typography, and scroll/lyric motion preferences.
-    pub theme: crate::theme::MonoTheme,
+    pub theme: crate::preferences::MonoTheme,
 }
 
 impl Default for Settings {
@@ -326,8 +326,8 @@ impl Default for Settings {
             close_to_tray: true,
             global_hotkeys: true,
             audio_cache_mb: DEFAULT_CACHE_LIMIT_MB,
-            language: crate::i18n::Language::Auto,
-            update_channel: crate::updater::UpdateChannel::default(),
+            language: crate::preferences::Language::Auto,
+            update_channel: crate::preferences::UpdateChannel::default(),
             auto_check_updates: true,
             auto_start: true,
             auto_update: true,
@@ -347,7 +347,7 @@ impl Default for Settings {
             eq: EqConfig::flat(),
             device_eq_profiles: BTreeMap::new(),
             auto_switch_device_eq: true,
-            theme: crate::theme::MonoTheme::default(),
+            theme: crate::preferences::MonoTheme::default(),
         }
     }
 }
@@ -556,7 +556,7 @@ mod settings_tests {
     #[test]
     fn missing_language_defaults_to_auto() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(settings.language, crate::i18n::Language::Auto);
+        assert_eq!(settings.language, crate::preferences::Language::Auto);
     }
 
     #[test]
@@ -573,7 +573,7 @@ mod settings_tests {
     #[test]
     fn language_round_trips_through_settings() {
         let settings: Settings = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
-        assert_eq!(settings.language, crate::i18n::Language::En);
+        assert_eq!(settings.language, crate::preferences::Language::En);
         let text = serde_json::to_string(&settings).unwrap();
         assert!(text.contains(r#""language":"en""#));
     }

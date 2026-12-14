@@ -11,6 +11,7 @@ name = "mono"
 path = "src/main.rs"
 
 [dependencies]
+mono-runtime.workspace = true
 mono-core.workspace = true
 mono-audio.workspace = true
 mono-provider-netease.workspace = true

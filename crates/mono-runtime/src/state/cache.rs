@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use gpui_kit::Context;
+use super::Events;
 use mono_core::ProviderId;
 
 use super::{AppState, Route};
@@ -116,7 +116,7 @@ impl AppState {
 
     /// Drop cached pages for local files after a rescan/playlist edit and
     /// reload the one the user is looking at.
-    pub(super) fn invalidate_local_pages(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn invalidate_local_pages(&mut self, cx: &mut Events) {
         self.pages.retain(|r, _| {
             !matches!(
                 r,

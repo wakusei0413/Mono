@@ -1,5 +1,6 @@
 //! Small presentational helpers shared by several views.
 
+use crate::theme::ThemeExt as _;
 use gpui_kit::component::{ActiveTheme, Colorize, Icon};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;

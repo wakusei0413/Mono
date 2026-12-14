@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use super::Events;
 use mono_audio::{
     CachedAudioMeta, DEFAULT_PREFETCH_BYTES, LoadRequest, PlaybackBackend, PlaybackEvent,
     PlaybackState, PrefetchRequest, Status,
@@ -22,21 +22,9 @@ use super::{
     RESUME_DONE_PERCENT, RESUME_MIN_MS, RadioSession, Route, SleepTimer,
 };
 
-const RESUME_WINDOW_MS: u64 = 10 * 60 * 1000;
-
-fn resume_is_fresh(updated_at_ms: u64, now_ms: u64) -> bool {
-    updated_at_ms != 0
-        && now_ms
-            .checked_sub(updated_at_ms)
-            .is_some_and(|elapsed| elapsed < RESUME_WINDOW_MS)
-}
-
-fn reached_end(position: SavedPosition) -> bool {
-    position.duration_ms > 0
-        && (position.position_ms.saturating_mul(100)
-            >= position.duration_ms.saturating_mul(RESUME_DONE_PERCENT)
-            || position.duration_ms.saturating_sub(position.position_ms) <= 3_000)
-}
+#[cfg(test)]
+use crate::progress::RESUME_WINDOW_MS;
+use crate::progress::{reached_end, resume_is_fresh};
 
 impl AppState {
     fn playback_position(&self) -> SavedPosition {
@@ -195,7 +183,7 @@ impl AppState {
         }
     }
 
-    pub fn adjust_volume(&mut self, delta: f32, cx: &mut Context<Self>) {
+    pub fn adjust_volume(&mut self, delta: f32, cx: &mut Events) {
         self.set_volume(self.settings.volume + delta, cx);
     }
 
@@ -217,7 +205,7 @@ impl AppState {
     }
 
     /// Play a route's tracks now, or as soon as they finish loading.
-    pub fn play_route_when_ready(&mut self, route: Route, cx: &mut Context<Self>) {
+    pub fn play_route_when_ready(&mut self, route: Route, cx: &mut Events) {
         if let Route::Search(keyword) = &route {
             if let Load::Ready(SearchPage {
                 results: SearchResults::Tracks(tracks),
@@ -238,7 +226,7 @@ impl AppState {
         }
     }
 
-    pub fn play_list(&mut self, tracks: &[Track], start: usize, cx: &mut Context<Self>) {
+    pub fn play_list(&mut self, tracks: &[Track], start: usize, cx: &mut Events) {
         if tracks.is_empty() {
             return;
         }
@@ -275,7 +263,7 @@ impl AppState {
     }
 
     /// Start a station of songs similar to `track` (its own platform).
-    pub fn start_similar_radio(&mut self, track: Track, cx: &mut Context<Self>) {
+    pub fn start_similar_radio(&mut self, track: Track, cx: &mut Events) {
         let pid = track.key.provider;
         let Some(p) = self.provider(pid) else {
             return;
@@ -303,7 +291,7 @@ impl AppState {
         );
     }
 
-    pub fn set_autoplay(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub fn set_autoplay(&mut self, on: bool, cx: &mut Events) {
         self.settings.autoplay = on;
         self.save_settings();
         cx.notify();
@@ -311,7 +299,7 @@ impl AppState {
 
     /// Keep a station going, or continue a finished queue with similar songs
     /// (when autoplay is on): fetch the next batch shortly before the end.
-    fn maybe_extend_queue(&mut self, cx: &mut Context<Self>) {
+    fn maybe_extend_queue(&mut self, cx: &mut Events) {
         if self.radio_fetching
             || self.radio_retry_at.is_some_and(|t| t > Instant::now())
             || self.queue.mode() == PlayMode::RepeatOne
@@ -386,7 +374,7 @@ impl AppState {
         );
     }
 
-    pub fn play_shuffled(&mut self, tracks: &[Track], cx: &mut Context<Self>) {
+    pub fn play_shuffled(&mut self, tracks: &[Track], cx: &mut Events) {
         if tracks.is_empty() {
             return;
         }
@@ -403,7 +391,7 @@ impl AppState {
         self.start_current(cx);
     }
 
-    pub fn play_queue_index(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub fn play_queue_index(&mut self, index: usize, cx: &mut Events) {
         self.record_playing_position();
         if self.queue.jump_to(index).is_some() {
             self.failures = 0;
@@ -413,7 +401,7 @@ impl AppState {
 
     /// Insert `track` right after the current song (or start playing it if the
     /// queue is empty).
-    pub fn play_next(&mut self, track: Track, cx: &mut Context<Self>) {
+    pub fn play_next(&mut self, track: Track, cx: &mut Events) {
         if self.queue.is_empty() {
             self.play_list(&[track], 0, cx);
             return;
@@ -425,7 +413,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn remove_from_queue(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub fn remove_from_queue(&mut self, index: usize, cx: &mut Events) {
         let was_current = self.queue.current_index() == Some(index);
         if was_current {
             self.record_playing_position();
@@ -446,7 +434,7 @@ impl AppState {
     }
 
     /// Drag-and-drop reordering in the queue card.
-    pub fn move_in_queue(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    pub fn move_in_queue(&mut self, from: usize, to: usize, cx: &mut Events) {
         if from == to {
             return;
         }
@@ -456,7 +444,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_queue(&mut self, cx: &mut Events) {
         self.record_playing_position();
         self.queue.clear();
         self.radio = None;
@@ -499,16 +487,16 @@ impl AppState {
         self.chapters.clear();
     }
 
-    pub fn next(&mut self, cx: &mut Context<Self>) {
+    pub fn next(&mut self, cx: &mut Events) {
         self.record_playing_position();
         if self.queue.advance(false).is_some() {
             self.start_current(cx);
         }
     }
 
-    pub fn previous(&mut self, cx: &mut Context<Self>) {
+    pub fn previous(&mut self, cx: &mut Events) {
         // Like most players: restart the song if we are a few seconds in.
-        if self.status.position > Duration::from_secs(5) {
+        if crate::restart_on_previous(self.status.position) {
             self.seek(Duration::ZERO, cx);
             return;
         }
@@ -518,19 +506,19 @@ impl AppState {
         }
     }
 
-    pub fn play(&mut self, cx: &mut Context<Self>) {
+    pub fn play(&mut self, cx: &mut Events) {
         if !self.is_playing() {
             self.toggle_play(cx);
         }
     }
 
-    pub fn pause(&mut self, cx: &mut Context<Self>) {
+    pub fn pause(&mut self, cx: &mut Events) {
         if self.is_playing() {
             self.toggle_play(cx);
         }
     }
 
-    pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_play(&mut self, cx: &mut Events) {
         match self.status.state {
             PlaybackState::Playing | PlaybackState::Loading => {
                 self.record_playing_position();
@@ -570,7 +558,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
+    pub fn seek(&mut self, to: Duration, cx: &mut Events) {
         if self.loaded_generation.is_some() {
             self.backend().seek(to);
         }
@@ -582,7 +570,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn skip_by(&mut self, delta_secs: i64, cx: &mut Context<Self>) {
+    pub fn skip_by(&mut self, delta_secs: i64, cx: &mut Events) {
         if self.queue.current().is_none() {
             return;
         }
@@ -593,7 +581,7 @@ impl AppState {
         self.seek(Duration::from_millis(clamped as u64), cx);
     }
 
-    pub fn set_volume(&mut self, v: f32, cx: &mut Context<Self>) {
+    pub fn set_volume(&mut self, v: f32, cx: &mut Events) {
         self.settings.volume = v.clamp(0.0, 1.0);
         for b in &self.backends {
             b.set_volume(self.settings.volume);
@@ -602,7 +590,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_mode(&mut self, mode: PlayMode, cx: &mut Context<Self>) {
+    pub fn set_mode(&mut self, mode: PlayMode, cx: &mut Events) {
         self.settings.mode = mode;
         self.queue.set_mode(mode);
         self.clear_prefetch();
@@ -611,7 +599,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn cycle_mode(&mut self, cx: &mut Context<Self>) {
+    pub fn cycle_mode(&mut self, cx: &mut Events) {
         let next = self.settings.mode.next();
         self.set_mode(next, cx);
         cx.emit(AppEvent::Notify(next.label().into()));
@@ -629,7 +617,7 @@ impl AppState {
 
     /// Bypass local lossless auto-takeover for the currently playing online track
     /// and reload its original online stream at the current position.
-    pub fn play_original_online_stream(&mut self, cx: &mut Context<Self>) {
+    pub fn play_original_online_stream(&mut self, cx: &mut Events) {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
@@ -651,22 +639,6 @@ impl AppState {
         autoplay: bool,
         cache_key: Option<String>,
     ) -> LoadRequest {
-        let dur_ms = if track.duration_ms > 0 {
-            track.duration_ms
-        } else {
-            info.duration_ms.unwrap_or(0)
-        };
-        let duration = Duration::from_millis(dur_ms);
-        let cache_meta = cache_key.as_ref().map(|_| CachedAudioMeta {
-            format: info.format.clone(),
-            quality: info.quality,
-            bitrate: info.bitrate,
-            size: info.size,
-            duration_ms: (dur_ms > 0).then_some(dur_ms),
-            gain_mb: info.gain_mb,
-            decrypt: info.decrypt,
-            body_offset: info.body_offset,
-        });
         let (gain, replay_gain_db) = self.track_gain_pair(Some(info));
         log::debug!(
             "{}: loudness mode {:?}, gain {:?} / {:?} mB -> x{gain:.2}",
@@ -675,30 +647,15 @@ impl AppState {
             info.gain_mb,
             info.album_gain_mb
         );
-        let bitrate_kbps = (info.bitrate > 0).then_some(if info.bitrate >= 10_000 {
-            (info.bitrate / 1000) as u32
-        } else {
-            info.bitrate as u32
-        });
-        LoadRequest {
-            url: info.url.clone(),
-            size: (info.size > 0).then_some(info.size),
-            format: Some(info.format.clone()),
-            duration,
-            autoplay,
+        crate::load_request(
+            track,
+            info,
             start_at,
-            headers: info.headers.clone(),
-            range_start: Duration::from_millis(info.range_start_ms.unwrap_or(0)),
-            range_end: info.range_end_ms.map(Duration::from_millis),
+            autoplay,
             cache_key,
-            cache_meta,
             gain,
             replay_gain_db,
-            bit_depth: info.bit_depth,
-            bitrate_kbps,
-            decrypt: info.decrypt,
-            body_offset: info.body_offset,
-        }
+        )
     }
 
     fn queue_next_into_engine(
@@ -747,7 +704,7 @@ impl AppState {
         Some((matched.stream, takeover))
     }
 
-    fn start_current(&mut self, cx: &mut Context<Self>) {
+    fn start_current(&mut self, cx: &mut Events) {
         self.position_updated_at_ms = 0;
         self.expired_position_ms = None;
         let mut start_at = Duration::ZERO;
@@ -771,7 +728,7 @@ impl AppState {
         autoplay: bool,
         kind: LoadKind,
         cache_key: Option<String>,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         if info.trial && !matches!(kind, LoadKind::Refresh | LoadKind::Resume) {
             cx.emit(AppEvent::Notify(t!("state.trial_only").into_owned()));
@@ -817,7 +774,7 @@ impl AppState {
         d: DelegatedPlayback,
         start_at: Duration,
         autoplay: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let Some(backend) = self.backend_for(d.backend) else {
             let msg = t!("state.playback_unsupported", provider = d.backend.name()).into_owned();
@@ -863,7 +820,7 @@ impl AppState {
         start_at: Duration,
         autoplay: bool,
         kind: LoadKind,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let Some(track) = self.queue.current().cloned() else {
             return;
@@ -908,6 +865,12 @@ impl AppState {
         let quality = self.settings.quality;
         let cache_key = (track.key.provider != ProviderId::Local)
             .then(|| mono_audio::cache_key(track.key.provider, track.id(), quality));
+
+        if let Some(source) = crate::file_source(&track) {
+            self.lyrics = Load::Idle;
+            self.load_into_engine(&track, source, start_at, autoplay, kind, None, cx);
+            return;
+        }
 
         // Fast path 0: transparent local lossless auto-takeover for online tracks.
         if kind != LoadKind::QualitySwitch
@@ -1043,13 +1006,7 @@ impl AppState {
         }
     }
 
-    fn on_stream_failed(
-        &mut self,
-        track: &Track,
-        error: String,
-        kind: LoadKind,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_stream_failed(&mut self, track: &Track, error: String, kind: LoadKind, cx: &mut Events) {
         self.status.state = PlaybackState::Error(error.clone());
         cx.emit(AppEvent::Error(
             t!("state.track_play_failed", name = track.name, error = error).into_owned(),
@@ -1071,7 +1028,7 @@ impl AppState {
         fallback: Result<StreamSource, String>,
         start_at: Duration,
         autoplay: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let candidates: Vec<(ProviderId, Arc<dyn MusicProvider>)> = SUBSTITUTE_ORDER
             .into_iter()
@@ -1132,7 +1089,7 @@ impl AppState {
         fallback: Result<StreamSource, String>,
         start_at: Duration,
         autoplay: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         match fallback {
             Ok(preview) => self.load_into_engine(
@@ -1148,7 +1105,7 @@ impl AppState {
         }
     }
 
-    fn maybe_prefetch_next(&mut self, cx: &mut Context<Self>) {
+    fn maybe_prefetch_next(&mut self, cx: &mut Events) {
         if self.status.state != PlaybackState::Playing
             || self.active_backend != BackendKind::Engine
             || self.sleep == SleepTimer::AfterTrack
@@ -1311,7 +1268,46 @@ impl AppState {
         );
     }
 
-    pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn control(
+        &mut self,
+        cmd: crate::Command,
+        cx: &mut Events,
+    ) -> anyhow::Result<serde_json::Value> {
+        use crate::Command as C;
+        let cmd = cmd.prepare(&self.queue, &self.status)?;
+        match cmd {
+            C::Jump(i) => self.play_queue_index(i, cx),
+            C::Clear => self.clear_queue(cx),
+            C::Mode(mode) => self.set_mode(mode, cx),
+            C::History | C::Library(_) => anyhow::bail!("expected library handler"),
+            C::Status | C::Queue => {
+                return Ok(crate::snapshot(
+                    if self.headless { "headless" } else { "desktop" },
+                    &self.queue,
+                    &self.status,
+                    self.settings.volume,
+                    matches!(cmd, C::Queue),
+                ));
+            }
+            C::Play(paths) => self.play_list(&crate::files(paths), 0, cx),
+            C::Online(key) => {
+                let track = self.catalog.resolve(key);
+                self.play_list(&[track], 0, cx);
+            }
+            C::Search(..) => anyhow::bail!("unresolved request"),
+            C::Volume(v) => self.set_volume(v as f32 / 100., cx),
+            C::Takeover | C::Shutdown => anyhow::bail!("already running in desktop mode"),
+            _ if self.queue.is_empty() => anyhow::bail!("queue is empty"),
+            C::Next => self.next(cx),
+            C::Previous => self.previous(cx),
+            C::Pause => self.pause(cx),
+            C::Resume => self.play(cx),
+            C::Seek(ms) => self.seek(Duration::from_millis(ms), cx),
+        }
+        Ok(serde_json::json!({"accepted": true}))
+    }
+
+    pub(super) fn tick(&mut self, cx: &mut Events) {
         self.check_sleep_timer(cx);
         if self.expire_paused_position() {
             cx.notify();

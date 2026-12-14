@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::*;
+use super::Events;
 use mono_core::{
     AlbumSummary, ArtistSummary, Capability, HybridPlaylistRecord, MusicProvider, PlaylistSummary,
     ProviderId, Track, TrackKey, now_ms,
@@ -20,7 +20,7 @@ impl AppState {
         &mut self,
         id: ProviderId,
         p: Arc<dyn MusicProvider>,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let caps = p.capabilities();
         if caps.has(Capability::SavedAlbums) {
@@ -56,7 +56,7 @@ impl AppState {
         }
     }
 
-    fn reload_playlists(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+    fn reload_playlists(&mut self, id: ProviderId, cx: &mut Events) {
         let Some(account) = self.accounts.get(&id) else {
             return;
         };
@@ -85,7 +85,7 @@ impl AppState {
 
     /// Collect / un-collect the playlist, album or artist a page shows.
     /// Optimistic: the button flips immediately and rolls back on failure.
-    pub fn toggle_collect(&mut self, route: &Route, page: &TrackPage, cx: &mut Context<Self>) {
+    pub fn toggle_collect(&mut self, route: &Route, page: &TrackPage, cx: &mut Events) {
         let (pid, id) = match route {
             Route::Playlist(p, id) | Route::Album(p, id) | Route::Artist(p, id) => (*p, id.clone()),
             _ => return,
@@ -244,7 +244,7 @@ impl AppState {
         &mut self,
         name: String,
         initial_track: Option<Track>,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) -> bool {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -275,7 +275,7 @@ impl AppState {
         true
     }
 
-    pub fn rename_hybrid_playlist(&mut self, id: String, new_name: String, cx: &mut Context<Self>) {
+    pub fn rename_hybrid_playlist(&mut self, id: String, new_name: String, cx: &mut Events) {
         let trimmed = new_name.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -294,7 +294,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn delete_hybrid_playlist(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn delete_hybrid_playlist(&mut self, id: String, cx: &mut Events) {
         match self.db.hybrid_delete_playlist(&id) {
             Ok(()) => {
                 self.hybrid_playlists = self.db.hybrid_playlists();
@@ -316,7 +316,7 @@ impl AppState {
         &mut self,
         playlist_id: String,
         track: Track,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let pl_name = self
             .hybrid_playlist(&playlist_id)
@@ -348,7 +348,7 @@ impl AppState {
         &mut self,
         playlist_id: String,
         key: TrackKey,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         match self.db.hybrid_remove_track(&playlist_id, &key) {
             Ok(true) => {
@@ -370,7 +370,7 @@ impl AppState {
         pid: ProviderId,
         name: String,
         initial_track: Option<Track>,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) -> bool {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -456,7 +456,7 @@ impl AppState {
         pid: ProviderId,
         playlist_id: String,
         track: Track,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         if !self.provider_caps(pid).has(Capability::PlaylistWrite) {
             return;
@@ -515,7 +515,7 @@ impl AppState {
         pid: ProviderId,
         playlist_id: String,
         track_id: String,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         if !self.provider_caps(pid).has(Capability::PlaylistWrite) {
             return;
@@ -568,7 +568,7 @@ impl AppState {
 
     /// Re-fetch playlists, liked tracks, saved albums and followed artists for
     /// every signed-in account. Throttled unless `force`.
-    pub fn sync_library(&mut self, force: bool, cx: &mut Context<Self>) {
+    pub fn sync_library(&mut self, force: bool, cx: &mut Events) {
         if !force
             && self
                 .library_synced_at
@@ -592,7 +592,7 @@ impl AppState {
 
     /// Called when the window regains focus: catch up with changes made in
     /// other clients while Mono was in the background.
-    pub fn on_window_activated(&mut self, cx: &mut Context<Self>) {
+    pub fn on_window_activated(&mut self, cx: &mut Events) {
         self.sync_library(false, cx);
         let route = self.route.clone();
         if matches!(route, Route::Playlist(..)) {
@@ -600,7 +600,7 @@ impl AppState {
         }
     }
 
-    fn reload_liked(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+    fn reload_liked(&mut self, id: ProviderId, cx: &mut Events) {
         let Some(account) = self.accounts.get(&id) else {
             return;
         };
@@ -726,13 +726,13 @@ impl AppState {
         self.library_providers(Capability::PlaylistWrite)
     }
 
-    pub fn set_playlist_tab(&mut self, tab: PlaylistTab, cx: &mut Context<Self>) {
+    pub fn set_playlist_tab(&mut self, tab: PlaylistTab, cx: &mut Events) {
         self.playlist_tab = tab;
         cx.emit(AppEvent::Navigated);
         cx.notify();
     }
 
-    pub fn set_library_source(&mut self, source: Option<ProviderId>, cx: &mut Context<Self>) {
+    pub fn set_library_source(&mut self, source: Option<ProviderId>, cx: &mut Events) {
         self.library_source = source;
         cx.emit(AppEvent::Navigated);
         cx.notify();
@@ -746,7 +746,7 @@ impl AppState {
             .is_some_and(|a| a.liked.contains(&a.provider.like_key(track.id())))
     }
 
-    pub fn toggle_like(&mut self, track: &Track, cx: &mut Context<Self>) {
+    pub fn toggle_like(&mut self, track: &Track, cx: &mut Events) {
         let pid = track.key.provider;
         let requires_login = self.provider_caps(pid).requires_login;
         let Some(account) = self

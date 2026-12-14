@@ -1,419 +1,75 @@
-//! Application controller: owns the music providers, the audio player, the
-//! play queue and all loaded data. Views read it and call its methods; every
-//! user-visible change is applied optimistically before any I/O finishes.
-
-mod accounts;
-mod cache;
-mod charts;
-mod comments;
-mod imports;
-mod library;
-mod local;
-mod lyrics;
-mod matching;
-mod navigation;
-mod playback;
-mod profiles;
-mod search;
-mod settings;
-mod types;
+//! Desktop lifecycle and event delivery only.
 mod updater;
-
-pub use types::*;
-
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
-
-use anyhow::{Result, anyhow};
 use gpui_kit::*;
-use mono_audio::{AudioCache, PlaybackBackend, PlaybackState, Player, Status};
-use mono_core::db::SavedPosition;
-use mono_core::{
-    AlbumSummary, ArtistSummary, BackendKind, Capability, Chapter, Chart, ChartSummary,
-    CommentPage, Database, HomeSection, HybridPlaylistRecord, Lyrics, MusicProvider, PlayQueue,
-    PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, StreamSource, Track, TrackKey,
-    UserProfile, storage,
-};
-use mono_provider_applemusic::AppleMusicProvider;
-use mono_provider_bilibili::BilibiliProvider;
-use mono_provider_local::{LocalPlaylist, LocalProvider};
-use mono_provider_netease::NetEaseProvider;
-use mono_provider_qqmusic::QqMusicProvider;
-use mono_provider_spotify::SpotifyProvider;
-use mono_provider_ytmusic::YouTubeMusicProvider;
-
-use crate::runtime;
-
-pub const SETTINGS_KV_KEY: &str = "settings";
-/// Number of recent plays loaded into memory for the Recent page (SQLite keeps full history).
-const RECENT_DISPLAY_LIMIT: usize = 500;
-const PLAYBACK_SAVE_INTERVAL: Duration = Duration::from_secs(3);
-const PREFETCH_REMAINING: Duration = Duration::from_secs(20);
-/// Cached lyrics younger than this skip re-fetching from the provider.
-const LYRICS_CACHE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-/// Ignore resume positions earlier than this (just starting a track).
-const RESUME_MIN_MS: u64 = 5_000;
-/// Once a track reaches this percentage of its duration, clear its saved
-/// position so the next play starts from the beginning.
-const RESUME_DONE_PERCENT: u64 = 95;
-/// What the UI calls "100%": the user found 90% of the raw layout the right
-/// size, so all zoom steps are relative to that.
-pub const UI_BASE: f32 = 0.9;
-
-/// How long a loaded page counts as fresh before navigating to it again
-/// refetches it in the background.
-const PAGE_FRESH: Duration = Duration::from_secs(20);
-/// A sleep timer fades the volume out over this long before pausing.
-const SLEEP_FADE: Duration = Duration::from_secs(15);
-
-/// Wait before asking a station again after an empty or failed batch.
-const RADIO_RETRY: Duration = Duration::from_secs(30);
-
-/// How often provider session flags are checked.
-const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(2);
-/// Session renewal cadence, measured in wall-clock time so sleep / hibernate
-/// wakeups trigger a renewal promptly instead of waiting another 30 minutes.
-const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30 * 60);
-
-/// Minimum gap between background library syncs (playlists, likes, albums…).
-const LIBRARY_SYNC_GAP: Duration = Duration::from_secs(15);
-
+pub use mono_runtime::state::*;
+use std::time::Duration;
 pub struct AppState {
-    /// Local-First SQLite database shared across desktop and providers.
-    db: Arc<Database>,
-    /// Implemented providers. Platforms in `ProviderId::ALL` that are
-    /// missing here are shown as "coming soon" in settings.
-    accounts: BTreeMap<ProviderId, Account>,
-    profiles: BTreeMap<ProviderId, profiles::Profiles>,
-    local: Arc<LocalProvider>,
-    /// Disk LRU cache shared with the rodio engine.
-    audio_cache: Arc<AudioCache>,
-    /// Playback engines; the player bar and SMTC only see `backend()`.
-    backends: Vec<Arc<dyn PlaybackBackend>>,
-    active_backend: BackendKind,
-    /// Stream behind the current generation (for expiry checks).
-    current_stream: Option<StreamSource>,
-    /// Whether the current track already got one fresh URL after expiring.
-    stream_refreshed: bool,
-    /// Pre-resolved stream URL & pre-buffered audio for the upcoming track.
-    prefetched: Option<PrefetchedStream>,
-    /// Upcoming `(track, quality)` whose `stream()` call is currently in flight.
-    prefetching: Option<(TrackKey, Quality)>,
-    /// Next track already pre-loaded into the audio engine for gapless/crossfade handoff.
-    queued_next: Option<QueuedNextTrack>,
-    /// Active local lossless file transparently substituted for the current online track.
-    pub current_takeover: Option<LocalTakeoverInfo>,
-    /// If set to the current track key, skip local lossless auto-takeover for this play.
-    bypass_local_takeover: Option<TrackKey>,
-    /// Last output device name seen by per-device EQ auto-switching.
-    last_eq_device: Option<String>,
-    /// Last time playback position was written to SQLite (throttles periodic saves).
-    last_playback_save: Instant,
-    /// Time of the last playback activity at the current position.
-    position_updated_at_ms: u64,
-    /// Previous listening position shown on the current track's timeline.
-    expired_position_ms: Option<u64>,
-    /// Queue structure/cursor/mode changed since last full `playback_queue` write.
-    queue_dirty: bool,
-
-    pub home: Load<Vec<HomeSection>>,
-    /// Active platform shown in the Discover charts sidebar.
-    pub chart_provider: ProviderId,
-    /// Available charts per platform.
-    chart_lists: HashMap<ProviderId, Load<Vec<ChartSummary>>>,
-    chart_lists_loaded_at: HashMap<ProviderId, Instant>,
-    /// Selected chart id per platform.
-    chart_selected: HashMap<ProviderId, String>,
-    /// Loaded chart entries per `(platform, chart_id)`.
-    chart_details: HashMap<(ProviderId, String), Load<Arc<Chart>>>,
-    chart_loaded_at: HashMap<(ProviderId, String), Instant>,
-    pages: HashMap<Route, Load<TrackPage>>,
-    searches: HashMap<(ProviderId, String, SearchKind), Load<SearchPage>>,
-    search_loading_more: HashSet<(ProviderId, String, SearchKind)>,
-    search_exhausted: HashSet<(ProviderId, String, SearchKind)>,
-    /// Active tab on the search page.
-    pub search_kind: SearchKind,
-    /// Active source on the search page (independent of `settings.primary`).
-    /// While `search_all` is on it is the primary platform, the first section.
-    pub search_provider: ProviderId,
-    /// The search page shows every searchable platform in its own section
-    /// (see `search_platforms`) instead of a single source.
-    pub search_all: bool,
-    /// Search-box dropdown: suggestions per keyword ("" = hot searches) from
-    /// the primary platform.
-    suggestions: HashMap<String, Load<Vec<String>>>,
-
-    /// Active sub-page of the merged 歌单 page.
-    pub playlist_tab: PlaylistTab,
-    /// Platform filter on the merged library pages (`None` = all).
-    pub library_source: Option<ProviderId>,
-    /// Platform last shown for each per-platform entry (我喜欢的音乐 / 每日推荐).
-    feed_pick: HashMap<Feed, ProviderId>,
-    /// When each page in `pages` last finished loading.
-    page_loaded_at: HashMap<Route, Instant>,
-    /// Last access instant for LRU eviction of in-memory `pages`.
-    page_accessed_at: HashMap<Route, Instant>,
-    /// Last background sync of the signed-in accounts' libraries.
-    library_synced_at: Option<Instant>,
-
-    pub local_folders: Vec<PathBuf>,
-    pub local_track_count: usize,
-    pub local_playlists: Vec<LocalPlaylist>,
-    pub local_scanning: bool,
-    pub importing_audio: bool,
-    pub local_enriching: bool,
-    /// Mono cross-platform hybrid playlists stored locally in SQLite.
-    pub hybrid_playlists: Vec<HybridPlaylistRecord>,
-
-    pub route: Route,
-    back_stack: Vec<Route>,
-
-    pub queue: PlayQueue,
-    pub status: Status,
-    pub lyrics: Load<Lyrics>,
-    pub chorus_ms: Vec<u64>,
-    /// Per-track lyric timing offset in milliseconds (`+` shifts lyrics earlier).
-    pub lyric_offset_ms: i64,
-    /// Titled sections of the current track (e.g. Bilibili 分段章节).
-    pub chapters: Vec<Chapter>,
-    track_positions: HashMap<TrackKey, SavedPosition>,
-    pub settings: Settings,
+    model: mono_runtime::state::AppState,
     pub update: crate::updater::UpdateState,
-    /// Quality actually delivered for the current track.
-    pub stream_quality: Option<Quality>,
-    /// Qualities the account can play for the current track (`None` = unknown).
-    pub track_qualities: Option<Vec<Quality>>,
-    /// "100w+": how many people red-hearted the current track.
-    pub like_count: Option<String>,
-    pub comments: Load<CommentPage>,
-    pub comments_loading_more: bool,
-    pub now_tab: NowTab,
-    pub comment_view: CommentView,
-    /// Play history, most recent first.
-    pub recent: Vec<Track>,
-    pub artist_tab: ArtistTab,
-    artist_albums: HashMap<(ProviderId, String), Load<Vec<AlbumSummary>>>,
-    artist_loading_more: HashSet<(ProviderId, String)>,
-    artist_exhausted: HashSet<(ProviderId, String)>,
-    pub show_lyrics: bool,
-    pub show_queue: bool,
-
-    /// Bumped on every new track so stale async results are dropped.
-    play_token: u64,
-    /// Player generation belonging to `play_token`.
-    loaded_generation: Option<u64>,
-    /// Consecutive tracks that failed to resolve; stops auto-skip loops.
-    failures: u32,
-    /// Start playing this route as soon as its tracks are loaded.
-    autoplay_route: Option<Route>,
     _ticker: Task<()>,
-    _local_watcher: Task<()>,
     _update_checker: Task<()>,
-    _session_watch: Task<()>,
-    /// The station feeding the queue, if any.
-    pub radio: Option<RadioSession>,
-    radio_fetching: bool,
-    radio_retry_at: Option<Instant>,
-    pub sleep: SleepTimer,
-    sleep_fading: bool,
-    sleep_shown_sec: u64,
 }
-
+impl std::ops::Deref for AppState {
+    type Target = mono_runtime::state::AppState;
+    fn deref(&self) -> &Self::Target {
+        &self.model
+    }
+}
+impl std::ops::DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.model
+    }
+}
 impl EventEmitter<AppEvent> for AppState {}
-
 impl AppState {
+    pub fn reveal_in_file_manager(path: &std::path::Path) {
+        #[cfg(target_os = "windows")]
+        {
+            let arg = format!("/select,{}", path.display());
+            let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let target = path.parent().unwrap_or(path);
+            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+        }
+    }
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let db = Database::shared();
-        let mut accounts = BTreeMap::new();
-        let mut profiles = BTreeMap::new();
-        for &id in ProviderId::ALL.iter() {
-            if let Some(client) = Self::new_client(id) {
-                accounts.insert(id, Account::new(client));
-            }
+        let incoming = crate::CONTROL.with(|slot| slot.get()?.handoff.take());
+        let mut events = Events::default();
+        let model = mono_runtime::state::AppState::new(&mut events, incoming);
+        if let Err(e) = crate::autostart::sync(model.settings.auto_start) {
+            log::warn!("autostart: {e}");
         }
-        let local = Arc::new(LocalProvider::with_db(db.clone()));
-        let local_provider: Arc<dyn MusicProvider> = local.clone();
-        accounts.insert(ProviderId::Local, Account::new(local_provider));
-        for (id, account) in &mut accounts {
-            if !account.provider.capabilities().requires_login {
-                continue;
-            }
-            let list = match profiles::Profiles::load(*id, &db) {
-                Ok(list) => list,
-                Err(e) => {
-                    log::error!("{}: {e}", id.key());
-                    continue;
-                }
-            };
-            if let Some((user, session)) = list.current() {
-                account.provider.import_session(session);
-                account.user = Some(user.clone());
-                if let Some(user) = db.load_account_profile(*id).filter(|u| u.id == user.id) {
-                    account.user = Some(user);
-                    if let Some(playlists) =
-                        db.load_collection::<Vec<PlaylistSummary>>(*id, "playlists")
-                    {
-                        account.playlists = playlists;
-                    }
-                    if let Some(liked) = db.load_collection::<Vec<String>>(*id, "liked") {
-                        account.liked = liked.into_iter().collect();
-                    }
-                    if let Some(albums) =
-                        db.load_collection::<Vec<AlbumSummary>>(*id, "saved_albums")
-                    {
-                        account.saved_albums = albums;
-                    }
-                    if let Some(artists) =
-                        db.load_collection::<Vec<ArtistSummary>>(*id, "followed_artists")
-                    {
-                        account.followed_artists = artists;
-                    }
-                }
-            } else if let Some(session) = storage::load_secret(&session_file(*id)) {
-                account.provider.import_session(&session);
-            }
-            profiles.insert(*id, list);
-        }
-
-        let mut settings: Settings = db.kv_get(SETTINGS_KV_KEY).unwrap_or_default();
-        crate::theme::migrate_legacy_theme_file(&db, &mut settings);
-        settings.theme = settings.theme.sanitized();
-        settings.language.apply();
-        // Keep the Run key in sync with the persisted preference (creates it on
-        // first run and refreshes the command after an update moves the exe).
-        if let Err(err) = crate::autostart::sync(settings.auto_start) {
-            log::warn!("autostart: failed to sync startup setting: {err}");
-        }
-        if !accounts
-            .get(&settings.primary)
-            .is_some_and(|a| a.provider.capabilities().has(Capability::Home))
-        {
-            settings.primary = ProviderId::NetEase;
-        }
-        let search_provider = settings.primary;
-        let chart_provider = if accounts
-            .get(&settings.primary)
-            .is_some_and(|a| a.provider.capabilities().has(Capability::Charts))
-        {
-            settings.primary
-        } else {
-            ProviderId::NetEase
-        };
-        let cached_home = db
-            .load_collection::<Vec<HomeSection>>(settings.primary, "home")
-            .map(Load::Ready)
-            .unwrap_or(Load::Idle);
-        let local_folders = local.folders();
-        let local_track_count = local.track_count();
-        let local_playlists = local.custom_playlists();
-        crate::theme::set_ui_scale(settings.ui_scale * UI_BASE);
-        crate::theme::apply(&settings.theme, None, cx);
-        let audio_cache = Arc::new(AudioCache::new(settings.audio_cache_mb));
-        let engine: Arc<dyn PlaybackBackend> = Arc::new(Player::with_cache(audio_cache.clone()));
-        engine.set_volume(settings.volume);
-        settings.speed = settings
-            .speed
-            .clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED);
-        engine.set_speed(settings.speed);
-        if settings.output_mode == mono_audio::OutputMode::Shared && settings.wasapi_exclusive {
-            settings.output_mode = mono_audio::OutputMode::WasapiExclusive;
-        }
-        settings.wasapi_exclusive = settings.output_mode == mono_audio::OutputMode::WasapiExclusive;
-        let startup_device = if settings.output_mode == mono_audio::OutputMode::Asio {
-            settings.asio_device.clone()
-        } else {
-            settings.output_device.clone()
-        };
-        if settings.output_mode != mono_audio::OutputMode::Shared || startup_device.is_some() {
-            engine.set_output_mode_and_device(settings.output_mode, startup_device);
-        }
-        settings.crossfade_ms = settings.crossfade_ms.min(12_000);
-        engine.set_crossfade_ms(settings.crossfade_ms);
-        let initial_status = engine.status();
-        let initial_device = initial_status.output_device.clone();
-        if settings.auto_switch_device_eq
-            && let Some(dev) = initial_device.as_deref()
-            && let Some(saved_eq) = settings.device_eq_profiles.get(dev).cloned()
-        {
-            settings.eq = saved_eq;
-        }
-        engine.set_eq(settings.eq.clone());
-
-        // Restore the saved queue and decide whether to resume its position.
-        let dev_autoplay = std::env::var("MONO_DEV_PLAY").is_ok_and(|v| v == "1");
-        let mut position_updated_at_ms = 0;
-        let (queue, status, restored_session, queue_dirty) =
-            if !dev_autoplay && let Some(mut snap) = db.load_playback() {
-                snap.queue.sanitize();
-                if let Some(track_dur_ms) = snap.queue.current().map(|t| t.duration_ms) {
-                    let mut dirty = false;
-                    if snap.queue.mode() != settings.mode {
-                        snap.queue.set_mode(settings.mode);
-                        dirty = true;
-                    }
-                    position_updated_at_ms = snap.progress.updated_at_ms;
-                    let dur_ms = snap.progress.duration_ms.max(track_dur_ms);
-                    let pos_ms = if dur_ms > 0 {
-                        snap.progress.position_ms.min(dur_ms)
-                    } else {
-                        snap.progress.position_ms
-                    };
-                    let st = Status {
-                        state: PlaybackState::Paused,
-                        position: Duration::from_millis(pos_ms),
-                        duration: Duration::from_millis(dur_ms),
-                        buffered: 0.0,
-                        generation: 0,
-                        output_device: initial_status.output_device.clone(),
-                        signal_path: initial_status.signal_path.clone(),
-                    };
-                    (snap.queue, st, true, dirty)
-                } else {
-                    let mut q = PlayQueue::default();
-                    q.set_mode(settings.mode);
-                    (q, Status::default(), false, false)
-                }
-            } else {
-                let mut q = PlayQueue::default();
-                q.set_mode(settings.mode);
-                (q, Status::default(), false, false)
-            };
-
+        crate::theme::set_ui_scale(model.settings.ui_scale * UI_BASE);
+        crate::theme::apply(&model.settings.theme, None, cx);
+        Self::flush(events, cx);
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let local_for_watch = local.clone();
-        let local_watcher = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(800))
-                    .await;
-                if local_for_watch.take_watch_dirty()
-                    && this
-                        .update(cx, |this, cx| {
-                            if !this.local_scanning {
-                                log::info!("local folder change detected, rescanning");
-                                this.rescan_local(cx);
-                            }
-                        })
-                        .is_err()
+                if this
+                    .update(cx, |this, cx| {
+                        let mut events = Events::default();
+                        let request =
+                            crate::CONTROL.with(|slot| slot.get()?.requests.try_recv().ok());
+                        this.model.pump(request, &mut events);
+                        Self::flush(events, cx);
+                    })
+                    .is_err()
                 {
                     break;
                 }
             }
         });
-
         let update = crate::updater::UpdateState::detect();
         let update_checker = cx.spawn(async move |this, cx| {
             // Skip automatic background checks in debug builds unless opted in
@@ -447,320 +103,316 @@ impl AppState {
             }
         });
 
-        // Session health: notice rejected / silently renewed sessions within a
-        // couple of seconds, and renew sessions (QQ musickey, NetEase token)
-        // every half hour (using wall-clock time so sleep/hibernate wakes up
-        // straight into a renewal).
-        let session_watch = cx.spawn(async move |this, cx| {
-            let mut last_keep_alive = SystemTime::now();
-            loop {
-                cx.background_executor().timer(SESSION_CHECK_INTERVAL).await;
-                let now = SystemTime::now();
-                let renew = match now.duration_since(last_keep_alive) {
-                    Ok(elapsed) => elapsed >= KEEP_ALIVE_INTERVAL,
-                    // System clock jumped backwards: reset anchor without skipping forever.
-                    Err(_) => {
-                        last_keep_alive = now;
-                        false
-                    }
-                };
-                if renew {
-                    last_keep_alive = now;
-                }
-                let ok = this.update(cx, |this, cx| {
-                    this.check_sessions(cx);
-                    if renew {
-                        this.keep_sessions_alive(cx);
-                    }
-                });
-                if ok.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let recent = db.list_play_history(RECENT_DISPLAY_LIMIT);
-        let hybrid_playlists = db.hybrid_playlists();
-        let initial_lyric_offset = queue
-            .current()
-            .map(|t| db.load_lyric_offset(&t.key))
-            .unwrap_or(0);
-        let track_positions = db
-            .list_track_positions()
-            .into_iter()
-            .map(|((provider, id), pos)| (TrackKey { provider, id }, pos))
-            .collect();
-        let mut this = Self {
-            db,
-            accounts,
-            profiles,
-            local,
-            audio_cache,
-            backends: vec![engine],
-            active_backend: BackendKind::Engine,
-            current_stream: None,
-            stream_refreshed: false,
-            prefetched: None,
-            prefetching: None,
-            queued_next: None,
-            current_takeover: None,
-            bypass_local_takeover: None,
-            last_eq_device: initial_device,
-            last_playback_save: Instant::now(),
-            position_updated_at_ms,
-            expired_position_ms: None,
-            queue_dirty,
-            home: cached_home,
-            chart_provider,
-            chart_lists: HashMap::new(),
-            chart_lists_loaded_at: HashMap::new(),
-            chart_selected: HashMap::new(),
-            chart_details: HashMap::new(),
-            chart_loaded_at: HashMap::new(),
-            pages: HashMap::new(),
-            searches: HashMap::new(),
-            search_loading_more: HashSet::new(),
-            search_exhausted: HashSet::new(),
-            search_kind: SearchKind::Tracks,
-            search_provider,
-            search_all: true,
-            suggestions: HashMap::new(),
-            playlist_tab: PlaylistTab::Created,
-            library_source: None,
-            feed_pick: HashMap::new(),
-            page_loaded_at: HashMap::new(),
-            page_accessed_at: HashMap::new(),
-            library_synced_at: None,
-            local_folders,
-            local_track_count,
-            local_playlists,
-            local_scanning: false,
-            importing_audio: false,
-            local_enriching: false,
-            hybrid_playlists,
-            route: Route::Home,
-            back_stack: Vec::new(),
-            queue,
-            status,
-            lyrics: Load::Idle,
-            chorus_ms: Vec::new(),
-            lyric_offset_ms: initial_lyric_offset,
-            chapters: Vec::new(),
-            track_positions,
-            settings,
+        Self {
+            model,
             update,
-            stream_quality: None,
-            track_qualities: None,
-            like_count: None,
-            comments: Load::Idle,
-            comments_loading_more: false,
-            now_tab: NowTab::Lyrics,
-            comment_view: CommentView::Hot,
-            recent,
-            artist_tab: ArtistTab::Songs,
-            artist_albums: HashMap::new(),
-            artist_loading_more: HashSet::new(),
-            artist_exhausted: HashSet::new(),
-            show_lyrics: false,
-            show_queue: false,
-            play_token: 0,
-            loaded_generation: None,
-            failures: 0,
-            autoplay_route: None,
             _ticker: ticker,
-            _local_watcher: local_watcher,
             _update_checker: update_checker,
-            _session_watch: session_watch,
-            radio: None,
-            radio_fetching: false,
-            radio_retry_at: None,
-            sleep: SleepTimer::Off,
-            sleep_fading: false,
-            sleep_shown_sec: 0,
-        };
-        this.bootstrap(cx);
-        if restored_session {
-            this.restore_playback_position();
-            this.restore_track_metadata(cx);
         }
-        this.apply_dev_start(cx);
-        this
+    }
+    fn flush(events: Events, cx: &mut Context<Self>) {
+        for event in events.messages {
+            cx.emit(event);
+        }
+        if events.changed {
+            cx.notify();
+        }
+    }
+    pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
+        self.settings.ui_scale = scale.clamp(0.8, 1.6);
+        crate::theme::set_ui_scale(self.settings.ui_scale * UI_BASE);
+        crate::theme::apply(&self.settings.theme, None, cx);
+        self.save_settings();
+        cx.notify();
     }
 
-    /// Developer shortcut to land directly on a page after a rebuild:
-    /// `MONO_DEV_ROUTE=playlist:<id> | daily | search:<keyword> | settings`,
-    /// `MONO_DEV_PLAY=1` starts playing it, `MONO_DEV_LYRICS=1` opens lyrics,
-    /// `MONO_DEV_PROVIDER=<key>` targets another platform than the primary one.
-    fn apply_dev_start(&mut self, cx: &mut Context<Self>) {
-        if let Ok(key) = std::env::var("MONO_DEV_CHART_PROVIDER")
-            && let Some(pid) = ProviderId::from_key(&key)
-        {
-            self.select_chart_provider(pid, cx);
-        }
-        let Ok(spec) = std::env::var("MONO_DEV_ROUTE") else {
-            return;
-        };
-        let dev_provider = std::env::var("MONO_DEV_PROVIDER")
-            .ok()
-            .and_then(|k| ProviderId::from_key(&k));
-        let primary = dev_provider.unwrap_or(self.settings.primary);
-        self.search_provider = primary;
-        // A targeted platform searches only that platform.
-        if dev_provider.is_some() {
-            self.search_all = false;
-        }
-        let route = match spec.split_once(':') {
-            Some(("playlist", id)) => Route::Playlist(primary, id.to_string()),
-            Some(("album", id)) => Route::Album(primary, id.to_string()),
-            Some(("search", rest)) => {
-                // `search:<keyword>[:tracks|playlists|albums|artists]`
-                let (kw, kind) = match rest.rsplit_once(':') {
-                    Some((kw, "playlists")) => (kw, SearchKind::Playlists),
-                    Some((kw, "albums")) => (kw, SearchKind::Albums),
-                    Some((kw, "artists")) => (kw, SearchKind::Artists),
-                    Some((kw, "tracks")) => (kw, SearchKind::Tracks),
-                    _ => (rest, SearchKind::Tracks),
-                };
-                let route = Route::Search(kw.to_string());
-                self.navigate(route.clone(), cx);
-                self.set_search_kind(kind, cx);
-                if std::env::var("MONO_DEV_PLAY").is_ok_and(|v| v == "1") {
-                    self.play_route_when_ready(route, cx);
-                }
-                return;
-            }
-            _ if spec == "daily" => Route::Daily(primary),
-            _ if spec == "radio" => Route::Radio(primary),
-            _ if spec == "charts" => Route::Charts,
-            _ if spec == "playlists" => Route::Playlists,
-            _ if spec == "albums" => Route::SavedAlbums,
-            _ if spec == "artists" => Route::FollowedArtists,
-            _ => return,
-        };
-        self.navigate(route.clone(), cx);
-        if std::env::var("MONO_DEV_PLAY").is_ok_and(|v| v == "1") {
-            self.play_route_when_ready(route, cx);
-        }
-        self.show_lyrics = std::env::var("MONO_DEV_LYRICS").is_ok_and(|v| v == "1");
-    }
-
-    /// Run `fut` on the I/O runtime and apply its result on the UI thread.
-    fn io<T, F>(
-        &self,
+    pub fn set_theme_mode(
+        &mut self,
+        mode: crate::theme::AppearanceMode,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
-        fut: F,
-        done: impl FnOnce(&mut Self, Result<T>, &mut Context<Self>) + 'static,
-    ) where
-        T: Send + 'static,
-        F: Future<Output = Result<T>> + Send + 'static,
-    {
-        let handle = runtime::handle().spawn(fut);
-        cx.spawn(async move |this, cx| {
-            let res = handle.await.unwrap_or_else(|e| Err(anyhow!(e)));
-            if let Err(e) = &res {
-                if mono_core::is_unsupported(e) {
-                    log::debug!("{e:#}");
-                } else {
-                    log::warn!("{e:#}");
-                }
+    ) {
+        if self.settings.theme.mode != mode {
+            self.settings.theme.mode = mode;
+            crate::theme::apply(&self.settings.theme, window, cx);
+            self.save_settings();
+            cx.notify();
+        }
+    }
+
+    pub fn update_theme_field(
+        &mut self,
+        persist: bool,
+        edit: impl FnOnce(&mut crate::theme::MonoTheme),
+        cx: &mut Context<Self>,
+    ) {
+        edit(&mut self.settings.theme);
+        crate::theme::apply(&self.settings.theme, None, cx);
+        if persist {
+            self.save_settings();
+        }
+        cx.notify();
+    }
+}
+use mono_audio::OutputMode;
+use mono_core::*;
+use std::{path::PathBuf, sync::Arc};
+impl AppState {
+    pub fn install_extension(&self, path: PathBuf, cx: &mut Context<Self>) {
+        let mut events = Events::default();
+        let result = self.model.install_extension(path, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+    pub fn mount_library(&self, path: PathBuf, cx: &mut Context<Self>) {
+        let mut events = Events::default();
+        let result = self.model.mount_library(path, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+
+    pub fn create_hybrid_playlist(
+        &mut self,
+        name: String,
+        initial_track: Option<Track>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .create_hybrid_playlist(name, initial_track, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+
+    pub fn add_track_to_hybrid_playlist(
+        &mut self,
+        playlist_id: String,
+        track: Track,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .add_track_to_hybrid_playlist(playlist_id, track, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+    pub fn remove_track_from_hybrid_playlist(
+        &mut self,
+        playlist_id: String,
+        key: TrackKey,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .remove_track_from_hybrid_playlist(playlist_id, key, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+    pub fn create_playlist(
+        &mut self,
+        pid: ProviderId,
+        name: String,
+        initial_track: Option<Track>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .create_playlist(pid, name, initial_track, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+    pub fn add_track_to_playlist(
+        &mut self,
+        pid: ProviderId,
+        playlist_id: String,
+        track: Track,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .add_track_to_playlist(pid, playlist_id, track, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+    pub fn remove_track_from_playlist(
+        &mut self,
+        pid: ProviderId,
+        playlist_id: String,
+        track_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .remove_track_from_playlist(pid, playlist_id, track_id, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+
+    pub fn add_track_to_local_playlist(
+        &mut self,
+        playlist_id: &str,
+        track_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .add_track_to_local_playlist(playlist_id, track_id, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+
+    pub fn load_search_from(
+        &mut self,
+        pid: ProviderId,
+        keyword: String,
+        kind: SearchKind,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .load_search_from(pid, keyword, kind, force, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+
+    pub fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
+        let mut events = Events::default();
+        let result = self.model.set_language(language, &mut events);
+        gpui_kit::component::set_locale(self.settings.language.tag());
+        Self::flush(events, cx);
+        result
+    }
+
+    pub fn adjust_desktop_lyrics_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let mut events = Events::default();
+        let result = self
+            .model
+            .adjust_desktop_lyrics_font_size(delta, &mut events);
+        Self::flush(events, cx);
+        result
+    }
+}
+
+// Adapt synchronous runtime calls to GPUI notifications without duplicating business rules.
+macro_rules! forward {
+    ($($name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;)*) => {
+        impl AppState {$(
+            pub fn $name(&mut self, $($arg: $ty,)* cx:&mut Context<Self>) $(-> $ret)? {
+                let mut events = Events::default();
+                let result = self.model.$name($($arg,)* &mut events);
+                Self::flush(events,cx);
+                result
             }
-            let _ = this.update(cx, |this, cx| {
-                done(this, res, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn bootstrap(&mut self, cx: &mut Context<Self>) {
-        let restoring: Vec<ProviderId> = self
-            .accounts
-            .iter()
-            .filter(|(_, a)| a.provider.capabilities().requires_login && a.provider.is_logged_in())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in restoring {
-            self.restore_account(id, cx);
-        }
-        // Initialize local account immediately (no login required).
-        if let Some(a) = self.accounts.get_mut(&ProviderId::Local) {
-            a.user = Some(UserProfile {
-                id: "local".into(),
-                nickname: ProviderId::Local.name().to_string(),
-                avatar_url: None,
-            });
-        }
-        self.sync_local_account(cx);
-        if !self.local_folders.is_empty() {
-            self.rescan_local(cx);
-        }
-        self.load_home(cx);
-    }
-
-    pub fn take_db_startup_warning(&self) -> Option<mono_core::DatabaseStartupWarning> {
-        self.db.take_startup_warning()
-    }
-
-    /// Save playback state and cleanly stop playback backends right before the process exits.
-    pub fn prepare_for_quit(&mut self) {
-        self.flush_updated_sessions();
-        self.save_playback();
-        for backend in &self.backends {
-            backend.shutdown();
-        }
-    }
-
-    /// Evict non-essential in-memory page/search/chart caches and shrink SQLite
-    /// buffers when entering background/tray mode. Evicted pages re-hydrate
-    /// instantaneously from SQLite `page_cache` if revisited.
-    pub fn trim_memory(&mut self) {
-        let keep_daily = (self.route == Route::Home).then(|| Route::Daily(self.primary()));
-        let active_route = self.route.clone();
-        self.pages
-            .retain(|r, _| *r == active_route || keep_daily.as_ref().is_some_and(|d| d == r));
-        self.pages.shrink_to_fit();
-        self.page_loaded_at
-            .retain(|r, _| self.pages.contains_key(r));
-        self.page_loaded_at.shrink_to_fit();
-        self.page_accessed_at
-            .retain(|r, _| self.pages.contains_key(r));
-        self.page_accessed_at.shrink_to_fit();
-
-        let active_search = match &self.route {
-            Route::Search(kw) => Some(kw.clone()),
-            _ => None,
-        };
-        self.searches
-            .retain(|(_, kw, _), _| active_search.as_deref() == Some(kw.as_str()));
-        self.searches.shrink_to_fit();
-        self.search_exhausted
-            .retain(|k| self.searches.contains_key(k));
-        self.search_exhausted.shrink_to_fit();
-
-        if self.route == Route::Charts {
-            let pid = self.chart_provider;
-            let sel = self.selected_chart_id(pid);
-            self.chart_details
-                .retain(|(p, id), _| *p == pid && sel.as_deref() == Some(id.as_str()));
-        } else {
-            self.chart_details.clear();
-        }
-        self.chart_details.shrink_to_fit();
-        self.chart_loaded_at
-            .retain(|k, _| self.chart_details.contains_key(k));
-        self.chart_loaded_at.shrink_to_fit();
-
-        let active_artist = match &self.route {
-            Route::Artist(pid, id) => Some((*pid, id.clone())),
-            _ => None,
-        };
-        self.artist_albums
-            .retain(|k, _| active_artist.as_ref() == Some(k));
-        self.artist_albums.shrink_to_fit();
-
-        self.suggestions.retain(|k, _| k.is_empty());
-        self.suggestions.shrink_to_fit();
-
-        self.db.shrink_memory();
-    }
+        )*}
+    };
+}
+forward! {
+    verify_login(id: ProviderId, client: Arc<dyn MusicProvider>, expected: Option<String>);
+    set_primary(id: ProviderId);
+    select_chart_provider(pid: ProviderId);
+    select_chart(pid: ProviderId, chart_id: String);
+    refresh_active_chart();
+    load_charts(pid: ProviderId, force: bool);
+    play_chart(pid: ProviderId, id: &str, index: usize);
+    shuffle_chart(pid: ProviderId, id: &str);
+    load_more_comments();
+    toggle_comment_like(comment_id: &str);
+    post_comment(content: String) -> bool;
+    position_sidebar(right: bool);
+    remove_extension(name: &str);
+    import_audio(root: PathBuf, address: Option<String>);
+    toggle_collect(route: &Route, page: &TrackPage);
+    rename_hybrid_playlist(id: String, new_name: String);
+    delete_hybrid_playlist(id: String);
+    on_window_activated();
+    set_playlist_tab(tab: PlaylistTab);
+    set_library_source(source: Option<ProviderId>);
+    toggle_like(track: &Track);
+    save_smart_playlist(name: &str, query: &str) -> bool;
+    import_local_playlist(path: PathBuf);
+    edit_local_tags(ids: Vec<String>, patch: mono_provider_local::TagPatch) -> bool;
+    export_local_playlist(id: String, path: PathBuf);
+    add_local_folders(folders: Vec<PathBuf>);
+    remove_local_folder(folder: PathBuf);
+    scan_local_loudness();
+    rescan_local();
+    rename_local_playlist(id: String, new_name: String) -> Result<()>;
+    delete_local_playlist(id: String);
+    adjust_lyric_offset(delta_ms: i64);
+    reset_lyric_offset();
+    toggle_lyric_translation();
+    toggle_lyric_romaji();
+    switch_feed(route: Route);
+    navigate(route: Route);
+    go_back();
+    refresh();
+    clear_recent();
+    load_more_artist_tracks(pid: ProviderId, id: String);
+    set_artist_tab(tab: ArtistTab);
+    toggle_comments();
+    set_now_tab(tab: NowTab);
+    set_comment_view(view: CommentView);
+    toggle_queue();
+    close_overlay();
+    adjust_volume(delta: f32);
+    play_route_when_ready(route: Route);
+    play_list(tracks: &[Track], start: usize);
+    start_similar_radio(track: Track);
+    set_autoplay(on: bool);
+    play_shuffled(tracks: &[Track]);
+    play_queue_index(index: usize);
+    play_next(track: Track);
+    remove_from_queue(index: usize);
+    move_in_queue(from: usize, to: usize);
+    clear_queue();
+    next();
+    previous();
+    play();
+    pause();
+    toggle_play();
+    seek(to: Duration);
+    skip_by(delta_secs: i64);
+    set_volume(v: f32);
+    cycle_mode();
+    play_original_online_stream();
+    switch_profile(id: ProviderId, uid: &str);
+    remove_profile(id: ProviderId, uid: &str);
+    request_suggestions(keyword: &str);
+    set_search_kind(kind: SearchKind);
+    set_search_provider(pid: ProviderId);
+    set_search_all();
+    load_more_search(pid: ProviderId, keyword: String, kind: SearchKind);
+    set_close_to_tray(enabled: bool);
+    set_global_hotkeys(enabled: bool);
+    set_audio_cache_mb(mb: u64);
+    clear_audio_cache();
+    set_quality(q: Quality);
+    set_speed(speed: f32);
+    set_output_device(name: Option<String>);
+    set_asio_device(name: Option<String>);
+    set_output_mode(mode: OutputMode);
+    enable_direct_chain();
+    set_crossfade_ms(ms: u32);
+    set_prefer_local_lossless(on: bool);
+    set_replay_gain_mode(mode: ReplayGainMode);
+    set_eq_enabled(enabled: bool);
+    set_eq_preamp(preamp_db: f32);
+    set_eq_band_gain(idx: usize, gain_db: f32);
+    apply_eq_preset(preset_id: &str);
+    reset_eq();
+    import_autoeq(text: &str) -> Result<(), String>;
+    set_auto_switch_device_eq(on: bool);
+    delete_device_eq_profile(device: &str);
+    set_transcript_mode(on: bool);
+    toggle_desktop_lyrics_translation();
+    set_sleep_timer(timer: SleepTimer);
 }

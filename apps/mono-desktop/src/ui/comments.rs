@@ -1,6 +1,7 @@
 //! Comments for the current track, shown as a tab of the (dark, immersive)
 //! now-playing page next to the lyrics.
 
+use crate::theme::ThemeExt as _;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;

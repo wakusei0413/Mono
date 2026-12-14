@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use velopack::locator::{self, LocationContext};
 use velopack::sources::{AutoSource, NoneSource, UpdateSource};
 use velopack::{
@@ -36,61 +36,7 @@ pub const AUMID: &str = "Mono.Desktop";
 const MAX_FEED_RELEASES: usize = 5;
 
 /// User-selectable update channel preference.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UpdateChannel {
-    Stable,
-    Nightly,
-}
-
-impl Default for UpdateChannel {
-    fn default() -> Self {
-        Self::for_current_build()
-    }
-}
-
-impl<'de> Deserialize<'de> for UpdateChannel {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Ok(match raw.trim().to_ascii_lowercase().as_str() {
-            "stable" => UpdateChannel::Stable,
-            "nightly" | "beta" => UpdateChannel::Nightly,
-            // Migrate legacy `"auto"` (or any unknown value) to the current build's track.
-            _ => UpdateChannel::for_current_build(),
-        })
-    }
-}
-
-impl UpdateChannel {
-    pub const ALL: [UpdateChannel; 2] = [UpdateChannel::Stable, UpdateChannel::Nightly];
-
-    pub fn for_current_build() -> Self {
-        if is_unversioned_local_build() || infer_track_from_version(APP_VERSION) == "nightly" {
-            UpdateChannel::Nightly
-        } else {
-            UpdateChannel::Stable
-        }
-    }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            UpdateChannel::Stable => "stable",
-            UpdateChannel::Nightly => "nightly",
-        }
-    }
-
-    /// Track suffix used in Velopack channel names (`<os>-<arch>-<track>`).
-    fn track_suffix(self) -> &'static str {
-        match self {
-            UpdateChannel::Stable => "stable",
-            UpdateChannel::Nightly => "nightly",
-        }
-    }
-}
-
+pub use mono_runtime::preferences::UpdateChannel;
 /// Platform + architecture prefix matching `.github/workflows/release.yml`.
 pub fn platform_prefix() -> &'static str {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]

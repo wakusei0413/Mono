@@ -1,9 +1,10 @@
 //! Routing, back stack, feed switching, now-playing overlays, and track-page loading.
+use anyhow::Result;
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::*;
+use super::Events;
 use mono_core::{
     AlbumSummary, Capability, HomeSection, ProviderId, SearchKind, Track, is_unsupported,
 };
@@ -71,7 +72,7 @@ impl AppState {
 
     /// Switch a per-platform page to another platform in place, like a tab:
     /// the back stack is left alone.
-    pub fn switch_feed(&mut self, route: Route, cx: &mut Context<Self>) {
+    pub fn switch_feed(&mut self, route: Route, cx: &mut Events) {
         if route == self.route {
             return;
         }
@@ -94,7 +95,7 @@ impl AppState {
 
     // ------------------------------------------------------------- navigation
 
-    pub fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+    pub fn navigate(&mut self, route: Route, cx: &mut Events) {
         self.show_lyrics = false;
         if route == self.route {
             cx.notify();
@@ -126,7 +127,7 @@ impl AppState {
 
     /// Load a route being shown, refreshing stale data in the background so
     /// changes made on other devices / clients appear without a restart.
-    pub(super) fn open_route(&mut self, route: &Route, cx: &mut Context<Self>) {
+    pub(super) fn open_route(&mut self, route: &Route, cx: &mut Events) {
         match route {
             Route::Playlists | Route::SavedAlbums | Route::FollowedArtists => {
                 self.sync_library(false, cx);
@@ -162,7 +163,7 @@ impl AppState {
         !self.back_stack.is_empty()
     }
 
-    pub fn go_back(&mut self, cx: &mut Context<Self>) {
+    pub fn go_back(&mut self, cx: &mut Events) {
         if let Some(r) = self.back_stack.pop() {
             self.route = r.clone();
             self.show_lyrics = false;
@@ -172,7 +173,7 @@ impl AppState {
         }
     }
 
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh(&mut self, cx: &mut Events) {
         let route = self.route.clone();
         match route {
             Route::Home => self.load_home(cx),
@@ -215,7 +216,7 @@ impl AppState {
         self.pages.get(route).cloned().unwrap_or(Load::Idle)
     }
 
-    pub fn clear_recent(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_recent(&mut self, cx: &mut Events) {
         self.recent.clear();
         let _ = self.db.clear_play_history();
         cx.notify();
@@ -261,7 +262,7 @@ impl AppState {
         self.artist_loading_more.contains(&(pid, id.to_string()))
     }
 
-    pub fn load_more_artist_tracks(&mut self, pid: ProviderId, id: String, cx: &mut Context<Self>) {
+    pub fn load_more_artist_tracks(&mut self, pid: ProviderId, id: String, cx: &mut Events) {
         if !self.can_load_more_artist(pid, &id) {
             return;
         }
@@ -329,14 +330,14 @@ impl AppState {
         );
     }
 
-    pub fn set_artist_tab(&mut self, tab: ArtistTab, cx: &mut Context<Self>) {
+    pub fn set_artist_tab(&mut self, tab: ArtistTab, cx: &mut Events) {
         self.artist_tab = tab;
         self.prefetch_artist_albums(cx);
         cx.notify();
     }
 
     /// Load the current artist's albums (also used to show the tab count).
-    fn prefetch_artist_albums(&mut self, cx: &mut Context<Self>) {
+    fn prefetch_artist_albums(&mut self, cx: &mut Events) {
         if let Route::Artist(pid, id) = self.route.clone() {
             let key = (pid, id.clone());
             if !matches!(
@@ -364,7 +365,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn load_home(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_home(&mut self, cx: &mut Events) {
         let primary = self.primary();
         let Some(p) = self.provider(primary) else {
             return;
@@ -403,7 +404,7 @@ impl AppState {
         );
     }
 
-    pub(super) fn ensure_loaded(&mut self, route: &Route, force: bool, cx: &mut Context<Self>) {
+    pub(super) fn ensure_loaded(&mut self, route: &Route, force: bool, cx: &mut Events) {
         match route {
             Route::Home => {
                 if force || matches!(self.home, Load::Idle | Load::Failed(_)) {
@@ -457,7 +458,7 @@ impl AppState {
             self.pages.insert(route.clone(), Load::Loading);
         }
         let key = route.clone();
-        let done = move |this: &mut Self, res: Result<TrackPage>, cx: &mut Context<Self>| {
+        let done = move |this: &mut Self, res: Result<TrackPage>, cx: &mut Events| {
             let autoplay = res.is_ok() && this.autoplay_route.as_ref() == Some(&key);
             if this.autoplay_route.as_ref() == Some(&key) {
                 this.autoplay_route = None;
@@ -622,7 +623,7 @@ impl AppState {
 
     /// Comments live on the now-playing page: open it on the 评论 tab, or
     /// close it when that is already what is showing.
-    pub fn toggle_comments(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_comments(&mut self, cx: &mut Events) {
         if self.current_track().is_none() {
             return;
         }
@@ -636,23 +637,23 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_now_tab(&mut self, tab: NowTab, cx: &mut Context<Self>) {
+    pub fn set_now_tab(&mut self, tab: NowTab, cx: &mut Events) {
         self.now_tab = tab;
         cx.notify();
     }
 
-    pub fn set_comment_view(&mut self, view: CommentView, cx: &mut Context<Self>) {
+    pub fn set_comment_view(&mut self, view: CommentView, cx: &mut Events) {
         self.comment_view = view;
         cx.notify();
     }
 
-    pub fn toggle_queue(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_queue(&mut self, cx: &mut Events) {
         self.show_queue = !self.show_queue;
         cx.notify();
     }
 
     /// Esc: close the top-most overlay (queue drawer, then now-playing page).
-    pub fn close_overlay(&mut self, cx: &mut Context<Self>) {
+    pub fn close_overlay(&mut self, cx: &mut Events) {
         if self.show_queue {
             self.show_queue = false;
         } else if self.show_lyrics {

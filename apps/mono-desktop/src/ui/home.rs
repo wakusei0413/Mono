@@ -2,6 +2,7 @@
 //! picks, a large card leading the first grid, and spring-driven hover
 //! zoom and staggered entrance motion on every card.
 
+use crate::theme::ThemeExt as _;
 use std::sync::Arc;
 
 use gpui_kit::component::button::Button;

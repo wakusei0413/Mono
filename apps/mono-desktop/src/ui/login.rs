@@ -109,7 +109,7 @@ impl LoginView {
         let mut this = Self {
             state,
             provider_id,
-            client: AppState::new_client(provider_id).expect("online provider"),
+            client: mono_runtime::online::client(provider_id).expect("online provider"),
             methods,
             method,
             phase: Phase::Loading,

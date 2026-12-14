@@ -288,7 +288,7 @@ impl MonoApp {
         let editable_pl: Option<EditablePlaylist> = match &route {
             Route::HybridPlaylist(id) => Some(EditablePlaylist::Hybrid(id.clone())),
             Route::Playlist(ProviderId::Local, id)
-                if AppState::is_custom_local_playlist(id)
+                if mono_runtime::state::AppState::is_custom_local_playlist(id)
                     && !s
                         .local_playlists
                         .iter()
@@ -831,7 +831,7 @@ fn local_header_actions(
                 .into_any_element(),
         );
     } else if let Route::Playlist(ProviderId::Local, id) = route
-        && AppState::is_custom_local_playlist(id)
+        && mono_runtime::state::AppState::is_custom_local_playlist(id)
     {
         let export_state = state.clone();
         let export_id = id.clone();

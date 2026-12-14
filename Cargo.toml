@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "apps/mono-cli",
+    "crates/mono-runtime",
     "crates/mono-core",
     "crates/mono-audio",
     "crates/mono-provider-netease",
@@ -20,6 +22,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+mono-runtime = { path = "crates/mono-runtime" }
 mono-core = { path = "crates/mono-core" }
 mono-audio = { path = "crates/mono-audio" }
 mono-provider-netease = { path = "crates/mono-provider-netease" }

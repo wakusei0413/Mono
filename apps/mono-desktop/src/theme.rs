@@ -4,103 +4,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use gpui_kit::component::{Colorize, Theme, ThemeMode};
 use gpui_kit::*;
-use serde::{Deserialize, Serialize};
-
-pub const DEFAULT_ACCENT: &str = "#fa2d48";
-
-/// Light or dark appearance mode. Legacy `system` values map to light.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum AppearanceMode {
-    #[default]
-    #[serde(alias = "system")]
-    Light,
-    Dark,
+pub use mono_runtime::preferences::{AppearanceMode, DEFAULT_ACCENT, MonoTheme};
+struct CurrentTheme(MonoTheme);
+impl Global for CurrentTheme {}
+pub trait ThemeExt {
+    fn get(cx: &App) -> &MonoTheme;
+    fn accent(&self) -> Hsla;
 }
-
-impl AppearanceMode {
-    pub fn key(self) -> &'static str {
-        match self {
-            AppearanceMode::Light => "light",
-            AppearanceMode::Dark => "dark",
-        }
+impl ThemeExt for MonoTheme {
+    fn get(cx: &App) -> &MonoTheme {
+        &cx.global::<CurrentTheme>().0
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MonoTheme {
-    /// Appearance mode: light or dark.
-    pub mode: AppearanceMode,
-    /// Brand accent color as `#rrggbb`, e.g. `"#fa2d48"`.
-    #[serde(skip)]
-    pub accent: String,
-    /// Corner radius for controls (px).
-    #[serde(skip)]
-    pub radius: f32,
-    /// Corner radius for covers and cards (px).
-    #[serde(skip)]
-    pub cover_radius: f32,
-    /// Base font size (px, multiplied by the UI scale).
-    #[serde(skip)]
-    pub font_size: f32,
-    /// Lyrics page: font size of the active line (px).
-    #[serde(skip)]
-    pub lyric_font_size: f32,
-    /// Lyrics page: scroll spring factor per frame (0.04..=0.40, higher is snappier).
-    #[serde(skip)]
-    pub lyric_scroll_stiffness: f32,
-    /// Mouse-wheel glide time constant in seconds (0 disables smoothing).
-    #[serde(skip)]
-    pub scroll_smoothness: f32,
-    /// Mouse-wheel distance per notch, relative to the system setting.
-    #[serde(skip)]
-    pub scroll_wheel_distance: f32,
-    /// Accessibility: replace non-essential motion with its end state.
-    /// Mirrored into GPUI's own `App::reduce_motion` and Mono's frame-driven
-    /// tweens/springs so *all* animations honour the same switch.
-    pub reduce_motion: bool,
-}
-
-impl Default for MonoTheme {
-    fn default() -> Self {
-        Self {
-            mode: AppearanceMode::Light,
-            accent: DEFAULT_ACCENT.into(),
-            radius: 8.0,
-            cover_radius: 10.0,
-            font_size: 16.0,
-            lyric_font_size: 26.0,
-            lyric_scroll_stiffness: 0.14,
-            scroll_smoothness: 0.045,
-            scroll_wheel_distance: 2.0,
-            reduce_motion: false,
-        }
-    }
-}
-
-impl Global for MonoTheme {}
-
-impl MonoTheme {
-    pub fn get(cx: &App) -> &MonoTheme {
-        cx.global::<MonoTheme>()
-    }
-
-    pub fn accent(&self) -> Hsla {
+    fn accent(&self) -> Hsla {
         Hsla::parse_hex(&self.accent).unwrap_or_else(|_| Hsla::parse_hex(DEFAULT_ACCENT).unwrap())
-    }
-
-    pub fn sanitized(mut self) -> Self {
-        let defaults = Self::default();
-        self.accent = defaults.accent;
-        self.radius = defaults.radius;
-        self.cover_radius = defaults.cover_radius;
-        self.font_size = defaults.font_size;
-        self.lyric_font_size = defaults.lyric_font_size;
-        self.lyric_scroll_stiffness = defaults.lyric_scroll_stiffness;
-        self.scroll_smoothness = defaults.scroll_smoothness;
-        self.scroll_wheel_distance = defaults.scroll_wheel_distance;
-        self
     }
 }
 
@@ -123,7 +39,7 @@ pub fn apply(t: &MonoTheme, window: Option<&mut Window>, cx: &mut App) {
     let accent = t.accent();
     let accent_fg = accent_foreground(accent);
     let scale = ui_scale();
-    cx.set_global(t.clone());
+    cx.set_global(CurrentTheme(t.clone()));
     // One switch for every animation source: GPUI's element animations and
     // springs, plus Mono's own clock-driven tweens / scroll smoothers.
     cx.set_reduce_motion(t.reduce_motion);

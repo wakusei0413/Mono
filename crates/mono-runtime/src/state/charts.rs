@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use super::Events;
 use mono_core::{Capability, Chart, ChartSummary, ProviderId, Track};
 
 use super::{AppState, Load};
@@ -51,7 +51,7 @@ impl AppState {
             .unwrap_or(Load::Idle)
     }
 
-    pub fn select_chart_provider(&mut self, pid: ProviderId, cx: &mut Context<Self>) {
+    pub fn select_chart_provider(&mut self, pid: ProviderId, cx: &mut Events) {
         if self.chart_provider != pid {
             self.chart_provider = pid;
             cx.notify();
@@ -59,13 +59,13 @@ impl AppState {
         self.load_charts(pid, false, cx);
     }
 
-    pub fn select_chart(&mut self, pid: ProviderId, chart_id: String, cx: &mut Context<Self>) {
+    pub fn select_chart(&mut self, pid: ProviderId, chart_id: String, cx: &mut Events) {
         self.chart_selected.insert(pid, chart_id.clone());
         self.load_chart_detail(pid, chart_id, false, cx);
         cx.notify();
     }
 
-    pub fn refresh_active_chart(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_active_chart(&mut self, cx: &mut Events) {
         let pid = self.chart_provider;
         self.load_charts(pid, true, cx);
         if let Some(id) = self.selected_chart_id(pid) {
@@ -73,7 +73,7 @@ impl AppState {
         }
     }
 
-    pub fn load_charts(&mut self, pid: ProviderId, force: bool, cx: &mut Context<Self>) {
+    pub fn load_charts(&mut self, pid: ProviderId, force: bool, cx: &mut Events) {
         const CHART_FRESH: Duration = Duration::from_secs(15 * 60);
         let Some(p) = self.provider(pid) else {
             return;
@@ -142,13 +142,7 @@ impl AppState {
         );
     }
 
-    pub fn load_chart_detail(
-        &mut self,
-        pid: ProviderId,
-        id: String,
-        force: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn load_chart_detail(&mut self, pid: ProviderId, id: String, force: bool, cx: &mut Events) {
         const CHART_FRESH: Duration = Duration::from_secs(15 * 60);
         let Some(p) = self.provider(pid) else {
             return;
@@ -197,7 +191,7 @@ impl AppState {
         );
     }
 
-    pub fn play_chart(&mut self, pid: ProviderId, id: &str, index: usize, cx: &mut Context<Self>) {
+    pub fn play_chart(&mut self, pid: ProviderId, id: &str, index: usize, cx: &mut Events) {
         if let Some(Load::Ready(chart)) = self.chart_details.get(&(pid, id.to_string())) {
             let tracks: Vec<Track> = chart.entries.iter().map(|e| e.track.clone()).collect();
             if !tracks.is_empty() {
@@ -206,7 +200,7 @@ impl AppState {
         }
     }
 
-    pub fn shuffle_chart(&mut self, pid: ProviderId, id: &str, cx: &mut Context<Self>) {
+    pub fn shuffle_chart(&mut self, pid: ProviderId, id: &str, cx: &mut Events) {
         if let Some(Load::Ready(chart)) = self.chart_details.get(&(pid, id.to_string())) {
             let tracks: Vec<Track> = chart.entries.iter().map(|e| e.track.clone()).collect();
             if !tracks.is_empty() {

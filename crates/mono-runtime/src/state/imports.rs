@@ -1,6 +1,6 @@
+use super::Events;
 use super::{AppEvent, AppState};
 use anyhow::{Context as _, Result, ensure};
-use gpui_kit::Context;
 use rust_i18n::t;
 use std::{path::PathBuf, process::Command};
 
@@ -25,19 +25,19 @@ fn parse_extension(data: &str) -> Result<Extension> {
 }
 
 impl AppState {
-    pub fn position_sidebar(&mut self, right: bool, cx: &mut Context<Self>) {
+    pub fn position_sidebar(&mut self, right: bool, cx: &mut Events) {
         self.settings.sidebar_right = right;
         self.save_settings();
         cx.notify();
     }
 
-    pub fn remove_extension(&mut self, name: &str, cx: &mut Context<Self>) {
+    pub fn remove_extension(&mut self, name: &str, cx: &mut Events) {
         self.settings.library_extensions.retain(|e| e.0 != name);
         self.save_settings();
         cx.notify();
     }
 
-    pub fn install_extension(&self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn install_extension(&self, path: PathBuf, cx: &mut Events) {
         self.io(
             cx,
             async move {
@@ -69,7 +69,7 @@ impl AppState {
         );
     }
 
-    pub fn mount_library(&self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn mount_library(&self, path: PathBuf, cx: &mut Events) {
         self.io(
             cx,
             async move {
@@ -87,7 +87,7 @@ impl AppState {
         );
     }
 
-    pub fn import_audio(&mut self, root: PathBuf, address: Option<String>, cx: &mut Context<Self>) {
+    pub fn import_audio(&mut self, root: PathBuf, address: Option<String>, cx: &mut Events) {
         if self.importing_audio {
             return;
         }

@@ -5264,6 +5264,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mono-cli"
+version = "0.0.3"
+dependencies = [
+ "anyhow",
+ "mono-runtime",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mono-core"
 version = "0.0.3"
 dependencies = [
@@ -5300,6 +5310,7 @@ dependencies = [
  "mono-provider-qqmusic",
  "mono-provider-spotify",
  "mono-provider-ytmusic",
+ "mono-runtime",
  "parking_lot",
  "pinyin",
  "qrcode",
@@ -5472,6 +5483,32 @@ dependencies = [
  "sha1 0.10.7",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "mono-runtime"
+version = "0.0.3"
+dependencies = [
+ "anyhow",
+ "log",
+ "mono-audio",
+ "mono-core",
+ "mono-provider-applemusic",
+ "mono-provider-bilibili",
+ "mono-provider-local",
+ "mono-provider-netease",
+ "mono-provider-qqmusic",
+ "mono-provider-spotify",
+ "mono-provider-ytmusic",
+ "rand 0.9.5",
+ "reqwest",
+ "roxmltree 0.21.2",
+ "rust-i18n",
+ "serde",
+ "serde_json",
+ "sys-locale",
+ "tokio",
+ "toml 0.8.23",
 ]
 
 [[package]]

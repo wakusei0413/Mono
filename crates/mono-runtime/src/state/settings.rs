@@ -2,21 +2,19 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::*;
+use super::Events;
 use mono_audio::{CacheStats, EqConfig, OutputMode, PlaybackState};
 use mono_core::{Quality, ReplayGainMode, StreamSource};
 use rust_i18n::t;
 
-use super::{
-    AppEvent, AppState, Load, LoadKind, Route, SETTINGS_KV_KEY, SLEEP_FADE, SleepTimer, UI_BASE,
-};
+use super::{AppEvent, AppState, Load, LoadKind, Route, SETTINGS_KV_KEY, SLEEP_FADE, SleepTimer};
 
 impl AppState {
-    pub(super) fn save_settings(&self) {
+    pub fn save_settings(&self) {
         let _ = self.db.kv_set(SETTINGS_KV_KEY, &self.settings);
     }
 
-    pub fn set_close_to_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub fn set_close_to_tray(&mut self, enabled: bool, cx: &mut Events) {
         if self.settings.close_to_tray == enabled {
             return;
         }
@@ -25,7 +23,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_global_hotkeys(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub fn set_global_hotkeys(&mut self, enabled: bool, cx: &mut Events) {
         if self.settings.global_hotkeys == enabled {
             return;
         }
@@ -38,7 +36,7 @@ impl AppState {
         self.audio_cache.stats()
     }
 
-    pub fn set_audio_cache_mb(&mut self, mb: u64, cx: &mut Context<Self>) {
+    pub fn set_audio_cache_mb(&mut self, mb: u64, cx: &mut Events) {
         if self.settings.audio_cache_mb == mb {
             return;
         }
@@ -49,7 +47,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn clear_audio_cache(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_audio_cache(&mut self, cx: &mut Events) {
         match self.audio_cache.clear() {
             Ok(()) => cx.emit(AppEvent::Notify(t!("state.cache_cleared").into_owned())),
             Err(e) => cx.emit(AppEvent::Error(
@@ -59,43 +57,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_ui_scale(&mut self, scale: f32, cx: &mut Context<Self>) {
-        self.settings.ui_scale = scale.clamp(0.8, 1.6);
-        crate::theme::set_ui_scale(self.settings.ui_scale * UI_BASE);
-        crate::theme::apply(&self.settings.theme, None, cx);
-        self.save_settings();
-        cx.notify();
-    }
-
-    pub fn set_theme_mode(
-        &mut self,
-        mode: crate::theme::AppearanceMode,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.settings.theme.mode != mode {
-            self.settings.theme.mode = mode;
-            crate::theme::apply(&self.settings.theme, window, cx);
-            self.save_settings();
-            cx.notify();
-        }
-    }
-
-    pub fn update_theme_field(
-        &mut self,
-        persist: bool,
-        edit: impl FnOnce(&mut crate::theme::MonoTheme),
-        cx: &mut Context<Self>,
-    ) {
-        edit(&mut self.settings.theme);
-        crate::theme::apply(&self.settings.theme, None, cx);
-        if persist {
-            self.save_settings();
-        }
-        cx.notify();
-    }
-
-    pub fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
+    pub fn set_language(&mut self, language: crate::preferences::Language, cx: &mut Events) {
         if self.settings.language == language {
             return;
         }
@@ -112,7 +74,7 @@ impl AppState {
     }
 
     /// Change quality and re-load the current song at the same position.
-    pub fn set_quality(&mut self, q: Quality, cx: &mut Context<Self>) {
+    pub fn set_quality(&mut self, q: Quality, cx: &mut Events) {
         if self.settings.quality == q {
             return;
         }
@@ -136,7 +98,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+    pub fn set_speed(&mut self, speed: f32, cx: &mut Events) {
         let clamped = speed.clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED);
         if (clamped - self.settings.speed).abs() < 0.005 {
             return;
@@ -149,7 +111,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_output_device(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_output_device(&mut self, name: Option<String>, cx: &mut Events) {
         let normalized = name.filter(|s| !s.is_empty());
         if self.settings.output_device == normalized {
             return;
@@ -167,7 +129,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_asio_device(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_asio_device(&mut self, name: Option<String>, cx: &mut Events) {
         let normalized = name.filter(|s| !s.is_empty());
         if self.settings.asio_device == normalized {
             return;
@@ -198,7 +160,7 @@ impl AppState {
             .or_else(|| self.backend().status().output_device)
     }
 
-    pub fn set_output_mode(&mut self, mode: OutputMode, cx: &mut Context<Self>) {
+    pub fn set_output_mode(&mut self, mode: OutputMode, cx: &mut Events) {
         if self.settings.output_mode == mode
             && self.status.signal_path.output_mode == mode
             && self.status.signal_path.exclusive_fallback.is_none()
@@ -228,7 +190,7 @@ impl AppState {
     /// One-click direct audiophile chain: keeps ASIO if active or enables
     /// WASAPI Exclusive (on Windows), and bypasses ReplayGain, PEQ, crossfade,
     /// and speed changes without altering user volume.
-    pub fn enable_direct_chain(&mut self, cx: &mut Context<Self>) {
+    pub fn enable_direct_chain(&mut self, cx: &mut Events) {
         if self.settings.output_mode != OutputMode::Asio && mono_audio::supports_wasapi_exclusive()
         {
             self.settings.output_mode = OutputMode::WasapiExclusive;
@@ -265,7 +227,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_crossfade_ms(&mut self, ms: u32, cx: &mut Context<Self>) {
+    pub fn set_crossfade_ms(&mut self, ms: u32, cx: &mut Events) {
         let clamped = ms.min(12_000);
         if self.settings.crossfade_ms == clamped {
             return;
@@ -278,7 +240,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_prefer_local_lossless(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub fn set_prefer_local_lossless(&mut self, on: bool, cx: &mut Events) {
         if self.settings.prefer_local_lossless == on {
             return;
         }
@@ -304,7 +266,7 @@ impl AppState {
         }
     }
 
-    pub fn set_replay_gain_mode(&mut self, mode: ReplayGainMode, cx: &mut Context<Self>) {
+    pub fn set_replay_gain_mode(&mut self, mode: ReplayGainMode, cx: &mut Events) {
         self.settings.replay_gain_mode = mode;
         self.settings.normalize = mode != ReplayGainMode::Off;
         self.save_settings();
@@ -313,7 +275,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_eq(&mut self, mut cfg: EqConfig, cx: &mut Context<Self>) {
+    pub fn set_eq(&mut self, mut cfg: EqConfig, cx: &mut Events) {
         cfg.preamp_db = cfg.preamp_db.clamp(-12.0, 12.0);
         for b in &mut cfg.bands {
             b.gain_db = b.gain_db.clamp(-12.0, 12.0);
@@ -334,19 +296,19 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_eq_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub fn set_eq_enabled(&mut self, enabled: bool, cx: &mut Events) {
         let mut cfg = self.settings.eq.clone();
         cfg.enabled = enabled;
         self.set_eq(cfg, cx);
     }
 
-    pub fn set_eq_preamp(&mut self, preamp_db: f32, cx: &mut Context<Self>) {
+    pub fn set_eq_preamp(&mut self, preamp_db: f32, cx: &mut Events) {
         let mut cfg = self.settings.eq.clone();
         cfg.preamp_db = preamp_db.clamp(-12.0, 12.0);
         self.set_eq(cfg, cx);
     }
 
-    pub fn set_eq_band_gain(&mut self, idx: usize, gain_db: f32, cx: &mut Context<Self>) {
+    pub fn set_eq_band_gain(&mut self, idx: usize, gain_db: f32, cx: &mut Events) {
         let mut cfg = self.settings.eq.clone();
         if let Some(band) = cfg.bands.get_mut(idx) {
             band.gain_db = gain_db.clamp(-12.0, 12.0);
@@ -356,7 +318,7 @@ impl AppState {
         }
     }
 
-    pub fn apply_eq_preset(&mut self, preset_id: &str, cx: &mut Context<Self>) {
+    pub fn apply_eq_preset(&mut self, preset_id: &str, cx: &mut Events) {
         let Some(mut cfg) = EqConfig::from_preset(preset_id) else {
             return;
         };
@@ -366,11 +328,11 @@ impl AppState {
         self.set_eq(cfg, cx);
     }
 
-    pub fn reset_eq(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_eq(&mut self, cx: &mut Events) {
         self.set_eq(EqConfig::flat(), cx);
     }
 
-    pub fn import_autoeq(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+    pub fn import_autoeq(&mut self, text: &str, cx: &mut Events) -> Result<(), String> {
         let cfg = EqConfig::parse_autoeq(text)?;
         let bands = cfg.bands.len();
         self.set_eq(cfg, cx);
@@ -380,7 +342,7 @@ impl AppState {
         Ok(())
     }
 
-    pub fn set_auto_switch_device_eq(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub fn set_auto_switch_device_eq(&mut self, on: bool, cx: &mut Events) {
         if self.settings.auto_switch_device_eq == on {
             return;
         }
@@ -402,7 +364,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn delete_device_eq_profile(&mut self, device: &str, cx: &mut Context<Self>) {
+    pub fn delete_device_eq_profile(&mut self, device: &str, cx: &mut Events) {
         if self.settings.device_eq_profiles.remove(device).is_some() {
             self.save_settings();
             cx.notify();
@@ -414,7 +376,7 @@ impl AppState {
     pub(super) fn on_active_output_device_changed(
         &mut self,
         new_device: Option<String>,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         if new_device == self.last_eq_device {
             return;
@@ -450,7 +412,7 @@ impl AppState {
         }
     }
 
-    pub fn set_transcript_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+    pub fn set_transcript_mode(&mut self, on: bool, cx: &mut Events) {
         if self.settings.transcript_mode == on {
             return;
         }
@@ -459,13 +421,13 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn toggle_desktop_lyrics_translation(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_desktop_lyrics_translation(&mut self, cx: &mut Events) {
         self.settings.desktop_lyrics_translation = !self.settings.desktop_lyrics_translation;
         self.save_settings();
         cx.notify();
     }
 
-    pub fn adjust_desktop_lyrics_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+    pub fn adjust_desktop_lyrics_font_size(&mut self, delta: f32, cx: &mut Events) {
         let next = (self.settings.desktop_lyrics_font_size + delta).clamp(16.0, 36.0);
         if (next - self.settings.desktop_lyrics_font_size).abs() > 0.01 {
             self.settings.desktop_lyrics_font_size = next;
@@ -476,7 +438,7 @@ impl AppState {
 
     /// Stop playback after `minutes`, or at the end of the current track
     /// (`None` minutes with `after_track`), or cancel (`SleepTimer::Off`).
-    pub fn set_sleep_timer(&mut self, timer: SleepTimer, cx: &mut Context<Self>) {
+    pub fn set_sleep_timer(&mut self, timer: SleepTimer, cx: &mut Events) {
         self.restore_sleep_fade();
         self.sleep = timer;
         if timer == SleepTimer::AfterTrack {
@@ -506,7 +468,7 @@ impl AppState {
     }
 
     /// Fade out over the last seconds of a sleep timer, then pause.
-    pub(super) fn check_sleep_timer(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_sleep_timer(&mut self, cx: &mut Events) {
         let SleepTimer::At(at) = self.sleep else {
             return;
         };

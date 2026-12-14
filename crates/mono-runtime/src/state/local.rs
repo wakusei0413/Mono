@@ -1,10 +1,11 @@
 //! Local music folders, incremental scanning, online cover/lyrics enrichment, and local playlists.
+use anyhow::Result;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::*;
+use super::Events;
 use mono_core::{MusicProvider, ProviderId, SearchKind, SearchResults};
 use mono_provider_local::{LOCAL_ALL_ID, LOCAL_LIKED_ID};
 use rust_i18n::t;
@@ -15,7 +16,7 @@ use super::{AppEvent, AppState, Route};
 impl AppState {
     // ---------------------------------------------------------- local library
 
-    pub fn save_smart_playlist(&mut self, name: &str, query: &str, cx: &mut Context<Self>) -> bool {
+    pub fn save_smart_playlist(&mut self, name: &str, query: &str, cx: &mut Events) -> bool {
         match self.local.create_smart_playlist(name, query) {
             Ok(pl) => {
                 self.sync_local_account(cx);
@@ -34,7 +35,7 @@ impl AppState {
         Ok(self.local.query_track_ids(&query))
     }
 
-    pub fn import_local_playlist(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub fn import_local_playlist(&mut self, path: PathBuf, cx: &mut Events) {
         let local = self.local.clone();
         self.io(
             cx,
@@ -61,7 +62,7 @@ impl AppState {
         &mut self,
         ids: Vec<String>,
         patch: mono_provider_local::TagPatch,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) -> bool {
         if self.local_scanning {
             return false;
@@ -84,7 +85,7 @@ impl AppState {
         true
     }
 
-    pub fn export_local_playlist(&mut self, id: String, mut path: PathBuf, cx: &mut Context<Self>) {
+    pub fn export_local_playlist(&mut self, id: String, mut path: PathBuf, cx: &mut Events) {
         if path.extension().is_none() {
             path.set_extension("m3u8");
         }
@@ -97,7 +98,7 @@ impl AppState {
         });
     }
 
-    pub fn add_local_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub fn add_local_folders(&mut self, folders: Vec<PathBuf>, cx: &mut Events) {
         if folders.is_empty() {
             return;
         }
@@ -109,7 +110,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn remove_local_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+    pub fn remove_local_folder(&mut self, folder: PathBuf, cx: &mut Events) {
         self.local_folders = self.local.remove_folder(&folder);
         cx.emit(AppEvent::Notify(
             t!("state.local_folder_removed").into_owned(),
@@ -118,7 +119,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn scan_local_loudness(&mut self, cx: &mut Context<Self>) {
+    pub fn scan_local_loudness(&mut self, cx: &mut Events) {
         if self.local_scanning {
             return;
         }
@@ -143,7 +144,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn rescan_local(&mut self, cx: &mut Context<Self>) {
+    pub fn rescan_local(&mut self, cx: &mut Events) {
         if self.local_scanning {
             return;
         }
@@ -180,7 +181,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub(super) fn sync_local_account(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_local_account(&mut self, cx: &mut Events) {
         self.local_playlists = self.local.custom_playlists();
         let Some(p) = self.provider(ProviderId::Local) else {
             return;
@@ -210,7 +211,7 @@ impl AppState {
 
     /// Background online enrichment for local tracks missing cover or lyrics.
     /// Results are cached in Mono's data directory; user music files are never modified.
-    fn start_local_enrichment(&mut self, cx: &mut Context<Self>) {
+    fn start_local_enrichment(&mut self, cx: &mut Events) {
         if self.local_enriching {
             return;
         }
@@ -308,7 +309,7 @@ impl AppState {
         &mut self,
         id: String,
         new_name: String,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) -> Result<()> {
         self.local.rename_playlist(&id, &new_name)?;
         self.invalidate_local_pages(cx);
@@ -320,7 +321,7 @@ impl AppState {
         Ok(())
     }
 
-    pub fn delete_local_playlist(&mut self, id: String, cx: &mut Context<Self>) {
+    pub fn delete_local_playlist(&mut self, id: String, cx: &mut Events) {
         if let Err(e) = self.local.delete_playlist(&id) {
             cx.emit(AppEvent::Error(
                 t!("state.delete_failed", error = e).into_owned(),
@@ -344,7 +345,7 @@ impl AppState {
         &mut self,
         playlist_id: &str,
         track_id: &str,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let pl_name = self
             .local_playlists
@@ -377,7 +378,7 @@ impl AppState {
         &mut self,
         playlist_id: &str,
         track_id: &str,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         match self.local.remove_track_from_playlist(playlist_id, track_id) {
             Ok(()) => {
@@ -422,26 +423,5 @@ impl AppState {
 
     pub fn local_format(&self, id: &str) -> Option<String> {
         self.local.cached_format(id)
-    }
-
-    /// Reveal a local file or folder in the OS file manager.
-    pub fn reveal_in_file_manager(path: &std::path::Path) {
-        #[cfg(target_os = "windows")]
-        {
-            let arg = format!("/select,{}", path.display());
-            let _ = std::process::Command::new("explorer").arg(arg).spawn();
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = std::process::Command::new("open")
-                .arg("-R")
-                .arg(path)
-                .spawn();
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let target = path.parent().unwrap_or(path);
-            let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-        }
     }
 }

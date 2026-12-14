@@ -2,14 +2,14 @@
 
 use std::collections::HashSet;
 
-use gpui_kit::*;
+use super::Events;
 use mono_core::{Capability, Track};
 use rust_i18n::t;
 
 use super::{AppEvent, AppState, Load, NowTab};
 
 impl AppState {
-    pub(super) fn load_track_social(&mut self, token: u64, track: &Track, cx: &mut Context<Self>) {
+    pub(super) fn load_track_social(&mut self, token: u64, track: &Track, cx: &mut Events) {
         let Some(p) = self.provider(track.key.provider) else {
             return;
         };
@@ -51,7 +51,7 @@ impl AppState {
         );
     }
 
-    pub fn load_more_comments(&mut self, cx: &mut Context<Self>) {
+    pub fn load_more_comments(&mut self, cx: &mut Events) {
         let (Some(track), Load::Ready(page)) = (self.current_track().cloned(), &self.comments)
         else {
             return;
@@ -95,7 +95,7 @@ impl AppState {
         );
     }
 
-    pub fn toggle_comment_like(&mut self, comment_id: &str, cx: &mut Context<Self>) {
+    pub fn toggle_comment_like(&mut self, comment_id: &str, cx: &mut Events) {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
@@ -160,7 +160,7 @@ impl AppState {
     }
 
     /// Returns false when nothing was sent (empty text / signed out).
-    pub fn post_comment(&mut self, content: String, cx: &mut Context<Self>) -> bool {
+    pub fn post_comment(&mut self, content: String, cx: &mut Events) -> bool {
         let content = content.trim().to_string();
         let Some(track) = self.current_track().cloned() else {
             return false;

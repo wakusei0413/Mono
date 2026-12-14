@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::*;
+use super::Events;
 use mono_core::{
     Capability, Lyrics, MusicProvider, ProviderId, SearchKind, SearchResults, Track,
     is_unsupported, now_ms,
@@ -17,7 +17,7 @@ impl AppState {
         self.lyrics = Load::Ready(lyrics);
     }
 
-    pub fn adjust_lyric_offset(&mut self, delta_ms: i64, cx: &mut Context<Self>) {
+    pub fn adjust_lyric_offset(&mut self, delta_ms: i64, cx: &mut Events) {
         let Some(key) = self.queue.current().map(|t| t.key.clone()) else {
             return;
         };
@@ -30,7 +30,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn reset_lyric_offset(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_lyric_offset(&mut self, cx: &mut Events) {
         let Some(key) = self.queue.current().map(|t| t.key.clone()) else {
             return;
         };
@@ -42,13 +42,13 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn toggle_lyric_translation(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_lyric_translation(&mut self, cx: &mut Events) {
         self.settings.show_lyric_translation = !self.settings.show_lyric_translation;
         self.save_settings();
         cx.notify();
     }
 
-    pub fn toggle_lyric_romaji(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_lyric_romaji(&mut self, cx: &mut Events) {
         self.settings.show_lyric_romaji = !self.settings.show_lyric_romaji;
         self.save_settings();
         cx.notify();
@@ -56,7 +56,7 @@ impl AppState {
 
     /// Fetch lyrics, qualities and comments for a restored track without
     /// starting audio playback.
-    pub(super) fn restore_track_metadata(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restore_track_metadata(&mut self, cx: &mut Events) {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
@@ -67,7 +67,7 @@ impl AppState {
         self.load_track_aux(token, &track, cx);
     }
 
-    pub(super) fn load_track_aux(&mut self, token: u64, track: &Track, cx: &mut Context<Self>) {
+    pub(super) fn load_track_aux(&mut self, token: u64, track: &Track, cx: &mut Events) {
         self.lyric_offset_ms = self.db.load_lyric_offset(&track.key);
         let Some(p) = self.provider(track.key.provider) else {
             return;
@@ -172,7 +172,7 @@ impl AppState {
     /// For platforms without lyrics (Spotify), look the song up on a platform
     /// that has them and only accept a confident match (same title, and the
     /// same artist or a duration within two seconds).
-    fn load_fallback_lyrics(&mut self, token: u64, track: Track, cx: &mut Context<Self>) {
+    fn load_fallback_lyrics(&mut self, token: u64, track: Track, cx: &mut Events) {
         let candidates: Vec<Arc<dyn MusicProvider>> = [ProviderId::QqMusic, ProviderId::NetEase]
             .into_iter()
             .filter(|pid| *pid != track.key.provider)
@@ -232,7 +232,7 @@ impl AppState {
         token: u64,
         track: Track,
         original: Lyrics,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let mut candidates: Vec<Arc<dyn MusicProvider>> = Vec::new();
         for pid in [ProviderId::QqMusic, ProviderId::NetEase] {

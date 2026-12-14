@@ -1,6 +1,6 @@
 //! Multi-platform search, suggestions, hot searches, and pagination.
 
-use gpui_kit::*;
+use super::Events;
 use mono_core::{ProviderId, SearchKind, SearchPage, SearchResults, is_unsupported};
 
 use super::{AppEvent, AppState, Load, Route};
@@ -58,7 +58,7 @@ impl AppState {
             .unwrap_or(Load::Idle)
     }
 
-    pub fn request_suggestions(&mut self, keyword: &str, cx: &mut Context<Self>) {
+    pub fn request_suggestions(&mut self, keyword: &str, cx: &mut Events) {
         let keyword = keyword.trim().to_string();
         if let Some(Load::Ready(_) | Load::Loading) = self.suggestions.get(&keyword) {
             return;
@@ -96,7 +96,7 @@ impl AppState {
         );
     }
 
-    pub fn set_search_kind(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
+    pub fn set_search_kind(&mut self, kind: SearchKind, cx: &mut Events) {
         self.search_kind = kind;
         if let Route::Search(keyword) = self.route.clone() {
             self.load_search(keyword, kind, false, cx);
@@ -104,7 +104,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn set_search_provider(&mut self, pid: ProviderId, cx: &mut Context<Self>) {
+    pub fn set_search_provider(&mut self, pid: ProviderId, cx: &mut Events) {
         if !self.accounts.contains_key(&pid) || (!self.search_all && self.search_provider == pid) {
             return;
         }
@@ -120,7 +120,7 @@ impl AppState {
     /// Switch the search page to one section per platform. Only the first
     /// (primary) platform is queried right away; the other sections load as
     /// they scroll into view (`load_search_from` from the page).
-    pub fn set_search_all(&mut self, cx: &mut Context<Self>) {
+    pub fn set_search_all(&mut self, cx: &mut Events) {
         if self.search_all {
             return;
         }
@@ -140,7 +140,7 @@ impl AppState {
         keyword: String,
         kind: SearchKind,
         force: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         if self.searching_all() {
             let platforms = self.search_platforms();
@@ -168,7 +168,7 @@ impl AppState {
         keyword: String,
         kind: SearchKind,
         force: bool,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let key = (pid, keyword.clone(), kind);
         if !force
@@ -249,7 +249,7 @@ impl AppState {
         pid: ProviderId,
         keyword: String,
         kind: SearchKind,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         if !self.can_load_more_search(pid, &keyword, kind) {
             return;

@@ -34,6 +34,10 @@ pub const APP_VERSION: &str = match option_env!("MONO_VERSION") {
     _ => env!("CARGO_PKG_VERSION"),
 };
 
+thread_local! {
+    static CONTROL: std::cell::OnceCell<mono_runtime::ipc::Host> = const { std::cell::OnceCell::new() };
+}
+
 fn main() {
     logging::init();
     win7_compat::init();
@@ -46,6 +50,13 @@ fn main() {
     let Some(_instance_guard) = instance::acquire() else {
         return;
     };
+    match mono_runtime::ipc::Host::start() {
+        Ok(host) => CONTROL.with(|slot| { let _ = slot.set(host); }),
+        Err(e) => {
+            log::error!("Cannot start Mono runtime: {e:#}");
+            return;
+        }
+    }
 
     // Must run before any window exists.
     app_identity::register();

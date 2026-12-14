@@ -11,6 +11,7 @@
 //! it for free. Direction is unchanged; distance per notch is tunable
 //! (`scroll_wheel_distance` in `Settings::theme`).
 
+use crate::theme::ThemeExt as _;
 use std::cell::RefCell;
 use std::rc::Rc;
 

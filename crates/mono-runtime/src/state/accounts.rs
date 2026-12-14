@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::*;
+use super::Events;
 use mono_core::{Capability, MusicProvider, ProviderCapabilities, ProviderId, UserProfile};
 use rust_i18n::t;
 
@@ -48,7 +48,7 @@ impl AppState {
         self.account(self.primary()).and_then(|a| a.user.as_ref())
     }
 
-    pub(super) fn restore_account(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+    pub(super) fn restore_account(&mut self, id: ProviderId, cx: &mut Events) {
         let Some(account) = self.accounts.get_mut(&id) else {
             return;
         };
@@ -90,7 +90,7 @@ impl AppState {
     /// Persist any provider session that was silently renewed in memory, and
     /// raise the re-login prompt for accounts whose provider flagged its
     /// session as rejected.
-    pub(super) fn check_sessions(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn check_sessions(&mut self, cx: &mut Events) {
         self.flush_updated_sessions();
         let newly: Vec<ProviderId> = self
             .accounts
@@ -122,7 +122,7 @@ impl AppState {
 
     /// Keep the account and its cached library visible (other platforms and
     /// cached pages keep working) and ask once to sign in again.
-    fn mark_session_expired(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+    fn mark_session_expired(&mut self, id: ProviderId, cx: &mut Events) {
         let Some(a) = self.accounts.get_mut(&id) else {
             return;
         };
@@ -136,7 +136,7 @@ impl AppState {
 
     /// Renew every live session the platform can renew silently, and save
     /// the renewed cookies / keys.
-    pub(super) fn keep_sessions_alive(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn keep_sessions_alive(&mut self, cx: &mut Events) {
         let live: Vec<(ProviderId, Arc<dyn MusicProvider>)> = self
             .accounts
             .iter()
@@ -159,12 +159,12 @@ impl AppState {
         }
     }
 
-    pub(crate) fn verify_login(
+    pub fn verify_login(
         &mut self,
         id: ProviderId,
         client: Arc<dyn MusicProvider>,
         expected: Option<String>,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
     ) {
         let p = client.clone();
         self.account_io(
@@ -203,7 +203,7 @@ impl AppState {
             },
         );
     }
-    fn on_user(&mut self, id: ProviderId, user: UserProfile, cx: &mut Context<Self>) {
+    fn on_user(&mut self, id: ProviderId, user: UserProfile, cx: &mut Events) {
         let Some(account) = self.accounts.get_mut(&id) else {
             return;
         };
@@ -275,7 +275,7 @@ impl AppState {
         cx.notify();
     }
 
-    pub(super) fn logout(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+    pub(super) fn logout(&mut self, id: ProviderId, cx: &mut Events) {
         let Some(account) = self.accounts.get_mut(&id) else {
             return;
         };
@@ -293,7 +293,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn reset_library(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+    fn reset_library(&mut self, id: ProviderId, cx: &mut Events) {
         if id == self.primary() {
             self.home = Load::Idle;
         }
@@ -336,9 +336,9 @@ impl AppState {
     >(
         &self,
         id: ProviderId,
-        cx: &mut Context<Self>,
+        cx: &mut Events,
         fut: F,
-        done: impl FnOnce(&mut Self, anyhow::Result<T>, &mut Context<Self>) + 'static,
+        done: impl FnOnce(&mut Self, anyhow::Result<T>, &mut Events) + 'static,
     ) {
         let Some(client) = self.provider(id) else {
             return;
@@ -351,7 +351,7 @@ impl AppState {
     }
 
     /// Choose which platform drives the home page (and default search).
-    pub fn set_primary(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+    pub fn set_primary(&mut self, id: ProviderId, cx: &mut Events) {
         if !self.accounts.contains_key(&id)
             || !self.provider_caps(id).has(Capability::Home)
             || self.settings.primary == id

@@ -1,6 +1,7 @@
 //! 排行榜 (Charts): full-width multi-platform song popularity & heat rankings,
 //! reached from the left sidebar under 发现 -> 排行榜.
 
+use crate::theme::ThemeExt as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use std::sync::Arc;
 

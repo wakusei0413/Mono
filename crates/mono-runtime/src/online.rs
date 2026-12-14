@@ -1,0 +1,92 @@
+use crate::Command;
+use anyhow::{Context, Result, bail};
+use mono_core::{MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
+pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
+    Some(match id {
+        ProviderId::NetEase => Arc::new(mono_provider_netease::NetEaseProvider::new()),
+        ProviderId::QqMusic => Arc::new(mono_provider_qqmusic::QqMusicProvider::new()),
+        ProviderId::YouTubeMusic => Arc::new(mono_provider_ytmusic::YouTubeMusicProvider::new()),
+        ProviderId::Spotify => Arc::new(mono_provider_spotify::SpotifyProvider::new()),
+        ProviderId::AppleMusic => Arc::new(mono_provider_applemusic::AppleMusicProvider::new()),
+        ProviderId::Bilibili => Arc::new(mono_provider_bilibili::BilibiliProvider::new()),
+        ProviderId::Local => return None,
+    })
+}
+
+pub fn provider(key: &str) -> Result<ProviderId> {
+    ProviderId::from_key(key)
+        .filter(|id| *id != ProviderId::Local)
+        .context("unknown online provider; run providers")
+}
+
+pub fn play(reference: &str) -> Result<Command> {
+    let (key, id) = reference.split_once(':').context("expected provider:id")?;
+    Ok(Command::Online(TrackKey {
+        provider: provider(key)?,
+        id: id.into(),
+    }))
+}
+
+#[derive(Default)]
+pub(crate) struct Catalog {
+    recent: Mutex<VecDeque<Track>>,
+}
+impl Catalog {
+    pub async fn search(
+        &self,
+        provider: Arc<dyn MusicProvider>,
+        query: &str,
+        limit: u32,
+    ) -> Result<Value> {
+        let id = provider.id();
+        let page = provider
+            .search(query.trim(), SearchKind::Tracks, 0, limit)
+            .await
+            .context("provider search failed; check network and guest access")?;
+        let SearchResults::Tracks(tracks) = page.results else {
+            bail!("expected track results")
+        };
+        let mut recent = self.recent.lock().unwrap();
+        let mut items = vec![];
+        for t in tracks
+            .into_iter()
+            .filter(|t| t.key.provider == id)
+            .take(limit as usize)
+        {
+            items.push(json!({"ref":format!("{}:{}",id.key(),t.id()),"name":t.name,"artist":t.artist_names(),"album":t.album.name,"duration_ms":t.duration_ms,"vip":t.vip}));
+            recent.push_front(t);
+        }
+        recent.truncate(512);
+        Ok(json!({"provider":id.key(),"total":page.total,"tracks":items}))
+    }
+
+    pub fn resolve(&self, key: TrackKey) -> Track {
+        self.recent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.key == key)
+            .cloned()
+            .unwrap_or_else(|| Track {
+                name: format!("{}:{}", key.provider.key(), key.id),
+                key,
+                alias: None,
+                artists: vec![],
+                album: Default::default(),
+                duration_ms: 0,
+                vip: false,
+            })
+    }
+}
+pub fn keys() -> Vec<&'static str> {
+    ProviderId::ALL
+        .into_iter()
+        .filter(|id| *id != ProviderId::Local)
+        .map(ProviderId::key)
+        .collect()
+}

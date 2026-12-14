@@ -1,5 +1,6 @@
 //! Full-window "now playing" page with spring-scrolled lyrics.
 
+use crate::theme::ThemeExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
