@@ -371,7 +371,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 4
           MONO_VERSION: ${{ steps.meta.outputs.app_version }}
-        run: cargo build --release -p mono-desktop
+        run: cargo build --release -p mono-desktop -p mono-cli
 
       - name: Setup .NET 8 for Velopack CLI
         uses: actions/setup-dotnet@v4
@@ -407,6 +407,7 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path stage, dist, upload | Out-Null
           Copy-Item "target/release/mono.exe" "stage/mono.exe"
+          Copy-Item "target/release/mono-cli.exe" "stage/mono-cli.exe"
           Copy-Item "target/ffmpeg-dist/ffmpeg" "stage/ffmpeg" -Recurse
 
           # Pull the previous release for this channel so Velopack generates a small delta patch.
