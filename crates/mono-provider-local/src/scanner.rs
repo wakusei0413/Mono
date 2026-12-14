@@ -283,6 +283,20 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
         }
     }
 
+    // Keep an unreachable share indexed until it returns or is explicitly removed.
+    for root in folders
+        .iter()
+        .filter(|root| std::fs::read_dir(root).is_err())
+    {
+        let known: HashSet<_> = results.iter().map(|t| t.track.id().to_owned()).collect();
+        results.extend(
+            cached
+                .iter()
+                .filter(|t| t.path.starts_with(root) && !known.contains(t.track.id()))
+                .cloned(),
+        );
+    }
+
     // Stable deterministic order: album, then path / track start.
     results.sort_by(|a, b| {
         a.track

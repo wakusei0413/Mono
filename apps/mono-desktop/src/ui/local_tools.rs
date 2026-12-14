@@ -8,6 +8,103 @@ use super::MonoApp;
 use super::widgets::sz;
 use crate::state::AppState;
 
+pub(super) fn choose_import(
+    state: Entity<AppState>,
+    address: Option<String>,
+    extension: bool,
+    cx: &mut App,
+) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: extension,
+        directories: !extension,
+        multiple: false,
+        prompt: Some(
+            if extension {
+                t!("tracks.extension")
+            } else {
+                t!("tracks.destination")
+            }
+            .into(),
+        ),
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = rx.await
+            && let Some(path) = paths.into_iter().next()
+        {
+            state.update(cx, |s, cx| {
+                if extension {
+                    s.install_extension(path, cx)
+                } else {
+                    s.import_audio(path, address, cx)
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+pub(super) fn network_dialog(
+    state: Entity<AppState>,
+    upnp: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let input = cx.new(|cx| {
+        InputState::new(window, cx).placeholder(if upnp {
+            t!("tracks.device_address")
+        } else {
+            t!("tracks.folder_address")
+        })
+    });
+    window.open_dialog(cx, move |dialog, _, _| {
+        let field = input.clone();
+        let state = state.clone();
+        dialog
+            .title(if upnp {
+                t!("tracks.upnp_import")
+            } else {
+                t!("tracks.network_folder")
+            })
+            .w(sz(480.))
+            .child(
+                v_flex().gap_3().child(Input::new(&input)).child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("network-cancel")
+                                .outline()
+                                .label(t!("common.cancel"))
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("network-save")
+                                .primary()
+                                .label(if upnp {
+                                    t!("tracks.destination")
+                                } else {
+                                    t!("common.save")
+                                })
+                                .on_click(move |_, w, cx| {
+                                    let address = field.read(cx).value().trim().to_owned();
+                                    if address.is_empty() {
+                                        return;
+                                    }
+                                    w.close_dialog(cx);
+                                    if upnp {
+                                        choose_import(state.clone(), Some(address), false, cx)
+                                    } else {
+                                        state.update(cx, |s, cx| {
+                                            s.mount_library(address.into(), cx)
+                                        });
+                                    }
+                                }),
+                        ),
+                ),
+            )
+    });
+}
+
 pub(super) fn import_playlist(state: Entity<AppState>, cx: &mut App) {
     let rx = cx.prompt_for_paths(PathPromptOptions {
         files: true,

@@ -743,6 +743,8 @@ fn local_header_actions(
         }
         let state = state.clone();
         let app = app.clone();
+        let extensions = state.read(cx).settings.library_extensions.clone();
+        let busy = state.read(cx).importing_audio || local_scanning;
         local_actions.push(
             Button::new("local-tools")
                 .small()
@@ -753,6 +755,56 @@ fn local_header_actions(
                     let import_state = state.clone();
                     let smart_app = app.clone();
                     let gain_state = state.clone();
+                    let nas = state.clone();
+                    let upnp = state.clone();
+                    let disc = state.clone();
+                    let install = state.clone();
+                    let mut menu = menu
+                        .item(
+                            PopupMenuItem::new(t!("tracks.network_folder"))
+                                .disabled(busy)
+                                .on_click(move |_, w, cx| {
+                                    super::local_tools::network_dialog(nas.clone(), false, w, cx)
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t!("tracks.upnp_import"))
+                                .disabled(busy)
+                                .on_click(move |_, w, cx| {
+                                    super::local_tools::network_dialog(upnp.clone(), true, w, cx)
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new(t!("tracks.disc_import"))
+                                .disabled(busy)
+                                .on_click(move |_, _, cx| {
+                                    super::local_tools::choose_import(disc.clone(), None, false, cx)
+                                }),
+                        )
+                        .item(PopupMenuItem::new(t!("tracks.extension")).on_click(
+                            move |_, _, cx| {
+                                super::local_tools::choose_import(install.clone(), None, true, cx)
+                            },
+                        ));
+                    for (name, query) in extensions.clone() {
+                        let run = state.clone();
+                        let remove = state.clone();
+                        let key = name.clone();
+                        menu = menu
+                            .item(PopupMenuItem::new(name.clone()).on_click(move |_, _, cx| {
+                                run.update(cx, |s, cx| {
+                                    s.save_smart_playlist(&key, &query, cx);
+                                })
+                            }))
+                            .item(
+                                PopupMenuItem::new(
+                                    t!("tracks.remove_extension", name = name).into_owned(),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    remove.update(cx, |s, cx| s.remove_extension(&name, cx))
+                                }),
+                            );
+                    }
                     let menu = menu
                         .item(PopupMenuItem::new(t!("tracks.playlist_import")).on_click(
                             move |_, _, cx| {
