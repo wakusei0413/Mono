@@ -23,6 +23,8 @@ pub struct QqSession {
     pub musickey: String,
     pub refresh_key: String,
     pub refresh_token: String,
+    pub access_token: String,
+    pub expired_at: i64,
     pub openid: String,
     pub unionid: String,
     pub encrypt_uin: String,
@@ -32,11 +34,68 @@ pub struct QqSession {
     pub avatar_url: Option<String>,
     pub musickey_created_at: i64,
     pub key_expires_in: i64,
+    pub need_refresh_key_in: i64,
 }
 
 impl QqSession {
     pub fn is_valid(&self) -> bool {
         !self.musickey.is_empty() && (self.musicid > 0 || !self.str_musicid.is_empty())
+    }
+
+    pub fn effective_login_type(&self) -> u8 {
+        if self.login_type != 0 {
+            self.login_type
+        } else if self.musickey.starts_with("W_X") {
+            1
+        } else if self.musickey.starts_with("Q_H_") {
+            2
+        } else {
+            0
+        }
+    }
+
+    pub fn can_refresh(&self) -> bool {
+        !self.refresh_key.is_empty() || !self.refresh_token.is_empty()
+    }
+
+    pub fn is_past_due(&self, now: i64) -> bool {
+        self.musickey_created_at > 0
+            && self.key_expires_in > 0
+            && now >= self.musickey_created_at + self.key_expires_in
+    }
+
+    /// Whether `musickey` should be proactively refreshed before it expires.
+    ///
+    /// For typical 72-hour keys (`259_200s`), refreshes once at least 24 hours
+    /// have elapsed (or earlier if the server's `needRefreshKeyIn` requests it),
+    /// so daily app usage keeps the session continuously topped up without
+    /// thrashing on every 30-minute keep-alive tick.
+    pub fn needs_proactive_refresh(&self, now: i64) -> bool {
+        if !self.is_valid() {
+            return false;
+        }
+        if self.musickey_created_at <= 0 || self.key_expires_in <= 0 {
+            return true;
+        }
+        if self.is_past_due(now) {
+            return true;
+        }
+        let lifetime = self.key_expires_in;
+        let elapsed = now - self.musickey_created_at;
+        if elapsed < 0 {
+            return false;
+        }
+        let mut refresh_after =
+            if self.need_refresh_key_in > 0 && self.need_refresh_key_in < lifetime {
+                self.need_refresh_key_in
+            } else {
+                lifetime / 2
+            };
+        if lifetime > 36 * 3600 {
+            refresh_after = refresh_after.min(24 * 3600);
+        }
+        let min_gap = (lifetime / 4).clamp(60, 3600);
+        elapsed >= refresh_after.max(min_gap)
     }
 
     pub fn uin_str(&self) -> String {
@@ -57,7 +116,7 @@ impl QqSession {
             format!("qqmusic_uin={uin}"),
             format!("qm_keyst={}", self.musickey),
             format!("qqmusic_key={}", self.musickey),
-            format!("tmeLoginType={}", self.login_type),
+            format!("tmeLoginType={}", self.effective_login_type()),
         ];
         if !self.encrypt_uin.is_empty() {
             parts.push(format!("euin={}", self.encrypt_uin));
@@ -372,6 +431,8 @@ impl QqMusicProvider {
             .await?
         };
         *self.session.lock() = session_from_login(&v, login_mode, fallback_nick)?;
+        self.health.reset();
+        self.health.mark_updated();
         Ok(())
     }
 
@@ -449,84 +510,247 @@ impl QqMusicProvider {
             .and_then(|t| u8::try_from(t).ok())
             .unwrap_or(0);
         *self.session.lock() = session_from_login(&req0, login_type, "")?;
+        self.health.reset();
+        self.health.mark_updated();
         Ok(())
     }
 
-    /// Refresh `musickey` using stored `refresh_key` if nearing expiry.
-    /// Fails with `SessionExpired` once the key is past its lifetime and
-    /// can't be renewed.
+    /// Proactively refresh `musickey` using stored `refresh_token` / `refresh_key`
+    /// when nearing or past expiry. Serialized by `refresh_lock` so concurrent
+    /// callers share one refresh request.
+    /// Fails with `SessionExpired` once the key is past its lifetime and the
+    /// refresh credential is missing or rejected by QQ Music.
     pub(crate) async fn refresh_if_needed(&self) -> anyhow::Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        {
+            let s = self.session.lock();
+            if !s.is_valid() || !s.needs_proactive_refresh(now) {
+                return Ok(());
+            }
+        }
+        let _guard = self.refresh_lock.lock().await;
+        let now = chrono::Utc::now().timestamp();
+        let s = self.session.lock().clone();
+        if !s.is_valid() || !s.needs_proactive_refresh(now) {
+            return Ok(());
+        }
+        let past_due = s.is_past_due(now);
+        self.perform_refresh_locked(&s, past_due).await
+    }
+
+    /// Reactively refresh `musickey` after an API call rejected `failed_musickey`
+    /// with an auth error (`1000` / `104401`). Returns `Ok(true)` if a fresh
+    /// `musickey` is now installed (either refreshed by this call or by a
+    /// concurrent caller that held `refresh_lock`), or `Ok(false)` if logged out.
+    pub(crate) async fn force_refresh_session(
+        &self,
+        failed_musickey: &str,
+    ) -> anyhow::Result<bool> {
+        let _guard = self.refresh_lock.lock().await;
         let s = self.session.lock().clone();
         if !s.is_valid() {
-            return Ok(());
+            return Ok(false);
         }
-        let now = chrono::Utc::now().timestamp();
-        let expires_at = s.musickey_created_at + s.key_expires_in;
-        if s.musickey_created_at > 0 && expires_at - now > 12 * 3600 {
-            return Ok(());
+        if s.musickey != failed_musickey {
+            // Another concurrent request already refreshed the session while we waited.
+            return Ok(true);
         }
-        let past_due = s.musickey_created_at > 0 && expires_at <= now;
-        if s.refresh_key.is_empty() {
-            return if past_due {
+        self.perform_refresh_locked(&s, true).await?;
+        Ok(true)
+    }
+
+    async fn perform_refresh_locked(
+        &self,
+        s: &QqSession,
+        mark_expired_on_auth_fail: bool,
+    ) -> anyhow::Result<()> {
+        if !s.can_refresh() {
+            return if mark_expired_on_auth_fail {
                 Err(self.health.expired("musickey"))
             } else {
                 Ok(())
             };
         }
-        log::info!("qqmusic: refreshing musickey");
+        let login_type = s.effective_login_type();
+        let param = build_refresh_param(s);
+        let mut comm = self.comm_block();
+        if let serde_json::Value::Object(map) = &mut comm {
+            map.insert("tmeLoginType".into(), json!(login_type));
+        }
+
+        log::info!("qqmusic: refreshing musickey (login_type={login_type})");
         let res = self
-            .musicu_with_comm(
-                json!({
-                    "tmeAppID": "qqmusic",
-                    "tmeLoginType": s.login_type,
-                    "ct": 11,
-                    "cv": 13020508,
-                }),
-                "music.login.LoginServer",
-                "Login",
-                json!({
-                    "refresh_key": s.refresh_key,
-                    "refresh_token": s.refresh_token,
-                    "musickey": s.musickey,
-                    "musicid": s.musicid,
-                    "openid": s.openid,
-                }),
-            )
+            .musicu_unchecked(comm, "music.login.LoginServer", "Login", param)
             .await;
+        let now = chrono::Utc::now().timestamp();
         match res {
-            Ok(v) => {
-                let Some(new_key) = v["data"]["musickey"].as_str().filter(|k| !k.is_empty()) else {
-                    log::warn!("qqmusic: refresh returned no musickey");
-                    return if past_due {
-                        Err(self.health.expired("refresh"))
-                    } else {
+            Ok(req0) => {
+                let code = req0["code"].as_i64().unwrap_or(-1);
+                match code {
+                    0 => {
+                        let data = &req0["data"];
+                        let mut cur = self.session.lock();
+                        if !merge_refreshed_session(&mut cur, data, now) {
+                            log::warn!("qqmusic: refresh returned code 0 but no musickey");
+                            return if mark_expired_on_auth_fail {
+                                Err(self.health.expired("refresh"))
+                            } else {
+                                Ok(())
+                            };
+                        }
+                        let new_ttl = cur.key_expires_in;
+                        drop(cur);
+                        self.health.reset();
+                        self.health.mark_updated();
+                        log::info!(
+                            "qqmusic: musickey refreshed (login_type={login_type}, expires_in={new_ttl}s)"
+                        );
                         Ok(())
-                    };
-                };
-                let mut cur = self.session.lock();
-                cur.musickey = new_key.to_string();
-                if let Some(rk) = v["data"]["refresh_key"].as_str().filter(|k| !k.is_empty()) {
-                    cur.refresh_key = rk.to_string();
+                    }
+                    // Refresh credential itself was rejected / expired.
+                    1000 | 104400 | 104401 => {
+                        log::warn!("qqmusic: refresh rejected with auth code {code}");
+                        if mark_expired_on_auth_fail {
+                            Err(self.health.expired(format!("refresh:{code}")))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    // Transient / rate-limit / server-side error: never falsely log out.
+                    other => {
+                        log::warn!("qqmusic: refresh returned non-auth code {other}");
+                        if mark_expired_on_auth_fail {
+                            bail!(
+                                t!(
+                                    "error.api_code",
+                                    code = other,
+                                    module = "music.login.LoginServer",
+                                    method = "Login"
+                                )
+                                .into_owned()
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    }
                 }
-                cur.musickey_created_at = v["data"]["musickeyCreateTime"].as_i64().unwrap_or(now);
-                cur.key_expires_in = v["data"]["keyExpiresIn"].as_i64().unwrap_or(259_200);
-                drop(cur);
-                self.health.reset();
-                log::info!("qqmusic: musickey refreshed");
-                Ok(())
             }
-            Err(e) if mono_core::is_session_expired(&e) => Err(e),
-            Err(e) if past_due => {
-                log::warn!("qqmusic: refresh failed past expiry: {e}");
-                Err(self.health.expired("refresh"))
-            }
-            // Network hiccup while the key is still valid: try again later.
+            // Network hiccup / timeout: never falsely mark the session expired.
             Err(e) => {
-                log::warn!("qqmusic: refresh failed: {e}");
-                Ok(())
+                log::warn!("qqmusic: refresh network error: {e}");
+                if mark_expired_on_auth_fail {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
             }
         }
     }
+}
+
+fn build_refresh_param(s: &QqSession) -> serde_json::Value {
+    let login_type = s.effective_login_type();
+    let uin_str = s.uin_str();
+    let musicid = if s.musicid > 0 {
+        s.musicid
+    } else {
+        s.str_musicid.parse::<u64>().unwrap_or(0)
+    };
+    match login_type {
+        1 => json!({
+            "openid": s.openid,
+            "refresh_token": s.refresh_token,
+            "str_musicid": uin_str,
+            "musickey": s.musickey,
+            "unionid": s.unionid,
+            "refresh_key": s.refresh_key,
+            "loginMode": 2,
+        }),
+        2 => json!({
+            "openid": s.openid,
+            "access_token": s.access_token,
+            "refresh_token": s.refresh_token,
+            "expired_in": s.expired_at,
+            "musicid": musicid,
+            "musickey": s.musickey,
+            "refresh_key": s.refresh_key,
+            "loginMode": 2,
+        }),
+        _ => json!({
+            "openid": s.openid,
+            "access_token": s.access_token,
+            "refresh_token": s.refresh_token,
+            "expired_in": s.expired_at,
+            "str_musicid": uin_str,
+            "musicid": musicid,
+            "musickey": s.musickey,
+            "unionid": s.unionid,
+            "refresh_key": s.refresh_key,
+            "loginMode": 2,
+        }),
+    }
+}
+
+fn merge_refreshed_session(cur: &mut QqSession, data: &serde_json::Value, now: i64) -> bool {
+    let Some(new_key) = data["musickey"].as_str().filter(|k| !k.is_empty()) else {
+        return false;
+    };
+    cur.musickey = new_key.to_string();
+    if let Some(id) = data["musicid"]
+        .as_u64()
+        .or_else(|| data["str_musicid"].as_str().and_then(|s| s.parse().ok()))
+        .filter(|&id| id > 0)
+    {
+        cur.musicid = id;
+    }
+    if let Some(sid) = data["str_musicid"].as_str().filter(|s| !s.is_empty()) {
+        cur.str_musicid = sid.to_string();
+    }
+    if let Some(rk) = data["refresh_key"].as_str().filter(|k| !k.is_empty()) {
+        cur.refresh_key = rk.to_string();
+    }
+    if let Some(rt) = data["refresh_token"].as_str().filter(|k| !k.is_empty()) {
+        cur.refresh_token = rt.to_string();
+    }
+    if let Some(at) = data["access_token"].as_str().filter(|k| !k.is_empty()) {
+        cur.access_token = at.to_string();
+    }
+    if let Some(exp) = data["expired_at"].as_i64().filter(|&v| v > 0) {
+        cur.expired_at = exp;
+    }
+    if let Some(oid) = data["openid"].as_str().filter(|s| !s.is_empty()) {
+        cur.openid = oid.to_string();
+    }
+    if let Some(uid) = data["unionid"].as_str().filter(|s| !s.is_empty()) {
+        cur.unionid = uid.to_string();
+    }
+    if let Some(euin) = data["encryptUin"].as_str().filter(|s| !s.is_empty()) {
+        cur.encrypt_uin = euin.to_string();
+    }
+    if let Some(lt) = data["loginType"]
+        .as_u64()
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|&v| v > 0)
+    {
+        cur.login_type = lt;
+    }
+    cur.musickey_created_at = data["musickeyCreateTime"]
+        .as_i64()
+        .filter(|&t| t > 0)
+        .unwrap_or(now);
+    let fallback_ttl = if cur.key_expires_in > 0 {
+        cur.key_expires_in
+    } else {
+        259_200
+    };
+    cur.key_expires_in = data["keyExpiresIn"]
+        .as_i64()
+        .filter(|&t| t > 0)
+        .unwrap_or(fallback_ttl);
+    if let Some(nr) = data["needRefreshKeyIn"].as_i64().filter(|&t| t > 0) {
+        cur.need_refresh_key_in = nr;
+    }
+    true
 }
 
 /// The session a `music.login.LoginServer` / QQ Connect response carries.
@@ -550,16 +774,33 @@ fn session_from_login(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| musicid.to_string());
+    let resolved_login_type = data["loginType"]
+        .as_u64()
+        .and_then(|t| u8::try_from(t).ok())
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| {
+            if login_type != 0 {
+                login_type
+            } else if musickey.starts_with("W_X") {
+                1
+            } else if musickey.starts_with("Q_H_") {
+                2
+            } else {
+                0
+            }
+        });
     Ok(QqSession {
         musicid,
         str_musicid,
         musickey,
         refresh_key: data["refresh_key"].as_str().unwrap_or("").to_string(),
         refresh_token: data["refresh_token"].as_str().unwrap_or("").to_string(),
+        access_token: data["access_token"].as_str().unwrap_or("").to_string(),
+        expired_at: data["expired_at"].as_i64().unwrap_or(0),
         openid: data["openid"].as_str().unwrap_or("").to_string(),
         unionid: data["unionid"].as_str().unwrap_or("").to_string(),
         encrypt_uin: data["encryptUin"].as_str().unwrap_or("").to_string(),
-        login_type,
+        login_type: resolved_login_type,
         nickname: data["nick"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -569,8 +810,13 @@ fn session_from_login(
             .or_else(|| crate::parse::https_url(&data["headimgurl"])),
         musickey_created_at: data["musickeyCreateTime"]
             .as_i64()
+            .filter(|&t| t > 0)
             .unwrap_or_else(|| chrono::Utc::now().timestamp()),
-        key_expires_in: data["keyExpiresIn"].as_i64().unwrap_or(259_200),
+        key_expires_in: data["keyExpiresIn"]
+            .as_i64()
+            .filter(|&t| t > 0)
+            .unwrap_or(259_200),
+        need_refresh_key_in: data["needRefreshKeyIn"].as_i64().unwrap_or(0),
     })
 }
 
@@ -647,4 +893,119 @@ fn parse_wx_code(body: &str) -> Option<String> {
     let end = rest.find('\'')?;
     let code = rest[..end].trim();
     (!code.is_empty()).then(|| code.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qq_login_with_refresh_token_only_can_refresh() {
+        let legacy_json = r#"{
+            "musicid": 123456,
+            "str_musicid": "123456",
+            "musickey": "Q_H_L_abc",
+            "refresh_key": "",
+            "refresh_token": "0123456789abcdef0123456789abcdef",
+            "openid": "OPENID",
+            "unionid": "UNIONID",
+            "encrypt_uin": "EUIN",
+            "login_type": 2,
+            "musickey_created_at": 1700000000,
+            "key_expires_in": 259200
+        }"#;
+        let s: QqSession = serde_json::from_str(legacy_json).unwrap();
+        assert!(s.is_valid());
+        assert!(s.can_refresh());
+        assert_eq!(s.effective_login_type(), 2);
+
+        let param = build_refresh_param(&s);
+        assert_eq!(param["loginMode"], 2);
+        assert_eq!(param["musicid"], 123456);
+        assert_eq!(param["refresh_token"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(param["openid"], "OPENID");
+        assert_eq!(param["musickey"], "Q_H_L_abc");
+    }
+
+    #[test]
+    fn wechat_refresh_param_includes_str_musicid_and_unionid() {
+        let s = QqSession {
+            musicid: 987654,
+            str_musicid: "987654".into(),
+            musickey: "W_X_xyz".into(),
+            refresh_key: "rk".into(),
+            refresh_token: "rt".into(),
+            openid: "oid".into(),
+            unionid: "uid".into(),
+            login_type: 0, // inferred as 1 from W_X prefix
+            ..Default::default()
+        };
+        assert_eq!(s.effective_login_type(), 1);
+        let param = build_refresh_param(&s);
+        assert_eq!(param["loginMode"], 2);
+        assert_eq!(param["str_musicid"], "987654");
+        assert_eq!(param["unionid"], "uid");
+        assert_eq!(param["refresh_key"], "rk");
+        assert_eq!(param["refresh_token"], "rt");
+    }
+
+    #[test]
+    fn proactive_refresh_schedule() {
+        let created = 1_700_000_000;
+        let s = QqSession {
+            musicid: 1,
+            musickey: "Q_H_L_key".into(),
+            refresh_token: "rt".into(),
+            musickey_created_at: created,
+            key_expires_in: 259_200, // 72h
+            ..Default::default()
+        };
+        assert!(!s.needs_proactive_refresh(created + 100));
+        assert!(!s.needs_proactive_refresh(created + 23 * 3600));
+        // Tops up once 24h have elapsed for a 72h key.
+        assert!(s.needs_proactive_refresh(created + 24 * 3600));
+        assert!(s.needs_proactive_refresh(created + 259_200));
+        assert!(s.is_past_due(created + 259_200));
+        assert!(!s.is_past_due(created + 259_199));
+
+        // 24h key refreshes after 12h (half its lifetime), not immediately.
+        let short = QqSession {
+            key_expires_in: 86_400,
+            ..s.clone()
+        };
+        assert!(!short.needs_proactive_refresh(created + 11 * 3600));
+        assert!(short.needs_proactive_refresh(created + 12 * 3600));
+    }
+
+    #[test]
+    fn merge_refreshed_session_rotates_tokens_and_preserves_existing() {
+        let mut s = QqSession {
+            musicid: 123456,
+            str_musicid: "123456".into(),
+            musickey: "Q_H_L_old".into(),
+            refresh_token: "old_rt".into(),
+            openid: "keep_oid".into(),
+            login_type: 2,
+            musickey_created_at: 1_000,
+            key_expires_in: 259_200,
+            ..Default::default()
+        };
+        let data = json!({
+            "musickey": "Q_H_L_new",
+            "refresh_token": "new_rt",
+            "access_token": "new_at",
+            "expired_at": 1_800_000_000,
+            "musickeyCreateTime": 1_700_000_000,
+            "keyExpiresIn": 259_200,
+            "needRefreshKeyIn": 86_400
+        });
+        assert!(merge_refreshed_session(&mut s, &data, 1_700_000_005));
+        assert_eq!(s.musickey, "Q_H_L_new");
+        assert_eq!(s.refresh_token, "new_rt");
+        assert_eq!(s.access_token, "new_at");
+        assert_eq!(s.expired_at, 1_800_000_000);
+        assert_eq!(s.openid, "keep_oid");
+        assert_eq!(s.musickey_created_at, 1_700_000_000);
+        assert_eq!(s.need_refresh_key_in, 86_400);
+    }
 }

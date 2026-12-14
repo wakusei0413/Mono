@@ -87,6 +87,7 @@ pub struct QqMusicProvider {
     /// Cached `tid (disstid) -> user dirId` needed by `PlaylistDetailWrite`.
     playlist_dir_ids: Mutex<HashMap<String, u64>>,
     guid: String,
+    pub(crate) refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) health: SessionHealth,
 }
 
@@ -117,6 +118,7 @@ impl QqMusicProvider {
             comment_cursors: Mutex::new(HashMap::new()),
             playlist_dir_ids: Mutex::new(HashMap::new()),
             guid,
+            refresh_lock: tokio::sync::Mutex::new(()),
             health: SessionHealth::default(),
         }
     }
@@ -149,7 +151,7 @@ impl QqMusicProvider {
         out
     }
 
-    fn comm_block(&self) -> Value {
+    pub(crate) fn comm_block(&self) -> Value {
         let s = self.session.lock();
         let (uin, gtk) = if s.is_valid() {
             (s.uin_str(), sign::g_tk(&s.musickey))
@@ -176,7 +178,10 @@ impl QqMusicProvider {
             && let Value::Object(map) = &mut comm
         {
             map.insert("authst".into(), Value::String(s.musickey.clone()));
-            map.insert("tmeLoginType".into(), Value::Number(s.login_type.into()));
+            map.insert(
+                "tmeLoginType".into(),
+                Value::Number(s.effective_login_type().into()),
+            );
             if !s.openid.is_empty() {
                 map.insert("openid".into(), Value::String(s.openid.clone()));
             }
@@ -184,20 +189,37 @@ impl QqMusicProvider {
         comm
     }
 
-    /// Call `musicu.fcg` with a custom `comm` object (used by QQ / WeChat login).
-    pub(crate) async fn musicu_with_comm(
-        &self,
-        comm: Value,
-        module: &str,
-        method: &str,
-        param: Value,
-    ) -> Result<Value> {
-        let req0 = self.musicu_unchecked(comm, module, method, param).await?;
-        let code = req0["code"].as_i64().unwrap_or(0);
-        // 1000: the musickey was rejected (expired or revoked).
-        if code == 1000 && self.is_logged_in() {
-            return Err(self.health.expired(format!("{module}.{method}")));
+    fn vkey_comm_block(&self) -> Value {
+        let s = self.session.lock();
+        let uin = if s.is_valid() {
+            s.uin_str()
+        } else {
+            "0".into()
+        };
+        // `UrlGetVkey` rejects fake QIMEI36 / string ct with 104009; use clean web comm.
+        let mut c = json!({
+            "uin": uin,
+            "format": "json",
+            "ct": 24,
+            "cv": 0,
+        });
+        if s.is_valid()
+            && let Value::Object(map) = &mut c
+        {
+            map.insert("authst".into(), Value::String(s.musickey.clone()));
+            map.insert(
+                "tmeLoginType".into(),
+                Value::Number(s.effective_login_type().into()),
+            );
+            if !s.openid.is_empty() {
+                map.insert("openid".into(), Value::String(s.openid.clone()));
+            }
         }
+        c
+    }
+
+    fn check_musicu_code(req0: Value, module: &str, method: &str) -> Result<Value> {
+        let code = req0["code"].as_i64().unwrap_or(0);
         if code != 0 {
             let msg = req0["data"]["errMsg"]
                 .as_str()
@@ -226,6 +248,64 @@ impl QqMusicProvider {
             );
         }
         Ok(req0)
+    }
+
+    /// Call `musicu.fcg` with a custom `comm` object (used by QQ / WeChat login).
+    pub(crate) async fn musicu_with_comm(
+        &self,
+        comm: Value,
+        module: &str,
+        method: &str,
+        param: Value,
+    ) -> Result<Value> {
+        let req0 = self.musicu_unchecked(comm, module, method, param).await?;
+        Self::check_musicu_code(req0, module, method)
+    }
+
+    /// Call `musicu.fcg` with session credentials, automatically refreshing
+    /// `musickey` (and retrying once with rebuilt `comm` + `Cookie`) if the
+    /// key is past due or the server rejects it with `1000` / `104401`.
+    async fn musicu_authed(
+        &self,
+        build_comm: impl Fn() -> Value,
+        module: &str,
+        method: &str,
+        param: Value,
+    ) -> Result<Value> {
+        let past_due_refreshable = {
+            let s = self.session.lock();
+            let now = chrono::Utc::now().timestamp();
+            s.is_valid() && s.is_past_due(now) && s.can_refresh()
+        };
+        if past_due_refreshable && let Err(e) = self.refresh_if_needed().await {
+            if mono_core::is_session_expired(&e) {
+                return Err(e);
+            }
+            log::warn!("qqmusic: pre-call refresh failed before {module}.{method}: {e}");
+        }
+
+        let used_musickey = self.session.lock().musickey.clone();
+        let req0 = self
+            .musicu_unchecked(build_comm(), module, method, param.clone())
+            .await?;
+        let code = req0["code"].as_i64().unwrap_or(0);
+        // 1000 / 104401: the musickey was rejected (expired or revoked).
+        if matches!(code, 1000 | 104401) && !used_musickey.is_empty() {
+            log::info!(
+                "qqmusic: {module}.{method} returned code {code}; attempting musickey refresh"
+            );
+            if self.force_refresh_session(&used_musickey).await? {
+                let retry = self
+                    .musicu_unchecked(build_comm(), module, method, param)
+                    .await?;
+                let retry_code = retry["code"].as_i64().unwrap_or(0);
+                if matches!(retry_code, 1000 | 104401) && self.is_logged_in() {
+                    return Err(self.health.expired(format!("{module}.{method}")));
+                }
+                return Self::check_musicu_code(retry, module, method);
+            }
+        }
+        Self::check_musicu_code(req0, module, method)
     }
 
     /// `req_0` of a `musics.fcg` call, whatever its `code`.
@@ -280,7 +360,7 @@ impl QqMusicProvider {
         method: &str,
         param: Value,
     ) -> Result<Value> {
-        self.musicu_with_comm(self.comm_block(), module, method, param)
+        self.musicu_authed(|| self.comm_block(), module, method, param)
             .await
     }
 
@@ -374,30 +454,13 @@ impl QqMusicProvider {
         song_mid: &str,
         filename: Option<&str>,
     ) -> Result<(String, Option<String>, Option<u64>)> {
-        let (uin, comm) = {
+        let uin = {
             let s = self.session.lock();
-            let uin = if s.is_valid() {
+            if s.is_valid() {
                 s.uin_str()
             } else {
                 "0".into()
-            };
-            // `UrlGetVkey` rejects fake QIMEI36 / string ct with 104009; use clean web comm.
-            let mut c = json!({
-                "uin": uin,
-                "format": "json",
-                "ct": 24,
-                "cv": 0,
-            });
-            if s.is_valid()
-                && let Value::Object(map) = &mut c
-            {
-                map.insert("authst".into(), Value::String(s.musickey.clone()));
-                map.insert("tmeLoginType".into(), Value::Number(s.login_type.into()));
-                if !s.openid.is_empty() {
-                    map.insert("openid".into(), Value::String(s.openid.clone()));
-                }
             }
-            (uin, c)
         };
         let mut param = json!({
             "guid": self.guid,
@@ -414,7 +477,12 @@ impl QqMusicProvider {
             map.insert("filename".into(), json!([fname]));
         }
         let v = self
-            .musicu_with_comm(comm, "music.vkey.GetVkey", "UrlGetVkey", param)
+            .musicu_authed(
+                || self.vkey_comm_block(),
+                "music.vkey.GetVkey",
+                "UrlGetVkey",
+                param,
+            )
             .await?;
         let data = &v["data"];
         let sip = data["sip"]
@@ -640,8 +708,12 @@ impl MusicProvider for QqMusicProvider {
         if !self.is_logged_in() {
             return Ok(None);
         }
-        // A failed renewal shows up as code 1000 on the next call below.
-        let _ = self.refresh_if_needed().await;
+        if let Err(e) = self.refresh_if_needed().await {
+            if mono_core::is_session_expired(&e) {
+                return Err(e);
+            }
+            log::warn!("qqmusic: startup refresh failed: {e}");
+        }
         let s = self.session.lock().clone();
         // Verify & hydrate nickname/avatar via Homepage/UserInfo service.
         let mut nickname = s.nickname.clone();
@@ -1018,6 +1090,7 @@ impl MusicProvider for QqMusicProvider {
 
         // Legacy fallback for created playlists if GetPlaylistByUin returned empty.
         if out.is_empty() {
+            let cookie = self.session.lock().cookie_header();
             let url = format!(
                 "https://c6.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin={}&sin=0&size=200&format=json&inCharset=utf8&outCharset=utf-8",
                 s.uin_str()
@@ -1027,7 +1100,7 @@ impl MusicProvider for QqMusicProvider {
                 .get(&url)
                 .header(header::USER_AGENT, WEB_UA)
                 .header(header::REFERER, "https://y.qq.com/")
-                .header(header::COOKIE, s.cookie_header())
+                .header(header::COOKIE, cookie)
                 .send()
                 .await
                 && let Ok(v) = resp.json::<Value>().await
@@ -1044,6 +1117,7 @@ impl MusicProvider for QqMusicProvider {
         }
 
         // 2. Subscribed / collected playlists via `fcg_get_profile_order_asset.fcg`.
+        let fav_cookie = self.session.lock().cookie_header();
         let fav_url = format!(
             "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid={}&reqtype=3&sin=0&ein=200&format=json",
             s.uin_str()
@@ -1053,7 +1127,7 @@ impl MusicProvider for QqMusicProvider {
             .get(&fav_url)
             .header(header::USER_AGENT, WEB_UA)
             .header(header::REFERER, "https://y.qq.com/")
-            .header(header::COOKIE, s.cookie_header())
+            .header(header::COOKIE, fav_cookie)
             .send()
             .await
             && let Ok(v) = resp.json::<Value>().await

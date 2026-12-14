@@ -84,27 +84,47 @@ pub fn is_session_expired(e: &anyhow::Error) -> bool {
     e.downcast_ref::<SessionExpired>().is_some()
 }
 
-/// Shared "the signed-in session was rejected" flag for a provider. The
-/// provider raises it where it sees an auth failure; the app polls
-/// [`MusicProvider::session_health`] so every failing call path (not just
-/// the ones the UI happens to report) leads to one re-login prompt.
+/// Shared "the signed-in session was rejected" and "the session credentials
+/// were silently renewed" flags for a provider. The provider raises `expired`
+/// where it sees an unrecoverable auth failure and `updated` whenever it
+/// refreshes tokens in memory; the app polls [`MusicProvider::session_health`]
+/// so every failing call path leads to one re-login prompt and every silent
+/// renewal is persisted to disk promptly.
 #[derive(Debug, Default)]
-pub struct SessionHealth(std::sync::atomic::AtomicBool);
+pub struct SessionHealth {
+    expired: std::sync::atomic::AtomicBool,
+    updated: std::sync::atomic::AtomicBool,
+}
 
 impl SessionHealth {
     /// Raise the flag and return the matching error.
     pub fn expired(&self, detail: impl Into<String>) -> anyhow::Error {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.expired
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         SessionExpired(detail.into()).into()
     }
 
     pub fn is_expired(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.expired.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Clear after a new session was established.
+    /// Clear after a new or renewed session was established.
     pub fn reset(&self) {
-        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.expired
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Notify the host that in-memory session credentials changed (e.g. a
+    /// silent token refresh) and should be persisted to disk.
+    pub fn mark_updated(&self) {
+        self.updated
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Consume the pending persistence flag.
+    pub fn take_updated(&self) -> bool {
+        self.updated
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -581,5 +601,23 @@ mod tests {
             "Not supported by this platform: comments"
         );
         rust_i18n::set_locale("zh-CN");
+    }
+
+    #[test]
+    fn session_health_tracks_expiry_and_updates() {
+        let h = SessionHealth::default();
+        assert!(!h.is_expired());
+        assert!(!h.take_updated());
+
+        let err = h.expired("token rejected");
+        assert!(is_session_expired(&err));
+        assert!(h.is_expired());
+
+        h.reset();
+        assert!(!h.is_expired());
+
+        h.mark_updated();
+        assert!(h.take_updated());
+        assert!(!h.take_updated());
     }
 }
