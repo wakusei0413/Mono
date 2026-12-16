@@ -25,10 +25,18 @@ cd "$work"
 
 platform_flags=()
 extension=
+shared_mode="${MONO_FFMPEG_SHARED:-0}"
 if [[ "${MSYSTEM:-}" == MINGW64 ]]; then
-    # Keep the helpers self-contained and use MINGW64's msvcrt target.
-    platform_flags+=(--extra-ldflags=-static)
+    if [[ "$shared_mode" == "1" ]]; then
+        # Build shared avformat/avcodec/avutil/swresample DLLs for Mono's in-process C bridge.
+        platform_flags+=(--enable-shared --disable-static)
+    else
+        # Keep the helpers self-contained and use MINGW64's msvcrt target.
+        platform_flags+=(--extra-ldflags=-static)
+    fi
     extension=.exe
+elif [[ "$shared_mode" == "1" ]]; then
+    platform_flags+=(--enable-shared --disable-static)
 fi
 ./configure \
     --disable-everything --disable-autodetect --disable-network --disable-doc \
@@ -48,6 +56,11 @@ for tool in ffmpeg ffprobe; do
     "./$tool$extension" -version
     cp "$tool$extension" "$dist/ffmpeg/"
 done
+if [[ "$shared_mode" == "1" ]]; then
+    find libavformat libavcodec libavutil libswresample -maxdepth 1 \
+        \( -name '*.dll' -o -name '*.so*' -o -name '*.dylib' \) \
+        -exec cp -P {} "$dist/ffmpeg/" \;
+fi
 cp COPYING.LGPLv2.1 COPYING.LGPLv3 "$script" "$dist/ffmpeg/"
 cat > "$dist/ffmpeg/README.txt" <<EOF
 FFmpeg $version, built for Mono's local audio decoder under LGPL.
