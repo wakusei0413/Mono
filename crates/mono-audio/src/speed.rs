@@ -1,13 +1,12 @@
-//! Playback speed without changing pitch (WSOLA time stretching), plus the
-//! media clock the player reads its position from.
+//! Playback speed without changing pitch (C++ SIMD WSOLA time stretching),
+//! plus the media clock the player reads its position from.
 //!
-//! rodio's own speed control resamples (higher speed = higher pitch), which
-//! is useless for spoken audio. WSOLA cuts the input into overlapping
-//! windows, places them `speed` times further apart in the input than in the
-//! output, and nudges each window to where it lines up best with the
-//! previous one, so voices keep their pitch.
+//! At 1.0x speed, samples pass through bit-exact with zero buffering.
+//! When speed differs from 1.0x, audio frames are processed in contiguous
+//! blocks through the C++ `mono_dsp` engine (`native/mono_dsp.cpp`) using
+//! SSE2-accelerated normalized cross-correlation WSOLA and Hann overlap-add.
 
-use std::collections::VecDeque;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,6 +17,95 @@ use rodio::source::SeekError;
 /// Slowest / fastest supported speed.
 pub const MIN_SPEED: f32 = 0.5;
 pub const MAX_SPEED: f32 = 3.0;
+
+/// Number of frames processed per FFI batch when time-stretching is active.
+const PROCESS_BLOCK_FRAMES: usize = 512;
+
+#[repr(C)]
+struct MonoStretcher {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn mono_dsp_has_simd() -> i32;
+    fn mono_stretch_create(sample_rate: u32, channels: u32) -> *mut MonoStretcher;
+    fn mono_stretch_destroy(handle: *mut MonoStretcher);
+    fn mono_stretch_reset(handle: *mut MonoStretcher, start_frame: u64);
+    fn mono_stretch_set_speed(handle: *mut MonoStretcher, speed: f32);
+    fn mono_stretch_push_input(handle: *mut MonoStretcher, interleaved: *const f32, frames: usize);
+    fn mono_stretch_mark_eof(handle: *mut MonoStretcher);
+    fn mono_stretch_input_needed(handle: *const MonoStretcher) -> usize;
+    fn mono_stretch_process(
+        handle: *mut MonoStretcher,
+        out_interleaved: *mut f32,
+        max_out_frames: usize,
+        out_media_frame: *mut u64,
+    ) -> usize;
+    fn mono_stretch_input_end(handle: *const MonoStretcher) -> u64;
+}
+
+/// Returns whether the native C++ DSP backend was compiled with SIMD acceleration.
+pub fn dsp_has_simd() -> bool {
+    unsafe { mono_dsp_has_simd() != 0 }
+}
+
+struct NativeStretcher(NonNull<MonoStretcher>);
+
+// SAFETY: `MonoStretcher` has no thread-local state and is only accessed via `&mut self`.
+unsafe impl Send for NativeStretcher {}
+
+impl NativeStretcher {
+    fn new(sample_rate: u32, channels: u32) -> Self {
+        let ptr = unsafe { mono_stretch_create(sample_rate, channels) };
+        Self(NonNull::new(ptr).expect("mono_stretch_create failed"))
+    }
+
+    fn reset(&mut self, start_frame: u64) {
+        unsafe { mono_stretch_reset(self.0.as_ptr(), start_frame) };
+    }
+
+    fn set_speed(&mut self, speed: f32) {
+        unsafe { mono_stretch_set_speed(self.0.as_ptr(), speed) };
+    }
+
+    fn push_input(&mut self, interleaved: &[f32], frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        unsafe { mono_stretch_push_input(self.0.as_ptr(), interleaved.as_ptr(), frames) };
+    }
+
+    fn mark_eof(&mut self) {
+        unsafe { mono_stretch_mark_eof(self.0.as_ptr()) };
+    }
+
+    fn input_needed(&self) -> usize {
+        unsafe { mono_stretch_input_needed(self.0.as_ptr()) }
+    }
+
+    fn process(&mut self, out: &mut [f32], max_frames: usize) -> (usize, u64) {
+        let mut media_frame = 0u64;
+        let written = unsafe {
+            mono_stretch_process(
+                self.0.as_ptr(),
+                out.as_mut_ptr(),
+                max_frames,
+                &mut media_frame,
+            )
+        };
+        (written, media_frame)
+    }
+
+    fn input_end(&self) -> u64 {
+        unsafe { mono_stretch_input_end(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for NativeStretcher {
+    fn drop(&mut self) {
+        unsafe { mono_stretch_destroy(self.0.as_ptr()) };
+    }
+}
 
 /// Shared between the audio thread and the source: the speed to play at
 /// and how far into the media the output has got.
@@ -56,67 +144,46 @@ impl Clock {
     }
 }
 
-/// Window length, search range and correlation stride.
-const WINDOW_SECS: f64 = 0.030;
-const SEARCH_SECS: f64 = 0.012;
-const COARSE: usize = 4;
-
 pub struct Stretch<S: Source<Item = f32>> {
     inner: S,
     clock: Arc<Clock>,
     channels: usize,
     rate: u32,
-    /// Window length `N` and output hop `N / 2`, in frames.
-    window: usize,
-    hop: usize,
-    search: usize,
-    hann: Vec<f32>,
     /// Pass-through: count frames for the clock.
     frames_out: u64,
     sample_in_frame: usize,
     /// Media frame of the clock's zero (where the last seek landed).
     base_frame: u64,
-    // ---- WSOLA state (absolute frame indices from `base_frame`)
-    input: VecDeque<f32>,
-    input_start: u64,
-    inner_done: bool,
-    next_pos: f64,
-    natural: Option<u64>,
-    ola: Vec<f32>,
-    out: VecDeque<f32>,
+    // ---- Native C++ WSOLA engine (lazily created when speed != 1.0x)
+    native: Option<NativeStretcher>,
     active: bool,
+    inner_done: bool,
+    staging_in: Vec<f32>,
+    staging_out: Vec<f32>,
+    out_cursor: usize,
+    out_len: usize,
 }
 
 impl<S: Source<Item = f32>> Stretch<S> {
     pub fn new(inner: S, clock: Arc<Clock>, start: Duration) -> Self {
         let channels = inner.channels().max(1) as usize;
         let rate = inner.sample_rate().max(1);
-        let window = ((rate as f64 * WINDOW_SECS) as usize).max(64) & !1;
-        let hop = window / 2;
-        let hann = (0..window)
-            .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / window as f32).cos())
-            .collect();
         clock.set_position(start);
         Self {
             inner,
             clock,
             channels,
             rate,
-            window,
-            hop,
-            search: (rate as f64 * SEARCH_SECS) as usize,
-            hann,
             frames_out: 0,
             sample_in_frame: 0,
             base_frame: (start.as_secs_f64() * rate as f64).round() as u64,
-            input: VecDeque::new(),
-            input_start: 0,
-            inner_done: false,
-            next_pos: 0.0,
-            natural: None,
-            ola: Vec::new(),
-            out: VecDeque::new(),
+            native: None,
             active: false,
+            inner_done: false,
+            staging_in: Vec::new(),
+            staging_out: Vec::new(),
+            out_cursor: 0,
+            out_len: 0,
         }
     }
 
@@ -139,167 +206,98 @@ impl<S: Source<Item = f32>> Stretch<S> {
         self.base_frame = at_frame;
         self.frames_out = 0;
         self.sample_in_frame = 0;
-        self.input.clear();
-        self.input_start = 0;
         self.inner_done = false;
-        self.next_pos = 0.0;
-        self.natural = None;
-        self.ola.clear();
-        self.out.clear();
         self.active = false;
+        self.out_cursor = 0;
+        self.out_len = 0;
+        if let Some(native) = &mut self.native {
+            native.reset(0);
+        }
         self.publish(0);
     }
 
-    /// Switch to WSOLA at the current pass-through position.
-    fn start_wsola(&mut self) {
+    /// Switch to the C++ WSOLA engine at the current pass-through position.
+    fn start_wsola(&mut self, speed: f32) {
+        let rate = self.rate;
+        let channels = self.channels as u32;
+        let native = self
+            .native
+            .get_or_insert_with(|| NativeStretcher::new(rate, channels));
+        native.reset(self.frames_out);
+        native.set_speed(speed);
+        if self.staging_out.len() != PROCESS_BLOCK_FRAMES * self.channels {
+            self.staging_out
+                .resize(PROCESS_BLOCK_FRAMES * self.channels, 0.0);
+        }
+        self.out_cursor = 0;
+        self.out_len = 0;
         self.active = true;
-        self.input.clear();
-        self.input_start = self.frames_out;
-        self.next_pos = self.frames_out as f64;
-        self.natural = None;
-        self.ola = vec![0.0; self.window * self.channels];
     }
 
-    /// Back to pass-through once the buffered output has played: the inner
-    /// source continues where the WSOLA input buffer started.
+    /// Return to 1.0x pass-through once buffered output has finished playing.
     fn stop_wsola(&mut self) -> bool {
-        if !self.out.is_empty() {
+        if self.out_cursor < self.out_len {
             return false;
         }
-        // Frames already pulled from the inner source but not played are
-        // dropped; the jump is a few milliseconds.
+        if let Some(native) = &self.native {
+            self.frames_out = native.input_end();
+        }
         self.active = false;
-        self.frames_out = self.input_start + (self.input.len() / self.channels) as u64;
         self.sample_in_frame = 0;
-        self.input.clear();
-        self.ola.clear();
-        self.natural = None;
+        self.out_cursor = 0;
+        self.out_len = 0;
         true
     }
 
-    fn input_end(&self) -> u64 {
-        self.input_start + (self.input.len() / self.channels) as u64
-    }
+    fn refill_native(&mut self, speed: f32) -> bool {
+        let Some(native) = &mut self.native else {
+            return false;
+        };
+        native.set_speed(speed);
 
-    fn fill_to(&mut self, frame: u64) {
-        while !self.inner_done && self.input_end() < frame {
-            for _ in 0..self.channels {
-                match self.inner.next() {
-                    Some(s) => self.input.push_back(s),
-                    None => {
-                        self.inner_done = true;
-                        // Drop a partial frame.
-                        let extra = self.input.len() % self.channels;
-                        for _ in 0..extra {
-                            self.input.pop_back();
+        loop {
+            if !self.inner_done {
+                let needed = native.input_needed();
+                if needed > 0 {
+                    let pull_frames = needed.max(PROCESS_BLOCK_FRAMES);
+                    self.staging_in.clear();
+                    self.staging_in.reserve(pull_frames * self.channels);
+                    let mut pulled_frames = 0usize;
+                    'pull: for _ in 0..pull_frames {
+                        let start_len = self.staging_in.len();
+                        for _ in 0..self.channels {
+                            match self.inner.next() {
+                                Some(s) => self.staging_in.push(s),
+                                None => {
+                                    self.staging_in.truncate(start_len);
+                                    self.inner_done = true;
+                                    break 'pull;
+                                }
+                            }
                         }
-                        break;
+                        pulled_frames += 1;
+                    }
+                    if pulled_frames > 0 {
+                        native.push_input(&self.staging_in, pulled_frames);
+                    }
+                    if self.inner_done {
+                        native.mark_eof();
                     }
                 }
             }
-        }
-    }
 
-    #[inline]
-    fn frame_mono(&self, frame: u64) -> f32 {
-        let i = ((frame - self.input_start) as usize) * self.channels;
-        let mut sum = 0.0;
-        for c in 0..self.channels {
-            sum += self.input.get(i + c).copied().unwrap_or(0.0);
-        }
-        sum
-    }
-
-    fn correlation(&self, cand: u64, target: u64, len: usize, step: usize) -> f32 {
-        let (mut xy, mut xx) = (0.0f32, 1e-9f32);
-        let mut k = 0;
-        while k < len {
-            let x = self.frame_mono(cand + k as u64);
-            let y = self.frame_mono(target + k as u64);
-            xy += x * y;
-            xx += x * x;
-            k += step;
-        }
-        xy / xx.sqrt()
-    }
-
-    /// Produce one output hop. Returns false at the end of the input.
-    fn wsola_hop(&mut self, speed: f32) -> bool {
-        let n = self.window as u64;
-        let nominal = self.next_pos.round() as u64;
-        self.fill_to(nominal + self.search as u64 + n);
-        let end = self.input_end();
-        if nominal >= end {
-            if self.ola.is_empty() {
-                return false;
-            }
-            // Flush what is left in the overlap buffer.
-            let tail = self.ola.len() - self.hop * self.channels;
-            if self.ola.iter().take(tail).any(|s| *s != 0.0) {
-                self.out.extend(self.ola.drain(..tail));
-                self.ola.clear();
+            let (written_frames, media_frame) =
+                native.process(&mut self.staging_out, PROCESS_BLOCK_FRAMES);
+            if written_frames > 0 {
+                self.out_cursor = 0;
+                self.out_len = written_frames * self.channels;
+                self.publish(media_frame);
                 return true;
             }
-            return false;
-        }
-        let lo = nominal
-            .saturating_sub(self.search as u64)
-            .max(self.input_start);
-        let hi = (nominal + self.search as u64).min(end.saturating_sub(n).max(lo));
-        let pos = match self.natural {
-            Some(target) if target + self.hop as u64 <= end && hi > lo => {
-                let len = self.hop;
-                let mut best = (f32::MIN, nominal.clamp(lo, hi));
-                let mut c = lo;
-                while c <= hi {
-                    let score = self.correlation(c, target, len, COARSE);
-                    if score > best.0 {
-                        best = (score, c);
-                    }
-                    c += 2;
-                }
-                let (from, to) = (best.1.saturating_sub(2).max(lo), (best.1 + 2).min(hi));
-                for c in from..=to {
-                    let score = self.correlation(c, target, len, 1);
-                    if score > best.0 {
-                        best = (score, c);
-                    }
-                }
-                best.1
-            }
-            _ => nominal.clamp(lo, end.saturating_sub(1).max(lo)),
-        };
-        // Overlap-add the windowed segment.
-        let base = ((pos - self.input_start) as usize) * self.channels;
-        for i in 0..self.window {
-            let w = self.hann[i];
-            for c in 0..self.channels {
-                let s = self
-                    .input
-                    .get(base + i * self.channels + c)
-                    .copied()
-                    .unwrap_or(0.0);
-                self.ola[i * self.channels + c] += w * s;
+            if self.inner_done {
+                return false;
             }
         }
-        let emit = self.hop * self.channels;
-        self.out.extend(self.ola.drain(..emit));
-        self.ola.extend(std::iter::repeat_n(0.0, emit));
-        self.publish(nominal);
-        self.natural = Some(pos + self.hop as u64);
-        self.next_pos += self.hop as f64 * speed as f64;
-        // Forget input nobody can reach any more.
-        let keep_from = (self.next_pos as u64)
-            .saturating_sub(self.search as u64)
-            .min(self.natural.unwrap_or(u64::MAX))
-            .min(pos);
-        if keep_from > self.input_start {
-            let drop =
-                ((keep_from - self.input_start) as usize * self.channels).min(self.input.len());
-            self.input.drain(..drop);
-            self.input_start += (drop / self.channels) as u64;
-        }
-        true
     }
 }
 
@@ -311,21 +309,27 @@ impl<S: Source<Item = f32>> Iterator for Stretch<S> {
         let speed = self.clock.speed();
         let normal = (speed - 1.0).abs() < 0.01;
         if self.active {
-            if let Some(s) = self.out.pop_front() {
+            if self.out_cursor < self.out_len {
+                let s = self.staging_out[self.out_cursor];
+                self.out_cursor += 1;
                 return Some(s);
             }
             if !(normal && self.stop_wsola()) {
-                if !self.wsola_hop(speed) {
+                if !self.refill_native(speed) {
                     return None;
                 }
-                return self.out.pop_front();
+                let s = self.staging_out[self.out_cursor];
+                self.out_cursor += 1;
+                return Some(s);
             }
         } else if !normal && self.sample_in_frame == 0 {
-            self.start_wsola();
-            if !self.wsola_hop(speed) {
+            self.start_wsola(speed);
+            if !self.refill_native(speed) {
                 return None;
             }
-            return self.out.pop_front();
+            let s = self.staging_out[self.out_cursor];
+            self.out_cursor += 1;
+            return Some(s);
         }
         let s = self.inner.next()?;
         self.sample_in_frame += 1;
@@ -408,6 +412,24 @@ mod tests {
     }
 
     #[test]
+    fn half_speed_doubles_length_and_preserves_pitch() {
+        let clock = Arc::new(Clock::default());
+        clock.set_speed(0.5);
+        let out: Vec<f32> = Stretch::new(sine(1.0, 8000), clock.clone(), Duration::ZERO).collect();
+        let frames = out.len() / 2;
+        assert!((14_500..=17_500).contains(&frames), "{frames} frames");
+        assert!(clock.position() > Duration::from_millis(850));
+        let crossings = out
+            .chunks(2)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|w| (w[0][0] < 0.0) != (w[1][0] < 0.0))
+            .count() as f32;
+        let per_sec = crossings / (frames as f32 / 8000.0);
+        assert!((800.0..960.0).contains(&per_sec), "{per_sec} crossings/s");
+    }
+
+    #[test]
     fn speed_switch_and_seek_preserve_clock() {
         let clock = Arc::new(Clock::default());
         let mut s = Stretch::new(sine(4.0, 8000), clock.clone(), Duration::ZERO);
@@ -430,5 +452,13 @@ mod tests {
             assert!(s.next().is_some());
         }
         assert!((2200..=2300).contains(&clock.position().as_millis()));
+    }
+
+    #[test]
+    fn simd_flag_matches_x86_64_target() {
+        #[cfg(target_arch = "x86_64")]
+        assert!(dsp_has_simd());
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = dsp_has_simd();
     }
 }

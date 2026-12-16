@@ -5248,6 +5248,7 @@ version = "0.0.3"
 dependencies = [
  "aes",
  "anyhow",
+ "cc",
  "ctr",
  "ebur128",
  "log",

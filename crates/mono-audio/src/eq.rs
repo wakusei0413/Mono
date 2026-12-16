@@ -275,6 +275,7 @@ impl SharedEq {
     }
 }
 
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct BiquadCoeffs {
     b0: f64,
@@ -343,39 +344,45 @@ impl BiquadCoeffs {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
 struct BiquadState {
     z1: f64,
     z2: f64,
 }
 
-impl BiquadState {
-    #[inline]
-    fn process(&mut self, x: f64, c: &BiquadCoeffs) -> f64 {
-        let y = c.b0 * x + self.z1;
-        self.z1 = c.b1 * x - c.a1 * y + self.z2;
-        self.z2 = c.b2 * x - c.a2 * y;
-        y
-    }
+const EQ_BLOCK_FRAMES: usize = 64;
+
+unsafe extern "C" {
+    fn mono_biquad_process_block(
+        interleaved: *mut f32,
+        frames: usize,
+        channels: usize,
+        preamp: f64,
+        stages: *const BiquadCoeffs,
+        states: *mut BiquadState,
+        stage_count: usize,
+    );
 }
 
-struct CompiledStage {
-    coeffs: BiquadCoeffs,
-    channels: Vec<BiquadState>,
-}
-
-/// Real-time parametric EQ `rodio::Source` wrapper.
+/// Real-time parametric EQ `rodio::Source` wrapper backed by the C++ double-precision
+/// biquad cascade in `native/mono_dsp.cpp`.
 pub struct EqSource<S: Source<Item = f32>> {
     inner: S,
     shared: Arc<SharedEq>,
     seen_revision: u64,
     active: bool,
     preamp: f64,
-    stages: Vec<CompiledStage>,
+    stage_coeffs: Vec<BiquadCoeffs>,
+    /// Flat row-major delay lines: `stage_idx * channels + ch_idx`.
+    stage_states: Vec<BiquadState>,
     sample_rate: u32,
     channels: usize,
-    channel_idx: usize,
     samples_until_check: usize,
+    /// Interleaved batch buffer used only while EQ is active.
+    block: Vec<f32>,
+    block_cursor: usize,
+    block_len: usize,
 }
 
 impl<S: Source<Item = f32>> EqSource<S> {
@@ -388,11 +395,14 @@ impl<S: Source<Item = f32>> EqSource<S> {
             seen_revision: 0,
             active: false,
             preamp: 1.0,
-            stages: Vec::new(),
+            stage_coeffs: Vec::new(),
+            stage_states: Vec::new(),
             sample_rate,
             channels,
-            channel_idx: 0,
             samples_until_check: 0,
+            block: Vec::new(),
+            block_cursor: 0,
+            block_len: 0,
         };
         this.sync_config();
         this
@@ -407,6 +417,7 @@ impl<S: Source<Item = f32>> EqSource<S> {
         }
         let cfg = self.shared.get();
         let rate_or_ch_changed = sr != self.sample_rate || ch != self.channels;
+        let prev_stage_count = self.stage_coeffs.len();
         self.sample_rate = sr;
         self.channels = ch;
         self.seen_revision = rev;
@@ -414,28 +425,73 @@ impl<S: Source<Item = f32>> EqSource<S> {
         if !cfg.is_active() {
             self.active = false;
             self.preamp = 1.0;
-            self.stages.clear();
+            self.stage_coeffs.clear();
+            self.stage_states.clear();
             return;
         }
 
         self.active = true;
         self.preamp = 10f64.powf(cfg.preamp_db as f64 / 20.0);
-        let mut next_stages = Vec::with_capacity(cfg.bands.len());
+        let mut next_coeffs = Vec::with_capacity(cfg.bands.len());
+        let mut next_states = Vec::with_capacity(cfg.bands.len() * ch);
         for (i, band) in cfg.bands.iter().enumerate() {
             if let Some(coeffs) = BiquadCoeffs::compute(band, sr as f64) {
+                next_coeffs.push(coeffs);
                 // Preserve delay lines when tweaking an existing stage to avoid zipper clicks.
-                let states = if !rate_or_ch_changed && i < self.stages.len() {
-                    self.stages[i].channels.clone()
+                if !rate_or_ch_changed && i < prev_stage_count {
+                    let start = i * ch;
+                    next_states.extend_from_slice(&self.stage_states[start..start + ch]);
                 } else {
-                    vec![BiquadState::default(); ch]
-                };
-                next_stages.push(CompiledStage {
-                    coeffs,
-                    channels: states,
-                });
+                    next_states.extend(std::iter::repeat_n(BiquadState::default(), ch));
+                }
             }
         }
-        self.stages = next_stages;
+        self.stage_coeffs = next_coeffs;
+        self.stage_states = next_states;
+    }
+
+    fn refill_block(&mut self) -> bool {
+        self.sync_config();
+        if !self.active {
+            return false;
+        }
+        let ch = self.channels.max(1);
+        let target_samples = EQ_BLOCK_FRAMES * ch;
+        self.block.clear();
+        self.block.reserve(target_samples);
+        let mut frames = 0usize;
+        'pull: for _ in 0..EQ_BLOCK_FRAMES {
+            let start_len = self.block.len();
+            for _ in 0..ch {
+                match self.inner.next() {
+                    Some(s) => self.block.push(s),
+                    None => {
+                        self.block.truncate(start_len);
+                        break 'pull;
+                    }
+                }
+            }
+            frames += 1;
+        }
+        if frames == 0 {
+            self.block_cursor = 0;
+            self.block_len = 0;
+            return false;
+        }
+        unsafe {
+            mono_biquad_process_block(
+                self.block.as_mut_ptr(),
+                frames,
+                ch,
+                self.preamp,
+                self.stage_coeffs.as_ptr(),
+                self.stage_states.as_mut_ptr(),
+                self.stage_coeffs.len(),
+            );
+        }
+        self.block_cursor = 0;
+        self.block_len = frames * ch;
+        true
     }
 }
 
@@ -443,32 +499,39 @@ impl<S: Source<Item = f32>> Iterator for EqSource<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        let sample = self.inner.next()?;
+        if self.block_cursor < self.block_len {
+            let s = self.block[self.block_cursor];
+            self.block_cursor += 1;
+            return Some(s);
+        }
+
+        if self.active {
+            if self.refill_block() {
+                let s = self.block[self.block_cursor];
+                self.block_cursor += 1;
+                return Some(s);
+            }
+            if self.active {
+                return None;
+            }
+        }
+
         if self.samples_until_check == 0 {
-            self.samples_until_check = 64 * self.channels.max(1);
+            self.samples_until_check = EQ_BLOCK_FRAMES * self.channels.max(1);
             self.sync_config();
+            if self.active {
+                if self.refill_block() {
+                    let s = self.block[self.block_cursor];
+                    self.block_cursor += 1;
+                    return Some(s);
+                }
+                return None;
+            }
         } else {
             self.samples_until_check -= 1;
         }
 
-        let ch = self.channel_idx;
-        self.channel_idx = (ch + 1) % self.channels.max(1);
-
-        if !self.active {
-            return Some(sample);
-        }
-
-        let mut x = sample as f64 * self.preamp;
-        for stage in &mut self.stages {
-            if let Some(st) = stage.channels.get_mut(ch) {
-                x = st.process(x, &stage.coeffs);
-            }
-        }
-        if x.is_finite() {
-            Some(x.clamp(-1.0, 1.0) as f32)
-        } else {
-            Some(0.0)
-        }
+        self.inner.next()
     }
 }
 
@@ -490,12 +553,10 @@ impl<S: Source<Item = f32>> Source for EqSource<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
-        self.channel_idx = 0;
-        for stage in &mut self.stages {
-            for st in &mut stage.channels {
-                *st = BiquadState::default();
-            }
-        }
+        self.block_cursor = 0;
+        self.block_len = 0;
+        self.samples_until_check = 0;
+        self.stage_states.fill(BiquadState::default());
         self.inner.try_seek(pos)
     }
 }
