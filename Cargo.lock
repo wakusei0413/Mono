@@ -5295,6 +5295,7 @@ name = "mono-desktop"
 version = "0.0.3"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "env_logger",
  "global-hotkey",
  "gpui-kit",
@@ -5314,6 +5315,7 @@ dependencies = [
  "mono-runtime",
  "parking_lot",
  "pinyin",
+ "pollster",
  "qrcode",
  "raw-window-handle",
  "reqwest",
@@ -5330,6 +5332,7 @@ dependencies = [
  "url",
  "velopack",
  "webview2-com",
+ "wgpu",
  "windows 0.62.2",
  "winresource",
 ]

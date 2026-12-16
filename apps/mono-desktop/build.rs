@@ -2,6 +2,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MONO_VERSION");
     println!("cargo:rerun-if-env-changed=YY_THUNKS_WIN7_OBJ");
     println!("cargo:rerun-if-env-changed=MONO_DISABLE_WIN7_THUNKS");
+    println!("cargo:rerun-if-changed=shaders/backdrop.wgsl");
+
     // Exe icon + version info (FileDescription is what Windows shows for the
     // app in places like the media flyout when no other identity is known).
     #[cfg(windows)]

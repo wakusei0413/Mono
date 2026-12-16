@@ -48,6 +48,9 @@ souvlaki = "0.9"
 tray-icon = "0.26"
 global-hotkey = "0.10"
 raw-window-handle = "0.6"
+wgpu = "30.0.1"
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

@@ -28,6 +28,8 @@ const MAX_CACHED_BACKDROPS: usize = 6;
 /// A 24 logical-pixel blur at the standard window size, in mesh texels.
 const GLASS_BLUR_SIGMA: f32 = 3.6;
 const CROSSFADE_DURATION: Duration = Duration::from_millis(550);
+/// Cadence for slow organic GPU shader flow frames while playing (~20 fps).
+const FLOW_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Perceptual color in Bjorn Ottosson's Oklab space.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,13 +106,45 @@ impl BackdropPalette {
 
 #[derive(Clone)]
 struct BackdropFrame {
+    palette: BackdropPalette,
     mesh: Arc<RenderImage>,
     glass: Option<Arc<RenderImage>>,
 }
 
 impl BackdropFrame {
     fn new(palette: &BackdropPalette, frost: bool) -> Self {
-        let raw = render_mesh_bgra(palette, TEX_W, TEX_H);
+        Self::render_at(palette, frost, 0.0, 0.0)
+    }
+
+    fn render_at(
+        palette: &BackdropPalette,
+        frost: bool,
+        time_secs: f32,
+        motion_amount: f32,
+    ) -> Self {
+        if let Some(gpu) = crate::gpu_fx::render_backdrop(
+            palette,
+            TEX_W,
+            TEX_H,
+            time_secs,
+            motion_amount,
+            frost,
+            GLASS_BLUR_SIGMA,
+        ) {
+            let mesh_img =
+                RgbaImage::from_raw(TEX_W, TEX_H, gpu.mesh_bgra).expect("exact BGRA buffer size");
+            let glass = gpu.glass_bgra.map(|raw| {
+                let g = RgbaImage::from_raw(TEX_W, TEX_H, raw).expect("exact BGRA buffer size");
+                Arc::new(RenderImage::new(vec![Frame::new(g)]))
+            });
+            return Self {
+                palette: *palette,
+                mesh: Arc::new(RenderImage::new(vec![Frame::new(mesh_img)])),
+                glass,
+            };
+        }
+
+        let raw = render_mesh_bgra_cpu(palette, TEX_W, TEX_H);
         let image = RgbaImage::from_raw(TEX_W, TEX_H, raw).expect("exact BGRA buffer size");
         let glass = frost.then(|| {
             Arc::new(RenderImage::new(vec![Frame::new(image::imageops::blur(
@@ -119,6 +153,7 @@ impl BackdropFrame {
             ))]))
         });
         Self {
+            palette: *palette,
             mesh: Arc::new(RenderImage::new(vec![Frame::new(image)])),
             glass,
         }
@@ -139,7 +174,7 @@ impl BackdropFrame {
     }
 }
 
-/// Manages cover color extraction, texture caching, and track-change crossfades.
+/// Manages cover color extraction, texture caching, GPU shader flow, and track-change crossfades.
 pub struct BackdropController {
     default_image: BackdropFrame,
     cache: HashMap<String, (BackdropFrame, Instant)>,
@@ -151,6 +186,13 @@ pub struct BackdropController {
     in_flight: Option<String>,
     /// Latest cover URL requested by the UI (guards stale background finishes).
     wanted_key: Option<String>,
+    /// Live GPU-shaded flowing frame overriding `current` while playing.
+    live_frame: Option<BackdropFrame>,
+    /// Ephemeral frames retired during `render_layer` awaiting `App::drop_image`.
+    retired_frames: Vec<BackdropFrame>,
+    flow_started: Instant,
+    last_flow_at: Option<Instant>,
+    flow_in_flight: bool,
 }
 
 impl BackdropController {
@@ -169,6 +211,11 @@ impl BackdropController {
             frost,
             in_flight: None,
             wanted_key: None,
+            live_frame: None,
+            retired_frames: Vec::new(),
+            flow_started: Instant::now(),
+            last_flow_at: None,
+            flow_in_flight: false,
         }
     }
 
@@ -186,6 +233,7 @@ impl BackdropController {
         cx: &mut Context<V>,
         apply: fn(&mut V) -> &mut BackdropController,
     ) {
+        self.drain_retired(cx);
         self.wanted_key = cover_url.map(str::to_string);
 
         let Some(url) = cover_url else {
@@ -193,7 +241,7 @@ impl BackdropController {
             if self.active_key.is_some() {
                 let target = self.default_image.clone();
                 self.active_key = None;
-                self.transition_to(target);
+                self.transition_to(target, cx);
             }
             return;
         };
@@ -207,7 +255,7 @@ impl BackdropController {
             let target = cached.clone();
             self.active_key = Some(url.to_string());
             self.in_flight = None;
-            self.transition_to(target);
+            self.transition_to(target, cx);
             return;
         }
 
@@ -252,7 +300,7 @@ impl BackdropController {
                     && ctrl.active_key.as_deref() != Some(url_owned.as_str())
                 {
                     ctrl.active_key = Some(url_owned);
-                    ctrl.transition_to(image);
+                    ctrl.transition_to(image, cx);
                     cx.notify();
                 }
             });
@@ -260,12 +308,102 @@ impl BackdropController {
         .detach();
     }
 
-    fn transition_to(&mut self, next: BackdropFrame) {
+    fn transition_to(&mut self, next: BackdropFrame, cx: &mut App) {
         if self.current.mesh.id == next.mesh.id {
             return;
         }
-        let prev = std::mem::replace(&mut self.current, next);
-        self.previous = Some((prev, Instant::now()));
+        let prev = if let Some(live) = self.live_frame.take() {
+            // Preserve smooth visual continuity from the last flowing frame.
+            self.current = next;
+            live
+        } else {
+            std::mem::replace(&mut self.current, next)
+        };
+        if let Some((old_prev, _)) = self.previous.replace((prev, Instant::now()))
+            && !self.is_cached_id(old_prev.mesh.id)
+        {
+            old_prev.drop_atlas_images(cx);
+        }
+        self.last_flow_at = None;
+    }
+
+    fn is_cached_id(&self, id: ImageId) -> bool {
+        id == self.default_image.mesh.id
+            || id == self.current.mesh.id
+            || self.cache.values().any(|(img, _)| img.mesh.id == id)
+    }
+
+    fn drain_retired(&mut self, cx: &mut App) {
+        let retired = std::mem::take(&mut self.retired_frames);
+        for frame in retired {
+            if !self.is_cached_id(frame.mesh.id) {
+                frame.drop_atlas_images(cx);
+            }
+        }
+    }
+
+    /// Advance the GPU WGSL flowing mesh while the now-playing page is visible and playing.
+    ///
+    /// Renders at a gentle ~20 fps cadence on a background thread using the offscreen
+    /// `wgpu` shader pipeline and immediately drops superseded atlas textures so memory stays flat.
+    pub fn tick_flow<V: 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        apply: fn(&mut V) -> &mut BackdropController,
+    ) {
+        self.drain_retired(cx);
+        if !crate::gpu_fx::is_available() {
+            return;
+        }
+        window.request_animation_frame();
+        if self.flow_in_flight {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_flow_at
+            .is_some_and(|last| now.duration_since(last) < FLOW_FRAME_INTERVAL)
+        {
+            return;
+        }
+        self.last_flow_at = Some(now);
+        self.flow_in_flight = true;
+
+        let palette = self.current.palette;
+        let frost = self.frost;
+        let expected_id = self.current.mesh.id;
+        let time_secs = self.flow_started.elapsed().as_secs_f32();
+
+        let bg_task = cx
+            .background_executor()
+            .spawn(async move { BackdropFrame::render_at(&palette, frost, time_secs, 1.0) });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let next_live = bg_task.await;
+            let _ = this.update_in(cx, |view, _window, cx| {
+                let ctrl = apply(view);
+                ctrl.flow_in_flight = false;
+                if ctrl.current.mesh.id != expected_id {
+                    next_live.drop_atlas_images(cx);
+                    return;
+                }
+                if let Some(old_live) = ctrl.live_frame.replace(next_live) {
+                    old_live.drop_atlas_images(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Stop flowing frames and release any ephemeral animated GPU texture.
+    pub fn pause_flow(&mut self, cx: &mut App) {
+        self.drain_retired(cx);
+        self.last_flow_at = None;
+        if let Some(live) = self.live_frame.take() {
+            live.drop_atlas_images(cx);
+        }
     }
 
     fn insert_cached(
@@ -296,6 +434,7 @@ impl BackdropController {
 
     /// Drop cached backdrop textures other than the active one when hidden.
     pub fn trim_background(&mut self, cx: &mut App) {
+        self.pause_flow(cx);
         let current_id = self.current.mesh.id;
         let prev_id = self.previous.as_ref().map(|(img, _)| img.mesh.id);
         let drop_keys: Vec<String> = self
@@ -343,7 +482,11 @@ impl BackdropController {
             let raw_t = (started.elapsed().as_secs_f32() / CROSSFADE_DURATION.as_secs_f32())
                 .clamp(0.0, 1.0);
             if raw_t >= 1.0 {
-                self.previous = None;
+                if let Some((old_prev, _)) = self.previous.take()
+                    && !self.is_cached_id(old_prev.mesh.id)
+                {
+                    self.retired_frames.push(old_prev);
+                }
             } else {
                 // Smooth ease-out cubic crossfade; stops requesting frames once settled.
                 fade_alpha = 1.0 - (1.0 - raw_t).powi(3);
@@ -352,7 +495,8 @@ impl BackdropController {
             }
         }
 
-        let current = self.current.image(glass);
+        let active_frame = self.live_frame.as_ref().unwrap_or(&self.current);
+        let current = active_frame.image(glass);
         // Keep the filtered edge of the low-resolution texture outside the
         // viewport. Both layers use the same overscan so the glass stays aligned.
         let fit = |image: Img| {
@@ -594,7 +738,21 @@ pub fn extract_palette_from_bgra(bgra: &[u8], width: u32, height: u32) -> Backdr
 }
 
 /// Render the multi-point Oklab Gaussian mesh gradient into a BGRA byte buffer.
+///
+/// Uses the cross-platform `wgpu` WGSL shader pipeline (`gpu_fx`) when available,
+/// falling back cleanly to the deterministic CPU reference implementation.
+#[allow(dead_code)]
 pub fn render_mesh_bgra(palette: &BackdropPalette, width: u32, height: u32) -> Vec<u8> {
+    if let Some(gpu) =
+        crate::gpu_fx::render_backdrop(palette, width, height, 0.0, 0.0, false, GLASS_BLUR_SIGMA)
+    {
+        return gpu.mesh_bgra;
+    }
+    render_mesh_bgra_cpu(palette, width, height)
+}
+
+/// Deterministic CPU reference implementation of the Oklab Gaussian mesh gradient.
+pub(crate) fn render_mesh_bgra_cpu(palette: &BackdropPalette, width: u32, height: u32) -> Vec<u8> {
     struct Lobe {
         cx: f32,
         cy: f32,

@@ -504,6 +504,11 @@ impl MonoApp {
         let offset = page_h * (1.0 - progress);
         let in_flight = self.lyrics_reveal.is_moving();
         let cover_cell = self.lyrics_cover_bounds.clone();
+        if playing && progress > 0.05 && !super::motion::reduced_motion() {
+            self.backdrop.tick_flow(window, cx, |this| &mut this.backdrop);
+        } else if !playing {
+            self.backdrop.pause_flow(cx);
+        }
         let backdrop_layer = self.backdrop.render(window);
         let glass_layer = self.backdrop.render_glass(window);
         let horizontal_inset = sz(56.);

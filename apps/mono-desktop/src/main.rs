@@ -6,6 +6,7 @@ mod app_identity;
 mod assets;
 mod autostart;
 mod backdrop;
+mod gpu_fx;
 mod hotkeys;
 mod i18n;
 mod image_cache;
