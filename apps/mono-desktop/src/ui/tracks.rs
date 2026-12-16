@@ -23,6 +23,8 @@ use pinyin::ToPinyin as _;
 use rust_i18n::t;
 
 use super::MonoApp;
+use super::crystal_cover::{CrystalContent, CrystalCoverView, CrystalSpec};
+use super::dynamic::DynamicExt as _;
 use super::widgets::{
     LONG_AUDIO_MS, album_link, artist_links, cover, cover_round, own_icon, provider_icon,
     source_label, source_pill, suppress_autoscroll, sz,
@@ -84,6 +86,7 @@ pub struct TrackListState {
     folder_recursive: bool,
     collapsed_folders: HashSet<PathBuf>,
     folder_tree_scroll: ScrollHandle,
+    crystal_cover: Option<Entity<CrystalCoverView>>,
 }
 
 impl Default for TrackListState {
@@ -100,6 +103,7 @@ impl Default for TrackListState {
             folder_recursive: true,
             collapsed_folders: HashSet::new(),
             folder_tree_scroll: ScrollHandle::new(),
+            crystal_cover: None,
         }
     }
 }
@@ -107,6 +111,24 @@ impl Default for TrackListState {
 impl TrackListState {
     pub fn invalidate(&mut self) {
         self.key = None;
+    }
+
+    fn ensure_crystal_cover(
+        &mut self,
+        spec: CrystalSpec,
+        cx: &mut Context<MonoApp>,
+    ) -> Entity<CrystalCoverView> {
+        match &self.crystal_cover {
+            Some(existing) => {
+                existing.update(cx, |view, cx| view.sync_spec(spec, cx));
+                existing.clone()
+            }
+            None => {
+                let entity = cx.new(|_| CrystalCoverView::new(spec));
+                self.crystal_cover = Some(entity.clone());
+                entity
+            }
+        }
     }
 
     fn ensure_filter_input(
@@ -374,7 +396,27 @@ impl MonoApp {
                     body_items,
                 );
                 let total_local_tracks = page.tracks.len();
+                let advanced_fx = s.settings.theme.advanced_visual_effects;
                 let page = Arc::new(page);
+                let crystal_cover = (!is_local_all && advanced_fx && crate::gpu_fx::is_available())
+                    .then(|| {
+                        use std::hash::{Hash as _, Hasher as _};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        route.hash(&mut h);
+                        let spec = CrystalSpec {
+                            route_key: h.finish(),
+                            cover_url: page.cover_url.clone(),
+                            round_shape: page.round_cover,
+                            content: if page.is_liked_list {
+                                CrystalContent::LikedHeart
+                            } else if page.cover_url.is_some() {
+                                CrystalContent::Cover
+                            } else {
+                                CrystalContent::Placeholder
+                            },
+                        };
+                        self.track_list.ensure_crystal_cover(spec, cx)
+                    });
                 let page_route = route.clone();
                 let albums = albums.map(Arc::new);
                 let selected_folder_hdr = selected_folder.clone();
@@ -385,6 +427,7 @@ impl MonoApp {
                             &state,
                             &page_route,
                             &page,
+                            crystal_cover.as_ref(),
                             &displayed_tracks,
                             source_count,
                             &filter_input,
@@ -949,6 +992,7 @@ fn header(
     state: &Entity<AppState>,
     route: &Route,
     page: &Arc<TrackPage>,
+    crystal_cover: Option<&Entity<CrystalCoverView>>,
     displayed_tracks: &Arc<Vec<Track>>,
     source_count: usize,
     filter_input: &Entity<InputState>,
@@ -1160,35 +1204,45 @@ fn header(
                 .when(is_local_all, |h| h.gap_3().items_center().flex_wrap())
                 .when(!is_local_all, |h| h.gap_8().items_end())
                 .when(!is_local_all, |h| {
-                    h.child(match (&page.cover_url, page.is_liked_list) {
-                        (_, true) => div()
-                            .size(sz(200.))
+                    h.child(if let Some(crystal) = crystal_cover {
+                        div()
                             .flex_none()
-                            .rounded(sz(16.))
-                            .bg(linear_gradient(
-                                135.,
-                                linear_color_stop(theme.primary.opacity(0.75), 0.),
-                                linear_color_stop(theme.primary, 1.),
-                            ))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(white())
-                            .child(own_icon(own::HEART_FILL).size(sz(72.)))
-                            .into_any_element(),
-                        (Some(url), _) if page.round_cover => cover_round(Some(url), 200., cx),
-                        (Some(url), _) => cover(Some(url), 200., cx),
-                        (None, _) => div()
-                            .size(sz(200.))
-                            .flex_none()
-                            .rounded(sz(16.))
-                            .bg(theme.secondary)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme.muted_foreground)
-                            .child(lucide("music").size(sz(64.)))
-                            .into_any_element(),
+                            .ml(sz(-18.))
+                            .mt(sz(-22.))
+                            .mb(sz(-26.))
+                            .child(crystal.clone())
+                            .into_any_element()
+                    } else {
+                        match (&page.cover_url, page.is_liked_list) {
+                            (_, true) => div()
+                                .size(sz(200.))
+                                .flex_none()
+                                .rounded(sz(16.))
+                                .bg(linear_gradient(
+                                    135.,
+                                    linear_color_stop(theme.primary.opacity(0.75), 0.),
+                                    linear_color_stop(theme.primary, 1.),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(white())
+                                .child(own_icon(own::HEART_FILL).size(sz(72.)))
+                                .into_any_element(),
+                            (Some(url), _) if page.round_cover => cover_round(Some(url), 200., cx),
+                            (Some(url), _) => cover(Some(url), 200., cx),
+                            (None, _) => div()
+                                .size(sz(200.))
+                                .flex_none()
+                                .rounded(sz(16.))
+                                .bg(theme.secondary)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(theme.muted_foreground)
+                                .child(lucide("music").size(sz(64.)))
+                                .into_any_element(),
+                        }
                     })
                 })
                 .child(
@@ -2021,6 +2075,14 @@ pub(super) fn song_row(
                 )
                 .context_menu(move |menu, _, _| context_menu(menu)),
         )
+        .dynamic_reveal(SharedString::from(format!(
+            "dyn-row-{}-{}-{}",
+            track.key.provider.key(),
+            track.key.id,
+            layout.index
+        )))
+        .reveal_offset(6.)
+        .reveal_duration(std::time::Duration::from_millis(160))
         .into_any_element()
 }
 

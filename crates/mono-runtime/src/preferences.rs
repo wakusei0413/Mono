@@ -53,6 +53,8 @@ pub struct MonoTheme {
     /// Mirrored into GPUI's own `App::reduce_motion` and Mono's frame-driven
     /// tweens/springs so *all* animations honour the same switch.
     pub reduce_motion: bool,
+    /// Enable GPU-accelerated advanced visual effects (3D crystal cover & desktop window backdrop blur).
+    pub advanced_visual_effects: bool,
 }
 
 impl Default for MonoTheme {
@@ -68,6 +70,7 @@ impl Default for MonoTheme {
             scroll_smoothness: 0.045,
             scroll_wheel_distance: 2.0,
             reduce_motion: false,
+            advanced_visual_effects: true,
         }
     }
 }

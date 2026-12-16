@@ -3,7 +3,9 @@ mod audio_controls;
 mod charts;
 mod collection;
 mod comments;
+mod crystal_cover;
 mod desktop_lyrics;
+pub(crate) mod dynamic;
 mod home;
 mod local_tools;
 mod login;
@@ -237,6 +239,7 @@ fn trim_process_working_set() {
 }
 
 pub struct MonoApp {
+    glass: bool,
     pub(crate) state: Entity<AppState>,
     focus: FocusHandle,
     search: Entity<InputState>,
@@ -314,6 +317,10 @@ pub struct MonoApp {
 
 impl MonoApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(windows)]
+        if let Some(hwnd) = win32_hwnd(window) {
+            crate::app_identity::set_window_icons(hwnd);
+        }
         crate::instance::register_main_window(window);
         let state = cx.new(AppState::new);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search.placeholder")));
@@ -385,11 +392,24 @@ impl MonoApp {
             // clients (likes, collected playlists / albums …).
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    let glass = glass_enabled()
+                        && this.state.read(cx).settings.theme.advanced_visual_effects;
+                    if glass != this.glass {
+                        set_glass(window, glass);
+                        this.glass = glass;
+                        cx.notify();
+                    }
                     this.state.update(cx, |s, cx| s.on_window_activated(cx));
                 }
             }),
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.sync_volume_and_hotkeys(window, cx);
+                let glass =
+                    glass_enabled() && this.state.read(cx).settings.theme.advanced_visual_effects;
+                if glass != this.glass {
+                    set_glass(window, glass);
+                    this.glass = glass;
+                }
                 if is_window_hidden(window, this.window_hidden.get()) {
                     return;
                 }
@@ -511,6 +531,14 @@ impl MonoApp {
         });
 
         let this = Self {
+            glass: {
+                let enabled =
+                    glass_enabled() && state.read(cx).settings.theme.advanced_visual_effects;
+                if enabled {
+                    set_glass(window, true);
+                }
+                enabled
+            },
             state,
             focus: cx.focus_handle(),
             search,
@@ -1246,6 +1274,55 @@ impl Focusable for MonoApp {
     }
 }
 
+#[cfg(windows)]
+fn glass_enabled() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+
+    if crate::win7_compat::os_version().2 < 22621
+        || std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").is_ok_and(|v| v == "true" || v == "1")
+    {
+        return false;
+    }
+    let mut enabled = 0u32;
+    let mut size = std::mem::size_of_val(&enabled) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut enabled).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok() && enabled == 1
+}
+
+#[cfg(not(windows))]
+fn glass_enabled() -> bool {
+    false
+}
+
+fn set_glass(window: &Window, enabled: bool) {
+    window.set_background_appearance(if enabled {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    });
+}
+
+impl MonoApp {
+    fn surface(&self, color: Hsla) -> Hsla {
+        if self.glass {
+            color.opacity(0.16)
+        } else {
+            color
+        }
+    }
+}
+
 impl Render for MonoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Dev-only frame pacing. `record()` only reads a monotonic clock, so
@@ -1359,6 +1436,13 @@ impl Render for MonoApp {
             .clamp(0., 1.);
         let lyrics_moving = self.lyrics_reveal.is_moving();
         let lyrics_mounted = show_lyrics || lyrics_moving;
+        let is_playing = self.state.read(cx).status.state == mono_audio::PlaybackState::Playing;
+        if lyrics_mounted && is_playing && !motion::reduced_motion() {
+            self.backdrop
+                .tick_flow(window, cx, |this| &mut this.backdrop);
+        } else {
+            self.backdrop.pause_flow(cx);
+        }
         let flight = if lyrics_moving {
             self.render_cover_flight(lyrics_progress, window, cx)
         } else {
@@ -1417,28 +1501,76 @@ impl Render for MonoApp {
                 this.quit_app(window, cx);
             }))
             .relative()
-            .bg(cx.theme().background)
+            // Translucent chrome tint behind the top title bar and sidebar so
+            // Windows background blur shows through the L-shaped chrome while
+            // the main content pane stays opaque. Fades out as the now-playing
+            // page slides up.
+            .bg(if self.glass {
+                let base = cx.theme().background;
+                let alpha = if base.l > 0.5 { 0.56 } else { 0.44 };
+                base.opacity(alpha * (1. - lyrics_progress))
+            } else {
+                cx.theme().background
+            })
+            .when(
+                self.glass && current_cover.is_some() && lyrics_progress < 1.,
+                |root| {
+                    let tint = if cx.theme().background.l > 0.5 {
+                        0.045
+                    } else {
+                        0.16
+                    };
+                    root.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .opacity(tint * (1. - lyrics_progress))
+                            .child(self.backdrop.render(window)),
+                    )
+                },
+            )
             .text_color(cx.theme().foreground)
             .child(self.smooth_scroll.interceptor())
-            .child(self.render_title_bar(window, cx))
             .child(
-                h_flex()
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
                     .flex_1()
                     .min_h_0()
-                    .w_full()
-                    .when(self.state.read(cx).settings.sidebar_right, |row| {
-                        row.flex_row_reverse()
-                    })
-                    .child(self.render_sidebar(window, cx))
-                    .child(
-                        div()
+                    .opacity(1. - lyrics_progress)
+                    .child(self.render_title_bar(window, cx))
+                    .child({
+                        let sidebar_right = self.state.read(cx).settings.sidebar_right;
+                        h_flex()
                             .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.render_content(window, cx)),
-                    ),
+                            .min_h_0()
+                            .w_full()
+                            .when(sidebar_right, |row| row.flex_row_reverse())
+                            .child(self.render_sidebar(window, cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .bg(cx.theme().background)
+                                    .when(self.glass, |d| {
+                                        let edge = cx.theme().border.opacity(0.65);
+                                        d.overflow_hidden()
+                                            .border_t_1()
+                                            .border_color(edge)
+                                            .when(sidebar_right, |d| {
+                                                d.rounded_tr(widgets::sz(12.)).border_r_1()
+                                            })
+                                            .when(!sidebar_right, |d| {
+                                                d.rounded_tl(widgets::sz(12.)).border_l_1()
+                                            })
+                                    })
+                                    .child(self.render_content(window, cx)),
+                            )
+                    }), // The lyrics page sits *under* the player bar, which turns
             )
-            // The lyrics page sits *under* the player bar, which turns
             // transparent and blends into it.
             .when(lyrics_mounted, |this| {
                 this.child(self.render_lyrics(lyrics_progress, window, cx))

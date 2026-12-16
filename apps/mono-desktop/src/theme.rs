@@ -46,6 +46,73 @@ pub fn apply(t: &MonoTheme, window: Option<&mut Window>, cx: &mut App) {
     crate::ui::motion::set_reduced_motion(t.reduce_motion);
     Theme::change(mode, window, cx);
     Theme::update(cx, |theme| {
+        if mode == ThemeMode::Dark {
+            // Soften gpui-kit's pitch-black (#0a0a0a) dark surfaces into a
+            // layered graphite palette that pairs naturally with Windows blur.
+            let canvas: Hsla = rgb(0x1c1d21).into();
+            let chrome: Hsla = rgb(0x16171b).into();
+            let elevated: Hsla = rgb(0x23252a).into();
+            let surface: Hsla = rgb(0x2b2d33).into();
+            let surface_hover: Hsla = rgb(0x34373e).into();
+            let surface_active: Hsla = rgb(0x25272c).into();
+            let border: Hsla = rgb(0x31343b).into();
+            let input_border: Hsla = rgb(0x3a3d46).into();
+            let fg: Hsla = rgb(0xf2f3f5).into();
+            let muted_fg: Hsla = rgb(0x9ca0aa).into();
+
+            theme.background = canvas;
+            theme.foreground = fg;
+            theme.muted = surface;
+            theme.muted_foreground = muted_fg;
+            theme.accent = surface;
+            theme.accent_foreground = fg;
+            theme.border = border;
+            theme.input = input_border;
+            theme.window_border = border;
+
+            theme.sidebar = chrome;
+            theme.sidebar_foreground = fg;
+            theme.sidebar_border = border;
+            theme.sidebar_accent = surface;
+            theme.sidebar_accent_foreground = fg;
+
+            theme.title_bar = chrome;
+            theme.title_bar_border = border;
+            theme.status_bar = chrome;
+            theme.status_bar_border = border;
+
+            theme.popover = elevated;
+            theme.popover_foreground = fg;
+            theme.group_box = elevated;
+            theme.group_box_foreground = fg;
+            theme.accordion = canvas;
+            theme.skeleton = elevated;
+            theme.description_list_label = elevated;
+
+            theme.colors.list = canvas;
+            theme.list_even = elevated.opacity(0.45);
+            theme.list_head = elevated.opacity(0.55);
+            theme.list_hover = surface.opacity(0.75);
+            theme.table = canvas;
+            theme.table_even = elevated.opacity(0.45);
+            theme.table_head = elevated.opacity(0.55);
+            theme.table_hover = surface.opacity(0.75);
+            theme.table_row_border = border.opacity(0.7);
+
+            theme.tab_bar = elevated;
+            theme.tab_bar_segmented = elevated;
+            theme.tab_active = surface;
+            theme.tab_active_foreground = fg;
+
+            theme.secondary = surface;
+            theme.secondary_hover = surface_hover;
+            theme.secondary_active = surface_active;
+            theme.secondary_foreground = fg;
+            theme.button_secondary = surface;
+            theme.button_secondary_hover = surface_hover;
+            theme.button_secondary_active = surface_active;
+            theme.button_secondary_foreground = fg;
+        }
         theme.radius = px(t.radius * scale);
         theme.radius_lg = px(t.radius * 1.5 * scale);
         theme.font_size = px(t.font_size * scale);
@@ -142,6 +209,7 @@ mod tests {
             scroll_smoothness: 0.001,
             scroll_wheel_distance: 10.0,
             reduce_motion: true,
+            advanced_visual_effects: false,
         }
         .sanitized();
         assert_eq!(t.accent, DEFAULT_ACCENT);

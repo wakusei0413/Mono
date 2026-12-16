@@ -18,13 +18,12 @@ use mono_audio::{EQ_PRESETS, OutputMode};
 use mono_core::{ProviderId, Quality, ReplayGainMode};
 use rust_i18n::t;
 
-use crate::assets::own;
 use crate::i18n::Language;
 use crate::state::{AppEvent, AppState};
 use crate::theme::AppearanceMode;
 use crate::updater::{UpdateChannel, UpdateStatus};
 
-use super::widgets::{lucide, own_icon, sz};
+use super::widgets::{lucide, mono_logo, sz};
 use super::{CloseSettings, MonoApp};
 
 const SCALES: [(f32, &str); 5] = [
@@ -583,6 +582,42 @@ impl SettingsWindow {
                 })
         };
 
+        let advanced_fx_enabled = mono.advanced_visual_effects;
+        let advanced_fx_toggle = {
+            let state = state.clone();
+            div()
+                .id("advanced-visual-effects-toggle")
+                .w(sz(48.))
+                .h(sz(28.))
+                .p(sz(3.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_start()
+                .bg(if advanced_fx_enabled {
+                    cx.theme().primary
+                } else {
+                    muted
+                })
+                .child(
+                    div()
+                        .size(sz(22.))
+                        .rounded_full()
+                        .bg(cx.theme().background)
+                        .when(advanced_fx_enabled, |d| d.ml(sz(20.))),
+                )
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |s, cx| {
+                        s.update_theme_field(
+                            true,
+                            |t| t.advanced_visual_effects = !t.advanced_visual_effects,
+                            cx,
+                        )
+                    });
+                })
+        };
+
         v_flex()
             .w_full()
             .min_w_0()
@@ -625,6 +660,12 @@ impl SettingsWindow {
                         t!("settings.theme_motion").as_ref(),
                         t!("settings.theme_motion_hint").as_ref(),
                         motion_toggle.into_any_element(),
+                        cx,
+                    ))
+                    .child(settings_row(
+                        t!("settings.theme_advanced_fx").as_ref(),
+                        t!("settings.theme_advanced_fx_hint").as_ref(),
+                        advanced_fx_toggle.into_any_element(),
                         cx,
                     )),
             )
@@ -2188,26 +2229,12 @@ impl Render for SettingsWindow {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .size(sz(24.))
-                            .rounded(sz(7.))
-                            .bg(theme.primary)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme.primary_foreground)
-                            .child(own_icon(own::LOGO).size(sz(15.))),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("settings.title")),
-                    ),
+                h_flex().gap_2().items_center().child(mono_logo(24.)).child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t!("settings.title")),
+                ),
             );
 
         v_flex()
