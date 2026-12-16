@@ -18,6 +18,57 @@ use crate::backdrop::BackdropPalette;
 
 /// Single cross-platform WGSL shader source shared across DX12, Metal, and Vulkan.
 pub const WGSL_SOURCE: &str = include_str!("../shaders/backdrop.wgsl");
+/// Single cross-platform WGSL shader source for the interactive 3D skeuomorphic crystal cover.
+pub const CRYSTAL_WGSL_SOURCE: &str = include_str!("../shaders/crystal.wgsl");
+
+/// Parameters for rendering a single frame of the 3D skeuomorphic crystal cover.
+#[derive(Clone, Copy, Debug)]
+pub struct CrystalRenderParams {
+    /// 3x3 crystal-to-world rotation matrix in row-major order.
+    pub rot: [[f32; 3]; 3],
+    /// `false` = rounded beveled crystal slab; `true` = beveled crystal medallion/disc.
+    pub round_shape: bool,
+    /// `0` = album cover texture, `1` = liked ruby heart crystal, `2` = fallback frosted crystal.
+    pub content_mode: u8,
+    pub time_secs: f32,
+    /// Elastic drag displacement in normalized view space.
+    pub drag_offset: [f32; 2],
+    /// Hover cursor position in normalized local coordinates (`-1.0..1.0`).
+    pub hover_pos: [f32; 2],
+    pub hover_amount: f32,
+    pub cover_fade: f32,
+    /// Theme accent color in sRGB (`0.0..1.0`).
+    pub accent_rgb: [f32; 3],
+    pub is_dark: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CrystalUniforms {
+    rot_row0: [f32; 4],
+    rot_row1: [f32; 4],
+    rot_row2: [f32; 4],
+    offset_hover: [f32; 4],
+    tint_theme: [f32; 4],
+    viewport: [f32; 4],
+}
+
+struct CrystalTarget {
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    staging: wgpu::Buffer,
+}
+
+struct CrystalCoverTex {
+    key: u64,
+    width: u32,
+    height: u32,
+    _tex: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
 
 /// Output buffers produced by the GPU shader pipeline (BGRA8 byte order for GPUI `RenderImage`).
 pub struct GpuBackdropOutput {
@@ -62,6 +113,10 @@ struct WgpuFxEngine {
     pipeline_blur_v: wgpu::RenderPipeline,
     pipeline_wave: wgpu::RenderPipeline,
     targets: Option<TargetSet>,
+    crystal_uniform_buf: wgpu::Buffer,
+    pipeline_crystal: wgpu::RenderPipeline,
+    crystal_target: Option<CrystalTarget>,
+    crystal_cover: Option<CrystalCoverTex>,
 }
 
 static ENGINE: OnceLock<Option<Mutex<WgpuFxEngine>>> = OnceLock::new();
@@ -272,6 +327,24 @@ fn create_engine() -> Option<WgpuFxEngine> {
         "ps_ambient_wave",
     );
 
+    let crystal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("mono-crystal-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(CRYSTAL_WGSL_SOURCE.into()),
+    });
+    let crystal_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("mono-crystal-params"),
+        size: std::mem::size_of::<CrystalUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let pipeline_crystal = create_pipeline(
+        &device,
+        "mono-crystal-pipeline",
+        &blur_layout,
+        &crystal_shader,
+        "ps_crystal_cover",
+    );
+
     Some(WgpuFxEngine {
         device,
         queue,
@@ -284,6 +357,10 @@ fn create_engine() -> Option<WgpuFxEngine> {
         pipeline_blur_v,
         pipeline_wave,
         targets: None,
+        crystal_uniform_buf,
+        pipeline_crystal,
+        crystal_target: None,
+        crystal_cover: None,
     })
 }
 
@@ -373,6 +450,124 @@ impl WgpuFxEngine {
             });
         }
         self.targets.as_ref().expect("targets just initialized")
+    }
+
+    fn ensure_crystal_target(&mut self, width: u32, height: u32) {
+        let needs_rebuild = self
+            .crystal_target
+            .as_ref()
+            .is_none_or(|t| t.width != width || t.height != height);
+        if needs_rebuild {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mono-crystal-rt"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let padded_bytes_per_row = align_bytes_per_row(width);
+            let buf_size = (padded_bytes_per_row as u64) * (height as u64);
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mono-crystal-staging"),
+                size: buf_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.crystal_target = Some(CrystalTarget {
+                width,
+                height,
+                padded_bytes_per_row,
+                tex,
+                view,
+                staging,
+            });
+        }
+    }
+
+    fn ensure_crystal_cover(&mut self, cover: Option<(u64, u32, u32, &[u8])>) {
+        const FALLBACK_KEY: u64 = 0;
+        let (key, width, height, bytes): (u64, u32, u32, &[u8]) = match cover {
+            Some((k, w, h, b)) if w > 0 && h > 0 && b.len() >= (w as usize) * (h as usize) * 4 => {
+                (k.max(1), w, h, b)
+            }
+            _ => (FALLBACK_KEY, 1, 1, &[24u8, 20, 18, 255]),
+        };
+
+        let needs_upload = self
+            .crystal_cover
+            .as_ref()
+            .is_none_or(|c| c.key != key || c.width != width || c.height != height);
+        if !needs_upload {
+            return;
+        }
+
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mono-crystal-cover-tex"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytes[..(width as usize) * (height as usize) * 4],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mono-crystal-bg"),
+            layout: &self.blur_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.crystal_uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        self.crystal_cover = Some(CrystalCoverTex {
+            key,
+            width,
+            height,
+            _tex: tex,
+            bind_group,
+        });
     }
 
     fn record_pass(
@@ -651,6 +846,87 @@ pub fn render_ambient_wave(
     eng.readback_buffer(&targets.staging_mesh, width, height, padded)
 }
 
+/// Render a 3D skeuomorphic optical crystal cover into a transparent BGRA8 buffer.
+///
+/// `cover` is `Some((cache_key, width, height, bgra_pixels))` when album art is ready;
+/// repeated frames with the same `cache_key` reuse the uploaded GPU texture directly.
+pub fn render_crystal_cover(
+    width: u32,
+    height: u32,
+    params: &CrystalRenderParams,
+    cover: Option<(u64, u32, u32, &[u8])>,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut eng = engine()?.lock();
+    eng.ensure_crystal_target(width, height);
+    eng.ensure_crystal_cover(cover);
+
+    let uniforms = CrystalUniforms {
+        rot_row0: [
+            params.rot[0][0],
+            params.rot[0][1],
+            params.rot[0][2],
+            if params.round_shape { 1.0 } else { 0.0 },
+        ],
+        rot_row1: [
+            params.rot[1][0],
+            params.rot[1][1],
+            params.rot[1][2],
+            params.content_mode as f32,
+        ],
+        rot_row2: [
+            params.rot[2][0],
+            params.rot[2][1],
+            params.rot[2][2],
+            params.time_secs,
+        ],
+        offset_hover: [
+            params.drag_offset[0],
+            params.drag_offset[1],
+            params.hover_pos[0],
+            params.hover_pos[1],
+        ],
+        tint_theme: [
+            params.accent_rgb[0],
+            params.accent_rgb[1],
+            params.accent_rgb[2],
+            if params.is_dark { 1.0 } else { 0.0 },
+        ],
+        viewport: [
+            width as f32,
+            height as f32,
+            params.hover_amount,
+            params.cover_fade,
+        ],
+    };
+    eng.queue
+        .write_buffer(&eng.crystal_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+
+    let target = eng.crystal_target.as_ref()?;
+    let cover_bg = &eng.crystal_cover.as_ref()?.bind_group;
+    let padded = target.padded_bytes_per_row;
+    let mut encoder = eng
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mono-crystal-encoder"),
+        });
+
+    WgpuFxEngine::record_pass(&mut encoder, &target.view, &eng.pipeline_crystal, cover_bg);
+    WgpuFxEngine::record_copy_to_staging(
+        &mut encoder,
+        &target.tex,
+        &target.staging,
+        width,
+        height,
+        padded,
+    );
+
+    eng.queue.submit(std::iter::once(encoder.finish()));
+    eng.readback_buffer(&target.staging, width, height, padded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,5 +982,32 @@ mod tests {
             wave.chunks_exact(4).any(|px| px[3] > 20),
             "waveform ribbon should produce visible luminous pixels"
         );
+
+        // 3D crystal cover shader compiles and renders a transparent-backed crystal block.
+        let crystal = render_crystal_cover(
+            128,
+            128,
+            &CrystalRenderParams {
+                rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                round_shape: false,
+                content_mode: 1,
+                time_secs: 0.0,
+                drag_offset: [0.0, 0.0],
+                hover_pos: [0.0, 0.0],
+                hover_amount: 0.0,
+                cover_fade: 1.0,
+                accent_rgb: [0.95, 0.25, 0.42],
+                is_dark: true,
+            },
+            None,
+        )
+        .expect("wgpu 3D crystal rendering must succeed");
+        assert_eq!(crystal.len(), 128 * 128 * 4);
+        assert_eq!(
+            crystal[3], 0,
+            "top-left corner outside crystal must be transparent"
+        );
+        let center = (64 * 128 + 64) * 4;
+        assert_eq!(crystal[center + 3], 255, "center of crystal must be opaque");
     }
 }
