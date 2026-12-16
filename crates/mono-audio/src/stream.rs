@@ -236,6 +236,22 @@ pub struct Shared {
 }
 
 impl Shared {
+    fn wait_for_data(
+        &self,
+        inner: &mut parking_lot::MutexGuard<'_, Inner>,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        // Bound decoder stalls without limiting the duration of a healthy download.
+        if self.cv.wait_for(inner, timeout).timed_out() && !inner.cancelled && !inner.done {
+            inner.error = Some("audio stream timed out".into());
+            inner.done = true;
+            inner.cancelled = true;
+            self.cv.notify_all();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+
     pub fn cancel(&self) {
         let mut i = self.inner.lock();
         i.cancelled = true;
@@ -518,6 +534,8 @@ fn download(url: &str, headers: &[(String, String)], s: &Shared) -> anyhow::Resu
     }
 }
 
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct StreamReader {
     shared: Arc<Shared>,
     pos: u64,
@@ -534,7 +552,8 @@ impl Read for StreamReader {
         let mut i = self.shared.inner.lock();
         loop {
             if i.cancelled {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                // Interrupted makes read_exact and Symphonia retry forever.
+                return Err(io::ErrorKind::ConnectionAborted.into());
             }
             let have = i.base + i.store.len();
             if self.pos >= i.base && self.pos < have {
@@ -559,7 +578,7 @@ impl Read for StreamReader {
                 }
                 return Ok(0);
             }
-            self.shared.cv.wait(&mut i);
+            self.shared.wait_for_data(&mut i, STREAM_IDLE_TIMEOUT)?;
         }
     }
 }
@@ -572,13 +591,16 @@ impl Seek for StreamReader {
             SeekFrom::End(d) => {
                 let mut i = self.shared.inner.lock();
                 let total = loop {
+                    if i.cancelled {
+                        return Err(io::ErrorKind::ConnectionAborted.into());
+                    }
                     if let Some(t) = i.total {
                         break t;
                     }
                     if i.done {
                         break i.base + i.store.len();
                     }
-                    self.shared.cv.wait(&mut i);
+                    self.shared.wait_for_data(&mut i, STREAM_IDLE_TIMEOUT)?;
                 };
                 total as i64 + d
             }
@@ -597,6 +619,42 @@ impl Seek for StreamReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_stream_unblocks_exact_read_and_end_seek() {
+        let shared = Arc::new(Shared::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        for seek in [false, true] {
+            let mut reader = StreamReader::new(shared.clone());
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let result = if seek {
+                    reader.seek(SeekFrom::End(0)).map(|_| ())
+                } else {
+                    reader.read_exact(&mut [0; 4])
+                };
+                tx.send(result).unwrap();
+            });
+        }
+        shared.cancel();
+        for _ in 0..2 {
+            let result = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("reader stuck");
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn stalled_stream_is_failed_and_cannot_be_reused() {
+        let shared = Shared::default();
+        let err = shared
+            .wait_for_data(&mut shared.inner.lock(), Duration::from_millis(1))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(shared.failed());
+        assert!(!shared.is_usable());
+    }
 
     #[test]
     fn spool_file_read_seek_clear_and_cleanup() {

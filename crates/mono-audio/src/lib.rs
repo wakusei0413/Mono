@@ -1525,7 +1525,8 @@ fn audio_thread(
                     next_load = None;
                     seamless_ctrl = None;
                     if let Some((_, sink)) = &output {
-                        sink.clear();
+                        // clear() waits for the render callback, which may be blocked in I/O.
+                        sink.stop();
                     }
                     active_gen = generation;
                     source_loaded = false;
@@ -1615,10 +1616,12 @@ fn audio_thread(
                         }
                     }
 
-                    let Some((out, sink)) = &output else {
+                    let Some((out, sink)) = &mut output else {
                         continue;
                     };
-                    sink.clear();
+                    // Appending to a stopped sink would also wait for the old queue.
+                    *sink = Sink::connect_new(out.mixer());
+                    sink.pause();
                     sink.set_volume(volume * volume);
 
                     {
@@ -1831,7 +1834,7 @@ fn audio_thread(
                         old.cancel();
                     }
                     if let Some((_, sink)) = &output {
-                        sink.clear();
+                        sink.stop();
                     }
                     seamless_ctrl = None;
                     last_load = None;
@@ -1852,7 +1855,7 @@ fn audio_thread(
                         old.cancel();
                     }
                     if let Some((_, sink)) = &output {
-                        sink.clear();
+                        sink.stop();
                     }
                     drop(seamless_ctrl.take());
                     // Explicitly drop the hardware output stream (ASIO / WASAPI Exclusive / Shared)
