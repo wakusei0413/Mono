@@ -460,6 +460,13 @@ impl Player {
     }
 
     pub fn with_cache(cache: Arc<AudioCache>) -> Self {
+        Self::spawn(cache, || open_output(None, OutputMode::Shared, None))
+    }
+
+    fn spawn(
+        cache: Arc<AudioCache>,
+        open_initial_output: impl FnOnce() -> OutputResult + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -479,7 +486,7 @@ impl Player {
         let loop_tx = tx.clone();
         std::thread::Builder::new()
             .name("mono-audio".into())
-            .spawn(move || audio_thread(rx, loop_tx, s, e, sp, eq_ref, cf, om, c))
+            .spawn(move || audio_thread(rx, loop_tx, s, e, sp, eq_ref, cf, om, c, open_initial_output))
             .expect("spawn audio thread");
         Self {
             tx,
@@ -876,11 +883,13 @@ fn open_shared_stream(wanted: Option<&str>) -> Result<(ActiveOutput, Option<Stri
     Ok((ActiveOutput::Shared(stream), default_name))
 }
 
+type OutputResult = Result<(ActiveOutput, Option<String>, Option<String>), String>;
+
 fn open_output(
     wanted: Option<&str>,
     mode: OutputMode,
     preferred_format: Option<(u32, u16)>,
-) -> Result<(ActiveOutput, Option<String>, Option<String>), String> {
+) -> OutputResult {
     match mode {
         OutputMode::WasapiExclusive => {
             #[cfg(target_os = "windows")]
@@ -1347,13 +1356,13 @@ fn audio_thread(
     crossfade_ms_atomic: Arc<AtomicU32>,
     output_mode_atomic: Arc<AtomicU8>,
     cache: Arc<AudioCache>,
+    open_initial_output: impl FnOnce() -> OutputResult,
 ) {
     let mut selected_device: Option<String> = None;
     let mut active_device: Option<String> = None;
     let mut output_mode_requested = OutputMode::from_u8(output_mode_atomic.load(Ordering::Relaxed));
     let mut exclusive_fallback: Option<String> = None;
-    let mut output: Option<(ActiveOutput, Sink)> = match open_output(None, OutputMode::Shared, None)
-    {
+    let mut output: Option<(ActiveOutput, Sink)> = match open_initial_output() {
         Ok((out, name, fb)) => {
             let sink = Sink::connect_new(out.mixer());
             active_device = name.clone();
@@ -2070,8 +2079,12 @@ mod tests {
     }
 
     #[test]
-    fn player_shutdown_exits_cleanly() {
-        let player = Player::new();
+    fn player_shutdown_exits_cleanly_without_audio_output() {
+        // The shutdown contract does not depend on opening a real audio endpoint.
+        let player = Player::spawn(Arc::new(AudioCache::new(DEFAULT_CACHE_LIMIT_MB)), || {
+            Err("no audio output available".into())
+        });
+        player.status.lock().state = PlaybackState::Paused;
         player.shutdown();
         assert_eq!(player.status().state, PlaybackState::Idle);
     }
