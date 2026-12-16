@@ -68,6 +68,7 @@ fn civil(secs: i64) -> (i64, i64, i64) {
 }
 
 fn comment_row(
+    ink: Hsla,
     state: &Entity<AppState>,
     c: &Comment,
     accent: Hsla,
@@ -96,14 +97,14 @@ fn comment_row(
                 .child(
                     div()
                         .text_sm()
-                        .text_color(white().opacity(0.55))
+                        .text_color(ink.opacity(0.55))
                         .child(c.user.nickname.clone()),
                 )
                 .child(
                     div()
                         .text_base()
                         .line_height(rems(1.6))
-                        .text_color(white().opacity(0.92))
+                        .text_color(ink.opacity(0.92))
                         .child(c.content.clone()),
                 )
                 .when_some(c.reply_to.clone(), |d, (who, text)| {
@@ -112,9 +113,9 @@ fn comment_row(
                             .px_3()
                             .py_2()
                             .rounded_lg()
-                            .bg(white().opacity(0.06))
+                            .bg(ink.opacity(0.06))
                             .text_sm()
-                            .text_color(white().opacity(0.6))
+                            .text_color(ink.opacity(0.6))
                             .child(format!("@{who}：{text}")),
                     )
                 })
@@ -123,7 +124,7 @@ fn comment_row(
                         .justify_between()
                         .items_center()
                         .text_xs()
-                        .text_color(white().opacity(0.4))
+                        .text_color(ink.opacity(0.4))
                         .child(match (c.time_ms > 0, &c.location) {
                             (true, Some(loc)) => format!("{} · {loc}", relative_time(c.time_ms)),
                             (true, None) => relative_time(c.time_ms),
@@ -140,12 +141,12 @@ fn comment_row(
                                 .items_center()
                                 .when(can_write, |d| {
                                     d.cursor_pointer()
-                                        .hover(|d| d.bg(white().opacity(0.08)))
+                                        .hover(|d| d.bg(ink.opacity(0.08)))
                                         .on_click(move |_, _, cx| {
                                             state.update(cx, |s, cx| s.toggle_comment_like(&id, cx))
                                         })
                                 })
-                                .text_color(if liked { accent } else { white().opacity(0.5) })
+                                .text_color(if liked { accent } else { ink.opacity(0.5) })
                                 .child(Icon::new(IconName::ThumbsUp).xsmall())
                                 .when(c.liked_count > 0, |d| {
                                     d.child(format_compact(c.liked_count))
@@ -157,6 +158,7 @@ fn comment_row(
 
 /// A pill-shaped segmented chip used for 精彩 / 最新.
 fn chip(
+    ink: Hsla,
     id: &'static str,
     label: String,
     active: bool,
@@ -169,10 +171,10 @@ fn chip(
         .rounded_full()
         .text_sm()
         .cursor_pointer()
-        .when(active, |d| d.bg(white().opacity(0.16)).text_color(white()))
+        .when(active, |d| d.bg(ink.opacity(0.16)).text_color(ink))
         .when(!active, |d| {
-            d.text_color(white().opacity(0.55))
-                .hover(|d| d.text_color(white().opacity(0.85)))
+            d.text_color(ink.opacity(0.55))
+                .hover(|d| d.text_color(ink.opacity(0.85)))
         })
         .on_click(on_click)
         .child(label)
@@ -198,6 +200,7 @@ impl MonoApp {
 
     /// The 评论 tab of the now-playing page.
     pub(super) fn render_comments_column(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let ink = white();
         let accent = MonoTheme::get(cx).accent();
         let state = self.state.clone();
         let s = self.state.read(cx);
@@ -234,7 +237,7 @@ impl MonoApp {
                 v_flex()
                     .children(
                         rows.into_iter()
-                            .map(|c| comment_row(&state, c, accent, can_write)),
+                            .map(|c| comment_row(ink, &state, c, accent, can_write)),
                     )
                     .when(page.hot.is_empty() && page.comments.is_empty(), |d| {
                         d.child(
@@ -242,7 +245,7 @@ impl MonoApp {
                                 .py_16()
                                 .text_center()
                                 .text_sm()
-                                .text_color(white().opacity(0.5))
+                                .text_color(ink.opacity(0.5))
                                 .child(if can_write {
                                     t!("comments.empty_hint")
                                 } else {
@@ -256,7 +259,7 @@ impl MonoApp {
                                 .py_6()
                                 .flex()
                                 .justify_center()
-                                .child(Spinner::new().small().color(white().opacity(0.6))),
+                                .child(Spinner::new().small().color(ink.opacity(0.6))),
                         )
                     })
                     .into_any_element()
@@ -264,14 +267,14 @@ impl MonoApp {
             Load::Failed(e) => div()
                 .py_10()
                 .text_sm()
-                .text_color(white().opacity(0.6))
+                .text_color(ink.opacity(0.6))
                 .child(t!("comments.load_failed", error = e).into_owned())
                 .into_any_element(),
             _ => div()
                 .py_16()
                 .flex()
                 .justify_center()
-                .child(Spinner::new().color(white().opacity(0.6)))
+                .child(Spinner::new().color(ink.opacity(0.6)))
                 .into_any_element(),
         };
 
@@ -286,6 +289,7 @@ impl MonoApp {
                     .when(hot_n > 0, |d| {
                         let state = state.clone();
                         d.child(chip(
+                            ink,
                             "view-hot",
                             t!("comments.hot").into_owned(),
                             hot_view,
@@ -297,6 +301,7 @@ impl MonoApp {
                     .child({
                         let state = state.clone();
                         chip(
+                            ink,
                             "view-latest",
                             t!("comments.latest", count = group_digits(total)).into_owned(),
                             !hot_view,
@@ -329,15 +334,15 @@ impl MonoApp {
                         .gap_2()
                         .items_center()
                         .rounded_full()
-                        .bg(white().opacity(0.10))
+                        .bg(ink.opacity(0.10))
                         .border_1()
-                        .border_color(white().opacity(0.08))
+                        .border_color(ink.opacity(0.08))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_color(white())
-                                .child(Input::new(&input).appearance(false).text_color(white())),
+                                .text_color(ink)
+                                .child(Input::new(&input).appearance(false).text_color(ink)),
                         )
                         .child(
                             div()

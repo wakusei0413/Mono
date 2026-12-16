@@ -14,6 +14,7 @@ use mono_core::{AlbumSummary, ArtistSummary, ProviderId, SearchKind, SearchPage,
 use rust_i18n::t;
 
 use super::MonoApp;
+use super::dynamic::DynamicExt as _;
 use super::home::{GAP, grid_metrics, page_error, playlist_card};
 use super::selection::{Marker, Selection};
 use super::tracks::{column_header, track_row};
@@ -584,6 +585,11 @@ pub(super) fn album_card(
                 .text_color(cx.theme().muted_foreground)
                 .child(a.artist_name.clone()),
         )
+        .dynamic_grid_item(SharedString::from(format!(
+            "dyn-album-{}-{}",
+            provider.key(),
+            a.id
+        )))
 }
 
 pub(super) fn artist_card(
@@ -624,4 +630,9 @@ pub(super) fn artist_card(
                     .child(t!("search.album_count", count = a.album_count).into_owned()),
             )
         })
+        .dynamic_grid_item(SharedString::from(format!(
+            "dyn-artist-{}-{}",
+            provider.key(),
+            a.id
+        )))
 }

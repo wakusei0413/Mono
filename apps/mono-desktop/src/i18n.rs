@@ -5,7 +5,9 @@
 //! next frame renders in the new language. `gpui-kit` uses the same global
 //! locale for its own components, which is why both setters are called.
 
-pub use mono_runtime::preferences::{Language, tag_for_locale};
+pub use mono_runtime::preferences::Language;
+#[cfg(test)]
+use mono_runtime::preferences::tag_for_locale;
 
 /// Read the persisted language before the first window is created.
 pub fn init_from_settings() {

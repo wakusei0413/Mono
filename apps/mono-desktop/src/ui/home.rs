@@ -16,6 +16,7 @@ use mono_core::{HomeSection, PlaylistSummary, ProviderId, Track, format_count, f
 use rust_i18n::t;
 
 use super::MonoApp;
+use super::dynamic::{DynamicExt as _, lazy_slot};
 use super::motion::lerp;
 use super::widgets::{cover, cover_frame, cover_image, lucide, own_icon, scale, sz};
 use crate::assets::own;
@@ -56,20 +57,22 @@ fn content_width(window: &Window) -> f32 {
 
 /// Pointer tracking for the hover springs (`MonoApp::home_hover`).
 fn hover_tracker(
+    app: Entity<MonoApp>,
     key: SharedString,
-    cx: &Context<MonoApp>,
 ) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
-    cx.listener(move |this, hovered: &bool, _, cx| {
-        if *hovered {
-            if this.home_hover.as_ref() != Some(&key) {
-                this.home_hover = Some(key.clone());
+    move |hovered: &bool, _, cx| {
+        app.update(cx, |this, cx| {
+            if *hovered {
+                if this.home_hover.as_ref() != Some(&key) {
+                    this.home_hover = Some(key.clone());
+                    cx.notify();
+                }
+            } else if this.home_hover.as_ref() == Some(&key) {
+                this.home_hover = None;
                 cx.notify();
             }
-        } else if this.home_hover.as_ref() == Some(&key) {
-            this.home_hover = None;
-            cx.notify();
-        }
-    })
+        });
+    }
 }
 
 fn hover_spring(hovered: bool) -> SpringAnimation<f32> {
@@ -84,6 +87,7 @@ impl MonoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let app = cx.entity().clone();
         let state = self.state.clone();
         let (home, primary, daily) = {
             let s = self.state.read(cx);
@@ -135,6 +139,7 @@ impl MonoApp {
                         match section {
                             HomeSection::DailyHero { title, subtitle } => {
                                 children.push(daily_hero(
+                                    &app,
                                     &state,
                                     title,
                                     subtitle,
@@ -146,26 +151,70 @@ impl MonoApp {
                                 ));
                             }
                             HomeSection::PlaylistGrid { title, items } => {
+                                let sec_idx = children.len();
                                 let bento = first_grid && cols >= 3 && items.len() > 2 * (cols - 2);
                                 first_grid = false;
-                                let mut items = items.into_iter();
-                                let mut grid = v_flex().gap(sz(GAP));
-                                if bento {
-                                    let lead = items.next().expect("bento needs items");
-                                    let featured = home_card(
-                                        &state,
-                                        primary,
-                                        lead,
-                                        card * 2. + GAP,
-                                        true,
-                                        &is_hovered,
-                                        cx,
-                                    );
-                                    let mut rows = v_flex().gap(sz(GAP));
-                                    for _ in 0..2 {
-                                        let mut row = h_flex().gap(sz(GAP)).items_start();
-                                        for p in items.by_ref().take(cols - 2) {
-                                            row = row.child(home_card(
+                                let total = items.len();
+                                let est_rows = if bento {
+                                    let after_bento = total.saturating_sub(1 + 2 * (cols - 2));
+                                    2 + after_bento.div_ceil(cols)
+                                } else {
+                                    total.div_ceil(cols)
+                                };
+                                let est_h = sz(42. + est_rows as f32 * (card + 48. + GAP));
+                                let slot_id = SharedString::from(format!(
+                                    "home-sec-pl-{}-{sec_idx}",
+                                    primary.key()
+                                ));
+                                let app = app.clone();
+                                let state = state.clone();
+                                let hover = hover.clone();
+                                children.push(
+                                    lazy_slot(slot_id, est_h, move |_, cx| {
+                                        let is_hovered = |key: &str| hover.as_deref() == Some(key);
+                                        let mut items = items.into_iter();
+                                        let mut grid = v_flex().gap(sz(GAP));
+                                        if bento {
+                                            let lead = items.next().expect("bento needs items");
+                                            let featured = home_card(
+                                                &app,
+                                                &state,
+                                                primary,
+                                                lead,
+                                                card * 2. + GAP,
+                                                true,
+                                                &is_hovered,
+                                                cx,
+                                            );
+                                            let mut rows = v_flex().gap(sz(GAP));
+                                            for _ in 0..2 {
+                                                let mut row = h_flex().gap(sz(GAP)).items_start();
+                                                for p in items.by_ref().take(cols - 2) {
+                                                    row = row.child(home_card(
+                                                        &app,
+                                                        &state,
+                                                        primary,
+                                                        p,
+                                                        card,
+                                                        false,
+                                                        &is_hovered,
+                                                        cx,
+                                                    ));
+                                                }
+                                                rows = rows.child(row);
+                                            }
+                                            grid = grid.child(
+                                                h_flex()
+                                                    .gap(sz(GAP))
+                                                    .items_start()
+                                                    .child(featured)
+                                                    .child(rows),
+                                            );
+                                        }
+                                        let mut rest = div().flex().flex_wrap().gap(sz(GAP));
+                                        for p in items {
+                                            rest = rest.child(home_card(
+                                                &app,
                                                 &state,
                                                 primary,
                                                 p,
@@ -175,58 +224,53 @@ impl MonoApp {
                                                 cx,
                                             ));
                                         }
-                                        rows = rows.child(row);
-                                    }
-                                    grid = grid.child(
-                                        h_flex()
-                                            .gap(sz(GAP))
-                                            .items_start()
-                                            .child(featured)
-                                            .child(rows),
-                                    );
-                                }
-                                let mut rest = div().flex().flex_wrap().gap(sz(GAP));
-                                for p in items {
-                                    rest = rest.child(home_card(
-                                        &state,
-                                        primary,
-                                        p,
-                                        card,
-                                        false,
-                                        &is_hovered,
-                                        cx,
-                                    ));
-                                }
-                                children.push(
-                                    v_flex()
-                                        .gap_4()
-                                        .child(section_title(title, cx))
-                                        .child(grid.child(rest))
-                                        .into_any_element(),
+                                        v_flex()
+                                            .gap_4()
+                                            .child(section_title(title, cx))
+                                            .child(grid.child(rest))
+                                            .into_any_element()
+                                    })
+                                    .initially_visible(sec_idx <= 2)
+                                    .into_any_element(),
                                 );
                             }
                             HomeSection::TrackGrid { title, items } => {
                                 first_grid = false;
                                 let tracks = Arc::new(items);
                                 let sec_idx = children.len();
-                                let mut grid = div().flex().flex_wrap().gap(sz(GAP));
-                                for i in 0..tracks.len() {
-                                    grid = grid.child(home_track_card(
-                                        &state,
-                                        tracks.clone(),
-                                        sec_idx,
-                                        i,
-                                        card,
-                                        &is_hovered,
-                                        cx,
-                                    ));
-                                }
+                                let est_rows = tracks.len().div_ceil(cols);
+                                let est_h = sz(42. + est_rows as f32 * (card + 56. + GAP));
+                                let slot_id = SharedString::from(format!(
+                                    "home-sec-tr-{}-{sec_idx}",
+                                    primary.key()
+                                ));
+                                let app = app.clone();
+                                let state = state.clone();
+                                let hover = hover.clone();
                                 children.push(
-                                    v_flex()
-                                        .gap_4()
-                                        .child(section_title(title, cx))
-                                        .child(grid)
-                                        .into_any_element(),
+                                    lazy_slot(slot_id, est_h, move |_, cx| {
+                                        let is_hovered = |key: &str| hover.as_deref() == Some(key);
+                                        let mut grid = div().flex().flex_wrap().gap(sz(GAP));
+                                        for i in 0..tracks.len() {
+                                            grid = grid.child(home_track_card(
+                                                &app,
+                                                &state,
+                                                tracks.clone(),
+                                                sec_idx,
+                                                i,
+                                                card,
+                                                &is_hovered,
+                                                cx,
+                                            ));
+                                        }
+                                        v_flex()
+                                            .gap_4()
+                                            .child(section_title(title, cx))
+                                            .child(grid)
+                                            .into_any_element()
+                                    })
+                                    .initially_visible(sec_idx <= 2)
+                                    .into_any_element(),
                                 );
                             }
                         }
@@ -287,6 +331,7 @@ fn greeting_header(cx: &App) -> AnyElement {
 
 #[allow(clippy::too_many_arguments)]
 fn daily_hero(
+    app: &Entity<MonoApp>,
     state: &Entity<AppState>,
     title: String,
     subtitle: String,
@@ -294,7 +339,7 @@ fn daily_hero(
     tint: Option<AnyElement>,
     hovered: bool,
     compact: bool,
-    cx: &mut Context<MonoApp>,
+    cx: &App,
 ) -> AnyElement {
     let accent = MonoTheme::get(cx).accent();
     let now = LocalNow::get();
@@ -393,7 +438,7 @@ fn daily_hero(
         // Matches the backdrop's neutral slate, so anti-aliased corners and
         // the moment before the cover tint arrives never flash another color.
         .bg(rgb(0x161a21))
-        .on_hover(hover_tracker("hero".into(), cx))
+        .on_hover(hover_tracker(app.clone(), "hero".into()))
         .on_click(move |_, _, cx| {
             state_open.update(cx, |s, cx| {
                 let p = s.primary();
@@ -551,13 +596,14 @@ fn day_tile(now: &LocalNow) -> AnyElement {
 /// `big` is the larger card that leads the first grid at twice the size.
 #[allow(clippy::too_many_arguments)]
 fn home_card(
+    app: &Entity<MonoApp>,
     state: &Entity<AppState>,
     provider: ProviderId,
     p: PlaylistSummary,
     size: f32,
     big: bool,
     is_hovered: &dyn Fn(&str) -> bool,
-    cx: &mut Context<MonoApp>,
+    cx: &App,
 ) -> AnyElement {
     let key: SharedString = format!("card-{}", p.id).into();
     let hovered = is_hovered(&key);
@@ -565,7 +611,7 @@ fn home_card(
     let muted = cx.theme().muted;
     let primary = cx.theme().primary;
     let radius = sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0));
-    let on_hover = hover_tracker(key.clone(), cx);
+    let on_hover = hover_tracker(app.clone(), key.clone());
     let open = open_playlist(state, provider, p.id.clone());
     let play = play_playlist(state, provider, p.id.clone());
     let count = (p.play_count > 0).then(|| format_count(p.play_count));
@@ -646,19 +692,24 @@ fn home_card(
                 .when(hovered, |d| d.text_color(primary))
                 .child(name),
         );
-    card.into_any_element()
+    card.dynamic_motion(SharedString::from(format!(
+        "dyn-home-{}-{key}",
+        provider.key()
+    )))
+    .into_any_element()
 }
 
 /// A directly playable track card (used by Bilibili's recommendation & picks grids).
 #[allow(clippy::too_many_arguments)]
 fn home_track_card(
+    app: &Entity<MonoApp>,
     state: &Entity<AppState>,
     tracks: Arc<Vec<Track>>,
     section_idx: usize,
     index: usize,
     size: f32,
     is_hovered: &dyn Fn(&str) -> bool,
-    cx: &mut Context<MonoApp>,
+    cx: &App,
 ) -> AnyElement {
     let track = &tracks[index];
     let key: SharedString = format!("tcard-{section_idx}-{}-{}", index, track.key.id).into();
@@ -668,7 +719,7 @@ fn home_track_card(
     let muted_fg = cx.theme().muted_foreground;
     let primary = cx.theme().primary;
     let radius = sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0));
-    let on_hover = hover_tracker(key.clone(), cx);
+    let on_hover = hover_tracker(app.clone(), key.clone());
     let cover_url = track.album.cover_url.clone();
     let name = track.name.clone();
     let artist = track.artist_names();
@@ -756,6 +807,7 @@ fn home_track_card(
                     )
                 }),
         )
+        .dynamic_motion(SharedString::from(format!("dyn-home-{key}")))
         .into_any_element()
 }
 
@@ -963,6 +1015,11 @@ pub(super) fn playlist_card(
                 .group_hover("card", |s| s.text_color(cx.theme().primary))
                 .child(p.name),
         )
+        .dynamic_grid_item(SharedString::from(format!(
+            "dyn-pl-{}-{}",
+            provider.key(),
+            p.id
+        )))
 }
 
 pub(super) fn page_error(state: &Entity<AppState>, err: String, cx: &App) -> impl IntoElement {

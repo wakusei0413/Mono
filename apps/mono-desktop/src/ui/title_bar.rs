@@ -10,8 +10,7 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::widgets::{lucide, own_icon, sz, thumb};
-use crate::assets::own;
+use super::widgets::{lucide, mono_logo, sz, thumb};
 use crate::ui::sidebar::sidebar_width;
 use crate::updater::UpdateStatus;
 
@@ -121,7 +120,7 @@ impl MonoApp {
 
         TitleBar::new()
             .h(title_bar_height())
-            .bg(theme.sidebar)
+            .bg(self.surface(theme.sidebar))
             .border_b_0()
             .child(
                 h_flex()
@@ -129,17 +128,7 @@ impl MonoApp {
                     .flex_none()
                     .gap_2()
                     .items_center()
-                    .child(
-                        div()
-                            .size(sz(34.))
-                            .rounded(sz(10.))
-                            .bg(theme.primary)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme.primary_foreground)
-                            .child(own_icon(own::LOGO).size(sz(22.))),
-                    )
+                    .child(mono_logo(42.))
                     .child(div().text_xl().font_weight(FontWeight::BOLD).child("Mono"))
                     .child(control(
                         div()

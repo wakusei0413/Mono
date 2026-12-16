@@ -17,12 +17,11 @@ use gpui_kit::*;
 use mono_core::{Capability, ProviderId};
 use rust_i18n::t;
 
-use crate::assets::own;
 use crate::state::{AppEvent, AppState};
 
 use super::CloseAccounts;
 use super::login::open_login_dialog;
-use super::widgets::{lucide, own_icon, provider_icon, sz, thumb};
+use super::widgets::{lucide, mono_logo, provider_icon, sz, thumb};
 
 fn platform_badge(id: ProviderId, box_size: f32, radius: f32, icon_size: f32) -> Div {
     div()
@@ -389,9 +388,7 @@ impl AccountsWindow {
             // Detect duplicate nicknames so we only show a disambiguator when actually needed.
             let mut name_counts: HashMap<String, usize> = HashMap::new();
             for (user, _) in &profiles {
-                *name_counts
-                    .entry(user.nickname.to_lowercase())
-                    .or_default() += 1;
+                *name_counts.entry(user.nickname.to_lowercase()).or_default() += 1;
             }
 
             let mut list_card = v_flex()
@@ -560,13 +557,12 @@ impl AccountsWindow {
                             }
                             if expired {
                                 let state = state_menu.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(t!("accounts.relogin")).on_click(
+                                menu =
+                                    menu.item(PopupMenuItem::new(t!("accounts.relogin")).on_click(
                                         move |_, window, cx| {
                                             open_login_dialog(state.clone(), id, window, cx)
                                         },
-                                    ),
-                                );
+                                    ));
                             }
                             let state = state_menu.clone();
                             let uid = uid_menu.clone();
@@ -697,26 +693,12 @@ impl Render for AccountsWindow {
             .border_b_1()
             .border_color(theme.border)
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .size(sz(24.))
-                            .rounded(sz(7.))
-                            .bg(theme.primary)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(theme.primary_foreground)
-                            .child(own_icon(own::LOGO).size(sz(15.))),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("accounts.title")),
-                    ),
+                h_flex().gap_2().items_center().child(mono_logo(24.)).child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t!("accounts.title")),
+                ),
             );
 
         v_flex()

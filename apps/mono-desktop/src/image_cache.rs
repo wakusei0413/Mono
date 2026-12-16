@@ -29,6 +29,10 @@ struct Entry {
 
 pub struct LruImageCache {
     entries: HashMap<u64, Entry>,
+    /// Maps a canonical (un-resized) cover URL hash to the latest decoded
+    /// `entries` key for that cover, so crossing a resolution bucket keeps
+    /// showing the existing decoded image instead of flashing blank.
+    by_canonical: HashMap<u64, u64>,
     total: usize,
     eviction_scheduled: bool,
     this: WeakEntity<Self>,
@@ -49,24 +53,54 @@ fn fade_opacity(elapsed: Duration) -> f32 {
 impl LruImageCache {
     pub fn artwork(
         resource: &Resource,
+        canonical_key: Option<u64>,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Result<(Arc<RenderImage>, f32), ImageCacheError>> {
         let cache = cx.global::<CoverCache>().0.upgrade()?;
         cache.update(cx, |cache, cx| {
-            cache.load(resource, window, cx).map(|result| {
-                result.map(|image| {
-                    let entry = cache.entries.get_mut(&hash(resource)).unwrap();
-                    let start = entry.first_shown.get_or_insert_with(Instant::now);
-                    (image, fade_opacity(start.elapsed()))
-                })
-            })
+            let key = hash(resource);
+            match cache.load(resource, window, cx) {
+                Some(Ok(image)) => {
+                    let had_existing = canonical_key.is_some_and(|ck| {
+                        cache
+                            .by_canonical
+                            .get(&ck)
+                            .is_some_and(|&prev| prev != key && cache.entries.contains_key(&prev))
+                    });
+                    if let Some(ck) = canonical_key {
+                        cache.by_canonical.insert(ck, key);
+                    }
+                    let entry = cache.entries.get_mut(&key).unwrap();
+                    let start = entry.first_shown.get_or_insert_with(|| {
+                        if had_existing {
+                            // Already showing another resolution of the same cover:
+                            // swap seamlessly without fading from transparent.
+                            Instant::now() - Duration::from_secs(1)
+                        } else {
+                            Instant::now()
+                        }
+                    });
+                    Some(Ok((image, fade_opacity(start.elapsed()))))
+                }
+                Some(Err(err)) => Some(Err(err)),
+                None => {
+                    // While a new resolution bucket loads, keep displaying any
+                    // already-decoded bucket for the same cover at full opacity.
+                    let prev_key =
+                        canonical_key.and_then(|ck| cache.by_canonical.get(&ck).copied())?;
+                    let prev = cache.entries.get_mut(&prev_key)?;
+                    prev.last_used = Instant::now();
+                    prev.item.get()?.ok().map(|img| Ok((img, 1.)))
+                }
+            }
         })
     }
 
     pub fn new(cx: &mut App) -> Entity<Self> {
         let cache = cx.new(|cx| Self {
             entries: HashMap::new(),
+            by_canonical: HashMap::new(),
             total: 0,
             eviction_scheduled: false,
             this: cx.weak_entity(),
@@ -120,6 +154,8 @@ impl LruImageCache {
             }
         }
         self.entries.shrink_to_fit();
+        self.by_canonical
+            .retain(|_, k| self.entries.contains_key(k));
         if evicted > 0 {
             log::debug!(
                 "image cache background trim: evicted {evicted}, {} -> {} KB, {} kept",
@@ -172,6 +208,8 @@ impl LruImageCache {
             self.total / 1024,
             self.entries.len()
         );
+        self.by_canonical
+            .retain(|_, k| self.entries.contains_key(k));
     }
 }
 

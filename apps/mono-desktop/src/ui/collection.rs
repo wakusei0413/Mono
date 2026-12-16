@@ -13,11 +13,11 @@ use mono_core::{HybridPlaylistRecord, PlaylistSummary, ProviderId, format_count}
 use rust_i18n::t;
 
 use super::MonoApp;
+use super::dynamic::DynamicExt as _;
 use super::home::grid_metrics;
 use super::search::{album_card, artist_card, grid_row};
 use super::selection::{Marker, Selection};
-use super::widgets::{cover, own_icon, provider_icon, source_label, source_pill, sz};
-use crate::assets::own;
+use super::widgets::{cover, mono_logo, provider_icon, source_label, source_pill, sz};
 use crate::state::{AppState, PlaylistTab, Route};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl LibraryKind {
 }
 
 pub(super) struct LibraryGrid {
-    key: (LibraryKind, PlaylistTab, Option<ProviderId>, usize),
+    key: (LibraryKind, PlaylistTab, Option<ProviderId>),
     scroll: ListState,
 }
 
@@ -128,7 +128,7 @@ impl MonoApp {
                 Vec::new()
             };
 
-        let key = (kind, tab, filter, cols);
+        let key = (kind, tab, filter);
         let rows = 1 + count.div_ceil(cols);
         if self
             .library_grid
@@ -141,8 +141,9 @@ impl MonoApp {
             });
         }
         let scroll = &self.library_grid.as_ref().unwrap().scroll;
-        if scroll.item_count() != rows {
-            scroll.reset(rows);
+        let old_rows = scroll.item_count();
+        if old_rows != rows {
+            scroll.splice(1..old_rows, rows.saturating_sub(1));
         }
         list(scroll.clone(), move |ix, _, cx| {
             let s = state.read(cx);
@@ -157,6 +158,10 @@ impl MonoApp {
                                 .relative()
                                 .child(hybrid_playlist_card(&state, pl.clone(), card, cx))
                                 .when(mixed, |d| d.child(hybrid_source_badge(cx)))
+                                .dynamic_grid_item(SharedString::from(format!(
+                                    "dyn-lib-hybrid-{}",
+                                    pl.id
+                                )))
                                 .into_any_element(),
                         );
                     }
@@ -203,6 +208,10 @@ impl MonoApp {
                             .relative()
                             .child(el)
                             .when(mixed, |d| d.child(source_badge(pid)))
+                            .dynamic_grid_item(SharedString::from(format!(
+                                "dyn-lib-{}-{key}",
+                                pid.key()
+                            )))
                             .into_any_element(),
                     )
                 }));
@@ -327,13 +336,19 @@ impl MonoApp {
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                                 let app_hybrid = app.clone();
                                 menu = menu.item(
-                                    PopupMenuItem::new(t!("library.hybrid_playlist"))
-                                        .icon(own_icon(own::LOGO))
-                                        .on_click(move |_, window, cx| {
+                                    PopupMenuItem::element(|_, _| {
+                                        h_flex()
+                                            .gap_2()
+                                            .child(mono_logo(16.))
+                                            .child(t!("library.hybrid_playlist"))
+                                    })
+                                    .on_click(
+                                        move |_, window, cx| {
                                             app_hybrid.update(cx, |this, cx| {
                                                 this.open_create_hybrid_playlist(None, window, cx)
                                             })
-                                        }),
+                                        },
+                                    ),
                                 );
                                 menu = menu.separator();
                                 for &pid in &many {
@@ -504,7 +519,7 @@ fn collection_playlist_card(
         })
 }
 
-fn hybrid_source_badge(cx: &App) -> impl IntoElement {
+fn hybrid_source_badge(_cx: &App) -> impl IntoElement {
     div()
         .absolute()
         .top(sz(8.))
@@ -516,11 +531,7 @@ fn hybrid_source_badge(cx: &App) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_center()
-        .child(
-            own_icon(own::LOGO)
-                .size(sz(14.))
-                .text_color(cx.theme().primary),
-        )
+        .child(mono_logo(20.))
 }
 
 fn hybrid_playlist_card(

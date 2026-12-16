@@ -79,6 +79,11 @@ impl SpringValue {
     pub fn is_moving(&self) -> bool {
         !self.state.settled()
     }
+
+    /// Immediately jump the spring to `value` with zero velocity.
+    pub fn snap_to(&mut self, value: f32) {
+        self.state = MotionState::new(&[value], &[0.]);
+    }
 }
 
 pub(super) fn advance_spring(

@@ -286,7 +286,7 @@ impl MonoApp {
             .collapsible(SidebarCollapsible::None)
             .w(sidebar_width())
             .border_r_0()
-            .bg(cx.theme().sidebar)
+            .bg(self.surface(cx.theme().sidebar))
             .child(SidebarGroup::new(t!("sidebar.discover")).child(discover))
             .child(SidebarGroup::new(t!("sidebar.my_music")).child(mine))
     }

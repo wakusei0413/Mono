@@ -483,6 +483,10 @@ impl MonoApp {
             .h(player_bar_height())
             .flex_none()
             .bg(blend(theme.background, black().opacity(0.24), p))
+            .when(self.glass, |bar| {
+                bar.border_t_1()
+                    .border_color(blend(theme.border.opacity(0.6), white().opacity(0.12), p))
+            })
             .text_color(fg)
             // Content row (exact vertical symmetry below the 2px rail)
             .child(

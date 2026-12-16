@@ -254,20 +254,6 @@ impl AppState {
         result
     }
 
-    pub fn add_track_to_local_playlist(
-        &mut self,
-        playlist_id: &str,
-        track_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let mut events = Events::default();
-        let result = self
-            .model
-            .add_track_to_local_playlist(playlist_id, track_id, &mut events);
-        Self::flush(events, cx);
-        result
-    }
-
     pub fn load_search_from(
         &mut self,
         pid: ProviderId,

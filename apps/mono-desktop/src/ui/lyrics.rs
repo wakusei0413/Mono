@@ -191,6 +191,7 @@ impl MonoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let ink = white();
         let mono = MonoTheme::get(cx).clone();
         let s = self.state.read(cx);
         let Some(track) = s.current_track().cloned() else {
@@ -289,9 +290,9 @@ impl MonoApp {
                             } else {
                                 transparent_black()
                             })
-                            .when(is_active, |d| d.bg(white().opacity(0.11)))
+                            .when(is_active, |d| d.bg(ink.opacity(0.11)))
                             .cursor_pointer()
-                            .hover(|s| s.bg(white().opacity(if is_active { 0.14 } else { 0.06 })))
+                            .hover(|s| s.bg(ink.opacity(if is_active { 0.14 } else { 0.06 })))
                             .on_click(move |_, _, cx| {
                                 state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
                             })
@@ -302,9 +303,9 @@ impl MonoApp {
                                     .pt(sz(2.))
                                     .text_xs()
                                     .text_color(if is_active {
-                                        white().opacity(0.85)
+                                        ink.opacity(0.85)
                                     } else {
-                                        white().opacity(0.38)
+                                        ink.opacity(0.38)
                                     })
                                     .child(format_duration(at)),
                             )
@@ -319,9 +320,9 @@ impl MonoApp {
                                             .line_height(sz(25.))
                                             .when(is_active, |d| d.font_semibold())
                                             .text_color(if is_active {
-                                                white()
+                                                ink
                                             } else {
-                                                white().opacity(0.68)
+                                                ink.opacity(0.68)
                                             })
                                             .child(line.text.clone()),
                                     )
@@ -332,7 +333,7 @@ impl MonoApp {
                                                 div()
                                                     .text_size(sz(12.5))
                                                     .line_height(sz(19.))
-                                                    .text_color(white().opacity(if is_active {
+                                                    .text_color(ink.opacity(if is_active {
                                                         0.62
                                                     } else {
                                                         0.34
@@ -350,7 +351,7 @@ impl MonoApp {
                                                 div()
                                                     .text_size(sz(13.))
                                                     .line_height(sz(20.))
-                                                    .text_color(white().opacity(if is_active {
+                                                    .text_color(ink.opacity(if is_active {
                                                         0.72
                                                     } else {
                                                         0.42
@@ -408,6 +409,7 @@ impl MonoApp {
                                 (position_ms - w.time_ms) as f32 / w.duration_ms as f32
                             };
                             word_els.push(render_word_sweep(
+                                ink,
                                 &w.text,
                                 p,
                                 &active_font,
@@ -427,7 +429,7 @@ impl MonoApp {
                             .text_size(if is_active { active_fs } else { inactive_fs })
                             .line_height(if is_active { active_lh } else { inactive_lh })
                             .font_bold()
-                            .text_color(white().opacity(dim_opacity))
+                            .text_color(ink.opacity(dim_opacity))
                             .child(line.text.clone())
                             .into_any_element()
                     };
@@ -439,7 +441,7 @@ impl MonoApp {
                             .gap_1()
                             .rounded_lg()
                             .cursor_pointer()
-                            .hover(|s| s.bg(white().opacity(0.06)))
+                            .hover(|s| s.bg(ink.opacity(0.06)))
                             .on_click(move |_, _, cx| {
                                 state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
                             })
@@ -450,7 +452,7 @@ impl MonoApp {
                                     d.child(
                                         div()
                                             .text_size(fs * 0.56)
-                                            .text_color(white().opacity(if is_active {
+                                            .text_color(ink.opacity(if is_active {
                                                 0.66
                                             } else {
                                                 (dim_opacity * 0.62).max(0.12)
@@ -465,7 +467,7 @@ impl MonoApp {
                                     d.child(
                                         div()
                                             .text_size(fs * 0.62)
-                                            .text_color(white().opacity(if is_active {
+                                            .text_color(ink.opacity(if is_active {
                                                 0.78
                                             } else {
                                                 (dim_opacity * 0.72).max(0.14)
@@ -488,24 +490,24 @@ impl MonoApp {
                     .into_any_element()
             }
             Load::Loading | Load::Idle => div()
-                .text_color(white().opacity(0.5))
+                .text_color(ink.opacity(0.5))
                 .child(t!("lyrics.loading"))
                 .into_any_element(),
             _ => div()
-                .text_color(white().opacity(0.5))
+                .text_color(ink.opacity(0.5))
                 .text_size(fs)
                 .child(t!("lyrics.instrumental"))
                 .into_any_element(),
         };
 
         // Slides up from the bottom edge.
-        // Full window: the player bar overlays the frosted bottom of the mesh.
         let page_h = window.viewport_size().height;
         let offset = page_h * (1.0 - progress);
         let in_flight = self.lyrics_reveal.is_moving();
         let cover_cell = self.lyrics_cover_bounds.clone();
         if playing && progress > 0.05 && !super::motion::reduced_motion() {
-            self.backdrop.tick_flow(window, cx, |this| &mut this.backdrop);
+            self.backdrop
+                .tick_flow(window, cx, |this| &mut this.backdrop);
         } else if !playing {
             self.backdrop.pause_flow(cx);
         }
@@ -526,11 +528,20 @@ impl MonoApp {
             .right_0()
             .h(page_h)
             .overflow_hidden()
-            .bg(rgb(0x161a21))
+            .when(!self.glass, |page| page.bg(rgb(0x161a21)))
             .occlude()
-            // Cover-derived color-blended Oklab mesh backdrop (precomputed once
-            // per cover on a background thread, zero per-frame CPU overhead).
-            .child(backdrop_layer)
+            // Cover-derived color-blended Oklab mesh backdrop. When Windows
+            // background blur is active, render it translucently so the real
+            // blurred desktop fuses with the cover's flowing color mesh.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .when(self.glass, |d| d.opacity(0.76))
+                    .child(backdrop_layer),
+            )
+            // Aligned GPU-blurred mesh strip under the bottom player bar.
             .child(
                 div()
                     .absolute()
@@ -539,6 +550,7 @@ impl MonoApp {
                     .w_full()
                     .h(player_bar_height())
                     .overflow_hidden()
+                    .when(self.glass, |d| d.opacity(0.78))
                     .child(
                         div()
                             .absolute()
@@ -549,6 +561,70 @@ impl MonoApp {
                             .child(glass_layer),
                     ),
             )
+            .when(self.glass, |page| {
+                // Subtle Windows Aero-inspired optical glass cues: crisp outer
+                // specular bevel, inner highlight, and a low-alpha angled sheen
+                // that fades before the lyrics column.
+                let rim = white().opacity(0.26);
+                let inner_rim = white().opacity(0.07);
+                let shade = black().opacity(0.32);
+                let sheen = white().opacity(0.075);
+                page.child(div().absolute().inset_0().bg(linear_gradient(
+                    122.,
+                    linear_color_stop(sheen, 0.0),
+                    linear_color_stop(white().opacity(0.0), 0.44),
+                )))
+                .child(
+                    div()
+                        .absolute()
+                        .inset(px(1.))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(inner_rim),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(rim),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(shade),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(1.))
+                        .left_0()
+                        .w_full()
+                        .h(px(28.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(white().opacity(0.07), 0.),
+                            linear_color_stop(transparent_black(), 1.),
+                        )),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(20.))
+                        .bg(linear_gradient(
+                            0.,
+                            linear_color_stop(shade, 0.),
+                            linear_color_stop(transparent_black(), 1.),
+                        )),
+                )
+            })
             .child(
                 h_flex()
                     .relative()
@@ -603,11 +679,11 @@ impl MonoApp {
                                         .px_3()
                                         .py_1()
                                         .rounded_full()
-                                        .bg(white().opacity(0.10))
-                                        .hover(|s| s.bg(white().opacity(0.16)))
+                                        .bg(ink.opacity(0.10))
+                                        .hover(|s| s.bg(ink.opacity(0.16)))
                                         .cursor_pointer()
                                         .text_xs()
-                                        .text_color(white().opacity(0.85))
+                                        .text_color(ink.opacity(0.85))
                                         .truncate()
                                         .on_click(move |_, _, cx| {
                                             state.update(cx, |s, cx| {
@@ -626,7 +702,7 @@ impl MonoApp {
                             .min_w_0()
                             .pt_16()
                             .gap_2()
-                            .text_color(white())
+                            .text_color(ink)
                             // Title -> album, each artist -> artist page, album -> album.
                             // `px_3` matches the lyric rows' inner padding so the
                             // title, the tabs and the lyrics share one left edge.
@@ -636,7 +712,7 @@ impl MonoApp {
                                     &track,
                                     "np-title",
                                     track.name.clone(),
-                                    white().opacity(0.8),
+                                    ink.opacity(0.8),
                                 )
                                 .px_3()
                                 .text_2xl()
@@ -648,24 +724,20 @@ impl MonoApp {
                                     .px_3()
                                     .gap_1()
                                     .text_sm()
-                                    .text_color(white().opacity(0.65))
-                                    .child(artist_links(
-                                        &state,
-                                        &track,
-                                        white().opacity(0.65),
-                                        white(),
-                                    ))
+                                    .text_color(ink.opacity(0.65))
+                                    .child(artist_links(&state, &track, ink.opacity(0.65), ink))
                                     .when(!track.album.name.is_empty(), |d| {
                                         d.child(div().flex_none().child("·")).child(album_link(
                                             &state,
                                             &track,
                                             "np-album",
                                             track.album.name.clone(),
-                                            white(),
+                                            ink,
                                         ))
                                     }),
                             )
                             .child(now_header_bar(
+                                ink,
                                 &state,
                                 active_tab,
                                 transcript_mode,
@@ -687,6 +759,7 @@ impl MonoApp {
                                             .child(match active_tab {
                                                 NowTab::Lyrics => lines,
                                                 NowTab::Chapters => render_chapters_column(
+                                                    ink,
                                                     &state,
                                                     &chapters,
                                                     active_chapter_idx,
@@ -725,7 +798,7 @@ impl MonoApp {
                         Button::new("close-lyrics")
                             .ghost()
                             .icon(IconName::ChevronDown)
-                            .text_color(white())
+                            .text_color(ink)
                             .tooltip(t!("lyrics.hide"))
                             .on_click(move |_, _, cx| {
                                 state.update(cx, |s, cx| {
@@ -752,6 +825,7 @@ impl MonoApp {
 /// Main tabs (`歌词 | 章节 | 评论`, omitting tabs not supported/present)
 /// - `逐行 | 全文` display switch alongside the lyric tools
 fn now_header_bar(
+    ink: Hsla,
     state: &Entity<AppState>,
     current: NowTab,
     transcript_mode: bool,
@@ -773,12 +847,10 @@ fn now_header_bar(
             .text_sm()
             .cursor_pointer()
             .font_semibold()
-            .when(active, |d| {
-                d.text_color(white()).child(tab_selection.target())
-            })
+            .when(active, |d| d.text_color(ink).child(tab_selection.target()))
             .when(!active, |d| {
-                d.text_color(white().opacity(0.6))
-                    .hover(|d| d.text_color(white().opacity(0.9)))
+                d.text_color(ink.opacity(0.6))
+                    .hover(|d| d.text_color(ink.opacity(0.9)))
             })
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_now_tab(t, cx)))
             .child(label)
@@ -796,12 +868,10 @@ fn now_header_bar(
             .text_xs()
             .cursor_pointer()
             .font_semibold()
-            .when(active, |d| {
-                d.text_color(white()).child(mode_selection.target())
-            })
+            .when(active, |d| d.text_color(ink).child(mode_selection.target()))
             .when(!active, |d| {
-                d.text_color(white().opacity(0.55))
-                    .hover(|d| d.text_color(white().opacity(0.88)))
+                d.text_color(ink.opacity(0.55))
+                    .hover(|d| d.text_color(ink.opacity(0.88)))
             })
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_transcript_mode(mode_val, cx)))
             .child(label)
@@ -819,11 +889,11 @@ fn now_header_bar(
                 .p_1()
                 .gap_1()
                 .rounded_full()
-                .bg(white().opacity(0.08))
+                .bg(ink.opacity(0.08))
                 .child(tab_selection.indicator(
                     "now-tab-indicator",
                     Marker::Pill,
-                    white().opacity(0.18),
+                    ink.opacity(0.18),
                 ))
                 .child(tab(
                     "tab-lyrics",
@@ -863,11 +933,11 @@ fn now_header_bar(
                     .p_1()
                     .gap_0p5()
                     .rounded_full()
-                    .bg(white().opacity(0.08))
+                    .bg(ink.opacity(0.08))
                     .child(mode_selection.indicator(
                         "lyrics-mode-indicator",
                         Marker::Pill,
-                        white().opacity(0.18),
+                        ink.opacity(0.18),
                     ))
                     .child(mode_btn(
                         "mode-lyrics",
@@ -1034,6 +1104,7 @@ fn lyric_tools(
 
 /// Scrollable chapter list for tracks that provide titled sections (e.g. Bilibili 分段章节).
 fn render_chapters_column(
+    ink: Hsla,
     state: &Entity<AppState>,
     chapters: &[Chapter],
     active: Option<usize>,
@@ -1058,9 +1129,9 @@ fn render_chapters_column(
                 } else {
                     transparent_black()
                 })
-                .when(is_active, |d| d.bg(white().opacity(0.12)))
+                .when(is_active, |d| d.bg(ink.opacity(0.12)))
                 .cursor_pointer()
-                .hover(|s| s.bg(white().opacity(if is_active { 0.16 } else { 0.06 })))
+                .hover(|s| s.bg(ink.opacity(if is_active { 0.16 } else { 0.06 })))
                 .on_click(move |_, _, cx| {
                     state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
                 })
@@ -1069,11 +1140,7 @@ fn render_chapters_column(
                         .w(sz(24.))
                         .flex_none()
                         .text_xs()
-                        .text_color(if is_active {
-                            accent
-                        } else {
-                            white().opacity(0.4)
-                        })
+                        .text_color(if is_active { accent } else { ink.opacity(0.4) })
                         .child(format!("{:02}", i + 1)),
                 )
                 .child(
@@ -1082,11 +1149,7 @@ fn render_chapters_column(
                         .min_w_0()
                         .text_sm()
                         .when(is_active, |d| d.font_semibold())
-                        .text_color(if is_active {
-                            white()
-                        } else {
-                            white().opacity(0.82)
-                        })
+                        .text_color(if is_active { ink } else { ink.opacity(0.82) })
                         .truncate()
                         .child(ch.title.clone()),
                 )
@@ -1094,7 +1157,7 @@ fn render_chapters_column(
                     div()
                         .flex_none()
                         .text_xs()
-                        .text_color(white().opacity(if is_active { 0.8 } else { 0.45 }))
+                        .text_color(ink.opacity(if is_active { 0.8 } else { 0.45 }))
                         .child(format_duration(at)),
                 )
                 .into_any_element(),
@@ -1114,6 +1177,7 @@ fn render_chapters_column(
 /// Produces a smooth, jitter-free left-to-right feathered glow sweep and a
 /// subtle upward float as each syllable is sung (Apple Music style).
 fn render_word_sweep(
+    ink: Hsla,
     raw_text: &str,
     progress: f32,
     font: &Font,
@@ -1140,7 +1204,7 @@ fn render_word_sweep(
     let base_line = window.text_system().shape_line(
         clean.clone(),
         font_size,
-        &[make_run(white().opacity(0.28))],
+        &[make_run(ink.opacity(0.28))],
         None,
     );
     let width = base_line.width();
@@ -1166,7 +1230,7 @@ fn render_word_sweep(
     let lit_line =
         window
             .text_system()
-            .shape_line(clean.clone(), font_size, &[make_run(white())], None);
+            .shape_line(clean.clone(), font_size, &[make_run(ink)], None);
 
     if p >= 1.0 {
         return canvas(
@@ -1185,13 +1249,13 @@ fn render_word_sweep(
     let mid1_line = window.text_system().shape_line(
         clean.clone(),
         font_size,
-        &[make_run(white().opacity(0.76))],
+        &[make_run(ink.opacity(0.76))],
         None,
     );
     let mid2_line =
         window
             .text_system()
-            .shape_line(clean, font_size, &[make_run(white().opacity(0.48))], None);
+            .shape_line(clean, font_size, &[make_run(ink.opacity(0.48))], None);
 
     canvas(
         |_, _, _| {},

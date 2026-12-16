@@ -44,12 +44,23 @@ pub fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {
     })
 }
 
+/// Snap a physical pixel request to a coarse CDN bucket so continuous window
+/// resizing does not generate a new URL and cache miss every few pixels.
+fn thumb_bucket(physical_px: f32) -> u32 {
+    const BUCKETS: &[u32] = &[128, 256, 512, 800, 1024];
+    let target = physical_px.ceil().max(1.) as u32;
+    BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= target)
+        .unwrap_or(*BUCKETS.last().unwrap())
+}
+
 /// Format a remote cover URL with provider-aware resizing.
 /// Local file paths are returned unchanged (use [`img_resource`] for `img()`).
 pub fn thumb(url: &str, display_px: f32) -> SharedString {
     let device = f32::from_bits(DEVICE_SCALE.load(Ordering::Relaxed));
-    // Round up to a multiple of 8 so tiny layout changes reuse the cache.
-    let n = (((display_px * device) / 8.0).ceil() * 8.0) as u32;
+    let n = thumb_bucket(display_px * device);
     if url.contains("music.126.net") || url.contains("music.163.com") {
         let sep = if url.contains('?') { '&' } else { '?' };
         return format!("{url}{sep}param={n}y{n}").into();
@@ -125,16 +136,29 @@ fn cover_radius(size: f32, cx: &App) -> Pixels {
     sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0))
 }
 
+fn canonical_url_key(url: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut h);
+    h.finish()
+}
+
 #[derive(IntoElement)]
 pub(super) struct CoverImage {
     resource: Resource,
+    canonical_key: u64,
     radius: Pixels,
     fallback: Option<Hsla>,
 }
 
 impl RenderOnce for CoverImage {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        match crate::image_cache::LruImageCache::artwork(&self.resource, window, cx) {
+        match crate::image_cache::LruImageCache::artwork(
+            &self.resource,
+            Some(self.canonical_key),
+            window,
+            cx,
+        ) {
             Some(Ok((image, opacity))) => {
                 if opacity < 1. {
                     window.request_animation_frame();
@@ -158,6 +182,7 @@ impl RenderOnce for CoverImage {
 pub(super) fn cover_image(url: &str, size: f32, radius: Pixels) -> CoverImage {
     CoverImage {
         resource: img_resource(url, size * scale()),
+        canonical_key: canonical_url_key(url),
         radius,
         fallback: None,
     }
@@ -255,6 +280,10 @@ pub fn cover_round(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
 /// A Lucide icon outside gpui-kit's default set (bundled in `assets.rs`).
 pub fn lucide(name: &'static str) -> Icon {
     Icon::empty().path(SharedString::from(format!("icons/{name}.svg")))
+}
+
+pub fn mono_logo(size: f32) -> impl IntoElement {
+    img("mono.png").size(sz(size)).flex_none()
 }
 
 /// Icon from Mono's own asset set (filled glyphs).
