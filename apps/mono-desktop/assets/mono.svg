@@ -1,0 +1,53 @@
+<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='1024' height='1024' viewBox='0 0 1024 1024'>
+  <title>Mono | Ruby record</title>
+  <defs>
+    <path id='tile' d='M512 84H361C153 84 72 165 72 373V675C72 883 153 964 361 964H663C871 964 952 883 952 675V373C952 165 871 84 663 84Z'/>
+    <linearGradient id='enamel' x2='.22' y2='1'>
+      <stop stop-color='#ff9585'/><stop offset='.38' stop-color='#ff5159'/>
+      <stop offset='.78' stop-color='#fa254c'/><stop offset='1' stop-color='#d70740'/>
+    </linearGradient>
+    <linearGradient id='pearl' x1='.25' y1='0' x2='.72' y2='1'>
+      <stop stop-color='#fff'/><stop offset='.34' stop-color='#fff9f1'/>
+      <stop offset='.6' stop-color='#e3e6f8'/><stop offset='.84' stop-color='#fff'/><stop offset='1' stop-color='#f9edf7'/>
+    </linearGradient>
+    <radialGradient id='vinyl' cx='.4' cy='.36' r='.67'>
+      <stop stop-color='#ff5462'/><stop offset='.55' stop-color='#f51a47'/>
+      <stop offset='.88' stop-color='#c6063d'/><stop offset='1' stop-color='#87052e'/>
+    </radialGradient>
+    <linearGradient id='spectrum' x1='0' y1='0' x2='1' y2='1'>
+      <stop stop-color='#ffadd9' stop-opacity='0'/><stop offset='.33' stop-color='#ff91d8' stop-opacity='0'/>
+      <stop offset='.45' stop-color='#ff9dd0' stop-opacity='.32'/><stop offset='.5' stop-color='#fff4cf' stop-opacity='.52'/>
+      <stop offset='.56' stop-color='#ff9762' stop-opacity='.31'/><stop offset='.68' stop-color='#ff8e90' stop-opacity='0'/>
+    </linearGradient>
+    <filter id='lift' x='-40%' y='-40%' width='180%' height='200%'><feGaussianBlur stdDeviation='21'/></filter>
+    <filter id='contact' x='-40%' y='-40%' width='180%' height='200%'><feGaussianBlur stdDeviation='7'/></filter>
+    <g id='tracks' fill='none' stroke='#ffdae0' stroke-width='2' opacity='.22'>
+      <circle r='195'/><circle r='204'/><circle r='213'/><circle r='222'/>
+      <circle r='231'/><circle r='240'/><circle r='249'/><circle r='258'/>
+      <circle r='267'/><circle r='276'/><circle r='285'/><circle r='294'/>
+      <circle r='303'/><circle r='312'/><circle r='321'/><circle r='330'/>
+    </g>
+    <g id='mark'>
+      <circle r='379' fill='none' stroke-width='80'/>
+      <path d='M0 -379V-217' stroke-width='80' stroke-linecap='round'/>
+      <circle r='122' stroke='none'/>
+    </g>
+  </defs>
+  <use xlink:href='#tile' y='14' fill='#43051d' opacity='.24' filter='url(#lift)'/>
+  <use xlink:href='#tile' y='6' fill='#ad0032'/>
+  <use xlink:href='#tile' fill='url(#enamel)' stroke='#ffaca5' stroke-width='3'/>
+  <g transform='translate(512 468)'>
+    <circle cy='44' r='411' fill='#650021' opacity='.56' filter='url(#lift)'/>
+    <circle cy='18' r='417' fill='#820025' opacity='.58' filter='url(#contact)'/>
+    <circle r='417' fill='url(#vinyl)'/>
+    <use xlink:href='#tracks'/>
+    <circle r='343' fill='url(#spectrum)'/>
+    <circle r='161' fill='#ed1443' stroke='#ff8994' stroke-width='3'/>
+    <use xlink:href='#mark' y='13' stroke='#610026' fill='#610026' opacity='.52' filter='url(#contact)'/>
+    <use xlink:href='#mark' y='9' stroke='#cab5ca' fill='#cab5ca'/>
+    <circle r='379' fill='none' stroke='url(#pearl)' stroke-width='80'/>
+    <path d='M0 -379V-217' stroke='#fff' stroke-width='80' stroke-linecap='round'/>
+    <circle r='122' fill='url(#pearl)' stroke='#fff' stroke-width='3'/>
+    <circle r='417' fill='none' stroke='#fff' stroke-width='4'/>
+  </g>
+</svg>

@@ -917,11 +917,20 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
-        self.state.background_appearance.set(background_appearance);
+        let previous = self.state.background_appearance.replace(background_appearance);
         let hwnd = self.0.hwnd;
+        let system_backdrop = |appearance| matches!(appearance,
+            WindowBackgroundAppearance::MicaBackdrop
+                | WindowBackgroundAppearance::MicaAltBackdrop
+                | WindowBackgroundAppearance::Blurred
+        );
+        if system_backdrop(previous) && !system_backdrop(background_appearance)
+        {
+            // Accent policy changes do not clear a DWM system backdrop (DWMSBT_NONE).
+            dwm_set_window_composition_attribute(hwnd, 1);
+        }
 
-        // using Dwm APIs for Mica and MicaAlt backdrops.
-        // others follow the set_window_composition_attribute approach
+        // Use DWM for modern system materials.
         match background_appearance {
             WindowBackgroundAppearance::Opaque => {
                 set_window_composition_attribute(hwnd, None, 0);
@@ -930,7 +939,10 @@ impl PlatformWindow for WindowsWindow {
                 set_window_composition_attribute(hwnd, None, 2);
             }
             WindowBackgroundAppearance::Blurred => {
-                set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
+                // DWMSBT_TRANSIENTWINDOW: desktop acrylic managed by DWM.
+                if !dwm_set_window_composition_attribute(hwnd, 3) {
+                    dwm_set_window_composition_attribute(hwnd, 2);
+                }
             }
             WindowBackgroundAppearance::MicaBackdrop => {
                 // DWMSBT_MAINWINDOW => MicaBase
@@ -1604,14 +1616,13 @@ fn retrieve_window_placement(
     Ok(placement)
 }
 
-fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
+fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) -> bool {
     let mut version = unsafe { std::mem::zeroed() };
     let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
 
     // DWMWA_SYSTEMBACKDROP_TYPE is available only on version 22621 or later
-    // using SetWindowCompositionAttributeType as a fallback
     if !status.is_ok() || version.dwBuildNumber < 22621 {
-        return;
+        return false;
     }
 
     unsafe {
@@ -1622,9 +1633,7 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
             std::mem::size_of_val(&backdrop_type) as u32,
         );
 
-        if !result.is_ok() {
-            return;
-        }
+        result.is_ok()
     }
 }
 

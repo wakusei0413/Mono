@@ -52,7 +52,9 @@ fn main() {
         return;
     };
     match mono_runtime::ipc::Host::start() {
-        Ok(host) => CONTROL.with(|slot| { let _ = slot.set(host); }),
+        Ok(host) => CONTROL.with(|slot| {
+            let _ = slot.set(host);
+        }),
         Err(e) => {
             log::error!("Cannot start Mono runtime: {e:#}");
             return;
@@ -97,12 +99,18 @@ fn main() {
                 ..Default::default()
             };
             let launched_at_boot = autostart::launched_at_boot();
-            let opened = gpui_kit::open_window(options, cx, |window, cx| {
+            let opened = cx.open_window(options, |window, cx| {
                 let view = cx.new(|cx| ui::MonoApp::new(window, cx));
                 if !launched_at_boot {
                     view.read(cx).focus_handle(cx).focus(window, cx);
                 }
-                view
+                cx.new(|cx| {
+                    let root = base::Root::new(view, window, cx);
+                    // MonoApp paints the main window tint above the native backdrop.
+                    #[cfg(windows)]
+                    let root = root.bg(transparent_black());
+                    root
+                })
             });
             if let Err(e) = opened {
                 log::error!("failed to open window: {e}");

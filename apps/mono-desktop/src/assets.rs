@@ -112,10 +112,7 @@ const OWN: &[(&str, &[u8])] = &[
         "icons/prev-fill.svg",
         include_bytes!("../assets/icons/prev-fill.svg"),
     ),
-    (
-        "icons/mono-logo.svg",
-        include_bytes!("../assets/icons/mono-logo.svg"),
-    ),
+    ("mono.png", include_bytes!("../assets/mono.png")),
 ];
 
 pub struct Assets;
@@ -159,5 +156,4 @@ pub mod own {
     pub const PAUSE: &str = "icons/pause-fill.svg";
     pub const NEXT: &str = "icons/next-fill.svg";
     pub const PREV: &str = "icons/prev-fill.svg";
-    pub const LOGO: &str = "icons/mono-logo.svg";
 }

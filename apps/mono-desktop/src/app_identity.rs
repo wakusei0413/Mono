@@ -13,7 +13,7 @@ pub fn register() {
 
     const KEY: &str = r"Software\Classes\AppUserModelId\Mono.Desktop";
 
-    let icon = mono_core::storage::data_dir().join("mono.png");
+    let icon = mono_core::storage::data_dir().join("mono-turntable.png");
     let embedded = include_bytes!("../assets/mono.png");
     let needs_write = std::fs::read(&icon).map_or(true, |existing| existing != embedded);
     if needs_write {
@@ -43,6 +43,32 @@ pub fn register() {
         unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(crate::updater::AUMID)) }
     {
         log::warn!("app identity: {e}");
+    }
+}
+
+#[cfg(windows)]
+pub fn set_window_icons(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, LoadImageW, PostMessageW, WM_SETICON,
+    };
+    use windows::core::PCWSTR;
+
+    // winresource embeds the application's icon group as resource 1.
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+    for (kind, size) in [(ICON_BIG, 48), (ICON_SMALL, 24)] {
+        // Shared resource handles stay valid after the window finishes opening.
+        unsafe {
+            match LoadImageW(Some(module.into()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_SHARED) {
+                Ok(icon) => {
+                    let _ = PostMessageW(Some(hwnd), WM_SETICON, WPARAM(kind as usize), LPARAM(icon.0 as isize));
+                }
+                Err(err) => log::warn!("loading Mono window icon: {err}"),
+            }
+        }
     }
 }
 
