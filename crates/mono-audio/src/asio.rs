@@ -1,16 +1,15 @@
-//! Native pure-Rust Windows ASIO (Audio Stream Input/Output) backend.
+//! Native Windows ASIO (Audio Stream Input/Output) backend.
 //!
-//! Discovers installed ASIO drivers from `HKLM\SOFTWARE\ASIO`, instantiates the
-//! driver's in-process COM object (`CoCreateInstance` with CLSID as IID), negotiates
-//! the track's native sample rate and hardware PCM/float buffer format directly
-//! with the DAC, and pulls samples from a `rodio::mixer::Mixer` with zero heap
-//! allocations on the real-time ASIO callback thread.
-//!
-//! Pure Rust — requires no Steinberg C++ SDK or LLVM/bindgen at build time.
+//! Discovers installed ASIO drivers from `HKLM\SOFTWARE\ASIO`, delegates the
+//! `IASIO` COM vtable ABI and real-time 14-format hardware sample encoding to
+//! the C++17 bridge (`native/asio_bridge.cpp`), negotiates the track's native
+//! sample rate and hardware PCM/float buffer format directly with the DAC, and
+//! pulls samples from a `rodio::mixer::Mixer` with zero heap allocations on
+//! the real-time ASIO callback thread.
 
 #![cfg(all(target_os = "windows", target_arch = "x86_64"))]
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -21,7 +20,7 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    CLSIDFromString, COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -89,6 +88,25 @@ impl AsioSampleType {
         }
     }
 
+    pub fn to_raw(self) -> i32 {
+        match self {
+            Self::Int16Msb => 0,
+            Self::Int24Msb => 1,
+            Self::Int32Msb => 2,
+            Self::Float32Msb => 3,
+            Self::Float64Msb => 4,
+            Self::Int16Lsb => 16,
+            Self::Int24Lsb => 17,
+            Self::Int32Lsb => 18,
+            Self::Float32Lsb => 19,
+            Self::Float64Lsb => 20,
+            Self::Int32Lsb16 => 24,
+            Self::Int32Lsb18 => 25,
+            Self::Int32Lsb20 => 26,
+            Self::Int32Lsb24 => 27,
+        }
+    }
+
     pub fn bit_depth(self) -> u8 {
         match self {
             Self::Int16Msb | Self::Int16Lsb | Self::Int32Lsb16 => 16,
@@ -113,6 +131,11 @@ impl AsioSampleType {
             Self::Float64Msb | Self::Float64Lsb => "ASIO Float 64-bit",
         }
     }
+}
+
+#[repr(C)]
+struct MonoAsioDriver {
+    _private: [u8; 0],
 }
 
 #[repr(C, packed(4))]
@@ -147,87 +170,64 @@ struct AsioCallbacks {
     ) -> *mut c_void,
 }
 
-/// Binary-exact COM vtable for `IASIO` on Windows x86_64.
-#[repr(C)]
-struct AsioVtbl {
-    query_interface: unsafe extern "system" fn(
-        this: *mut AsioRaw,
-        riid: *const GUID,
-        ppv: *mut *mut c_void,
-    ) -> HRESULT,
-    add_ref: unsafe extern "system" fn(this: *mut AsioRaw) -> u32,
-    release: unsafe extern "system" fn(this: *mut AsioRaw) -> u32,
-    init: unsafe extern "system" fn(this: *mut AsioRaw, sys_handle: *mut c_void) -> i32,
-    get_driver_name: unsafe extern "system" fn(this: *mut AsioRaw, name: *mut c_char),
-    get_driver_version: unsafe extern "system" fn(this: *mut AsioRaw) -> i32,
-    get_error_message: unsafe extern "system" fn(this: *mut AsioRaw, string: *mut c_char),
-    start: unsafe extern "system" fn(this: *mut AsioRaw) -> i32,
-    stop: unsafe extern "system" fn(this: *mut AsioRaw) -> i32,
-    get_channels: unsafe extern "system" fn(
-        this: *mut AsioRaw,
+unsafe extern "C" {
+    #[cfg(test)]
+    fn mono_asio_verify_abi(
+        out_buffer_info_size: *mut usize,
+        out_channel_info_size: *mut usize,
+        out_callbacks_size: *mut usize,
+    ) -> i32;
+    fn mono_asio_create(clsid_bytes: *const u8, out_driver: *mut *mut MonoAsioDriver) -> i32;
+    fn mono_asio_release(driver: *mut MonoAsioDriver);
+    fn mono_asio_init(driver: *mut MonoAsioDriver, sys_handle: *mut c_void) -> i32;
+    fn mono_asio_get_error_message(driver: *mut MonoAsioDriver, buf: *mut c_char, cap: usize);
+    fn mono_asio_start(driver: *mut MonoAsioDriver) -> i32;
+    fn mono_asio_stop(driver: *mut MonoAsioDriver) -> i32;
+    fn mono_asio_get_channels(
+        driver: *mut MonoAsioDriver,
         num_input: *mut i32,
         num_output: *mut i32,
-    ) -> i32,
-    get_latencies: unsafe extern "system" fn(
-        this: *mut AsioRaw,
-        input_latency: *mut i32,
-        output_latency: *mut i32,
-    ) -> i32,
-    get_buffer_size: unsafe extern "system" fn(
-        this: *mut AsioRaw,
+    ) -> i32;
+    fn mono_asio_get_buffer_size(
+        driver: *mut MonoAsioDriver,
         min_size: *mut i32,
         max_size: *mut i32,
         preferred_size: *mut i32,
         granularity: *mut i32,
-    ) -> i32,
-    can_sample_rate: unsafe extern "system" fn(this: *mut AsioRaw, sample_rate: f64) -> i32,
-    get_sample_rate: unsafe extern "system" fn(this: *mut AsioRaw, sample_rate: *mut f64) -> i32,
-    set_sample_rate: unsafe extern "system" fn(this: *mut AsioRaw, sample_rate: f64) -> i32,
-    get_clock_sources: unsafe extern "system" fn(
-        this: *mut AsioRaw,
-        clocks: *mut c_void,
-        num_sources: *mut i32,
-    ) -> i32,
-    set_clock_source: unsafe extern "system" fn(this: *mut AsioRaw, reference: i32) -> i32,
-    get_sample_position:
-        unsafe extern "system" fn(this: *mut AsioRaw, s_pos: *mut i64, t_stamp: *mut i64) -> i32,
-    get_channel_info:
-        unsafe extern "system" fn(this: *mut AsioRaw, info: *mut AsioChannelInfo) -> i32,
-    create_buffers: unsafe extern "system" fn(
-        this: *mut AsioRaw,
+    ) -> i32;
+    fn mono_asio_can_sample_rate(driver: *mut MonoAsioDriver, sample_rate: f64) -> i32;
+    fn mono_asio_get_sample_rate(driver: *mut MonoAsioDriver, sample_rate: *mut f64) -> i32;
+    fn mono_asio_set_sample_rate(driver: *mut MonoAsioDriver, sample_rate: f64) -> i32;
+    fn mono_asio_get_channel_info(driver: *mut MonoAsioDriver, info: *mut AsioChannelInfo) -> i32;
+    fn mono_asio_create_buffers(
+        driver: *mut MonoAsioDriver,
         buffer_infos: *mut AsioBufferInfo,
         num_channels: i32,
         buffer_size: i32,
         callbacks: *const AsioCallbacks,
-    ) -> i32,
-    dispose_buffers: unsafe extern "system" fn(this: *mut AsioRaw) -> i32,
-    control_panel: unsafe extern "system" fn(this: *mut AsioRaw) -> i32,
-    future: unsafe extern "system" fn(this: *mut AsioRaw, selector: i32, opt: *mut c_void) -> i32,
-    output_ready: unsafe extern "system" fn(this: *mut AsioRaw) -> i32,
+    ) -> i32;
+    fn mono_asio_dispose_buffers(driver: *mut MonoAsioDriver) -> i32;
+    fn mono_asio_control_panel(driver: *mut MonoAsioDriver) -> i32;
+    fn mono_asio_output_ready(driver: *mut MonoAsioDriver) -> i32;
+    fn mono_asio_encode_channel(
+        dst: *mut c_void,
+        sample_type_code: i32,
+        interleaved: *const f32,
+        num_channels: usize,
+        ch: usize,
+        frames: usize,
+    );
 }
 
-#[repr(C)]
-struct AsioRaw {
-    vtbl: *const AsioVtbl,
-}
-
-impl AsioRaw {
-    #[inline]
-    unsafe fn vtbl(&self) -> &AsioVtbl {
-        unsafe { &*self.vtbl }
-    }
-
-    unsafe fn last_error(this: *mut Self) -> String {
-        let mut buf = [0u8; 128];
-        unsafe { ((*this).vtbl().get_error_message)(this, buf.as_mut_ptr().cast::<c_char>()) };
-        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let text = String::from_utf8_lossy(&buf[..nul]);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            "unknown ASIO driver error".to_string()
-        } else {
-            trimmed.to_string()
-        }
+unsafe fn driver_last_error(driver: *mut MonoAsioDriver) -> String {
+    let mut buf = [0 as c_char; 128];
+    unsafe { mono_asio_get_error_message(driver, buf.as_mut_ptr(), buf.len()) };
+    let text = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        "unknown ASIO driver error".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -420,121 +420,16 @@ fn write_channel_samples(
     ch: usize,
     frames: usize,
 ) {
-    match sample_type {
-        AsioSampleType::Int16Lsb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 2) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 16) as i16;
-                out[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        AsioSampleType::Int16Msb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 2) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 16) as i16;
-                out[i * 2..i * 2 + 2].copy_from_slice(&v.to_be_bytes());
-            }
-        }
-        AsioSampleType::Int24Lsb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 3) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 24);
-                let b = v.to_le_bytes();
-                out[i * 3] = b[0];
-                out[i * 3 + 1] = b[1];
-                out[i * 3 + 2] = b[2];
-            }
-        }
-        AsioSampleType::Int24Msb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 3) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 24);
-                let b = v.to_be_bytes();
-                out[i * 3] = b[1];
-                out[i * 3 + 1] = b[2];
-                out[i * 3 + 2] = b[3];
-            }
-        }
-        AsioSampleType::Int32Lsb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 32);
-                out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        AsioSampleType::Int32Msb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 32);
-                out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-            }
-        }
-        AsioSampleType::Int32Lsb16 => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 16);
-                out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        AsioSampleType::Int32Lsb18 => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 18);
-                out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        AsioSampleType::Int32Lsb20 => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 20);
-                out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        AsioSampleType::Int32Lsb24 => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                let v = crate::pcm(s as f64, 24);
-                out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        AsioSampleType::Float32Lsb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                out[i * 4..i * 4 + 4].copy_from_slice(&s.to_le_bytes());
-            }
-        }
-        AsioSampleType::Float32Msb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 4) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0);
-                out[i * 4..i * 4 + 4].copy_from_slice(&s.to_be_bytes());
-            }
-        }
-        AsioSampleType::Float64Lsb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 8) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                out[i * 8..i * 8 + 8].copy_from_slice(&s.to_le_bytes());
-            }
-        }
-        AsioSampleType::Float64Msb => {
-            let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), frames * 8) };
-            for i in 0..frames {
-                let s = interleaved[i * num_channels + ch].clamp(-1.0, 1.0) as f64;
-                out[i * 8..i * 8 + 8].copy_from_slice(&s.to_be_bytes());
-            }
-        }
+    debug_assert!(interleaved.len() >= frames * num_channels);
+    unsafe {
+        mono_asio_encode_channel(
+            dst,
+            sample_type.to_raw(),
+            interleaved.as_ptr(),
+            num_channels,
+            ch,
+            frames,
+        );
     }
 }
 
@@ -616,9 +511,9 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
     }
 
     if state.use_output_ready.load(Ordering::Relaxed) && state.driver_raw != 0 {
-        let driver = state.driver_raw as *mut AsioRaw;
+        let driver = state.driver_raw as *mut MonoAsioDriver;
         unsafe {
-            let _ = ((*driver).vtbl().output_ready)(driver);
+            let _ = mono_asio_output_ready(driver);
         }
     }
 }
@@ -860,13 +755,11 @@ impl Drop for StaComGuard {
     }
 }
 
-struct DriverGuard(*mut AsioRaw);
+struct DriverGuard(*mut MonoAsioDriver);
 impl Drop for DriverGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            unsafe {
-                ((*self.0).vtbl().release)(self.0);
-            }
+            unsafe { mono_asio_release(self.0) };
         }
     }
 }
@@ -945,6 +838,15 @@ impl Drop for HostWindowGuard {
     }
 }
 
+fn guid_to_bytes(g: &GUID) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&g.data1.to_le_bytes());
+    out[4..6].copy_from_slice(&g.data2.to_le_bytes());
+    out[6..8].copy_from_slice(&g.data3.to_le_bytes());
+    out[8..16].copy_from_slice(&g.data4);
+    out
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn asio_sta_thread(
     driver_info: AsioDriverInfo,
@@ -970,24 +872,21 @@ fn asio_sta_thread(
     // Keep the hidden host window alive longer than `DriverGuard` (drop order is LIFO).
     let host_window = HostWindowGuard::create();
 
-    // ASIO COM drivers use their own CLSID as both rclsid and riid.
-    let raw_ptr: *mut AsioRaw = unsafe {
-        let mut ppv: *mut c_void = std::ptr::null_mut();
-        let hr = co_create_asio_raw(&driver_info.clsid, &mut ppv);
-        if hr.is_err() || ppv.is_null() {
-            let _ = init_tx.send(Err(format!(
-                "Failed to load ASIO driver '{}': {hr}",
-                driver_info.name
-            )));
-            return;
-        }
-        ppv.cast::<AsioRaw>()
-    };
+    let clsid_bytes = guid_to_bytes(&driver_info.clsid);
+    let mut raw_ptr: *mut MonoAsioDriver = std::ptr::null_mut();
+    let hr = HRESULT(unsafe { mono_asio_create(clsid_bytes.as_ptr(), &mut raw_ptr) });
+    if hr.is_err() || raw_ptr.is_null() {
+        let _ = init_tx.send(Err(format!(
+            "Failed to load ASIO driver '{}': {hr}",
+            driver_info.name
+        )));
+        return;
+    }
     let driver = DriverGuard(raw_ptr);
 
-    let ok = unsafe { ((*driver.0).vtbl().init)(driver.0, host_window.hwnd.0) };
+    let ok = unsafe { mono_asio_init(driver.0, host_window.hwnd.0) };
     if ok == 0 {
-        let msg = unsafe { AsioRaw::last_error(driver.0) };
+        let msg = unsafe { driver_last_error(driver.0) };
         let _ = init_tx.send(Err(format!(
             "ASIO driver '{}' init failed: {msg}",
             driver_info.name
@@ -997,7 +896,7 @@ fn asio_sta_thread(
 
     // Query channel counts.
     let (mut in_ch, mut out_ch) = (0i32, 0i32);
-    let err = unsafe { ((*driver.0).vtbl().get_channels)(driver.0, &mut in_ch, &mut out_ch) };
+    let err = unsafe { mono_asio_get_channels(driver.0, &mut in_ch, &mut out_ch) };
     if err != ASE_OK || out_ch <= 0 {
         let _ = init_tx.send(Err(format!(
             "ASIO '{}' has no output channels ({})",
@@ -1021,13 +920,7 @@ fn asio_sta_thread(
     // Query buffer size.
     let (mut min_sz, mut max_sz, mut pref_sz, mut gran) = (0i32, 0i32, 0i32, 0i32);
     let err = unsafe {
-        ((*driver.0).vtbl().get_buffer_size)(
-            driver.0,
-            &mut min_sz,
-            &mut max_sz,
-            &mut pref_sz,
-            &mut gran,
-        )
+        mono_asio_get_buffer_size(driver.0, &mut min_sz, &mut max_sz, &mut pref_sz, &mut gran)
     };
     if err != ASE_OK {
         let _ = init_tx.send(Err(format!(
@@ -1056,7 +949,7 @@ fn asio_sta_thread(
             sample_type: 0,
             name: [0; 32],
         };
-        let err = unsafe { ((*driver.0).vtbl().get_channel_info)(driver.0, &mut info) };
+        let err = unsafe { mono_asio_get_channel_info(driver.0, &mut info) };
         if err != ASE_OK {
             let _ = init_tx.send(Err(format!(
                 "ASIO '{}' getChannelInfo({ch}) failed: {}",
@@ -1103,7 +996,7 @@ fn asio_sta_thread(
         .collect();
 
     let err = unsafe {
-        ((*driver.0).vtbl().create_buffers)(
+        mono_asio_create_buffers(
             driver.0,
             buffer_infos.as_mut_ptr(),
             num_channels as i32,
@@ -1113,7 +1006,7 @@ fn asio_sta_thread(
     };
     if err != ASE_OK {
         *ACTIVE_CALLBACK.write() = None;
-        let msg = unsafe { AsioRaw::last_error(driver.0) };
+        let msg = unsafe { driver_last_error(driver.0) };
         let _ = init_tx.send(Err(format!(
             "ASIO '{}' createBuffers failed: {} ({msg})",
             driver_info.name,
@@ -1133,18 +1026,18 @@ fn asio_sta_thread(
         }
     }
 
-    let supports_ready = unsafe { ((*driver.0).vtbl().output_ready)(driver.0) } == ASE_OK;
+    let supports_ready = unsafe { mono_asio_output_ready(driver.0) } == ASE_OK;
     cb_state
         .use_output_ready
         .store(supports_ready, Ordering::Relaxed);
 
-    let err = unsafe { ((*driver.0).vtbl().start)(driver.0) };
+    let err = unsafe { mono_asio_start(driver.0) };
     if err != ASE_OK {
-        let msg = unsafe { AsioRaw::last_error(driver.0) };
+        let msg = unsafe { driver_last_error(driver.0) };
         cb_state.stopping.store(true, Ordering::Release);
         *ACTIVE_CALLBACK.write() = None;
         unsafe {
-            let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
+            let _ = mono_asio_dispose_buffers(driver.0);
         }
         let _ = init_tx.send(Err(format!(
             "ASIO '{}' start failed: {} ({msg})",
@@ -1159,11 +1052,11 @@ fn asio_sta_thread(
         Err(e) => {
             cb_state.stopping.store(true, Ordering::Release);
             unsafe {
-                let _ = ((*driver.0).vtbl().stop)(driver.0);
+                let _ = mono_asio_stop(driver.0);
             }
             *ACTIVE_CALLBACK.write() = None;
             unsafe {
-                let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
+                let _ = mono_asio_dispose_buffers(driver.0);
             }
             let _ = init_tx.send(Err(format!("CreateEventW failed: {e}")));
             return;
@@ -1185,11 +1078,11 @@ fn asio_sta_thread(
     {
         cb_state.stopping.store(true, Ordering::Release);
         unsafe {
-            let _ = ((*driver.0).vtbl().stop)(driver.0);
+            let _ = mono_asio_stop(driver.0);
         }
         *ACTIVE_CALLBACK.write() = None;
         unsafe {
-            let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
+            let _ = mono_asio_dispose_buffers(driver.0);
             let _ = CloseHandle(event);
         }
         return;
@@ -1201,7 +1094,7 @@ fn asio_sta_thread(
         let wait = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, 200, QS_ALLINPUT) };
         if wait == WAIT_OBJECT_0 && open_panel.swap(false, Ordering::AcqRel) {
             unsafe {
-                let _ = ((*driver.0).vtbl().control_panel)(driver.0);
+                let _ = mono_asio_control_panel(driver.0);
             }
         }
         let mut msg = MSG::default();
@@ -1217,39 +1110,17 @@ fn asio_sta_thread(
     // clear `ACTIVE_CALLBACK` -> dispose hardware buffers -> close handle.
     cb_state.stopping.store(true, Ordering::Release);
     unsafe {
-        let _ = ((*driver.0).vtbl().stop)(driver.0);
+        let _ = mono_asio_stop(driver.0);
     }
     *ACTIVE_CALLBACK.write() = None;
     unsafe {
-        let _ = ((*driver.0).vtbl().dispose_buffers)(driver.0);
+        let _ = mono_asio_dispose_buffers(driver.0);
         let _ = CloseHandle(event);
     }
     let _ = ASE_SUCCESS;
 }
 
-unsafe fn co_create_asio_raw(clsid: &GUID, ppv: *mut *mut c_void) -> HRESULT {
-    #[link(name = "ole32")]
-    unsafe extern "system" {
-        fn CoCreateInstance(
-            rclsid: *const GUID,
-            punkouter: *mut c_void,
-            dwclscontext: u32,
-            riid: *const GUID,
-            ppv: *mut *mut c_void,
-        ) -> HRESULT;
-    }
-    unsafe {
-        CoCreateInstance(
-            clsid as *const GUID,
-            std::ptr::null_mut(),
-            CLSCTX_INPROC_SERVER.0,
-            clsid as *const GUID,
-            ppv,
-        )
-    }
-}
-
-fn negotiate_sample_rate(driver: *mut AsioRaw, target_rate: u32) -> Option<u32> {
+fn negotiate_sample_rate(driver: *mut MonoAsioDriver, target_rate: u32) -> Option<u32> {
     let candidates = [
         target_rate as f64,
         48_000.0,
@@ -1259,9 +1130,9 @@ fn negotiate_sample_rate(driver: *mut AsioRaw, target_rate: u32) -> Option<u32> 
         192_000.0,
     ];
     for &rate in &candidates {
-        let can = unsafe { ((*driver).vtbl().can_sample_rate)(driver, rate) };
+        let can = unsafe { mono_asio_can_sample_rate(driver, rate) };
         if can == ASE_OK {
-            let set = unsafe { ((*driver).vtbl().set_sample_rate)(driver, rate) };
+            let set = unsafe { mono_asio_set_sample_rate(driver, rate) };
             if set == ASE_OK {
                 return Some(rate.round() as u32);
             }
@@ -1269,9 +1140,7 @@ fn negotiate_sample_rate(driver: *mut AsioRaw, target_rate: u32) -> Option<u32> 
     }
     // Last resort: use whatever sample rate the hardware is already locked to.
     let mut current = 0.0f64;
-    if unsafe { ((*driver).vtbl().get_sample_rate)(driver, &mut current) } == ASE_OK
-        && current >= 8_000.0
-    {
+    if unsafe { mono_asio_get_sample_rate(driver, &mut current) } == ASE_OK && current >= 8_000.0 {
         return Some(current.round() as u32);
     }
     None
@@ -1284,16 +1153,23 @@ mod tests {
 
     #[test]
     fn asio_abi_struct_sizes_and_offsets_match_x64_pack4() {
+        let (mut cpp_bi, mut cpp_ci, mut cpp_cb) = (0usize, 0usize, 0usize);
+        let ok = unsafe { mono_asio_verify_abi(&mut cpp_bi, &mut cpp_ci, &mut cpp_cb) };
+        assert_eq!(ok, 1, "C++ ASIO ABI verification failed");
+
         assert_eq!(size_of::<AsioBufferInfo>(), 24);
+        assert_eq!(cpp_bi, size_of::<AsioBufferInfo>());
         assert_eq!(offset_of!(AsioBufferInfo, is_input), 0);
         assert_eq!(offset_of!(AsioBufferInfo, channel_num), 4);
         assert_eq!(offset_of!(AsioBufferInfo, buffers), 8);
 
         assert_eq!(size_of::<AsioChannelInfo>(), 52);
+        assert_eq!(cpp_ci, size_of::<AsioChannelInfo>());
         assert_eq!(offset_of!(AsioChannelInfo, sample_type), 16);
         assert_eq!(offset_of!(AsioChannelInfo, name), 20);
 
         assert_eq!(size_of::<AsioCallbacks>(), 32);
+        assert_eq!(cpp_cb, size_of::<AsioCallbacks>());
     }
 
     #[test]
@@ -1359,6 +1235,18 @@ mod tests {
         );
         assert_eq!(f32::from_le_bytes(buff32[0..4].try_into().unwrap()), 0.5);
         assert_eq!(f32::from_le_bytes(buff32[4..8].try_into().unwrap()), 0.0);
+
+        let mut buf16be = [0u8; 4];
+        write_channel_samples(
+            buf16be.as_mut_ptr().cast(),
+            AsioSampleType::Int16Msb,
+            &interleaved,
+            2,
+            0,
+            2,
+        );
+        assert_eq!(i16::from_be_bytes([buf16be[0], buf16be[1]]), 32_767);
+        assert_eq!(i16::from_be_bytes([buf16be[2], buf16be[3]]), i16::MIN);
     }
 
     #[test]
