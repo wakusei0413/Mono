@@ -365,7 +365,15 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 4
           MONO_VERSION: ${{ steps.meta.outputs.app_version }}
-        run: cargo test --workspace --lib --bins --tests --release
+        run: cargo test --workspace --lib --bins --tests --release -- --skip gpu_fx::tests::wgpu_wgsl_backdrop_matches_cpu_reference_and_blurs_on_gpu
+
+      - name: Test desktop GPU rendering (release)
+        env:
+          CARGO_BUILD_JOBS: 4
+          MONO_VERSION: ${{ steps.meta.outputs.app_version }}
+          # Give the Windows software shader compiler a larger test stack.
+          RUST_MIN_STACK: '33554432'
+        run: cargo test --workspace --lib --bins --tests --release -- gpu_fx::tests::wgpu_wgsl_backdrop_matches_cpu_reference_and_blurs_on_gpu --exact --nocapture
 
       - name: Build release binary
         env:
