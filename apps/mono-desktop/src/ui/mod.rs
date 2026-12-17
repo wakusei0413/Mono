@@ -13,6 +13,8 @@ mod lyrics;
 mod mini;
 pub(crate) mod motion;
 mod player_bar;
+#[cfg(windows)]
+mod touchpad;
 mod playlist_picker;
 mod queue;
 mod search;
@@ -240,6 +242,7 @@ fn trim_process_working_set() {
 
 pub struct MonoApp {
     glass: bool,
+    dwm_dark: Option<bool>,
     pub(crate) state: Entity<AppState>,
     focus: FocusHandle,
     search: Entity<InputState>,
@@ -265,7 +268,6 @@ pub struct MonoApp {
     /// immersive styling).
     lyrics_progress: f32,
     lyrics_cover_bounds: lyrics::BoundsCell,
-    bar_crystal: Option<Entity<crystal_cover::CrystalCoverView>>,
     flight_active: bool,
     /// Virtualized queue rows. The drawer slides every frame, which changes
     /// the scroll container's bounds and invalidates GPUI's cached scroll
@@ -316,6 +318,8 @@ pub struct MonoApp {
     desktop_lyrics_open: Rc<Cell<bool>>,
     desktop_lyrics_locked: Rc<Cell<bool>>,
     _touch: Option<crate::touch::WindowsTouch>,
+    #[cfg(windows)]
+    touchpad: Option<touchpad::PlaybackSwipe>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -395,9 +399,12 @@ impl MonoApp {
             // Back in the foreground: pick up library changes made in other
             // clients (likes, collected playlists / albums …).
             cx.observe_window_activation(window, |this, window, cx| {
+                #[cfg(windows)]
+                if let Some(pad) = &this.touchpad {
+                    pad.activate(window.is_window_active());
+                }
                 if window.is_window_active() {
-                    let glass = glass_enabled()
-                        && this.state.read(cx).settings.theme.advanced_visual_effects;
+                    let glass = glass_enabled();
                     if glass != this.glass {
                         set_glass(window, glass);
                         this.glass = glass;
@@ -408,12 +415,6 @@ impl MonoApp {
             }),
             cx.observe_in(&state, window, |this, _, window, cx| {
                 this.sync_volume_and_hotkeys(window, cx);
-                let glass =
-                    glass_enabled() && this.state.read(cx).settings.theme.advanced_visual_effects;
-                if glass != this.glass {
-                    set_glass(window, glass);
-                    this.glass = glass;
-                }
                 if is_window_hidden(window, this.window_hidden.get()) {
                     return;
                 }
@@ -536,13 +537,13 @@ impl MonoApp {
 
         let this = Self {
             glass: {
-                let enabled =
-                    glass_enabled() && state.read(cx).settings.theme.advanced_visual_effects;
+                let enabled = glass_enabled();
                 if enabled {
                     set_glass(window, true);
                 }
                 enabled
             },
+            dwm_dark: None,
             state,
             focus: cx.focus_handle(),
             search,
@@ -563,7 +564,6 @@ impl MonoApp {
             bar_cover_bounds: Default::default(),
             lyrics_progress: 0.,
             lyrics_cover_bounds: Default::default(),
-            bar_crystal: None,
             flight_active: false,
             queue_list: ListState::new(0, ListAlignment::Top, sz(80.)),
             comments_scroll: ScrollHandle::new(),
@@ -595,6 +595,8 @@ impl MonoApp {
             desktop_lyrics_open,
             desktop_lyrics_locked,
             _touch: crate::touch::WindowsTouch::install(window, cx),
+            #[cfg(windows)]
+            touchpad: touchpad::PlaybackSwipe::install(window, cx),
             _subscriptions: subscriptions,
         };
 
@@ -1321,6 +1323,29 @@ fn set_glass(window: &Window, enabled: bool) {
     });
 }
 
+/// Keep Windows DWM's light/dark backdrop tint (`DWMWA_USE_IMMERSIVE_DARK_MODE`)
+/// in sync with Mono's active theme so Light Mode gets native Light Acrylic
+/// instead of inheriting Dark Acrylic when Windows itself is in Dark Mode.
+#[cfg(target_os = "windows")]
+fn sync_dwm_dark_mode(window: &Window, dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let Some(hwnd) = win32_hwnd(window) else {
+        return;
+    };
+    let enabled: i32 = i32::from(dark);
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const enabled).cast(),
+            std::mem::size_of_val(&enabled) as u32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sync_dwm_dark_mode(_window: &Window, _dark: bool) {}
+
 impl MonoApp {
     fn surface(&self, color: Hsla) -> Hsla {
         if self.glass {
@@ -1333,6 +1358,11 @@ impl MonoApp {
 
 impl Render for MonoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_dark = cx.theme().background.l <= 0.5;
+        if self.dwm_dark != Some(is_dark) {
+            self.dwm_dark = Some(is_dark);
+            sync_dwm_dark_mode(window, is_dark);
+        }
         let viewport = (window.viewport_size(), window.scale_factor());
         if let Some(previous) = self.cover_viewport.replace(viewport)
             && previous != viewport
@@ -1406,8 +1436,6 @@ impl Render for MonoApp {
         window.set_rem_size(cx.theme().font_size);
         widgets::set_device_scale(window.scale_factor());
 
-        // Pre-warm and crossfade the cover-derived ambient backdrop as soon as
-        // the current track's cover finishes decoding in the shared image cache.
         let current_cover = self
             .state
             .read(cx)
@@ -1454,7 +1482,6 @@ impl Render for MonoApp {
             cx,
             |this| &mut this.backdrop,
         );
-
         let lyrics_progress = self
             .lyrics_reveal
             .sample(f32::from(show_lyrics), window)
@@ -1527,35 +1554,14 @@ impl Render for MonoApp {
                 this.quit_app(window, cx);
             }))
             .relative()
-            // Light theme tint over native Windows 11 Mica so the wallpaper-sampled
-            // Mica material shows cleanly through the top title bar and sidebar
-            // while the main content pane stays opaque. Fades out as the now-playing
-            // page slides up.
+            // Leave the shell transparent when Windows Acrylic is active so
+            // native DWM blur shines directly through the title bar and sidebar
+            // without double-stacking opacity.
             .bg(if self.glass {
-                let base = cx.theme().background;
-                let alpha = if base.l > 0.5 { 0.24 } else { 0.28 };
-                base.opacity(alpha * (1. - lyrics_progress))
+                transparent_black()
             } else {
                 cx.theme().background
             })
-            .when(
-                self.glass && current_cover.is_some() && lyrics_progress < 1.,
-                |root| {
-                    let tint = if cx.theme().background.l > 0.5 {
-                        0.045
-                    } else {
-                        0.16
-                    };
-                    root.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .opacity(tint * (1. - lyrics_progress))
-                            .child(self.backdrop.render(window)),
-                    )
-                },
-            )
             .text_color(cx.theme().foreground)
             .child(self.smooth_scroll.interceptor())
             .child(
