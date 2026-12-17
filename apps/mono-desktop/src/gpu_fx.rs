@@ -168,7 +168,7 @@ fn create_engine() -> Option<WgpuFxEngine> {
     #[cfg(all(test, windows))]
     let descriptor = wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
-        ..Default::default()
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
     };
     #[cfg(all(test, not(windows)))]
     let descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
