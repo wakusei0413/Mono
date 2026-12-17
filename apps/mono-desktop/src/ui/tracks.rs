@@ -23,7 +23,7 @@ use pinyin::ToPinyin as _;
 use rust_i18n::t;
 
 use super::MonoApp;
-use super::crystal_cover::{CrystalContent, CrystalCoverView, CrystalSpec};
+use super::crystal_cover::{CRYSTAL_STAGE_PX, CrystalContent, CrystalCoverView, CrystalSpec};
 use super::dynamic::DynamicExt as _;
 use super::widgets::{
     LONG_AUDIO_MS, album_link, artist_links, cover, cover_round, own_icon, provider_icon,
@@ -124,7 +124,7 @@ impl TrackListState {
                 existing.clone()
             }
             None => {
-                let entity = cx.new(|_| CrystalCoverView::new(spec));
+                let entity = cx.new(|cx| CrystalCoverView::new(spec, cx));
                 self.crystal_cover = Some(entity.clone());
                 entity
             }
@@ -414,6 +414,13 @@ impl MonoApp {
                             } else {
                                 CrystalContent::Placeholder
                             },
+                            stage_px: CRYSTAL_STAGE_PX as u32,
+                            cover_fetch_px: 240,
+                            force_dark: false,
+                            face_front: false,
+                            interactive: true,
+                            animate_on_init: true,
+                            music_reactive: false,
                         };
                         self.track_list.ensure_crystal_cover(spec, cx)
                     });

@@ -362,7 +362,6 @@ impl MonoApp {
             .clone();
         let motion = motion_state.read(cx).get();
 
-        let theme = cx.theme();
         let s = self.state.read(cx);
         let track = s.current_track().cloned();
         let status = s.status.clone();
@@ -413,7 +412,48 @@ impl MonoApp {
         );
         let state = self.state.clone();
         let app = cx.entity().clone();
-        let cover_in_flight = self.lyrics_reveal.is_moving();
+        let advanced_fx = self.state.read(cx).settings.theme.advanced_visual_effects;
+        let bar_crystal = (advanced_fx && crate::gpu_fx::is_available())
+            .then(|| {
+                let t = track.as_ref()?;
+                use std::hash::{Hash as _, Hasher as _};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                t.key.hash(&mut h);
+                let stage_px =
+                    (super::widgets::BAR_COVER * super::lyrics::BAR_CRYSTAL_SCALE).round() as u32;
+                let spec = super::crystal_cover::CrystalSpec {
+                    route_key: h.finish(),
+                    cover_url: t.album.cover_url.clone(),
+                    round_shape: false,
+                    content: if t.album.cover_url.is_some() {
+                        super::crystal_cover::CrystalContent::Cover
+                    } else {
+                        super::crystal_cover::CrystalContent::Placeholder
+                    },
+                    stage_px,
+                    cover_fetch_px: 160,
+                    force_dark: self.lyrics_progress > 0.35,
+                    face_front: true,
+                    interactive: false,
+                    animate_on_init: false,
+                    music_reactive: false,
+                };
+                let entity = match &self.bar_crystal {
+                    Some(existing) => {
+                        existing.update(cx, |v, cx| v.sync_spec(spec, cx));
+                        existing.clone()
+                    }
+                    None => {
+                        let e = cx.new(|cx| super::crystal_cover::CrystalCoverView::new(spec, cx));
+                        self.bar_crystal = Some(e.clone());
+                        e
+                    }
+                };
+                Some((stage_px as f32, entity))
+            })
+            .flatten();
+        let cover_in_flight = self.flight_active;
+        let theme = cx.theme();
         let bar_cover_bounds = self.bar_cover_bounds.clone();
         // 0 = normal bar, 1 = fully immersed in the lyrics page.
         let p = self.lyrics_progress;
@@ -548,13 +588,30 @@ impl MonoApp {
                                                     div()
                                                         .relative()
                                                         .size(sz(super::widgets::BAR_COVER))
-                                                        .rounded(sz(8.))
-                                                        .overflow_hidden()
-                                                        .child(cover(
-                                                            t.album.cover_url.as_deref(),
-                                                            super::widgets::BAR_COVER,
-                                                            cx,
-                                                        ))
+                                                        .when(bar_crystal.is_none(), |d| {
+                                                            d.rounded(sz(8.)).overflow_hidden()
+                                                        })
+                                                        .child(
+                                                            if let Some((stage_px, crystal)) =
+                                                                bar_crystal
+                                                            {
+                                                                let inset = (stage_px
+                                                                    - super::widgets::BAR_COVER)
+                                                                    * 0.5;
+                                                                div()
+                                                                    .absolute()
+                                                                    .left(sz(-inset))
+                                                                    .top(sz(-inset))
+                                                                    .child(crystal)
+                                                                    .into_any_element()
+                                                            } else {
+                                                                cover(
+                                                                    t.album.cover_url.as_deref(),
+                                                                    super::widgets::BAR_COVER,
+                                                                    cx,
+                                                                )
+                                                            },
+                                                        )
                                                         .with_spring(
                                                             "now-cover-spring",
                                                             SpringAnimation::new(SPRING_GLIDE)
@@ -720,38 +777,39 @@ impl MonoApp {
                                     .items_center()
                                     .flex_none()
                                     .gap_1()
-                                    .when(!show_lyrics, |d| d.ml_1())
-                                    .child(action_pill(
-                                        "like-now",
-                                        if liked {
-                                            own_icon(own::HEART_FILL)
-                                        } else {
-                                            Icon::new(IconName::Heart)
-                                        },
-                                        like_count.clone(),
-                                        if liked { accent } else { fg.opacity(0.78) },
-                                        if liked { accent.opacity(0.92) } else { muted },
-                                        like_rest_bg,
-                                        like_hover_bg,
-                                        Some((motion.like_pulse, accent)),
-                                        if liked {
-                                            t!("player.unlike").to_string()
-                                        } else {
-                                            t!("player.like").to_string()
-                                        },
-                                        &motion_state,
-                                        motion,
-                                        move |_, _, cx| {
-                                            motion_like.update(cx, |m, cx| {
-                                                let mut cur = m.get();
-                                                cur.like_pulse = cur.like_pulse.wrapping_add(1);
-                                                m.set(cur);
-                                                cx.notify();
-                                            });
-                                            state_like
-                                                .update(cx, |s, cx| s.toggle_like(&t_like, cx))
-                                        },
-                                    ))
+                                    .when(!show_lyrics, |d| {
+                                        d.ml_1().child(action_pill(
+                                            "like-now",
+                                            if liked {
+                                                own_icon(own::HEART_FILL)
+                                            } else {
+                                                Icon::new(IconName::Heart)
+                                            },
+                                            like_count.clone(),
+                                            if liked { accent } else { fg.opacity(0.78) },
+                                            if liked { accent.opacity(0.92) } else { muted },
+                                            like_rest_bg,
+                                            like_hover_bg,
+                                            Some((motion.like_pulse, accent)),
+                                            if liked {
+                                                t!("player.unlike").to_string()
+                                            } else {
+                                                t!("player.like").to_string()
+                                            },
+                                            &motion_state,
+                                            motion,
+                                            move |_, _, cx| {
+                                                motion_like.update(cx, |m, cx| {
+                                                    let mut cur = m.get();
+                                                    cur.like_pulse = cur.like_pulse.wrapping_add(1);
+                                                    m.set(cur);
+                                                    cx.notify();
+                                                });
+                                                state_like
+                                                    .update(cx, |s, cx| s.toggle_like(&t_like, cx))
+                                            },
+                                        ))
+                                    })
                                     .when(supports_comments && !show_lyrics, |d| {
                                         d.child(action_pill(
                                             "comments",

@@ -265,6 +265,8 @@ pub struct MonoApp {
     /// immersive styling).
     lyrics_progress: f32,
     lyrics_cover_bounds: lyrics::BoundsCell,
+    bar_crystal: Option<Entity<crystal_cover::CrystalCoverView>>,
+    flight_active: bool,
     /// Virtualized queue rows. The drawer slides every frame, which changes
     /// the scroll container's bounds and invalidates GPUI's cached scroll
     /// layer; without virtualization every queued track would be rebuilt and
@@ -293,6 +295,8 @@ pub struct MonoApp {
     _system_poll: Task<()>,
     /// Bounded cover-art cache shared by every `img()` in the window.
     image_cache: Entity<crate::image_cache::LruImageCache>,
+    cover_viewport: Option<(Size<Pixels>, f32)>,
+    resize_idle: Option<Task<()>>,
     /// Cover-derived color-blended ambient backdrop for the now-playing page.
     backdrop: crate::backdrop::BackdropController,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
@@ -559,6 +563,8 @@ impl MonoApp {
             bar_cover_bounds: Default::default(),
             lyrics_progress: 0.,
             lyrics_cover_bounds: Default::default(),
+            bar_crystal: None,
+            flight_active: false,
             queue_list: ListState::new(0, ListAlignment::Top, sz(80.)),
             comments_scroll: ScrollHandle::new(),
             queue_reveal: motion::SpringValue::critically_damped(30.),
@@ -574,6 +580,8 @@ impl MonoApp {
             last_prefetched_covers: (None, None, 0, 0),
             _system_poll: system_poll,
             image_cache: crate::image_cache::LruImageCache::new(cx),
+            cover_viewport: None,
+            resize_idle: None,
             backdrop: crate::backdrop::BackdropController::with_frost(true),
             smooth_scroll: Default::default(),
             frame_stats: motion::FrameStats::new(),
@@ -692,7 +700,7 @@ impl MonoApp {
         self.window_hidden.set(true);
         if !self.was_hidden {
             self.was_hidden = true;
-            self.trim_memory_for_background(cx);
+            self.trim_memory_for_background(window, cx);
         }
     }
 
@@ -704,7 +712,7 @@ impl MonoApp {
         }
     }
 
-    fn trim_memory_for_background(&mut self, cx: &mut Context<Self>) {
+    fn trim_memory_for_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut keep = Vec::new();
         if self.is_mini_open()
             && let Some(url) = self
@@ -717,9 +725,9 @@ impl MonoApp {
             keep.push(widgets::img_resource(&url, 76. * k));
         }
         self.image_cache
-            .update(cx, |cache, cx| cache.trim_background(&keep, cx));
-        self.backdrop.trim_background(cx);
-        self.home_backdrop.trim_background(cx);
+            .update(cx, |cache, cx| cache.trim_background(&keep, Some(window), cx));
+        self.backdrop.trim_background(Some(window), cx);
+        self.home_backdrop.trim_background(Some(window), cx);
         self.last_prefetched_covers = (None, None, 0, 0);
         self.state.update(cx, |s, _| s.trim_memory());
         trim_process_working_set();
@@ -1140,7 +1148,7 @@ impl MonoApp {
         let hidden_now = is_window_hidden(window, self.window_hidden.get());
         if hidden_now && !self.was_hidden {
             self.was_hidden = true;
-            self.trim_memory_for_background(cx);
+            self.trim_memory_for_background(window, cx);
         } else if !hidden_now && self.was_hidden {
             self.was_hidden = false;
             self.window_hidden.set(false);
@@ -1307,7 +1315,7 @@ fn glass_enabled() -> bool {
 
 fn set_glass(window: &Window, enabled: bool) {
     window.set_background_appearance(if enabled {
-        WindowBackgroundAppearance::Blurred
+        WindowBackgroundAppearance::MicaBackdrop
     } else {
         WindowBackgroundAppearance::Opaque
     });
@@ -1316,7 +1324,7 @@ fn set_glass(window: &Window, enabled: bool) {
 impl MonoApp {
     fn surface(&self, color: Hsla) -> Hsla {
         if self.glass {
-            color.opacity(0.16)
+            transparent_black()
         } else {
             color
         }
@@ -1325,6 +1333,23 @@ impl MonoApp {
 
 impl Render for MonoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = (window.viewport_size(), window.scale_factor());
+        if let Some(previous) = self.cover_viewport.replace(viewport)
+            && previous != viewport
+        {
+            self.image_cache
+                .update(cx, |cache, _| cache.resizing = true);
+            self.resize_idle = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(140))
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.image_cache
+                        .update(cx, |cache, _| cache.resizing = false);
+                    cx.notify();
+                });
+            }));
+        }
         // Dev-only frame pacing. `record()` only reads a monotonic clock, so
         // this never adds a frame or a timer of its own.
         if let Some(s) = self.frame_stats.record() {
@@ -1441,13 +1466,14 @@ impl Render for MonoApp {
             self.backdrop
                 .tick_flow(window, cx, |this| &mut this.backdrop);
         } else {
-            self.backdrop.pause_flow(cx);
+            self.backdrop.pause_flow(Some(window), cx);
         }
         let flight = if lyrics_moving {
             self.render_cover_flight(lyrics_progress, window, cx)
         } else {
             None
         };
+        self.flight_active = flight.is_some();
         self.lyrics_progress = lyrics_progress;
         let search_dropdown = self.render_search_dropdown(window, cx);
         v_flex_full()
@@ -1501,13 +1527,13 @@ impl Render for MonoApp {
                 this.quit_app(window, cx);
             }))
             .relative()
-            // Translucent chrome tint behind the top title bar and sidebar so
-            // Windows background blur shows through the L-shaped chrome while
-            // the main content pane stays opaque. Fades out as the now-playing
+            // Light theme tint over native Windows 11 Mica so the wallpaper-sampled
+            // Mica material shows cleanly through the top title bar and sidebar
+            // while the main content pane stays opaque. Fades out as the now-playing
             // page slides up.
             .bg(if self.glass {
                 let base = cx.theme().background;
-                let alpha = if base.l > 0.5 { 0.56 } else { 0.44 };
+                let alpha = if base.l > 0.5 { 0.24 } else { 0.28 };
                 base.opacity(alpha * (1. - lyrics_progress))
             } else {
                 cx.theme().background

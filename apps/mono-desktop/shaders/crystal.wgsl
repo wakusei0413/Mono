@@ -20,6 +20,11 @@ struct CrystalParams {
     tint_theme: vec4<f32>,
     // xy = (width, height), z = hover_amount (0..1), w = cover_fade (0..1)
     viewport: vec4<f32>,
+    // Real-time music telemetry: x = bass, y = mid, z = high, w = beat_pulse (0..1)
+    audio_fx: vec4<f32>,
+    // Sculptural motion: x = levitation bounce_y, y = floor caustic ripple phase (0..1),
+    // z = ripple intensity (0..1), w = music_active (0..1)
+    audio_motion: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: CrystalParams;
@@ -67,37 +72,44 @@ fn local_to_world(v: vec3<f32>, m: mat3x3<f32>) -> vec3<f32> {
     return m * v;
 }
 
-// Gradient-normalized 2D squircle SDF (sleek gently bowed Longhorn sides & continuous corners).
+// Iconic Windows Longhorn architectural glass-block contour:
+// crisp subtle rounded corners with a gentle convex top/bottom arch and clean upright sides.
 fn sd_squircle(p: vec2<f32>, radius: f32) -> f32 {
-    let a = max(abs(p) / radius, vec2<f32>(1e-5));
-    let n = 5.4;
-    let k0 = pow(pow(a.x, n) + pow(a.y, n), 1.0 / n);
-    let k1 = pow(pow(a.x, n - 1.0) + pow(a.y, n - 1.0), 1.0 / (n - 1.0));
-    return (k0 - 1.0) * radius * (k0 / max(k1, 1e-4));
+    let bowed = vec2<f32>(p.x, p.y * (1.0 - 0.035 * p.x * p.x));
+    let corner = radius * 0.12;
+    let q = abs(bowed) - vec2<f32>(radius - corner);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - corner;
 }
 
-// Sculpted 3D pillow-domed crystal SDF:
-// - Continuously curved convex lens front & back faces (thicker at center, tapering gracefully)
-// - Organic bowed squircle silhouette (or curved crystal disc for round artist avatars)
-// - Lush rounded optical glass bevels with zero flat-to-edge creases
-fn sd_crystal(p: vec3<f32>) -> f32 {
+// Sculpted 3D Windows Longhorn optical crystal block / medallion SDF:
+// - Thickest along the center spine, tapering smoothly toward the left & right edges
+// - Crisp, luminous optical glass bevel (`0.036`) framing clean translucent glass side walls
+// - Works cleanly for both square Longhorn glass blocks and round crystal medallions
+fn sd_crystal(p_in: vec3<f32>) -> f32 {
     let shape_mode = params.rot_row0.w;
-    let r2 = dot(p.xy, p.xy);
+    let bass = params.audio_fx.x;
+    let beat = params.audio_fx.w;
+    // Smooth, clearly legible harmonic breathing (~3-4.5% organic inhale).
+    let breathe = 1.0 + bass * 0.028 + beat * 0.018;
+    let p = p_in / breathe;
 
-    let dome = 0.132 * exp(-r2 * 1.45);
-    let z_half = 0.082 + dome;
-    let bevel = 0.080;
-
+    let bevel = 0.036;
     var d_xy: f32;
+    var z_half: f32;
     if (shape_mode > 0.5) {
-        d_xy = length(p.xy) - 0.585;
+        d_xy = length(p.xy) - 0.629;
+        let r_n = clamp(dot(p.xy, p.xy) / (0.629 * 0.629), 0.0, 1.0);
+        z_half = 0.072 + (0.085 + beat * 0.004) * (1.0 - r_n);
     } else {
-        d_xy = sd_squircle(p.xy, 0.605);
+        d_xy = sd_squircle(p.xy, 0.649);
+        let x_n = clamp(abs(p.x) / 0.649, 0.0, 1.0);
+        let arch_x = 1.0 - x_n * x_n;
+        z_half = 0.072 + (0.085 + beat * 0.004) * arch_x;
     }
 
     let d_z = abs(p.z) - z_half;
     let d2 = vec2<f32>(d_xy, d_z);
-    return min(max(d2.x, d2.y), 0.0) + length(max(d2, vec2<f32>(0.0))) - bevel;
+    return (min(max(d2.x, d2.y), 0.0) + length(max(d2, vec2<f32>(0.0))) - bevel) * breathe;
 }
 
 fn calc_normal(p: vec3<f32>) -> vec3<f32> {
@@ -126,19 +138,16 @@ fn sd_heart_2d(p_in: vec2<f32>) -> f32 {
     return sqrt(min(d1, d2)) * sign(p.x - p.y);
 }
 
-// Sample cover artwork with optional soft 5-tap blur for deep volumetric ambient light scattering.
+// Sample cover artwork with lightweight 2-tap softening for iGPU bandwidth efficiency.
 fn sample_cover_tex(uv: vec2<f32>, softness: f32) -> vec3<f32> {
     let c_uv = clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998));
     if (softness <= 0.001) {
         return srgb_to_linear(textureSampleLevel(t_cover, s_linear, c_uv, 0.0).rgb);
     }
-    let o = softness;
-    var acc = srgb_to_linear(textureSampleLevel(t_cover, s_linear, c_uv, 0.0).rgb) * 0.36;
-    acc += srgb_to_linear(textureSampleLevel(t_cover, s_linear, clamp(c_uv + vec2<f32>(o, o), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb) * 0.16;
-    acc += srgb_to_linear(textureSampleLevel(t_cover, s_linear, clamp(c_uv + vec2<f32>(-o, o), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb) * 0.16;
-    acc += srgb_to_linear(textureSampleLevel(t_cover, s_linear, clamp(c_uv + vec2<f32>(o, -o), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb) * 0.16;
-    acc += srgb_to_linear(textureSampleLevel(t_cover, s_linear, clamp(c_uv + vec2<f32>(-o, -o), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb) * 0.16;
-    return acc;
+    let o = softness * 0.85;
+    let c0 = srgb_to_linear(textureSampleLevel(t_cover, s_linear, clamp(c_uv + vec2<f32>(o, o), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb);
+    let c1 = srgb_to_linear(textureSampleLevel(t_cover, s_linear, clamp(c_uv - vec2<f32>(o, o), vec2<f32>(0.002), vec2<f32>(0.998)), 0.0).rgb);
+    return (c0 + c1) * 0.5;
 }
 
 // Sample the cover's actual local color at crystal-local XY coordinates (seamless edge clamp, no sticker cutout!).
@@ -201,77 +210,99 @@ fn sample_local_edge_color(local_xy: vec2<f32>) -> vec3<f32> {
     return sample_cover_local(clamped, 0.065);
 }
 
-// High-contrast studio + Frutiger Aero environment map for razor-clear optical crystal.
+// High-contrast studio + Longhorn optical environment map for crisp glass reflections.
 fn sample_env(dir: vec3<f32>, hover_xy: vec2<f32>, hover_amt: f32, edge_col: vec3<f32>) -> vec3<f32> {
     let d = normalize(dir);
     let is_dark = params.tint_theme.w;
     let light_boost = mix(1.16, 1.0, is_dark);
 
-    let sky = mix(vec3<f32>(0.002, 0.003, 0.005), edge_col * 0.055 + vec3<f32>(0.006), clamp(d.y * 0.5 + 0.5, 0.0, 1.0));
+    let sky = mix(vec3<f32>(0.002, 0.003, 0.005), edge_col * 0.07 + vec3<f32>(0.008), clamp(d.y * 0.5 + 0.5, 0.0, 1.0));
 
-    let key_dir = normalize(vec3<f32>(-0.46 + hover_xy.x * 0.34 * hover_amt, 0.66 - hover_xy.y * 0.20 * hover_amt, 0.62));
+    let t_orb = params.rot_row2.w * 0.28;
+    let music_active = params.audio_motion.w;
+    let mid_e = params.audio_fx.y;
+    let beat_e = params.audio_fx.w;
+    let light_orbit_x = sin(t_orb) * 0.08 * music_active;
+    let light_orbit_y = cos(t_orb * 0.7) * 0.035 * music_active;
+
+    let key_dir = normalize(vec3<f32>(-0.46 + hover_xy.x * 0.34 * hover_amt + light_orbit_x, 0.66 - hover_xy.y * 0.20 * hover_amt + light_orbit_y, 0.62));
     let key_dot = max(dot(d, key_dir), 0.0);
-    let key_soft = pow(key_dot, 30.0) * 0.32;
-    let key_sharp = pow(key_dot, 128.0) * 2.55;
+    let key_boost = 1.0 + mid_e * 0.16 + beat_e * 0.22;
+    let key_soft = pow(key_dot, 24.0) * 0.38 * key_boost;
+    let key_sharp = pow(key_dot, 128.0) * 2.85 * key_boost;
 
-    let arc_dot = dot(d, normalize(vec3<f32>(-0.22, 0.82, 0.53)));
-    let aero_arc = smoothstep(0.85, 0.935, arc_dot) * smoothstep(0.995, 0.945, arc_dot) * 0.82;
+    // Longhorn signature diagonal studio softbox ribbon sweeping across curved glass bevels.
+    let arc_dot = dot(d, normalize(vec3<f32>(-0.24 + light_orbit_x * 0.5, 0.80, 0.55)));
+    let aero_arc = smoothstep(0.84, 0.93, arc_dot) * smoothstep(0.996, 0.942, arc_dot) * 0.95;
+    // Secondary crisp glass strip reflection on the opposite shoulder.
+    let strip_dot = max(dot(d, normalize(vec3<f32>(0.62, 0.42, 0.66))), 0.0);
+    let glass_strip = pow(strip_dot, 42.0) * 0.65;
 
     let edge_luma = max(edge_col.r, max(edge_col.g, edge_col.b));
-    let rim_col = mix(vec3<f32>(0.68, 0.74, 0.82), edge_col / max(edge_luma, 0.12), clamp(edge_luma * 2.2, 0.15, 0.88));
-    let rim_r = pow(max(dot(d, normalize(vec3<f32>(0.86, 0.14, 0.49))), 0.0), 20.0) * rim_col * 0.95;
-    let rim_l = pow(max(dot(d, normalize(vec3<f32>(-0.88, 0.02, 0.47))), 0.0), 22.0) * rim_col * 0.82;
+    let rim_col = mix(vec3<f32>(0.72, 0.78, 0.86), edge_col / max(edge_luma, 0.12), clamp(edge_luma * 2.3, 0.20, 0.90));
+    let rim_r = pow(max(dot(d, normalize(vec3<f32>(0.88, 0.14, 0.46))), 0.0), 16.0) * rim_col * 1.15;
+    let rim_l = pow(max(dot(d, normalize(vec3<f32>(-0.88, 0.04, 0.47))), 0.0), 18.0) * rim_col * 1.02;
 
-    return (sky + vec3<f32>(0.97, 0.99, 1.0) * (key_soft + key_sharp + aero_arc) + rim_r + rim_l) * light_boost;
+    return (sky + vec3<f32>(0.97, 0.99, 1.0) * (key_soft + key_sharp + aero_arc + glass_strip) + rim_r + rim_l) * light_boost;
 }
 
-fn march_interior_thickness(p_enter: vec3<f32>, ray_d: vec3<f32>) -> f32 {
-    var t = 0.04;
-    for (var i: i32 = 0; i < 16; i = i + 1) {
-        let p = p_enter + ray_d * t;
-        let d = sd_crystal(p);
-        if (d > 0.0) {
-            return t;
-        }
-        t += max(-d * 0.75, 0.035);
-        if (t > 1.45) {
-            break;
-        }
-    }
-    return t;
+// Fold coordinates at the crystal glass wall (`±limit`) to simulate Total Internal Reflection (TIR):
+// rays refracting past the artwork boundary bounce back inside the crystal wall like real thick glass.
+fn tir_fold_xy(xy: vec2<f32>, limit: f32) -> vec2<f32> {
+    let a = abs(xy);
+    let over = max(a - vec2<f32>(limit), vec2<f32>(0.0));
+    let folded = max(a - over * 2.0, vec2<f32>(0.0));
+    return sign(xy) * folded;
 }
 
-// Trace 3D relief-parallax interior + seamless local-edge-matched optical glass walls.
-fn trace_crystal_interior(p_local: vec3<f32>, rd_local: vec3<f32>, ior: f32, n_local: vec3<f32>) -> vec3<f32> {
+// Trace physical Snell refraction, 3D relief parallax, TIR internal glass wall mirroring,
+// and Cauchy RGB chromatic dispersion — zero extra SDF raymarch steps for iGPU speed.
+fn trace_crystal_interior(p_local: vec3<f32>, rd_local: vec3<f32>, ior: f32, n_local: vec3<f32>, is_reflection: bool) -> vec3<f32> {
     let t_dir = refract(rd_local, n_local, 1.0 / ior);
     let has_refract = length(t_dir) > 0.001;
     let ray_d = select(reflect(rd_local, n_local), normalize(t_dir), has_refract);
 
-    let thickness = march_interior_thickness(p_local, ray_d);
-    let wall_p = p_local + ray_d * (thickness * 0.48);
-    let local_edge = sample_local_edge_color(wall_p.xy);
+    // Optical path length through the crystal block (longer through oblique bevels & side walls).
+    let inv_z = 1.0 / max(abs(ray_d.z), 0.20);
+    let thickness = clamp(0.30 * inv_z, 0.24, 1.55);
+    let shoulder = 1.0 - smoothstep(0.52, 0.96, abs(n_local.z));
 
+    // Refracted intersection with the suspended artwork plane (`z = 0`), amplified slightly
+    // through the optical dome & bevel so thick glass bending is unmistakably visible.
+    let z_dist = abs(p_local.z) + 0.06;
+    let plane_t = clamp(z_dist * inv_z, 0.04, 0.72);
+    let refracted_xy = p_local.xy + ray_d.xy * plane_t;
+    let tir_xy = tir_fold_xy(refracted_xy, 0.625);
+
+    let local_edge = sample_local_edge_color(tir_xy);
     let edge_luma = max(local_edge.r, max(local_edge.g, local_edge.b));
-    let local_glass_tint = mix(vec3<f32>(0.86, 0.90, 0.94), local_edge / max(edge_luma, 0.12), clamp(edge_luma * 2.0, 0.0, 0.72));
-    let absorb = exp(-max(thickness - 0.52, 0.0) * (vec3<f32>(1.0) - local_glass_tint) * 2.6);
+    let local_glass_tint = mix(vec3<f32>(0.84, 0.90, 0.96), local_edge / max(edge_luma, 0.12), clamp(edge_luma * 2.1, 0.0, 0.76));
+    // Beer-Lambert glass absorption: crystal stays clear straight-on, richer & deeper through thick side walls.
+    let absorb = exp(-max(thickness - 0.36, 0.0) * (vec3<f32>(1.0) - local_glass_tint) * 2.1);
+
+    // Floor reflection uses fast direct refracted lookup (skips POM to keep iGPU load low).
+    if (is_reflection) {
+        let refl_col = sample_cover_local(tir_xy, 0.015);
+        return refl_col * absorb;
+    }
 
     let view_sign = select(-1.0, 1.0, ray_d.z < 0.0);
-    let relief_amp = 0.095;
+    let relief_amp = 0.075;
     let z_top = relief_amp * view_sign;
     let z_bot = -relief_amp * view_sign;
 
-    var relief_col = local_edge;
-    var hit_xy = wall_p.xy;
+    var relief_col = sample_cover_local(tir_xy, 0.012);
+    var hit_xy = refracted_xy;
     var has_relief = false;
 
-    if (abs(ray_d.z) > 0.06) {
+    if (abs(ray_d.z) > 0.14) {
         let t_top = (z_top - p_local.z) / ray_d.z;
         let t_bot = (z_bot - p_local.z) / ray_d.z;
         let t_start = max(t_top, 0.0);
         let t_end = min(t_bot, thickness);
 
         if (t_end > t_start) {
-            let steps = 6;
+            let steps = 3;
             var prev_t = t_start;
             var prev_diff = 1.0;
             var hit_t = (t_start + t_end) * 0.5;
@@ -281,7 +312,7 @@ fn trace_crystal_interior(p_local: vec3<f32>, rd_local: vec3<f32>, ior: f32, n_l
                 let frac = f32(s) / f32(steps);
                 let cur_t = mix(t_start, t_end, frac);
                 let cur_p = p_local + ray_d * cur_t;
-                let h = sample_relief_height(cur_p.xy);
+                let h = sample_relief_height(tir_fold_xy(cur_p.xy, 0.625));
                 let surf_z = mix(-relief_amp, relief_amp, h) * view_sign;
                 let diff = (cur_p.z - surf_z) * view_sign;
                 if (diff <= 0.0) {
@@ -299,35 +330,85 @@ fn trace_crystal_interior(p_local: vec3<f32>, rd_local: vec3<f32>, ior: f32, n_l
 
             let p_hit = p_local + ray_d * hit_t;
             hit_xy = p_hit.xy;
+            let folded_hit = tir_fold_xy(hit_xy, 0.625);
             let radial = max(abs(hit_xy.x), abs(hit_xy.y));
-            let edge_soft = smoothstep(0.56, 0.72, radial) * 0.055;
-            relief_col = sample_cover_local(hit_xy, edge_soft);
+            let edge_soft = smoothstep(0.60, 0.78, radial) * 0.032;
+            relief_col = sample_cover_local(folded_hit, edge_soft);
 
-            let eps = 0.018;
-            let hx = sample_relief_height(hit_xy + vec2<f32>(eps, 0.0)) - sample_relief_height(hit_xy - vec2<f32>(eps, 0.0));
-            let hy = sample_relief_height(hit_xy + vec2<f32>(0.0, eps)) - sample_relief_height(hit_xy - vec2<f32>(0.0, eps));
-            let n_relief = normalize(vec3<f32>(-hx * 2.1, -hy * 2.1, view_sign));
+            // Forward-difference relief gradient (3 taps).
+            let eps = 0.020;
+            let hc = sample_relief_height(folded_hit);
+            let hx = sample_relief_height(tir_fold_xy(folded_hit + vec2<f32>(eps, 0.0), 0.625)) - hc;
+            let hy = sample_relief_height(tir_fold_xy(folded_hit + vec2<f32>(0.0, eps), 0.625)) - hc;
+            let n_relief = normalize(vec3<f32>(-hx * 3.6, -hy * 3.6, view_sign));
             let light_local = normalize(vec3<f32>(-0.42, 0.55, 0.72 * view_sign));
             let ndotl = max(dot(n_relief, light_local), 0.0);
-            let relief_shade = 0.88 + 0.24 * ndotl;
-            let relief_spec = pow(max(dot(reflect(-light_local, n_relief), -ray_d), 0.0), 20.0) * 0.14;
+            let relief_shade = 0.89 + 0.22 * ndotl;
+            let relief_spec = pow(max(dot(reflect(-light_local, n_relief), -ray_d), 0.0), 20.0) * 0.13;
             relief_col = relief_col * relief_shade + relief_col * relief_spec;
             has_relief = true;
         }
     }
 
-    let wall_blend = select(1.0, smoothstep(0.62, 0.80, max(abs(hit_xy.x), abs(hit_xy.y))) * 0.65, has_relief);
-    let body_col = mix(relief_col, local_edge * 0.88, wall_blend);
+    // Physical Cauchy RGB dispersion along the actual refracted ray displacement (`hit_xy - p_local.xy`).
+    let refr_delta = hit_xy - p_local.xy;
+    let disp_strength = clamp(shoulder * 0.85 + length(refr_delta) * 2.2, 0.0, 1.0);
+    if (disp_strength > 0.08) {
+        let xy_r = tir_fold_xy(p_local.xy + refr_delta * 0.84, 0.625);
+        let xy_b = tir_fold_xy(p_local.xy + refr_delta * 1.18, 0.625);
+        let c_r = sample_cover_local(xy_r, 0.0).r;
+        let c_b = sample_cover_local(xy_b, 0.0).b;
+        let disp_col = vec3<f32>(c_r, relief_col.g, c_b);
+        relief_col = mix(relief_col, disp_col, clamp(disp_strength * 0.68, 0.0, 0.78));
+    }
 
-    let shoulder = 1.0 - smoothstep(0.62, 0.96, abs(n_local.z));
-    let edge_caustic = shoulder * smoothstep(0.45, 1.05, thickness) * (local_edge * 0.72 + local_glass_tint * 0.035);
+    // On steep side walls (TIR zone), blend folded internal reflection with deep luminous glass piping.
+    let tir_zone = smoothstep(0.62, 0.86, max(abs(hit_xy.x), abs(hit_xy.y)));
+    let wall_pipe = mix(relief_col, local_edge * 0.78 + relief_col * 0.36, select(0.55, tir_zone * 0.45, has_relief));
 
-    return body_col * absorb + edge_caustic;
+    // Crisp internal caustic transmission concentrated along the beveled glass shoulders & side walls.
+    let caustic_pulse = 1.0 + params.audio_fx.x * 0.24 + params.audio_fx.w * 0.26;
+    let edge_caustic = shoulder * smoothstep(0.32, 1.10, thickness) * (local_edge * 0.58 + local_glass_tint * 0.14) * caustic_pulse;
+
+    // Subtle internal back-wall specular reflection caught inside the crystal block.
+    let back_light = normalize(vec3<f32>(-0.38, 0.52, -0.76));
+    let back_glint = pow(max(dot(ray_d, back_light), 0.0), 18.0) * shoulder * 0.35 * local_glass_tint;
+
+    return wall_pipe * absorb + edge_caustic + back_glint;
+}
+
+fn march_crystal_aa(ro_local: vec3<f32>, rd_local: vec3<f32>, max_steps: i32, px_factor: f32) -> vec3<f32> {
+    let b_dot = dot(ro_local, rd_local);
+    let c_dot = dot(ro_local, ro_local) - 1.22 * 1.22;
+    let disc = b_dot * b_dot - c_dot;
+    if (disc <= 0.0) {
+        return vec3<f32>(0.0, -1.0, 0.0);
+    }
+    let sqrt_d = sqrt(disc);
+    var t = max(0.0, -b_dot - sqrt_d);
+    let t_max = -b_dot + sqrt_d;
+    var grazed = 0.0;
+    for (var i: i32 = 0; i < max_steps; i = i + 1) {
+        let p = ro_local + rd_local * t;
+        let d = sd_crystal(p);
+        if (d < 0.0008) {
+            return vec3<f32>(1.0, t, grazed);
+        }
+        // Flag any ray passing within ~2.2 pixels of the silhouette for adaptive 4x RGSS.
+        if (d < max(t * px_factor * 2.2, 0.003)) {
+            grazed = 1.0;
+        }
+        t += d * 0.76;
+        if (t > t_max) {
+            break;
+        }
+    }
+    return vec3<f32>(0.0, -1.0, grazed);
 }
 
 fn march_crystal(ro_local: vec3<f32>, rd_local: vec3<f32>, max_steps: i32) -> vec2<f32> {
     let b_dot = dot(ro_local, rd_local);
-    let c_dot = dot(ro_local, ro_local) - 1.18 * 1.18;
+    let c_dot = dot(ro_local, ro_local) - 1.22 * 1.22;
     let disc = b_dot * b_dot - c_dot;
     if (disc <= 0.0) {
         return vec2<f32>(0.0, -1.0);
@@ -338,10 +419,10 @@ fn march_crystal(ro_local: vec3<f32>, rd_local: vec3<f32>, max_steps: i32) -> ve
     for (var i: i32 = 0; i < max_steps; i = i + 1) {
         let p = ro_local + rd_local * t;
         let d = sd_crystal(p);
-        if (d < 0.0008) {
+        if (d < 0.0012) {
             return vec2<f32>(1.0, t);
         }
-        t += d * 0.74;
+        t += d * 0.80;
         if (t > t_max) {
             break;
         }
@@ -366,15 +447,10 @@ fn shade_crystal_hit(
     let fresnel = 0.025 + 0.975 * pow(1.0 - ndotv, 4.8);
     let shoulder = 1.0 - smoothstep(0.55, 0.985, abs(n_local.z));
 
-    // Single full 3D-relief POM interior trace + fast optical chromatic dispersion on curved bevels
-    var interior_col = trace_crystal_interior(p_local, rd_local, 1.48, n_local);
-    if (!is_reflection && shoulder > 0.12) {
-        let disp_shift = n_local.xy * (0.018 * shoulder);
-        let c_r = sample_cover_local(p_local.xy + disp_shift, 0.025).r;
-        let c_b = sample_cover_local(p_local.xy - disp_shift, 0.025).b;
-        let disp = vec3<f32>(c_r, interior_col.g, c_b);
-        interior_col = mix(interior_col, disp, shoulder * 0.42);
-    }
+    // Physical Snell refraction + TIR internal wall mirroring + Cauchy RGB dispersion (computed inside trace_crystal_interior).
+    let high_e = params.audio_fx.z;
+    let beat_e = params.audio_fx.w;
+    let interior_col = trace_crystal_interior(p_local, rd_local, 1.54, n_local, is_reflection);
 
     let local_edge = sample_local_edge_color(p_local.xy);
     let refl_world = reflect(rd_world, n_world);
@@ -396,34 +472,71 @@ fn shade_crystal_hit(
     col += vec3<f32>(0.95, 0.98, 1.0) * (curved_crescent + wet_glint) + rim_tint * (rim_sheen * 0.55);
 
     if (!is_reflection) {
-        let prism_phase = dot(n_world, vec3<f32>(0.55, 0.72, 0.42)) * 5.0;
+        let prism_phase = dot(n_world, vec3<f32>(0.55, 0.72, 0.42)) * 4.6 + params.rot_row2.w * 0.35 * params.audio_motion.w;
         let prism_rgb = 0.5 + 0.5 * cos(prism_phase + vec3<f32>(0.0, 2.1, 4.2));
-        col += prism_rgb * shoulder * pow(1.0 - ndotv, 3.8) * 0.30;
+        let prism_gain = 0.24 + high_e * 0.12 + beat_e * 0.12;
+        col += prism_rgb * shoulder * pow(1.0 - ndotv, 3.8) * prism_gain;
     }
 
     col = col / (vec3<f32>(1.0) + col * 0.14);
     return col;
 }
 
-fn shade_ray(uv_ndc: vec2<f32>) -> vec4<f32> {
+struct RaySample {
+    rgba: vec4<f32>,
+    is_edge: bool,
+};
+
+fn shade_ray_ex(uv_ndc: vec2<f32>, detect_edge: bool) -> RaySample {
     let m = rot_matrix();
     let drag_off = params.offset_hover.xy;
     let hover_xy = params.offset_hover.zw;
     let hover_amt = params.viewport.z;
     let is_dark = params.tint_theme.w;
+    let bounce_y = params.audio_motion.x;
 
     let cam_pos = vec3<f32>(-drag_off.x, 0.04 - drag_off.y, 2.26);
+    let crystal_origin = vec3<f32>(0.0, bounce_y, 0.0);
     let fov = 2.16;
+    let px_factor = 2.0 / (fov * max(params.viewport.y, 1.0));
     let rd_world = normalize(vec3<f32>(uv_ndc.x, uv_ndc.y, -fov));
 
-    let ro_local = world_to_local(cam_pos, m);
+    let ro_local = world_to_local(cam_pos - crystal_origin, m);
     let rd_local = normalize(world_to_local(rd_world, m));
 
-    let primary = march_crystal(ro_local, rd_local, 44);
+    let primary = march_crystal_aa(ro_local, rd_local, 28, px_factor);
     if (primary.x > 0.5) {
         let p_local = ro_local + rd_local * primary.y;
         let col = shade_crystal_hit(p_local, rd_local, rd_world, m, hover_xy, hover_amt, false);
-        return vec4<f32>(linear_to_srgb(col), 1.0);
+        var edge = false;
+        if (detect_edge) {
+            let n_world = normalize(local_to_world(calc_normal(p_local), m));
+            let ndotv = abs(dot(n_world, -rd_world));
+            edge = (ndotv < 0.36) || (primary.z > 0.5);
+        }
+        return RaySample(vec4<f32>(linear_to_srgb(col), 1.0), edge);
+    }
+
+    // Zero-cost analytical atmospheric light scatter around the crystal (fades cleanly to 0 before stage border).
+    let stage_edge = max(abs(uv_ndc.x), abs(uv_ndc.y));
+    let stage_fade = smoothstep(0.95, 0.46, stage_edge);
+    let accent_lin = srgb_to_linear(params.tint_theme.xyz);
+    let scatter_srgb = linear_to_srgb(mix(accent_lin * 1.15, vec3<f32>(0.92, 0.96, 1.0), 0.16));
+    let audio_glow = 1.0 + params.audio_fx.x * 0.35 + params.audio_fx.w * 0.28;
+
+    var bg = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    if (stage_fade > 0.001) {
+        let p_aura = uv_ndc - vec2<f32>(drag_off.x * 0.95, bounce_y * 0.95);
+        var d_aura: f32;
+        if (params.rot_row0.w > 0.5) {
+            d_aura = length(p_aura) - 0.58;
+        } else {
+            d_aura = sd_squircle(p_aura, 0.60);
+        }
+        let halo_a = exp(-max(d_aura, 0.0) * 6.0) * stage_fade * mix(0.10, 0.22, is_dark) * audio_glow;
+        if (halo_a > 0.002) {
+            bg = vec4<f32>(scatter_srgb, clamp(halo_a, 0.0, 0.30));
+        }
     }
 
     let floor_y = -0.78;
@@ -434,36 +547,48 @@ fn shade_ray(uv_ndc: vec2<f32>) -> vec4<f32> {
             let fx = p_floor.x + drag_off.x;
             let fz = p_floor.z;
 
-            let shadow_d = length(vec2<f32>(fx * 1.15, fz * 1.45));
-            let shadow_alpha = exp(-shadow_d * shadow_d * 3.4) * mix(0.22, 0.40, is_dark);
+            // Shadow softens gently as the crystal breathes upward.
+            let lift_soft = 1.0 + max(bounce_y, 0.0) * 3.0;
+            let shadow_d = length(vec2<f32>(fx * 1.15, fz * 1.45)) / lift_soft;
+            let shadow_alpha = exp(-shadow_d * shadow_d * 3.4) * mix(0.22, 0.38, is_dark) / (1.0 + max(bounce_y, 0.0) * 1.5);
+
+            // Soft transmitted optical caustic light pool cast onto the satin floor beneath the crystal.
+            let caustic_d = length(vec2<f32>(fx * 0.90, (fz - 0.14) * 1.20));
+            let caustic_alpha = exp(-caustic_d * caustic_d * 2.5) * stage_fade * mix(0.09, 0.20, is_dark) * audio_glow;
 
             let refl_ro_world = vec3<f32>(p_floor.x, floor_y + 0.002, p_floor.z);
             let refl_rd_world = normalize(vec3<f32>(rd_world.x, -rd_world.y, rd_world.z));
-            let refl_ro_local = world_to_local(refl_ro_world, m);
+            let refl_ro_local = world_to_local(refl_ro_world - crystal_origin, m);
             let refl_rd_local = normalize(world_to_local(refl_rd_world, m));
 
-            let refl_hit = march_crystal(refl_ro_local, refl_rd_local, 24);
+            let refl_hit = march_crystal(refl_ro_local, refl_rd_local, 12);
             var refl_rgb = vec3<f32>(0.0);
             var refl_alpha = 0.0;
             if (refl_hit.x > 0.5) {
                 let p_refl = refl_ro_local + refl_rd_local * refl_hit.y;
                 let r_lin = shade_crystal_hit(p_refl, refl_rd_local, refl_rd_world, m, hover_xy, hover_amt, true);
                 refl_rgb = linear_to_srgb(r_lin);
-                let dist_fade = exp(-refl_hit.y * 2.15) * smoothstep(-0.99, -0.76, uv_ndc.y);
-                refl_alpha = clamp(dist_fade * mix(0.32, 0.38, is_dark), 0.0, 0.42);
+                let dist_fade = exp(-refl_hit.y * 1.95) * smoothstep(-0.99, -0.74, uv_ndc.y);
+                refl_alpha = clamp(dist_fade * mix(0.34, 0.44, is_dark), 0.0, 0.46);
             }
 
             let shadow_col = vec3<f32>(0.01, 0.02, 0.04);
-            let total_a = clamp(shadow_alpha + refl_alpha, 0.0, 0.68);
-            if (total_a > 0.002) {
-                let mix_t = refl_alpha / max(total_a, 0.001);
-                let out_rgb = mix(shadow_col, refl_rgb, clamp(mix_t, 0.0, 1.0));
-                return vec4<f32>(out_rgb, total_a);
+            let floor_a = clamp(shadow_alpha + refl_alpha + caustic_alpha, 0.0, 0.72);
+            if (floor_a > 0.002) {
+                let sr_a = shadow_alpha + refl_alpha;
+                let mix_t = refl_alpha / max(sr_a, 0.001);
+                var floor_rgb = mix(shadow_col, refl_rgb, clamp(mix_t, 0.0, 1.0));
+                let c_t = caustic_alpha / max(floor_a, 0.001);
+                floor_rgb = clamp(mix(floor_rgb, scatter_srgb, c_t) + scatter_srgb * caustic_alpha * 0.45, vec3<f32>(0.0), vec3<f32>(1.0));
+                // Composite floor over ambient atmospheric halo cleanly.
+                let out_a = floor_a + bg.a * (1.0 - floor_a);
+                let out_rgb = (floor_rgb * floor_a + bg.rgb * bg.a * (1.0 - floor_a)) / max(out_a, 0.001);
+                bg = vec4<f32>(clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(out_a, 0.0, 0.75));
             }
         }
     }
 
-    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    return RaySample(bg, detect_edge && (primary.z > 0.5));
 }
 
 @fragment
@@ -472,18 +597,20 @@ fn ps_crystal_cover(input: VsOut) -> @location(0) vec4<f32> {
     let base_ndc = vec2<f32>(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
     let step_ndc = inv_res * 2.0;
 
-    let o0 = vec2<f32>(-0.375, -0.125) * step_ndc;
-    let o1 = vec2<f32>( 0.125, -0.375) * step_ndc;
-    let o2 = vec2<f32>( 0.375,  0.125) * step_ndc;
-    let o3 = vec2<f32>(-0.125,  0.375) * step_ndc;
+    // Adaptive Edge-Only 4x Rotated-Grid SSAA:
+    // ~95% of pixels (crystal interior & empty background) execute 1 ray;
+    // only silhouette/rim pixels take 3 extra sub-pixel samples for razor-smooth edges.
+    let s0 = shade_ray_ex(base_ndc + vec2<f32>(-0.375, -0.125) * step_ndc, true);
+    if (!s0.is_edge) {
+        return s0.rgba;
+    }
 
-    let s0 = shade_ray(base_ndc + o0);
-    let s1 = shade_ray(base_ndc + o1);
-    let s2 = shade_ray(base_ndc + o2);
-    let s3 = shade_ray(base_ndc + o3);
+    let s1 = shade_ray_ex(base_ndc + vec2<f32>( 0.125, -0.375) * step_ndc, false).rgba;
+    let s2 = shade_ray_ex(base_ndc + vec2<f32>( 0.375,  0.125) * step_ndc, false).rgba;
+    let s3 = shade_ray_ex(base_ndc + vec2<f32>(-0.125,  0.375) * step_ndc, false).rgba;
 
-    let premul = s0.rgb * s0.a + s1.rgb * s1.a + s2.rgb * s2.a + s3.rgb * s3.a;
-    let a = (s0.a + s1.a + s2.a + s3.a) * 0.25;
+    let premul = s0.rgba.rgb * s0.rgba.a + s1.rgb * s1.a + s2.rgb * s2.a + s3.rgb * s3.a;
+    let a = (s0.rgba.a + s1.a + s2.a + s3.a) * 0.25;
     if (a <= 0.001) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }

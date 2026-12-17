@@ -24,14 +24,20 @@ use crate::gpu_fx::{self, CrystalRenderParams};
 use crate::image_cache::LruImageCache;
 use crate::ui::widgets::{device_scale, img_resource, scale, sz};
 
-/// Logical stage size (gives bold ~210px hero crystal presence plus breathing room for reflection & drag).
+/// Default logical stage size for track-list headers.
 pub const CRYSTAL_STAGE_PX: f32 = 264.0;
-const MIN_RENDER_PX: u32 = 280;
-const MAX_RENDER_PX: u32 = 448;
+const MIN_RENDER_PX: u32 = 128;
+/// 576 px (multiple of 64) keeps edges razor-sharp on HiDPI displays while
+/// adaptive edge-only 4x RGSS + 0-pow SDF keeps iGPU utilization very low.
+const MAX_RENDER_PX: u32 = 576;
+/// Calm ambient cadence (~36 FPS) for slow sculptural music drift; active hover/drag/spring
+/// still renders immediately at full display refresh rate.
+const AMBIENT_FRAME_INTERVAL: Duration = Duration::from_millis(28);
 
 /// Iconic Longhorn / Frutiger Aero resting showcase angle (horizontal yaw + gentle fixed pitch).
 const HERO_YAW: f32 = 0.28;
 const FIXED_PITCH: f32 = 0.08;
+const FRONT_PITCH: f32 = 0.02;
 
 /// Nonlinear underdamped spring parameters for page-switch & reset bounce (~18% overshoot, ~0.75s settle).
 const SPRING_STIFFNESS: f32 = 185.0;
@@ -50,6 +56,21 @@ pub struct CrystalSpec {
     pub cover_url: Option<String>,
     pub round_shape: bool,
     pub content: CrystalContent,
+    /// Logical stage size in design pixels (scales with UI zoom).
+    pub stage_px: u32,
+    /// Target cover CDN request size in logical pixels.
+    pub cover_fetch_px: u32,
+    /// Force dark-surface lighting (used on the immersive now-playing page even in Light theme).
+    pub force_dark: bool,
+    /// Face straight forward (`yaw = 0`) at rest instead of the angled Longhorn showcase pose.
+    pub face_front: bool,
+    /// Enable drag/rotate/gaze interactions. `false` for passive thumbnails (e.g. player bar)
+    /// so pointer events pass straight through to the parent button.
+    pub interactive: bool,
+    /// Play the nonlinear twist-and-bounce spring on initial creation.
+    pub animate_on_init: bool,
+    /// Continuously orbit, breathe, and bounce to live audio telemetry.
+    pub music_reactive: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,15 +79,63 @@ enum DragMode {
     Translate,
 }
 
-/// Build crystal-to-world 3x3 rotation matrix from horizontal `yaw` and fixed `pitch`.
-fn rot_yaw_pitch(yaw: f32, pitch: f32) -> [[f32; 3]; 3] {
-    let (sy, cy) = yaw.sin_cos();
-    let (sp, cp) = pitch.sin_cos();
-    [
-        [cy, sy * sp, sy * cp],
-        [0.0, cp, -sp],
-        [-sy, cy * sp, cy * cp],
-    ]
+/// Unit quaternion `[x, y, z, w]` for gimbal-lock-free camera-space rotation composition.
+#[derive(Clone, Copy, Debug)]
+struct Quat {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+impl Quat {
+    #[inline]
+    fn from_x(angle: f32) -> Self {
+        let (s, c) = (angle * 0.5).sin_cos();
+        Self { x: s, y: 0.0, z: 0.0, w: c }
+    }
+
+    #[inline]
+    fn from_y(angle: f32) -> Self {
+        let (s, c) = (angle * 0.5).sin_cos();
+        Self { x: 0.0, y: s, z: 0.0, w: c }
+    }
+
+    #[inline]
+    fn from_z(angle: f32) -> Self {
+        let (s, c) = (angle * 0.5).sin_cos();
+        Self { x: 0.0, y: 0.0, z: s, w: c }
+    }
+
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        Self {
+            x: self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
+            y: self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
+            z: self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
+            w: self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
+        }
+    }
+
+    /// Convert to a row-major 3x3 crystal-to-world rotation matrix.
+    #[inline]
+    fn to_mat3(self) -> [[f32; 3]; 3] {
+        let (x, y, z, w) = (self.x, self.y, self.z, self.w);
+        let xx = x * x;
+        let yy = y * y;
+        let zz = z * z;
+        let xy = x * y;
+        let xz = x * z;
+        let yz = y * z;
+        let wx = w * x;
+        let wy = w * y;
+        let wz = w * z;
+        [
+            [1.0 - 2.0 * (yy + zz), 2.0 * (xy - wz), 2.0 * (xz + wy)],
+            [2.0 * (xy + wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz - wx)],
+            [2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy)],
+        ]
+    }
 }
 
 /// Shortest signed angular difference `target - current` wrapped into `[-PI, PI]`.
@@ -182,11 +251,28 @@ pub struct CrystalCoverView {
     /// Elastic 2D drag offset in view space (`-0.34..0.34`).
     drag_offset: [f32; 2],
     drag_vel: [f32; 2],
-    /// Smooth hover cursor (`-1..1`) and hover blend (`0..1`).
+    /// Smooth window-wide pointer tracking (`-1..1`) and active gaze blend (`0..1`).
     hovered: bool,
+    pointer_seen: bool,
     hover_target: [f32; 2],
     hover_pos: [f32; 2],
     hover_amount: f32,
+    /// Smooth focus hierarchy weight (`0.0` = ambient music orbit, `1.0` = direct hover/drag).
+    focus_blend: f32,
+    /// Real-time music-reactive orbital motion, beat spring bounce, and floor caustic ripple.
+    music_blend: f32,
+    music_clock: f32,
+    audio_bass: f32,
+    audio_mid: f32,
+    audio_high: f32,
+    beat_pulse: f32,
+    last_beat_seq: u32,
+    bounce_y: f32,
+    bounce_vel: f32,
+    beat_tilt_x: f32,
+    beat_tilt_z: f32,
+    ripple_phase: f32,
+    ripple_amp: f32,
     /// Last rendered frame & cache signature.
     rendered: Option<Arc<RenderImage>>,
     retired: Vec<Arc<RenderImage>>,
@@ -196,16 +282,30 @@ pub struct CrystalCoverView {
     last_theme_sig: u64,
     dirty: bool,
     last_tick: Instant,
+    last_gpu_render: Option<Instant>,
     started_at: Instant,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl CrystalCoverView {
-    pub fn new(spec: CrystalSpec) -> Self {
+    fn rest_yaw(&self) -> f32 {
+        if self.spec.face_front { 0.0 } else { HERO_YAW }
+    }
+
+    fn rest_pitch(&self) -> f32 {
+        if self.spec.face_front {
+            FRONT_PITCH
+        } else {
+            FIXED_PITCH
+        }
+    }
+
+    pub fn new(spec: CrystalSpec, cx: &mut Context<Self>) -> Self {
         let now = Instant::now();
+        let initial_yaw = if spec.face_front { 0.0 } else { HERO_YAW };
         let mut view = Self {
             spec,
-            yaw: HERO_YAW,
+            yaw: initial_yaw,
             vel_yaw: 0.0,
             spring_target_yaw: None,
             drag_mode: None,
@@ -214,9 +314,24 @@ impl CrystalCoverView {
             drag_offset: [0.0, 0.0],
             drag_vel: [0.0, 0.0],
             hovered: false,
+            pointer_seen: false,
             hover_target: [0.0, 0.0],
             hover_pos: [0.0, 0.0],
             hover_amount: 0.0,
+            focus_blend: 0.0,
+            music_blend: 0.0,
+            music_clock: 0.0,
+            audio_bass: 0.0,
+            audio_mid: 0.0,
+            audio_high: 0.0,
+            beat_pulse: 0.0,
+            last_beat_seq: mono_audio::live_audio_energy().beat_seq,
+            bounce_y: 0.0,
+            bounce_vel: 0.0,
+            beat_tilt_x: 0.0,
+            beat_tilt_z: 0.0,
+            ripple_phase: 1.0,
+            ripple_amp: 0.0,
             rendered: None,
             retired: Vec::new(),
             last_cover_key: 0,
@@ -225,21 +340,45 @@ impl CrystalCoverView {
             last_theme_sig: 0,
             dirty: true,
             last_tick: now,
+            last_gpu_render: None,
             started_at: now,
             bounds: Rc::new(Cell::new(None)),
         };
-        view.trigger_entrance_spring();
+        let should_animate = view.spec.animate_on_init;
+        if should_animate {
+            view.trigger_entrance_spring();
+        }
+        cx.on_release(|view, cx| {
+            let mut to_drop = std::mem::take(&mut view.retired);
+            if let Some(img) = view.rendered.take() {
+                to_drop.push(img);
+            }
+            if !to_drop.is_empty() {
+                cx.defer(move |cx| {
+                    for img in to_drop {
+                        cx.drop_image(img, None);
+                    }
+                });
+            }
+        })
+        .detach();
         view
+    }
+
+    /// Return the latest GPU-rendered 3D crystal frame (used for seamless shared-element flight).
+    pub fn rendered_frame(&self) -> Option<Arc<RenderImage>> {
+        self.rendered.clone()
     }
 
     /// Trigger the nonlinear twist-and-bounce entrance animation when entering or switching pages.
     fn trigger_entrance_spring(&mut self) {
+        let target = self.rest_yaw();
         self.drag_mode = None;
         self.last_pointer = None;
-        // Start slightly twisted away with an impulse so it swings past HERO_YAW and springs back.
-        self.yaw = HERO_YAW - 0.54;
+        // Start slightly twisted away with an impulse so it swings past rest_yaw and springs back.
+        self.yaw = target - 0.54;
         self.vel_yaw = 4.6;
-        self.spring_target_yaw = Some(HERO_YAW);
+        self.spring_target_yaw = Some(target);
         self.drag_offset = [-0.055, 0.015];
         self.drag_vel = [0.22, -0.06];
         self.last_tick = Instant::now();
@@ -253,7 +392,7 @@ impl CrystalCoverView {
         }
         let route_changed = self.spec.route_key != spec.route_key;
         self.spec = spec;
-        if route_changed {
+        if route_changed && self.spec.interactive {
             self.trigger_entrance_spring();
         } else {
             self.dirty = true;
@@ -261,9 +400,9 @@ impl CrystalCoverView {
         cx.notify();
     }
 
-    fn drain_retired(&mut self, cx: &mut App) {
+    fn drain_retired(&mut self, window: &mut Window, cx: &mut App) {
         for img in self.retired.drain(..) {
-            cx.drop_image(img, None);
+            cx.drop_image(img, Some(window));
         }
     }
 
@@ -274,12 +413,12 @@ impl CrystalCoverView {
                 .last_click_at
                 .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(320))
         {
-            // Double-click: nonlinear spring bounce back to the iconic hero showcase angle.
+            // Double-click: nonlinear spring bounce back to the resting angle.
             self.last_click_at = None;
             self.drag_mode = None;
             self.last_pointer = None;
             self.vel_yaw = 0.0;
-            self.spring_target_yaw = Some(HERO_YAW);
+            self.spring_target_yaw = Some(self.rest_yaw());
             self.dirty = true;
             self.last_tick = now;
             cx.notify();
@@ -345,14 +484,14 @@ impl CrystalCoverView {
             if !self.hovered {
                 // Pointer already left the crystal while dragging: stop spin and spring back to rest.
                 self.vel_yaw = 0.0;
-                self.spring_target_yaw = Some(HERO_YAW);
+                self.spring_target_yaw = Some(self.rest_yaw());
             }
             self.dirty = true;
             cx.notify();
         }
     }
 
-    fn update_hover_pointer(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    fn update_window_pointer(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(b) = self.bounds.get() else {
             return;
         };
@@ -361,12 +500,21 @@ impl CrystalCoverView {
         if w <= 1.0 || h <= 1.0 {
             return;
         }
-        let lx: f32 = (pos.x - b.origin.x).into();
-        let ly: f32 = (pos.y - b.origin.y).into();
-        let nx = ((lx / w) * 2.0 - 1.0).clamp(-1.0, 1.0);
-        let ny = ((ly / h) * 2.0 - 1.0).clamp(-1.0, 1.0);
-        if (nx - self.hover_target[0]).abs() > 0.008 || (ny - self.hover_target[1]).abs() > 0.008 {
+        let cx_pos: f32 = f32::from(b.origin.x) + w * 0.5;
+        let cy_pos: f32 = f32::from(b.origin.y) + h * 0.5;
+        let px: f32 = pos.x.into();
+        let py: f32 = pos.y.into();
+        // Smooth hyperbolic saturation across the whole window for subtle, gentle tracking.
+        let nx = ((px - cx_pos) / (w * 1.8)).tanh();
+        let ny = ((py - cy_pos) / (h * 1.8)).tanh();
+        let newly_seen = !self.pointer_seen;
+        self.pointer_seen = true;
+        if newly_seen
+            || (nx - self.hover_target[0]).abs() > 0.006
+            || (ny - self.hover_target[1]).abs() > 0.006
+        {
             self.hover_target = [nx, ny];
+            self.last_tick = Instant::now();
             self.dirty = true;
             cx.notify();
         }
@@ -439,30 +587,122 @@ impl CrystalCoverView {
             self.dirty = true;
         }
 
-        // 4. Smooth hover specular & subtle horizontal parallax blend.
-        let target_amt = if self.hovered || self.drag_mode.is_some() {
+        // 4. Smooth window-wide pointer-following gaze & direct-hover focus hierarchy.
+        let target_amt = if self.pointer_seen || self.hovered || self.drag_mode.is_some() {
             1.0
         } else {
             0.0
         };
-        let target_pos = if self.hovered {
+        let target_focus = if self.hovered || self.drag_mode.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        let target_pos = if self.pointer_seen || self.hovered {
             self.hover_target
         } else {
             [0.0, 0.0]
         };
-        let h_t = 1.0 - (-dt * 12.0).exp();
+        let h_t = 1.0 - (-dt * 11.0).exp();
+        let f_t = 1.0 - (-dt * 8.0).exp();
         if (self.hover_amount - target_amt).abs() > 0.004
+            || (self.focus_blend - target_focus).abs() > 0.004
             || (self.hover_pos[0] - target_pos[0]).abs() > 0.004
             || (self.hover_pos[1] - target_pos[1]).abs() > 0.004
         {
             self.hover_amount += (target_amt - self.hover_amount) * h_t;
+            self.focus_blend += (target_focus - self.focus_blend) * f_t;
             self.hover_pos[0] += (target_pos[0] - self.hover_pos[0]) * h_t;
             self.hover_pos[1] += (target_pos[1] - self.hover_pos[1]) * h_t;
             self.dirty = true;
             animating = true;
         } else {
             self.hover_amount = target_amt;
+            self.focus_blend = target_focus;
             self.hover_pos = target_pos;
+        }
+
+        // 5. Music-reactive orbital spin, harmonic breathing, beat spring bounce & floor caustic ripple.
+        let target_music = if self.spec.music_reactive && !super::motion::reduced_motion() {
+            1.0
+        } else {
+            0.0
+        };
+        let blend_rate = if target_music > self.music_blend {
+            3.2
+        } else {
+            2.4
+        };
+        let blend_t = 1.0 - (-dt * blend_rate).exp();
+        self.music_blend += (target_music - self.music_blend) * blend_t;
+        if self.music_blend < 0.003 && target_music == 0.0 {
+            self.music_blend = 0.0;
+        }
+
+        if self.music_blend > 0.0 || self.bounce_y.abs() > 0.0008 || self.ripple_amp > 0.004 {
+            let energy = if target_music > 0.5 {
+                mono_audio::live_audio_energy()
+            } else {
+                mono_audio::AudioEnergy {
+                    beat_seq: self.last_beat_seq,
+                    ..Default::default()
+                }
+            };
+
+            let e_smooth = 1.0 - (-dt * 8.0).exp();
+            self.audio_bass += (energy.bass * self.music_blend - self.audio_bass) * e_smooth;
+            self.audio_mid += (energy.mid * self.music_blend - self.audio_mid) * e_smooth;
+            self.audio_high += (energy.high * self.music_blend - self.audio_high) * e_smooth;
+
+            // Softly absorb beat transients into a viscous optical pulse (never a jarring hop).
+            if energy.beat_seq != self.last_beat_seq {
+                self.last_beat_seq = energy.beat_seq;
+                let strength = energy.beat.clamp(0.20, 1.0) * self.music_blend;
+                if strength > 0.08 {
+                    self.beat_pulse = (self.beat_pulse + strength * 0.45).min(0.85);
+                }
+            }
+
+            // Silky exponential decay for optical beat pulse.
+            self.beat_pulse *= (-dt * 3.6).exp();
+            if self.beat_pulse < 0.004 {
+                self.beat_pulse = 0.0;
+            }
+            self.beat_tilt_x = 0.0;
+            self.beat_tilt_z = 0.0;
+            self.ripple_amp = 0.0;
+            self.ripple_phase = 1.0;
+
+            // Critically-damped viscous buoyancy: smooth, clearly legible zero-gravity float
+            // that swells organically with bass without any cartoonish hop.
+            let target_buoyancy =
+                (self.audio_bass * 0.032 + self.beat_pulse * 0.018) * self.music_blend;
+            let sub_dt = dt * 0.5;
+            for _ in 0..2 {
+                let err = target_buoyancy - self.bounce_y;
+                let acc = 34.0 * err - 11.8 * self.bounce_vel;
+                self.bounce_vel += acc * sub_dt;
+                self.bounce_y += self.bounce_vel * sub_dt;
+            }
+            if self.bounce_y.abs() < 0.0003 && self.bounce_vel.abs() < 0.001 && target_buoyancy == 0.0
+            {
+                self.bounce_y = 0.0;
+                self.bounce_vel = 0.0;
+            }
+
+            // Calm gallery-turntable orbital spin (~32-40s per full revolution) that
+            // smoothly yields when the user hovers directly over the crystal.
+            let orbit_yield = 1.0 - self.focus_blend * 0.85;
+            self.music_clock += dt * self.music_blend * orbit_yield;
+            if self.drag_mode.is_none() && self.spring_target_yaw.is_none() {
+                let spin_rate = (0.14 + self.audio_bass * 0.090 + self.audio_mid * 0.045)
+                    * self.music_blend
+                    * orbit_yield;
+                self.yaw = (self.yaw + spin_rate * dt).rem_euclid(TAU);
+            }
+
+            self.dirty = true;
+            animating = true;
         }
 
         animating
@@ -478,12 +718,16 @@ impl Drop for CrystalCoverView {
 
 impl Render for CrystalCoverView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.drain_retired(cx);
+        self.drain_retired(window, cx);
+        if !window.is_window_active() && self.pointer_seen && self.drag_mode.is_none() {
+            self.pointer_seen = false;
+            self.hover_target = [0.0, 0.0];
+        }
         let mut needs_frame = self.step_physics();
 
         let theme = cx.theme();
         let primary_rgba = theme.primary.to_rgb();
-        let is_dark = theme.is_dark();
+        let is_dark = self.spec.force_dark || theme.is_dark();
         let accent_rgb = [primary_rgba.r, primary_rgba.g, primary_rgba.b];
         let theme_sig = ((accent_rgb[0] * 255.0) as u64)
             | (((accent_rgb[1] * 255.0) as u64) << 8)
@@ -494,7 +738,8 @@ impl Render for CrystalCoverView {
             self.dirty = true;
         }
 
-        let render_px = ((CRYSTAL_STAGE_PX * scale() * device_scale()).round() as u32)
+        let stage_px = (self.spec.stage_px as f32).max(48.0);
+        let render_px = ((stage_px * scale() * device_scale()).round() as u32)
             .clamp(MIN_RENDER_PX, MAX_RENDER_PX);
         if render_px != self.last_render_px {
             self.last_render_px = render_px;
@@ -509,7 +754,8 @@ impl Render for CrystalCoverView {
         if self.spec.content == CrystalContent::Cover
             && let Some(url) = self.spec.cover_url.as_deref()
         {
-            let resource = img_resource(url, 240.0 * scale());
+            let fetch_px = (self.spec.cover_fetch_px as f32).max(48.0);
+            let resource = img_resource(url, fetch_px * scale());
             let canonical = hash_str(url);
             if let Some(Ok((img, opacity))) =
                 LruImageCache::artwork(&resource, Some(canonical), window, cx)
@@ -532,21 +778,61 @@ impl Render for CrystalCoverView {
             self.dirty = true;
         }
 
-        if self.dirty || self.rendered.is_none() {
-            // Tilt & lean smoothly toward the mouse pointer direction while hovering;
-            // dragging remains strictly horizontal Y-axis rotation.
+        // During calm ambient music animation, pace GPU raymarching + readback to ~36 FPS
+        // so integrated GPUs stay cool. Active hover/drag/spring renders immediately at full Hz.
+        let high_priority = self.rendered.is_none()
+            || self.hovered
+            || self.drag_mode.is_some()
+            || self.spring_target_yaw.is_some()
+            || cover_fade < 1.0;
+        let cadence_ready = high_priority
+            || self
+                .last_gpu_render
+                .is_none_or(|t| t.elapsed() >= AMBIENT_FRAME_INTERVAL);
+
+        if (self.dirty || self.rendered.is_none()) && cadence_ready {
+            // Compose rotations in camera/world space via unit quaternions:
+            //   Q_final = Q_screen_tilt * Q_nutation * Q_orbit
+            // Screen-space mouse tilt is left-multiplied so moving the cursor up/down/left/right
+            // ALWAYS tilts the crystal toward the user's eye regardless of 360° orbital yaw.
             let hover_k = if self.drag_mode.is_none() {
                 self.hover_amount
             } else {
                 0.0
             };
-            let effective_yaw = self.yaw + self.hover_pos[0] * 0.24 * hover_k;
-            let effective_pitch = FIXED_PITCH + self.hover_pos[1] * 0.16 * hover_k;
-            let final_rot = rot_yaw_pitch(effective_yaw, effective_pitch);
+            // Focus hierarchy: when cursor hovers the crystal directly (`focus_blend -> 1`),
+            // ambient nutation smoothly yields to interactive camera-space tilt.
+            let ambient_yield = 1.0 - self.focus_blend * 0.85;
+            let bounce_yield = 1.0 - self.focus_blend * 0.65;
+
+            let nutation_pitch =
+                (self.music_clock * 0.52).sin() * 0.024 * self.music_blend * ambient_yield;
+            let nutation_roll =
+                (self.music_clock * 0.36 + 1.1).sin() * 0.018 * self.music_blend * ambient_yield;
+
+            // Subtle ambient window gaze (0.028 rad) ramps smoothly to full interactive tilt
+            // (0.15 / 0.11 rad) when hovering the crystal directly.
+            let tilt_yaw_gain = 0.028 + 0.122 * self.focus_blend;
+            let tilt_pitch_gain = 0.020 + 0.090 * self.focus_blend;
+            let mouse_yaw = self.hover_pos[0] * tilt_yaw_gain * hover_k;
+            let mouse_pitch = self.hover_pos[1] * tilt_pitch_gain * hover_k;
+
+            let q_orbit = Quat::from_y(self.yaw);
+            let q_nutation =
+                Quat::from_x(self.rest_pitch() + nutation_pitch).mul(Quat::from_z(nutation_roll));
+            let q_screen_tilt = Quat::from_x(mouse_pitch).mul(Quat::from_y(mouse_yaw));
+            let final_rot = q_screen_tilt.mul(q_nutation).mul(q_orbit).to_mat3();
+
+            // Suppress pointer-driven positional shift during music-reactive mode so cursor
+            // movement never fights the vertical buoyancy drift.
+            let pos_gaze_scale = (1.0 - self.music_blend) * 0.018 * hover_k;
             let effective_offset = [
-                self.drag_offset[0] + self.hover_pos[0] * 0.045 * hover_k,
-                self.drag_offset[1] - self.hover_pos[1] * 0.045 * hover_k,
+                self.drag_offset[0] + self.hover_pos[0] * pos_gaze_scale,
+                self.drag_offset[1] - self.hover_pos[1] * pos_gaze_scale,
             ];
+            let levitate_y = (self.music_clock * 0.95).sin() * 0.015 * self.music_blend;
+            let total_bounce_y =
+                ((self.bounce_y + levitate_y) * bounce_yield).clamp(-0.024, 0.058);
 
             let content_mode = match self.spec.content {
                 CrystalContent::Cover => {
@@ -578,6 +864,18 @@ impl Render for CrystalCoverView {
                 cover_fade,
                 accent_rgb: crystal_tint_rgb,
                 is_dark,
+                audio_fx: [
+                    self.audio_bass,
+                    self.audio_mid,
+                    self.audio_high,
+                    self.beat_pulse,
+                ],
+                audio_motion: [
+                    total_bounce_y,
+                    self.ripple_phase,
+                    self.ripple_amp,
+                    self.music_blend,
+                ],
             };
 
             let cover_slice = cover_img.as_ref().and_then(|img| {
@@ -594,80 +892,99 @@ impl Render for CrystalCoverView {
                 if let Some(prev) = self.rendered.replace(next_frame) {
                     self.retired.push(prev);
                 }
+                self.last_gpu_render = Some(Instant::now());
             }
             self.dirty = false;
+        } else if self.dirty {
+            // Deferred to the next ~60 Hz slot; keep animation frames ticking.
+            needs_frame = true;
         }
 
         if needs_frame {
             window.request_animation_frame();
         }
 
+        let interactive = self.spec.interactive;
         let bounds_measure = self.bounds.clone();
         let is_dragging = self.drag_mode.is_some();
         let entity_for_global = cx.entity().clone();
 
-        div()
-            .id("crystal-cover-stage")
+        let base = div()
+            .id(("crystal-cover-stage", cx.entity_id()))
             .relative()
-            .size(sz(CRYSTAL_STAGE_PX))
-            .flex_none()
-            .cursor(if is_dragging {
-                CursorStyle::ClosedHand
-            } else {
-                CursorStyle::OpenHand
-            })
-            .on_hover(cx.listener(|this, &hovered, _, cx| {
-                this.hovered = hovered;
-                this.last_tick = Instant::now();
-                if !hovered && this.drag_mode.is_none() {
-                    // Mouse left the crystal: stop any ongoing rotation and spring back to the default angle.
-                    this.vel_yaw = 0.0;
-                    this.spring_target_yaw = Some(HERO_YAW);
-                }
-                this.dirty = true;
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    let mode = if ev.modifiers.shift {
-                        DragMode::Translate
-                    } else {
-                        DragMode::Rotate
-                    };
-                    this.start_drag(mode, ev.position, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.start_drag(DragMode::Translate, ev.position, cx);
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.drag_mode.is_none() {
-                    this.update_hover_pointer(ev.position, cx);
-                }
-            }))
-            .child(
-                canvas(
-                    move |b, _, _| {
-                        bounds_measure.set(Some(b));
-                    },
-                    move |_, _, window, _| {
-                        if !is_dragging {
-                            return;
-                        }
-                        let ent_move = entity_for_global.clone();
-                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Bubble {
-                                ent_move.update(cx, |this, cx| {
+            .size(sz(stage_px))
+            .flex_none();
+
+        if !interactive {
+            return base
+                .when_some(self.rendered.clone(), |d, frame| {
+                    d.child(
+                        img(frame)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                })
+                .into_any_element();
+        }
+
+        base.cursor(if is_dragging {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        })
+        .on_hover(cx.listener(|this, &hovered, _, cx| {
+            this.hovered = hovered;
+            this.last_tick = Instant::now();
+            if !hovered && this.drag_mode.is_none() {
+                // Mouse left the crystal: stop any ongoing rotation and spring back to the default angle.
+                this.vel_yaw = 0.0;
+                this.spring_target_yaw = Some(this.rest_yaw());
+            }
+            this.dirty = true;
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                let mode = if ev.modifiers.shift {
+                    DragMode::Translate
+                } else {
+                    DragMode::Rotate
+                };
+                this.start_drag(mode, ev.position, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.start_drag(DragMode::Translate, ev.position, cx);
+            }),
+        )
+        .child(
+            canvas(
+                move |b, _, _| {
+                    bounds_measure.set(Some(b));
+                },
+                move |_, _, window, _| {
+                    // Track pointer movement across the entire window so the crystal
+                    // continuously leans toward wherever the mouse moves on screen.
+                    let ent_move = entity_for_global.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            ent_move.update(cx, |this, cx| {
+                                if this.drag_mode.is_some() {
                                     this.handle_drag_move(ev.position, cx);
-                                });
-                            }
-                        });
+                                } else {
+                                    this.update_window_pointer(ev.position, cx);
+                                }
+                            });
+                        }
+                    });
+                    if is_dragging {
                         let ent_up = entity_for_global.clone();
                         window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Bubble {
@@ -676,20 +993,44 @@ impl Render for CrystalCoverView {
                                 });
                             }
                         });
-                    },
-                )
-                .absolute()
-                .inset_0()
-                .size_full(),
+                    }
+                },
             )
-            .when_some(self.rendered.clone(), |d, frame| {
-                d.child(
-                    img(frame)
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
-                )
-            })
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .when_some(self.rendered.clone(), |d, frame| {
+            d.child(
+                img(frame)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            )
+        })
+        .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Quat;
+
+    #[test]
+    fn camera_space_tilt_does_not_invert_at_half_turn() {
+        let pitch = 0.25_f32;
+        let q_tilt = Quat::from_x(pitch);
+
+        // Apply camera-space pitch around world X to the crystal's top vector `(0, 1, 0)`
+        // at both `yaw = 0` and `yaw = PI`. The world-space Z tilt must have the same sign!
+        let m0 = q_tilt.mul(Quat::from_y(0.0)).to_mat3();
+        let m180 = q_tilt.mul(Quat::from_y(std::f32::consts::PI)).to_mat3();
+
+        // Column 1 is the transformed local +Y axis in world space.
+        let top_z_0 = m0[2][1];
+        let top_z_180 = m180[2][1];
+        assert!((top_z_0 - top_z_180).abs() < 1e-5);
+        assert!(top_z_0 > 0.2);
     }
 }

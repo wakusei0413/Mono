@@ -166,10 +166,10 @@ impl BackdropFrame {
         self.mesh.clone()
     }
 
-    fn drop_atlas_images(self, cx: &mut App) {
-        cx.drop_image(self.mesh, None);
+    fn drop_atlas_images(self, mut window: Option<&mut Window>, cx: &mut App) {
+        cx.drop_image(self.mesh, window.as_deref_mut());
         if let Some(image) = self.glass {
-            cx.drop_image(image, None);
+            cx.drop_image(image, window);
         }
     }
 }
@@ -233,7 +233,7 @@ impl BackdropController {
         cx: &mut Context<V>,
         apply: fn(&mut V) -> &mut BackdropController,
     ) {
-        self.drain_retired(cx);
+        self.drain_retired(Some(window), cx);
         self.wanted_key = cover_url.map(str::to_string);
 
         let Some(url) = cover_url else {
@@ -241,7 +241,7 @@ impl BackdropController {
             if self.active_key.is_some() {
                 let target = self.default_image.clone();
                 self.active_key = None;
-                self.transition_to(target, cx);
+                self.transition_to(target, Some(window), cx);
             }
             return;
         };
@@ -255,7 +255,7 @@ impl BackdropController {
             let target = cached.clone();
             self.active_key = Some(url.to_string());
             self.in_flight = None;
-            self.transition_to(target, cx);
+            self.transition_to(target, Some(window), cx);
             return;
         }
 
@@ -300,7 +300,7 @@ impl BackdropController {
                     && ctrl.active_key.as_deref() != Some(url_owned.as_str())
                 {
                     ctrl.active_key = Some(url_owned);
-                    ctrl.transition_to(image, cx);
+                    ctrl.transition_to(image, Some(window), cx);
                     cx.notify();
                 }
             });
@@ -308,7 +308,7 @@ impl BackdropController {
         .detach();
     }
 
-    fn transition_to(&mut self, next: BackdropFrame, cx: &mut App) {
+    fn transition_to(&mut self, next: BackdropFrame, window: Option<&mut Window>, cx: &mut App) {
         if self.current.mesh.id == next.mesh.id {
             return;
         }
@@ -322,7 +322,7 @@ impl BackdropController {
         if let Some((old_prev, _)) = self.previous.replace((prev, Instant::now()))
             && !self.is_cached_id(old_prev.mesh.id)
         {
-            old_prev.drop_atlas_images(cx);
+            old_prev.drop_atlas_images(window, cx);
         }
         self.last_flow_at = None;
     }
@@ -333,11 +333,11 @@ impl BackdropController {
             || self.cache.values().any(|(img, _)| img.mesh.id == id)
     }
 
-    fn drain_retired(&mut self, cx: &mut App) {
+    fn drain_retired(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
         let retired = std::mem::take(&mut self.retired_frames);
         for frame in retired {
             if !self.is_cached_id(frame.mesh.id) {
-                frame.drop_atlas_images(cx);
+                frame.drop_atlas_images(window.as_deref_mut(), cx);
             }
         }
     }
@@ -352,7 +352,7 @@ impl BackdropController {
         cx: &mut Context<V>,
         apply: fn(&mut V) -> &mut BackdropController,
     ) {
-        self.drain_retired(cx);
+        self.drain_retired(Some(window), cx);
         if !crate::gpu_fx::is_available() {
             return;
         }
@@ -381,15 +381,15 @@ impl BackdropController {
 
         cx.spawn_in(window, async move |this, cx| {
             let next_live = bg_task.await;
-            let _ = this.update_in(cx, |view, _window, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 let ctrl = apply(view);
                 ctrl.flow_in_flight = false;
                 if ctrl.current.mesh.id != expected_id {
-                    next_live.drop_atlas_images(cx);
+                    next_live.drop_atlas_images(Some(window), cx);
                     return;
                 }
                 if let Some(old_live) = ctrl.live_frame.replace(next_live) {
-                    old_live.drop_atlas_images(cx);
+                    old_live.drop_atlas_images(Some(window), cx);
                 }
                 cx.notify();
             });
@@ -398,11 +398,11 @@ impl BackdropController {
     }
 
     /// Stop flowing frames and release any ephemeral animated GPU texture.
-    pub fn pause_flow(&mut self, cx: &mut App) {
-        self.drain_retired(cx);
+    pub fn pause_flow(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        self.drain_retired(window.as_deref_mut(), cx);
         self.last_flow_at = None;
         if let Some(live) = self.live_frame.take() {
-            live.drop_atlas_images(cx);
+            live.drop_atlas_images(window, cx);
         }
     }
 
@@ -410,7 +410,7 @@ impl BackdropController {
         &mut self,
         key: String,
         image: BackdropFrame,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) {
         self.cache.insert(key, (image, Instant::now()));
@@ -427,14 +427,14 @@ impl BackdropController {
                 break;
             };
             if let Some((evicted, _)) = self.cache.remove(&evict_key) {
-                evicted.drop_atlas_images(cx);
+                evicted.drop_atlas_images(Some(window), cx);
             }
         }
     }
 
     /// Drop cached backdrop textures other than the active one when hidden.
-    pub fn trim_background(&mut self, cx: &mut App) {
-        self.pause_flow(cx);
+    pub fn trim_background(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        self.pause_flow(window.as_deref_mut(), cx);
         let current_id = self.current.mesh.id;
         let prev_id = self.previous.as_ref().map(|(img, _)| img.mesh.id);
         let drop_keys: Vec<String> = self
@@ -445,7 +445,7 @@ impl BackdropController {
             .collect();
         for key in drop_keys {
             if let Some((evicted, _)) = self.cache.remove(&key) {
-                evicted.drop_atlas_images(cx);
+                evicted.drop_atlas_images(window.as_deref_mut(), cx);
             }
         }
         self.cache.shrink_to_fit();

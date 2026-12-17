@@ -40,6 +40,10 @@ pub struct CrystalRenderParams {
     /// Theme accent color in sRGB (`0.0..1.0`).
     pub accent_rgb: [f32; 3],
     pub is_dark: bool,
+    /// Real-time audio telemetry: `[bass, mid, high, beat_pulse]` (`0.0..=1.0`).
+    pub audio_fx: [f32; 4],
+    /// Sculptural motion: `[bounce_y, ripple_phase, ripple_amp, music_active]`.
+    pub audio_motion: [f32; 4],
 }
 
 #[repr(C)]
@@ -51,6 +55,8 @@ struct CrystalUniforms {
     offset_hover: [f32; 4],
     tint_theme: [f32; 4],
     viewport: [f32; 4],
+    audio_fx: [f32; 4],
+    audio_motion: [f32; 4],
 }
 
 struct CrystalTarget {
@@ -911,6 +917,8 @@ pub fn render_crystal_cover(
             params.hover_amount,
             params.cover_fade,
         ],
+        audio_fx: params.audio_fx,
+        audio_motion: params.audio_motion,
     };
     eng.queue
         .write_buffer(&eng.crystal_uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1009,6 +1017,8 @@ mod tests {
                 cover_fade: 1.0,
                 accent_rgb: [0.95, 0.25, 0.42],
                 is_dark: true,
+                audio_fx: [0.4, 0.3, 0.2, 0.5],
+                audio_motion: [0.03, 0.25, 0.6, 1.0],
             },
             None,
         )

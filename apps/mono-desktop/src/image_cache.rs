@@ -28,6 +28,7 @@ struct Entry {
 }
 
 pub struct LruImageCache {
+    pub(crate) resizing: bool,
     entries: HashMap<u64, Entry>,
     /// Maps a canonical (un-resized) cover URL hash to the latest decoded
     /// `entries` key for that cover, so crossing a resolution bucket keeps
@@ -60,45 +61,45 @@ impl LruImageCache {
         let cache = cx.global::<CoverCache>().0.upgrade()?;
         cache.update(cx, |cache, cx| {
             let key = hash(resource);
+            let previous = canonical_key
+                .and_then(|ck| cache.by_canonical.get(&ck).copied())
+                .filter(|prev| *prev != key);
+            if cache.resizing
+                && !cache.entries.contains_key(&key)
+                && let Some(image) = cache.fallback(previous)
+            {
+                return Some(Ok((image, 1.)));
+            }
             match cache.load(resource, window, cx) {
                 Some(Ok(image)) => {
-                    let had_existing = canonical_key.is_some_and(|ck| {
-                        cache
-                            .by_canonical
-                            .get(&ck)
-                            .is_some_and(|&prev| prev != key && cache.entries.contains_key(&prev))
-                    });
+                    let had_existing = previous.is_some();
                     if let Some(ck) = canonical_key {
                         cache.by_canonical.insert(ck, key);
                     }
                     let entry = cache.entries.get_mut(&key).unwrap();
-                    let start = entry.first_shown.get_or_insert_with(|| {
-                        if had_existing {
-                            // Already showing another resolution of the same cover:
-                            // swap seamlessly without fading from transparent.
-                            Instant::now() - Duration::from_secs(1)
-                        } else {
-                            Instant::now()
-                        }
-                    });
+                    if had_existing || cache.resizing {
+                        entry.first_shown = Some(Instant::now() - Duration::from_millis(200));
+                        return Some(Ok((image, 1.)));
+                    }
+                    let start = entry.first_shown.get_or_insert_with(Instant::now);
                     Some(Ok((image, fade_opacity(start.elapsed()))))
                 }
-                Some(Err(err)) => Some(Err(err)),
-                None => {
-                    // While a new resolution bucket loads, keep displaying any
-                    // already-decoded bucket for the same cover at full opacity.
-                    let prev_key =
-                        canonical_key.and_then(|ck| cache.by_canonical.get(&ck).copied())?;
-                    let prev = cache.entries.get_mut(&prev_key)?;
-                    prev.last_used = Instant::now();
-                    prev.item.get()?.ok().map(|img| Ok((img, 1.)))
-                }
+                Some(Err(err)) => Some(cache.fallback(previous).map(|img| (img, 1.)).ok_or(err)),
+                None => cache.fallback(previous).map(|img| Ok((img, 1.))),
             }
         })
     }
 
+    fn fallback(&mut self, key: Option<u64>) -> Option<Arc<RenderImage>> {
+        let entry = self.entries.get_mut(&key?)?;
+        let image = entry.item.get()?.ok()?;
+        entry.last_used = Instant::now();
+        Some(image)
+    }
+
     pub fn new(cx: &mut App) -> Entity<Self> {
         let cache = cx.new(|cx| Self {
+            resizing: false,
             entries: HashMap::new(),
             by_canonical: HashMap::new(),
             total: 0,
@@ -108,10 +109,17 @@ impl LruImageCache {
         });
         cx.set_global(CoverCache(cache.downgrade()));
         cx.observe_release(&cache, |cache, cx| {
-            for (_, e) in cache.entries.drain() {
-                if let Some(Ok(image)) = e.item.get() {
-                    cx.drop_image(image, None);
-                }
+            let to_drop: Vec<Arc<RenderImage>> = cache
+                .entries
+                .drain()
+                .filter_map(|(_, e)| e.item.get().and_then(Result::ok))
+                .collect();
+            if !to_drop.is_empty() {
+                cx.defer(move |cx| {
+                    for image in to_drop {
+                        cx.drop_image(image, None);
+                    }
+                });
             }
         })
         .detach();
@@ -134,7 +142,12 @@ impl LruImageCache {
     /// Aggressively drop decoded images and GPU atlas tiles when the main
     /// window is hidden to the tray or minimized. Pass any resources still
     /// shown in floating windows (e.g. Mini Player) in `keep`.
-    pub fn trim_background(&mut self, keep: &[Resource], cx: &mut App) {
+    pub fn trim_background(
+        &mut self,
+        keep: &[Resource],
+        mut window: Option<&mut Window>,
+        cx: &mut App,
+    ) {
         let keep_keys: std::collections::HashSet<u64> = keep.iter().map(hash).collect();
         let before = self.total;
         let mut evicted = 0usize;
@@ -149,7 +162,7 @@ impl LruImageCache {
                 self.total = self.total.saturating_sub(e.bytes);
                 evicted += 1;
                 if let Some(Ok(image)) = e.item.get() {
-                    cx.drop_image(image, None);
+                    cx.drop_image(image, window.as_deref_mut());
                 }
             }
         }
@@ -171,7 +184,7 @@ impl LruImageCache {
         (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4
     }
 
-    fn evict(&mut self, _window: &mut Window, cx: &mut App) {
+    fn evict(&mut self, window: &mut Window, cx: &mut App) {
         self.eviction_scheduled = false;
         let now = Instant::now();
         // Prune old failed / zero-byte entries so the map cannot grow forever.
@@ -197,8 +210,9 @@ impl LruImageCache {
                 self.total = self.total.saturating_sub(e.bytes);
                 evicted += 1;
                 if let Some(Ok(image)) = e.item.get() {
-                    // Drop from all windows' atlases (main, mini, settings).
-                    cx.drop_image(image, None);
+                    // Drop from all windows' atlases, including the active `window`
+                    // (which GPUI temporarily removes from `App.windows` during updates).
+                    cx.drop_image(image, Some(window));
                 }
             }
         }
