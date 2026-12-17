@@ -369,12 +369,19 @@ jobs:
         shell: pwsh
         run: |
           # Use Chrome's bundled Vulkan loader and SwiftShader on headless runners.
+          # Register the ICD in HKLM because GitHub Actions runs elevated as
+          # Administrator, and the Khronos Vulkan Loader ignores VK_DRIVER_FILES /
+          # VK_ICD_FILENAMES for elevated processes.
           $icd = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vk_swiftshader_icd.json" |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (!$icd) { throw 'Chrome SwiftShader Vulkan driver not found' }
+          $driversKey = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          New-Item -Path $driversKey -Force | Out-Null
+          New-ItemProperty -Path $driversKey -Name $icd.FullName -Value 0 -PropertyType DWord -Force | Out-Null
           $env:VK_DRIVER_FILES = $icd.FullName
           $env:VK_ICD_FILENAMES = $icd.FullName
           $env:PATH = "$($icd.DirectoryName);$env:PATH"
+          Write-Host "Registered SwiftShader Vulkan ICD: $($icd.FullName) (vulkan-1.dll present: $(Test-Path (Join-Path $icd.DirectoryName 'vulkan-1.dll')))"
           cargo test --workspace --lib --bins --tests --release -- --show-output
 
       - name: Build release binary
