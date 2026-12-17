@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 256 256">
+  <title>Mono Turntable</title>
+  <defs>
+    <linearGradient id="lacquer" x2=".18" y2="1">
+      <stop stop-color="#ff7768"/><stop offset=".45" stop-color="#ff394a"/><stop offset="1" stop-color="#e70c45"/>
+    </linearGradient>
+    <linearGradient id="ceramic" x2=".22" y2="1">
+      <stop stop-color="#fff"/><stop offset=".5" stop-color="#fffaf4"/><stop offset="1" stop-color="#e5e3ee"/>
+    </linearGradient>
+    <linearGradient id="vinyl" x2=".87" y2=".5">
+      <stop stop-color="#292536"/><stop offset=".31" stop-color="#14121e"/><stop offset=".53" stop-color="#282736"/><stop offset=".88" stop-color="#13121b"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1=".25" x2=".75" y2="1">
+      <stop stop-color="#fff" stop-opacity="0"/><stop offset=".3" stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".51" stop-color="#ebeaff" stop-opacity=".24"/><stop offset=".7" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4"/></filter>
+    <filter id="near" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.8"/></filter>
+    <path id="case" d="M130 20H98C48 20 27 40 27 91V161C27 212 48 232 98 232H162C212 232 233 212 233 161V91C233 40 212 20 162 20Z"/>
+    <g id="arm">
+      <circle cx="202" cy="58" r="16"/>
+      <path d="M196 58H208V125Q208 137 199 146L166 179L157 170L190 137Q196 131 196 124Z"/>
+      <rect x="149" y="158" width="34" height="20" rx="6" transform="rotate(-45 166 168)"/>
+    </g>
+  </defs>
+  <use xlink:href="#case" y="6" fill="#530124" opacity=".25" filter="url(#soft)"/>
+  <use xlink:href="#case" y="3" fill="#bc0537"/>
+  <use xlink:href="#case" fill="url(#lacquer)" stroke="#ff8884" stroke-width="1"/>
+  <g transform="translate(102 126)">
+    <circle cy="6" r="81" fill="#40001a" opacity=".42" filter="url(#soft)"/>
+    <circle cy="2" r="82" fill="#bfb8c9"/>
+    <circle r="82" fill="url(#ceramic)"/>
+    <circle r="74" fill="url(#vinyl)"/>
+    <g stroke="#f7eaff" stroke-opacity=".13" fill="none" stroke-width=".75">
+      <circle r="69"/><circle r="65"/><circle r="61"/><circle r="54"/><circle r="50"/><circle r="46"/><circle r="39"/><circle r="35"/>
+    </g>
+    <circle r="73" fill="url(#sheen)"/>
+    <circle r="24" fill="url(#ceramic)"/>
+    <circle r="5" fill="#f92d48"/>
+  </g>
+  <use xlink:href="#arm" y="6" fill="#19041a" filter="url(#soft)" opacity=".48"/>
+  <use xlink:href="#arm" y="3" fill="#21081c" filter="url(#near)" opacity=".42"/>
+  <use xlink:href="#arm" y="1.6" fill="#bdb5c6"/>
+  <use xlink:href="#arm" fill="url(#ceramic)"/>
+  <circle cx="202" cy="58" r="6" fill="url(#lacquer)"/>
+</svg>
