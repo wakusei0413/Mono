@@ -19,8 +19,11 @@ mod decrypt;
 pub mod eq;
 mod fmp4;
 pub mod loudness;
+pub mod meter;
 mod resample;
 pub mod seamless;
+
+pub use meter::{AudioEnergy, live_audio_energy, reset_live_audio_energy};
 
 // PCM decoders normalize by 2^(bits-1). Saturate the positive endpoint
 // before packing so +1.0 cannot wrap around to negative full scale.
@@ -1654,10 +1657,11 @@ fn audio_thread(
                     let shared_ctrl = Arc::new(SeamlessShared::new(&prepared, cf_ms, lock_fmt));
                     let seamless_src = SeamlessSource::new(prepared, shared_ctrl.clone());
                     let eq_src = EqSource::new(seamless_src, eq.clone());
-                    if eq_src.sample_rate() == out.sample_rate() {
-                        sink.append(eq_src);
+                    let metered_src = meter::MeterSource::new(eq_src);
+                    if metered_src.sample_rate() == out.sample_rate() {
+                        sink.append(metered_src);
                     } else {
-                        match resample::DeviceResampler::new(eq_src, out.sample_rate()) {
+                        match resample::DeviceResampler::new(metered_src, out.sample_rate()) {
                             Ok(source) => sink.append(source),
                             Err(source) => {
                                 log::warn!("Sinc resampler unavailable; using mixer conversion");
@@ -1734,6 +1738,7 @@ fn audio_thread(
                 }
                 Command::Pause => {
                     want_playing = false;
+                    meter::reset_live_audio_energy();
                     if let Some((_, sink)) = &output {
                         sink.pause();
                     }
@@ -1833,6 +1838,7 @@ fn audio_thread(
                     }
                 }
                 Command::Stop => {
+                    meter::reset_live_audio_energy();
                     if let Some(old) = current.take() {
                         old.cancel();
                     }
