@@ -165,9 +165,10 @@ fn create_pipeline(
 }
 
 fn create_engine() -> Option<WgpuFxEngine> {
-    let descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     #[cfg(test)]
-    let descriptor = descriptor.with_env();
+    let descriptor = wgpu::InstanceDescriptor::from_env_or_default();
+    #[cfg(not(test))]
+    let descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     let instance = wgpu::Instance::new(descriptor);
 
     let adapter = pollster::block_on(async {
