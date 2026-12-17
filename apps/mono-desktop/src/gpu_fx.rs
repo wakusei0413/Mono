@@ -165,7 +165,10 @@ fn create_pipeline(
 }
 
 fn create_engine() -> Option<WgpuFxEngine> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    #[cfg(test)]
+    let descriptor = descriptor.with_env();
+    let instance = wgpu::Instance::new(descriptor);
 
     let adapter = pollster::block_on(async {
         let primary = instance
@@ -189,6 +192,8 @@ fn create_engine() -> Option<WgpuFxEngine> {
             .await
             .ok()
     })?;
+    #[cfg(test)]
+    eprintln!("GPU test adapter: {:?}", adapter.get_info());
 
     let info = adapter.get_info();
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

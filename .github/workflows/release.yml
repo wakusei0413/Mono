@@ -365,15 +365,17 @@ jobs:
         env:
           CARGO_BUILD_JOBS: 4
           MONO_VERSION: ${{ steps.meta.outputs.app_version }}
-        run: cargo test --workspace --lib --bins --tests --release -- --skip gpu_fx::tests::wgpu_wgsl_backdrop_matches_cpu_reference_and_blurs_on_gpu
-
-      - name: Test desktop GPU rendering (release)
-        env:
-          CARGO_BUILD_JOBS: 4
-          MONO_VERSION: ${{ steps.meta.outputs.app_version }}
-          # Give the Windows software shader compiler a larger test stack.
-          RUST_MIN_STACK: '33554432'
-        run: cargo test --workspace --lib --bins --tests --release -- gpu_fx::tests::wgpu_wgsl_backdrop_matches_cpu_reference_and_blurs_on_gpu --exact --nocapture
+          WGPU_BACKEND: vulkan
+        shell: pwsh
+        run: |
+          # Use Chrome's bundled Vulkan loader and SwiftShader on headless runners.
+          $icd = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vk_swiftshader_icd.json" |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (!$icd) { throw 'Chrome SwiftShader Vulkan driver not found' }
+          $env:VK_DRIVER_FILES = $icd.FullName
+          $env:VK_ICD_FILENAMES = $icd.FullName
+          $env:PATH = "$($icd.DirectoryName);$env:PATH"
+          cargo test --workspace --lib --bins --tests --release -- --show-output
 
       - name: Build release binary
         env:
