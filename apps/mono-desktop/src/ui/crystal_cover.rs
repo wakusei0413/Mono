@@ -30,9 +30,6 @@ const MIN_RENDER_PX: u32 = 128;
 /// 576 px (multiple of 64) keeps edges razor-sharp on HiDPI displays while
 /// adaptive edge-only 4x RGSS + 0-pow SDF keeps iGPU utilization very low.
 const MAX_RENDER_PX: u32 = 576;
-/// Calm ambient cadence (~36 FPS) for slow sculptural music drift; active hover/drag/spring
-/// still renders immediately at full display refresh rate.
-const AMBIENT_FRAME_INTERVAL: Duration = Duration::from_millis(28);
 
 /// Iconic Longhorn / Frutiger Aero resting showcase angle (horizontal yaw + gentle fixed pitch).
 const HERO_YAW: f32 = 0.28;
@@ -64,8 +61,7 @@ pub struct CrystalSpec {
     pub force_dark: bool,
     /// Face straight forward (`yaw = 0`) at rest instead of the angled Longhorn showcase pose.
     pub face_front: bool,
-    /// Enable drag/rotate/gaze interactions. `false` for passive thumbnails (e.g. player bar)
-    /// so pointer events pass straight through to the parent button.
+    /// Enable drag/rotate/gaze interactions.
     pub interactive: bool,
     /// Play the nonlinear twist-and-bounce spring on initial creation.
     pub animate_on_init: bool,
@@ -282,7 +278,8 @@ pub struct CrystalCoverView {
     last_theme_sig: u64,
     dirty: bool,
     last_tick: Instant,
-    last_gpu_render: Option<Instant>,
+    render_pending: bool,
+    last_drag_sample: Instant,
     started_at: Instant,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
@@ -340,7 +337,8 @@ impl CrystalCoverView {
             last_theme_sig: 0,
             dirty: true,
             last_tick: now,
-            last_gpu_render: None,
+            render_pending: false,
+            last_drag_sample: now,
             started_at: now,
             bounds: Rc::new(Cell::new(None)),
         };
@@ -366,7 +364,14 @@ impl CrystalCoverView {
     }
 
     /// Return the latest GPU-rendered 3D crystal frame (used for seamless shared-element flight).
-    pub fn rendered_frame(&self) -> Option<Arc<RenderImage>> {
+    pub fn rendered_frame(
+        &self,
+        route_key: u64,
+        cover_url: Option<&str>,
+    ) -> Option<Arc<RenderImage>> {
+        if self.spec.route_key != route_key || self.spec.cover_url.as_deref() != cover_url {
+            return None;
+        }
         self.rendered.clone()
     }
 
@@ -391,6 +396,11 @@ impl CrystalCoverView {
             return;
         }
         let route_changed = self.spec.route_key != spec.route_key;
+        // Keep the last frame until the replacement glass is ready.
+        if route_changed || self.spec.cover_url != spec.cover_url {
+            self.last_cover_key = 0;
+            self.dirty = true;
+        }
         self.spec = spec;
         if route_changed && self.spec.interactive {
             self.trigger_entrance_spring();
@@ -428,6 +438,7 @@ impl CrystalCoverView {
             self.last_click_at = Some(now);
         }
         self.drag_mode = Some(mode);
+        self.last_drag_sample = now;
         self.last_pointer = Some(pos);
         self.vel_yaw = 0.0;
         self.spring_target_yaw = None;
@@ -448,10 +459,11 @@ impl CrystalCoverView {
         }
         let now = Instant::now();
         let dt = now
-            .duration_since(self.last_tick)
+            .duration_since(self.last_drag_sample)
             .as_secs_f32()
             .clamp(0.004, 0.05);
-        self.last_tick = now;
+        self.last_drag_sample = now;
+        self.last_click_at = None;
 
         match mode {
             DragMode::Rotate => {
@@ -514,7 +526,6 @@ impl CrystalCoverView {
             || (ny - self.hover_target[1]).abs() > 0.006
         {
             self.hover_target = [nx, ny];
-            self.last_tick = Instant::now();
             self.dirty = true;
             cx.notify();
         }
@@ -778,19 +789,8 @@ impl Render for CrystalCoverView {
             self.dirty = true;
         }
 
-        // During calm ambient music animation, pace GPU raymarching + readback to ~36 FPS
-        // so integrated GPUs stay cool. Active hover/drag/spring renders immediately at full Hz.
-        let high_priority = self.rendered.is_none()
-            || self.hovered
-            || self.drag_mode.is_some()
-            || self.spring_target_yaw.is_some()
-            || cover_fade < 1.0;
-        let cadence_ready = high_priority
-            || self
-                .last_gpu_render
-                .is_none_or(|t| t.elapsed() >= AMBIENT_FRAME_INTERVAL);
-
-        if (self.dirty || self.rendered.is_none()) && cadence_ready {
+        // Keep one readback in flight. Input arriving meanwhile updates the next pose.
+        if self.dirty && !self.render_pending {
             // Compose rotations in camera/world space via unit quaternions:
             //   Q_final = Q_screen_tilt * Q_nutation * Q_orbit
             // Screen-space mouse tilt is left-multiplied so moving the cursor up/down/left/right
@@ -835,13 +835,8 @@ impl Render for CrystalCoverView {
                 ((self.bounce_y + levitate_y) * bounce_yield).clamp(-0.024, 0.058);
 
             let content_mode = match self.spec.content {
-                CrystalContent::Cover => {
-                    if cover_img.is_some() {
-                        0
-                    } else {
-                        2
-                    }
-                }
+                CrystalContent::Cover if cover_img.is_some() => 0,
+                CrystalContent::Cover => 2,
                 CrystalContent::LikedHeart => 1,
                 CrystalContent::Placeholder => 2,
             };
@@ -878,26 +873,38 @@ impl Render for CrystalCoverView {
                 ],
             };
 
-            let cover_slice = cover_img.as_ref().and_then(|img| {
-                let bytes = img.as_bytes(0)?;
-                let dims = img.size(0);
-                Some((cover_key, dims.width.0 as u32, dims.height.0 as u32, bytes))
+            self.dirty = cover_img.is_some() && cover_fade < 1.0;
+            self.render_pending = true;
+            let spec = self.spec.clone();
+            let task = cx.background_executor().spawn(async move {
+                let cover_slice = cover_img.as_ref().and_then(|img| {
+                    let dims = img.size(0);
+                    Some((cover_key, dims.width.0 as u32, dims.height.0 as u32, img.as_bytes(0)?))
+                });
+                let bgra = gpu_fx::render_crystal_cover(
+                    render_px, render_px, &render_params, cover_slice,
+                )?;
+                let image = RgbaImage::from_raw(render_px, render_px, bgra)?;
+                Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
             });
-
-            if let Some(bgra) =
-                gpu_fx::render_crystal_cover(render_px, render_px, &render_params, cover_slice)
-                && let Some(rgba_buf) = RgbaImage::from_raw(render_px, render_px, bgra)
-            {
-                let next_frame = Arc::new(RenderImage::new(vec![Frame::new(rgba_buf)]));
-                if let Some(prev) = self.rendered.replace(next_frame) {
-                    self.retired.push(prev);
-                }
-                self.last_gpu_render = Some(Instant::now());
-            }
-            self.dirty = false;
-        } else if self.dirty {
-            // Deferred to the next ~60 Hz slot; keep animation frames ticking.
-            needs_frame = true;
+            cx.spawn_in(window, async move |this, cx| {
+                let frame = task.await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.render_pending = false;
+                    if view.spec != spec || view.last_cover_key != cover_key
+                        || view.last_render_px != render_px || view.last_theme_sig != theme_sig
+                    {
+                        view.dirty = true;
+                    } else if let Some(frame) = frame {
+                        if let Some(prev) = view.rendered.replace(frame) {
+                            view.retired.push(prev);
+                        } else {
+                            window.refresh();
+                        }
+                    }
+                    cx.notify();
+                });
+            }).detach();
         }
 
         if needs_frame {
@@ -942,6 +949,26 @@ impl Render for CrystalCoverView {
                 this.vel_yaw = 0.0;
                 this.spring_target_yaw = Some(this.rest_yaw());
             }
+            this.dirty = true;
+            cx.notify();
+        }))
+        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+            if this.drag_mode.is_some() || ev.modifiers.control {
+                return;
+            }
+            let delta = ev.delta.pixel_delta(px(20.));
+            let dx = delta.x.as_f32();
+            let dy = delta.y.as_f32();
+            if dx == 0. && dy == 0. {
+                return;
+            }
+            cx.stop_propagation();
+            this.spring_target_yaw = None;
+            this.vel_yaw = 0.;
+            this.yaw += dx * 0.013;
+            this.drag_offset[0] = (this.drag_offset[0] + dx * 0.0014).clamp(-0.14, 0.14);
+            this.drag_offset[1] = (this.drag_offset[1] - dy * 0.0038).clamp(-0.34, 0.34);
+            this.drag_vel = [0.; 2];
             this.dirty = true;
             cx.notify();
         }))

@@ -132,7 +132,7 @@ pub fn img_resource(url: &str, display_px: f32) -> Resource {
     std::path::PathBuf::from(url).into()
 }
 
-fn cover_radius(size: f32, cx: &App) -> Pixels {
+pub(super) fn cover_radius(size: f32, cx: &App) -> Pixels {
     sz(MonoTheme::get(cx).cover_radius * (size / 200.0).clamp(0.35, 1.0))
 }
 
@@ -188,7 +188,7 @@ pub(super) fn cover_image(url: &str, size: f32, radius: Pixels) -> CoverImage {
     }
 }
 
-fn cover_placeholder(fg: Hsla) -> AnyElement {
+pub(super) fn cover_placeholder(fg: Hsla) -> AnyElement {
     div()
         .size_full()
         .flex()
@@ -242,27 +242,6 @@ pub fn cover(url: Option<&str>, size: f32, cx: &App) -> AnyElement {
 /// track, so larger views layer over it while their own size loads.
 pub const BAR_COVER: f32 = 52.;
 pub(super) const LONG_AUDIO_MS: u64 = 15 * 60 * 1000;
-
-/// A large cover that never flashes empty: the (already cached) player-bar
-/// thumbnail is drawn underneath, and the full-size image covers it as soon
-/// as it is decoded.
-pub fn layered_cover(url: Option<&str>, size: f32, request_size: f32, cx: &App) -> AnyElement {
-    let Some(url) = url else {
-        return cover(None, size, cx);
-    };
-    let radius = cover_radius(size, cx);
-    cover_frame(
-        radius,
-        cx.theme().muted,
-        [
-            cover_image(url, BAR_COVER, radius),
-            cover_image(url, request_size, radius),
-        ],
-    )
-    .size(sz(size))
-    .flex_none()
-    .into_any_element()
-}
 
 /// Circular artwork (artists).
 pub fn cover_round(url: Option<&str>, size: f32, cx: &App) -> AnyElement {

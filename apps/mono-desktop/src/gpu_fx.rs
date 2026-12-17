@@ -1003,6 +1003,27 @@ mod tests {
         );
 
         // 3D crystal cover shader compiles and renders a transparent-backed crystal block.
+        let mut glass_params = CrystalRenderParams {
+                rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                round_shape: false,
+                content_mode: 1,
+                time_secs: 0.0,
+                drag_offset: [0.0, 0.0],
+                hover_pos: [0.0, 0.0],
+                hover_amount: 0.0,
+                cover_fade: 1.0,
+                accent_rgb: [0.95, 0.25, 0.42],
+                is_dark: true,
+                audio_fx: [0.4, 0.3, 0.2, 0.5],
+                audio_motion: [0.03, 0.25, 0.6, 1.0],
+            };
+        glass_params.content_mode = 2;
+        let glass = render_crystal_cover(128, 128, &glass_params, None).unwrap();
+        let face = glass[(64 * 128 + 64) * 4 + 3];
+        assert!((8..80).contains(&face), "glass face alpha: {face}");
+        assert!(glass.chunks_exact(4).any(|p| p[3] > face + 30));
+        assert_eq!(glass[3], 0);
+
         let crystal = render_crystal_cover(
             128,
             128,

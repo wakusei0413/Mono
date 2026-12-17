@@ -157,15 +157,7 @@ fn sample_cover_local(local_xy: vec2<f32>, softness: f32) -> vec3<f32> {
     let uv = vec2<f32>(local_xy.x / art_radius * 0.5 + 0.5, 0.5 - local_xy.y / art_radius * 0.5);
 
     if (content_mode > 1.5) {
-        let accent = srgb_to_linear(params.tint_theme.xyz);
-        let grad = mix(
-            vec3<f32>(0.05, 0.16, 0.34),
-            accent * 0.55 + vec3<f32>(0.16, 0.42, 0.72),
-            clamp(1.0 - uv.y * 0.75 + uv.x * 0.2, 0.0, 1.0)
-        );
-        let orb = exp(-dot(local_xy - vec2<f32>(0.02, 0.05), local_xy - vec2<f32>(0.02, 0.05)) * 7.5);
-        let ring = smoothstep(0.038, 0.0, abs(length(local_xy) - 0.25));
-        return grad + vec3<f32>(0.32, 0.72, 1.0) * (orb * 0.55 + ring * 0.55);
+        return vec3<f32>(0.72, 0.78, 0.82);
     }
 
     if (content_mode > 0.5) {
@@ -184,9 +176,7 @@ fn sample_cover_local(local_xy: vec2<f32>, softness: f32) -> vec3<f32> {
     }
 
     let lin = sample_cover_tex(uv, softness);
-    let fade = clamp(params.viewport.w, 0.0, 1.0);
-    let placeholder = vec3<f32>(0.05, 0.08, 0.12);
-    return mix(placeholder, lin, fade);
+    return lin;
 }
 
 // Perceptual relief height (0..1) derived from cover luminance.
@@ -362,6 +352,35 @@ fn trace_crystal_interior(p_local: vec3<f32>, rd_local: vec3<f32>, ior: f32, n_l
         relief_col = mix(relief_col, disp_col, clamp(disp_strength * 0.68, 0.0, 0.78));
     }
 
+    // Intersect the refracted ray with the thin cylindrical edge of a buried CD.
+    // Gate by the incident view as well as the wall normal: bevels also face
+    // sideways when the artwork is viewed head-on.
+    let side_view = 1.0 - smoothstep(0.16, 0.91, abs(rd_local.z));
+    if (params.rot_row1.w < 0.5 && side_view > 0.0 && shoulder > 0.0) {
+        let radius = 0.575;
+        let a = max(dot(ray_d.xy, ray_d.xy), 0.00001);
+        let b = dot(p_local.xy, ray_d.xy);
+        let c = dot(p_local.xy, p_local.xy) - radius * radius;
+        let delta = b * b - a * c;
+        if (delta > 0.0) {
+            let t = (-b - sqrt(delta)) / a;
+            if (t > 0.0 && t < thickness) {
+                let hit = p_local + t * ray_d;
+                let normal = hit.xy / radius;
+                let facing = clamp(-dot(normal, ray_d.xy), 0.0, 1.0);
+                let aa = clamp(1.5 / max(params.viewport.y, 1.0), 0.0015, 0.012);
+                let rim = 1.0 - smoothstep(0.006 - aa, 0.006 + aa, abs(hit.z));
+                let foil = 1.0 - smoothstep(0.0, 0.003 + aa, abs(hit.z - 0.003));
+                let phase = dot(normal, vec2<f32>(0.8, 0.6)) * 9.0 + ray_d.z * 6.0;
+                let silver = vec3<f32>(0.72, 0.79, 0.86)
+                    + 0.12 * cos(vec3<f32>(phase) + vec3<f32>(0.0, 2.1, 4.2));
+                let visibility = side_view * shoulder * smoothstep(0.0, 0.38, facing)
+                    * clamp(params.viewport.w, 0.0, 1.0);
+                relief_col = mix(relief_col, silver * (0.56 + 0.68 * foil), rim * visibility * 0.72);
+            }
+        }
+    }
+
     // On steep side walls (TIR zone), blend folded internal reflection with deep luminous glass piping.
     let tir_zone = smoothstep(0.62, 0.86, max(abs(hit_xy.x), abs(hit_xy.y)));
     let wall_pipe = mix(relief_col, local_edge * 0.78 + relief_col * 0.36, select(0.55, tir_zone * 0.45, has_relief));
@@ -513,6 +532,20 @@ fn shade_ray_ex(uv_ndc: vec2<f32>, detect_edge: bool) -> RaySample {
             let n_world = normalize(local_to_world(calc_normal(p_local), m));
             let ndotv = abs(dot(n_world, -rd_world));
             edge = (ndotv < 0.36) || (primary.z > 0.5);
+        }
+        // Composite the artwork inside a persistent translucent shell.
+        let ink = select(clamp(params.viewport.w, 0.0, 1.0), 0.0, params.rot_row1.w > 1.5);
+        if (ink < 1.0 && (params.rot_row1.w < 0.5 || params.rot_row1.w > 1.5)) {
+            let normal = calc_normal(p_local);
+            let grazing = 1.0 - clamp(dot(normal, -rd_local), 0.0, 1.0);
+            let bevel = 1.0 - smoothstep(0.53, 0.99, abs(normal.z));
+            let light = pow(max(dot(normal, normalize(vec3<f32>(-0.32, 0.52, 0.79))), 0.0), 24.0);
+            let glass_a = 0.095 + 0.19 * bevel + 0.39 * grazing * grazing + 0.23 * light;
+            let glass = mix(vec3<f32>(0.76, 0.84, 0.90), vec3<f32>(1.0),
+                            clamp(light + grazing + normal.y * 0.36, 0.0, 1.0));
+            let alpha = mix(glass_a, 1.0, ink);
+            let rgb = mix(glass * glass_a, linear_to_srgb(col), ink) / alpha;
+            return RaySample(vec4<f32>(rgb, alpha), edge);
         }
         return RaySample(vec4<f32>(linear_to_srgb(col), 1.0), edge);
     }

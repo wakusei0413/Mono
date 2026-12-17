@@ -9,6 +9,7 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt a
 #[allow(unused_imports)]
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use mono_audio::PlaybackState;
 use mono_core::{PlayMode, Track, format_duration};
@@ -16,7 +17,7 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::motion::{SPRING_GLIDE, SPRING_SILK, duration, out_expo, out_quint};
-use super::widgets::{LONG_AUDIO_MS, album_link, blend, cover, lucide, own_icon, sz};
+use super::widgets::{LONG_AUDIO_MS, album_link, blend, cover_image, cover_radius, lucide, own_icon, sz};
 use crate::assets::own;
 use crate::state::{AppState, Route};
 
@@ -368,6 +369,9 @@ impl MonoApp {
         let mode = s.settings.mode;
         let official = s.on_official_player();
         let takeover = s.current_takeover.clone();
+        let substitute = s.current_substitute.filter(|_| {
+            matches!(status.state, PlaybackState::Loading | PlaybackState::Playing | PlaybackState::Paused)
+        });
         let volume = s.settings.volume;
         let liked = track.as_ref().is_some_and(|t| s.is_liked(t));
         let show_lyrics = s.show_lyrics;
@@ -412,46 +416,6 @@ impl MonoApp {
         );
         let state = self.state.clone();
         let app = cx.entity().clone();
-        let advanced_fx = self.state.read(cx).settings.theme.advanced_visual_effects;
-        let bar_crystal = (advanced_fx && crate::gpu_fx::is_available())
-            .then(|| {
-                let t = track.as_ref()?;
-                use std::hash::{Hash as _, Hasher as _};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                t.key.hash(&mut h);
-                let stage_px =
-                    (super::widgets::BAR_COVER * super::lyrics::BAR_CRYSTAL_SCALE).round() as u32;
-                let spec = super::crystal_cover::CrystalSpec {
-                    route_key: h.finish(),
-                    cover_url: t.album.cover_url.clone(),
-                    round_shape: false,
-                    content: if t.album.cover_url.is_some() {
-                        super::crystal_cover::CrystalContent::Cover
-                    } else {
-                        super::crystal_cover::CrystalContent::Placeholder
-                    },
-                    stage_px,
-                    cover_fetch_px: 160,
-                    force_dark: self.lyrics_progress > 0.35,
-                    face_front: true,
-                    interactive: false,
-                    animate_on_init: false,
-                    music_reactive: false,
-                };
-                let entity = match &self.bar_crystal {
-                    Some(existing) => {
-                        existing.update(cx, |v, cx| v.sync_spec(spec, cx));
-                        existing.clone()
-                    }
-                    None => {
-                        let e = cx.new(|cx| super::crystal_cover::CrystalCoverView::new(spec, cx));
-                        self.bar_crystal = Some(e.clone());
-                        e
-                    }
-                };
-                Some((stage_px as f32, entity))
-            })
-            .flatten();
         let cover_in_flight = self.flight_active;
         let theme = cx.theme();
         let bar_cover_bounds = self.bar_cover_bounds.clone();
@@ -524,8 +488,11 @@ impl MonoApp {
             .flex_none()
             .bg(blend(theme.background, black().opacity(0.24), p))
             .when(self.glass, |bar| {
-                bar.border_t_1()
-                    .border_color(blend(theme.border.opacity(0.6), white().opacity(0.12), p))
+                bar.border_t_1().border_color(blend(
+                    theme.border.opacity(0.6),
+                    white().opacity(0.12),
+                    p,
+                ))
             })
             .text_color(fg)
             // Content row (exact vertical symmetry below the 2px rail)
@@ -588,30 +555,10 @@ impl MonoApp {
                                                     div()
                                                         .relative()
                                                         .size(sz(super::widgets::BAR_COVER))
-                                                        .when(bar_crystal.is_none(), |d| {
-                                                            d.rounded(sz(8.)).overflow_hidden()
-                                                        })
-                                                        .child(
-                                                            if let Some((stage_px, crystal)) =
-                                                                bar_crystal
-                                                            {
-                                                                let inset = (stage_px
-                                                                    - super::widgets::BAR_COVER)
-                                                                    * 0.5;
-                                                                div()
-                                                                    .absolute()
-                                                                    .left(sz(-inset))
-                                                                    .top(sz(-inset))
-                                                                    .child(crystal)
-                                                                    .into_any_element()
-                                                            } else {
-                                                                cover(
-                                                                    t.album.cover_url.as_deref(),
-                                                                    super::widgets::BAR_COVER,
-                                                                    cx,
-                                                                )
-                                                            },
-                                                        )
+                                                        .child(div().relative().size(sz(super::widgets::BAR_COVER))
+                                                            .when_some(t.album.cover_url.as_deref(), |d, url| {
+                                                                d.child(cover_image(url, super::widgets::BAR_COVER, cover_radius(super::widgets::BAR_COVER, cx)))
+                                                            }))
                                                         .with_spring(
                                                             "now-cover-spring",
                                                             SpringAnimation::new(SPRING_GLIDE)
@@ -772,6 +719,37 @@ impl MonoApp {
                                 } else {
                                     hover_pill
                                 };
+
+                                let source_badge = substitute.map(|(actual, preview)| {
+                                    let original = t.key.provider.name();
+                                    let label = t!("player.actual_source", provider = actual.name());
+                                    let tip = if preview {
+                                        t!("player.substitute_preview", provider = original)
+                                    } else {
+                                        t!("player.substitute_unavailable", provider = original)
+                                    }.into_owned();
+                                    let details = tip.clone();
+                                    let title = label.clone();
+                                    div()
+                                        .id("now-substitute-source")
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            let details = details.clone();
+                                            let label = title.clone();
+                                            window.open_dialog(cx, move |dialog, _, _| {
+                                                dialog.title(label.clone()).w(sz(380.)).child(details.clone())
+                                            });
+                                        })
+                                        .flex_none()
+                                        .rounded_full()
+                                        .px_2()
+                                        .py_0p5()
+                                        .bg(hover_pill)
+                                        .text_xs()
+                                        .text_color(fg)
+                                        .child(label)
+                                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                });
 
                                 let actions = h_flex()
                                     .items_center()
@@ -969,10 +947,10 @@ impl MonoApp {
                                                 },
                                             )
                                     });
-                                this.child(actions)
+                                this.children(source_badge).child(actions)
                             })
                             .when(!has_track, |this| {
-                                this.child(cover(None, super::widgets::BAR_COVER, cx))
+                                this.child(div().size(sz(super::widgets::BAR_COVER)))
                                     .child(
                                         v_flex()
                                             .min_w_0()

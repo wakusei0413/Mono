@@ -18,10 +18,10 @@ use rust_i18n::t;
 use super::MonoApp;
 use super::crystal_cover::{CrystalContent, CrystalCoverView, CrystalSpec};
 use super::player_bar::player_bar_height;
-use super::selection::{Marker, Selection};
 use super::title_bar::title_bar_height;
 use super::widgets::{
-    BAR_COVER, album_link, artist_links, cover_frame, cover_image, layered_cover, own_icon, sz,
+    BAR_COVER, album_link, artist_links, cover_image, cover_radius,
+    lucide, own_icon, sz,
 };
 use crate::assets::own;
 use crate::state::{AppState, Load, NowTab};
@@ -45,8 +45,6 @@ struct LyricsLayout {
     bottom_gap: Pixels,
     viewport_h: Pixels,
     compact_left: bool,
-    compact_header: bool,
-    tight_header: bool,
     lyric_font_scale: f32,
 }
 
@@ -71,7 +69,7 @@ impl LyricsLayout {
         let min_right_w = scaled(340.).min(avail_cols_w * 0.62);
         let max_cover_from_w = (avail_cols_w - min_right_w).min(avail_cols_w * 0.43);
 
-        let meta_base = if has_chapter_pill { 136. } else { 104. };
+        let meta_base = if has_chapter_pill { 148. } else { 116. };
         let meta_h = scaled(meta_base);
         let min_vert_pad = scaled(20.).min(avail_h * 0.08);
         let max_cover_from_h =
@@ -102,10 +100,8 @@ impl LyricsLayout {
         let spare_h = (avail_h - left_content_h).max(0.);
         let top_gap = (spare_h * 0.46).clamp(scaled(8.).min(avail_h * 0.04), avail_h * 0.24);
         let bottom_gap = (spare_h * 0.36).clamp(scaled(12.).min(avail_h * 0.05), avail_h * 0.20);
-        let viewport_h = (avail_h - top_gap - bottom_gap - scaled(52.)).max(scaled(180.));
+        let viewport_h = (avail_h - top_gap - bottom_gap).max(scaled(180.));
 
-        let compact_header = right_col_w < scaled(470.);
-        let tight_header = right_col_w < scaled(390.);
         let lyric_font_scale = (right_col_w / scaled(560.)).clamp(0.82, 1.10);
 
         Self {
@@ -118,21 +114,9 @@ impl LyricsLayout {
             bottom_gap: px(bottom_gap),
             viewport_h: px(viewport_h),
             compact_left,
-            compact_header,
-            tight_header,
             lyric_font_scale,
         }
     }
-}
-
-fn artwork_shadow(progress: f32) -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: black().opacity(progress * 0.4),
-        offset: point(px(0.), sz(24. * progress)),
-        blur_radius: sz(60. * progress),
-        spread_radius: px(0.),
-        inset: false,
-    }]
 }
 
 /// Shared slot an element writes its window-space bounds into while painting.
@@ -172,6 +156,8 @@ pub struct LyricsScroll {
     /// Owns the follow value so retargeting (track change, stiffness edit)
     /// cannot introduce a positional jump.
     smoother: Smoother,
+    cover_slide: super::motion::SpringValue,
+    center_target: bool,
     crystal_cover: Option<Entity<CrystalCoverView>>,
 }
 
@@ -186,6 +172,8 @@ impl Default for LyricsScroll {
             clock: FrameClock::new(),
             smoother: Smoother::new(0., 8.),
             crystal_cover: None,
+            cover_slide: super::motion::SpringValue::critically_damped(18.),
+            center_target: false,
         }
     }
 }
@@ -243,7 +231,7 @@ impl LyricsScroll {
             window.request_animation_frame();
             return;
         };
-        let anchor = viewport.top() + viewport.size.height * 0.44;
+        let anchor = viewport.top() + viewport.size.height * 0.38;
         let max = self.handle.max_offset().y;
         let target = (anchor - (line.top() + line.size.height / 2.)).clamp(-max, sz(0.));
         let delta = target - current;
@@ -264,13 +252,40 @@ impl LyricsScroll {
     }
 }
 
-/// Stage-to-cover scale ratio for the mini 3D crystal in the player bar.
-pub(super) const BAR_CRYSTAL_SCALE: f32 = 1.38;
 /// Stage-to-cover scale ratio for the large 3D crystal on the now-playing page.
 const LYRICS_CRYSTAL_SCALE: f32 = 1.44;
-/// Upward visual shift (design px) of the large crystal on the now-playing page.
-/// Kept at `0.0` so the crystal's top edge stays flush with the right-column header bar.
-const LYRICS_CRYSTAL_Y_LIFT: f32 = 0.0;
+
+fn crystal_track_key(key: &mono_core::TrackKey) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+fn crystal_stage(cover_size: f32) -> u32 {
+    (cover_size * LYRICS_CRYSTAL_SCALE).round() as u32
+}
+
+fn flat_artwork(url: Option<&str>, radius: Pixels, large_opacity: f32) -> Div {
+    div().relative().rounded(radius).overflow_hidden().when_some(url, |d, url| {
+        d.child(cover_image(url, BAR_COVER, radius))
+            .child(div().absolute().inset_0().opacity(large_opacity)
+                .child(cover_image(url, BIG_COVER, radius)))
+    })
+}
+
+fn has_lyric_content<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
+    lines.any(|line| {
+        let text = line.trim_matches(|c: char| c.is_whitespace() || "。.!！~～".contains(c));
+        if text.starts_with("纯音乐") || text.starts_with("純音樂") {
+            let label: String = text.chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '，'))
+                .collect();
+            return !matches!(label.as_str(), "纯音乐请欣赏" | "純音樂請欣賞" | "纯音乐" | "純音樂");
+        }
+        !text.is_empty()
+    })
+}
 
 impl MonoApp {
     /// The artwork travelling between the player bar and the lyrics page
@@ -285,78 +300,60 @@ impl MonoApp {
         from.origin.y += window.viewport_size().height - height_then;
         let to = self.lyrics_cover_bounds.get()?;
 
-        // Seamless 3D crystal shared-element flight (Apple Music parabolic arc + GPU-native scaling).
-        if self.state.read(cx).settings.theme.advanced_visual_effects
-            && crate::gpu_fx::is_available()
-        {
-            let crystal_frame = self
-                .lyrics
-                .crystal_cover
-                .as_ref()
-                .and_then(|e| e.read(cx).rendered_frame())
-                .or_else(|| {
-                    self.bar_crystal
-                        .as_ref()
-                        .and_then(|e| e.read(cx).rendered_frame())
-                })?;
-
-            // Expand both endpoints from logical cover bounds to exact 3D crystal stage bounds
-            // so handoff at progress = 0 and progress = 1 is pixel-identical.
-            let from_cov = from.size.width.as_f32();
-            let from_stage = from_cov * BAR_CRYSTAL_SCALE;
-            let from_inset = (from_stage - from_cov) * 0.5;
-            let from_x = from.origin.x.as_f32() - from_inset;
-            let from_y = from.origin.y.as_f32() - from_inset;
-
-            let to_cov = to.size.width.as_f32();
-            let to_stage = to_cov * LYRICS_CRYSTAL_SCALE;
-            let to_inset = (to_stage - to_cov) * 0.5;
-            let to_x = to.origin.x.as_f32() - to_inset;
-            let to_y = to.origin.y.as_f32() - to_inset - sz(LYRICS_CRYSTAL_Y_LIFT).as_f32();
-
-            // Subtle parabolic upward arc during mid-flight for weightless sculptural motion.
-            let arc = (progress * std::f32::consts::PI).sin() * sz(16.).as_f32();
-            let x = lerp(from_x, to_x, progress);
-            let y = lerp(from_y, to_y, progress) - arc;
-            let size = lerp(from_stage, to_stage, progress);
-
-            return Some(
-                img(crystal_frame)
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .size(px(size))
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
-            );
-        }
-
-        let url = self
-            .state
-            .read(cx)
-            .current_track()?
-            .album
-            .cover_url
-            .clone()?;
+        let state = self.state.read(cx);
+        let track = state.current_track()?;
+        let url = track.album.cover_url.as_deref();
+        let to_cover = to.size.width.as_f32() / super::widgets::scale();
+        let from_radius = cover_radius(BAR_COVER, cx);
+        let to_radius = cover_radius(to_cover, cx);
+        let radius = px(lerp(from_radius.as_f32(), to_radius.as_f32(), progress));
         let x = lerp(from.origin.x.as_f32(), to.origin.x.as_f32(), progress);
         let y = lerp(from.origin.y.as_f32(), to.origin.y.as_f32(), progress);
         let size = lerp(from.size.width.as_f32(), to.size.width.as_f32(), progress);
-        let radius = sz(lerp(6., 16., progress));
+
+        // Carry the flat cover most of the way. Only introduce the crystal near
+        // the large endpoint, so reversing the spring also reverses the handoff.
+        let crystal = if progress > 0.65 && state.settings.theme.advanced_visual_effects {
+            self.lyrics.crystal_cover.as_ref().and_then(|entity| {
+                entity
+                    .read(cx)
+                    .rendered_frame(crystal_track_key(&track.key), url)
+            })
+        } else {
+            None
+        };
+        let t = ((progress - 0.65) / 0.35).clamp(0., 1.);
+        let mix = if crystal.is_some() {
+            t * t * (3. - 2. * t)
+        } else {
+            0.
+        };
+        let stage = px(size * sz(crystal_stage(to_cover) as f32).as_f32() / to.size.width.as_f32());
+        let inset = (stage - px(size)) * 0.5;
+
         Some(
-            cover_frame(
-                radius,
-                transparent_black(),
-                [
-                    cover_image(&url, BAR_COVER, radius),
-                    cover_image(&url, BIG_COVER, radius),
-                ],
-            )
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .size(px(size))
-            .shadow(artwork_shadow(progress))
-            .into_any_element(),
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .size(px(size))
+                .child(
+                    flat_artwork(url, radius, progress)
+                        .size_full()
+                        .opacity(1. - mix),
+                )
+                .when_some(crystal, |d, frame| {
+                    d.child(
+                        img(frame)
+                            .absolute()
+                            .left(-inset)
+                            .top(-inset)
+                            .size(stage)
+                            .object_fit(ObjectFit::Contain)
+                            .opacity(mix),
+                    )
+                })
+                .into_any_element(),
         )
     }
 
@@ -377,12 +374,13 @@ impl MonoApp {
         let liked = s.is_liked(&track);
         let like_count = s.like_count.clone().filter(|s| !s.trim().is_empty());
         let speed = s.settings.speed;
-        let transcript_mode = s.settings.transcript_mode;
         let show_translation = s.settings.show_lyric_translation;
         let show_romaji = s.settings.show_lyric_romaji;
         let lyric_offset_ms = s.lyric_offset_ms;
         let lyrics = s.lyrics.clone();
-        let has_lyrics = lyrics.ready().is_some_and(|l| !l.is_empty());
+        let has_lyrics = lyrics.ready().is_some_and(|l| {
+            has_lyric_content(l.lines.iter().map(|line| line.text.as_ref()))
+        });
         let has_translation = lyrics.ready().is_some_and(|l| l.has_translation());
         let has_romaji = lyrics.ready().is_some_and(|l| l.has_romaji());
         let chapters = s.chapters.clone();
@@ -397,6 +395,16 @@ impl MonoApp {
             NowTab::Chapters if has_chapters => NowTab::Chapters,
             _ => NowTab::Lyrics,
         };
+        // Keep the previous destination while the next track's lyrics resolve.
+        if active_tab != NowTab::Lyrics {
+            self.lyrics.center_target = false;
+        } else if lyrics.ready().is_some() {
+            self.lyrics.center_target = !has_lyrics;
+        } else if !matches!(&lyrics, Load::Loading) {
+            self.lyrics.center_target = false;
+        }
+        let centered = self.lyrics.center_target;
+        let slide = self.lyrics.cover_slide.sample(f32::from(centered), window).clamp(0., 1.);
         let comment_total = s.comments.ready().map(|c| c.total);
         let accent = cx.theme().primary;
 
@@ -414,7 +422,7 @@ impl MonoApp {
             self.lyrics
                 .playback_clock
                 .smooth_position_ms(status_pos_ms, playing, speed);
-        let has_words = !transcript_mode && lyrics.ready().is_some_and(|l| l.has_word_timing());
+        let has_words = lyrics.ready().is_some_and(|l| l.has_word_timing());
         // Line-level LRC feels snappier ~150ms ahead; word-by-word YRC/QRC is
         // already syllable-accurate so keep a tiny 40ms audio-buffer compensation.
         let lead_ms = if has_words { 40 } else { 150 };
@@ -422,7 +430,7 @@ impl MonoApp {
             (smooth_ms.saturating_add(lead_ms) as i64 + lyric_offset_ms).max(0) as u64;
 
         let active = lyrics.ready().and_then(|l| l.line_at(position_ms));
-        if active_tab == NowTab::Lyrics && lyrics.ready().is_some_and(|l| !l.is_empty()) {
+        if active_tab == NowTab::Lyrics && has_lyrics {
             self.lyrics
                 .follow(active, mono.lyric_scroll_stiffness, window);
             if has_words && playing {
@@ -447,12 +455,9 @@ impl MonoApp {
         let column_gap = layout.column_gap;
         let advanced_fx = self.state.read(cx).settings.theme.advanced_visual_effects;
         let lyrics_crystal = (advanced_fx && crate::gpu_fx::is_available()).then(|| {
-            use std::hash::{Hash as _, Hasher as _};
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            track.key.hash(&mut h);
-            let stage_px = (cover_size * LYRICS_CRYSTAL_SCALE).round() as u32;
+            let stage_px = crystal_stage(cover_size);
             let spec = CrystalSpec {
-                route_key: h.finish(),
+                route_key: crystal_track_key(&track.key),
                 cover_url: track.album.cover_url.clone(),
                 round_shape: false,
                 content: if track.album.cover_url.is_some() {
@@ -466,9 +471,16 @@ impl MonoApp {
                 face_front: true,
                 interactive: true,
                 animate_on_init: false,
-                music_reactive: playing,
+                music_reactive: playing && progress >= 1. && !super::motion::reduced_motion(),
             };
             (stage_px as f32, self.lyrics.ensure_crystal_cover(spec, cx))
+        });
+        let cover_url = track.album.cover_url.as_deref();
+        let crystal_ready = lyrics_crystal.as_ref().is_some_and(|(_, entity)| {
+            entity
+                .read(cx)
+                .rendered_frame(crystal_track_key(&track.key), cover_url)
+                .is_some()
         });
         let horizontal_inset = layout.horizontal_inset;
         let top_gap = layout.top_gap;
@@ -487,111 +499,7 @@ impl MonoApp {
         active_font.weight = FontWeight::BOLD;
 
         let lines: AnyElement = match &lyrics {
-            Load::Ready(l) if !l.is_empty() && transcript_mode => {
-                let mut rows: Vec<AnyElement> = Vec::with_capacity(l.lines.len());
-                for (i, line) in l.lines.iter().enumerate() {
-                    let is_active = Some(i) == active;
-                    let state = state.clone();
-                    let at = line.time_ms;
-                    rows.push(
-                        h_flex()
-                            .id(("transcript", i))
-                            .items_start()
-                            .gap_3()
-                            .py_2()
-                            .px_3()
-                            .rounded_lg()
-                            .border_l_2()
-                            .border_color(if is_active {
-                                accent
-                            } else {
-                                transparent_black()
-                            })
-                            .when(is_active, |d| d.bg(ink.opacity(0.11)))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ink.opacity(if is_active { 0.14 } else { 0.06 })))
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
-                            })
-                            .child(
-                                div()
-                                    .w(sz(44.))
-                                    .flex_none()
-                                    .pt(sz(2.))
-                                    .text_xs()
-                                    .text_color(if is_active {
-                                        ink.opacity(0.85)
-                                    } else {
-                                        ink.opacity(0.38)
-                                    })
-                                    .child(format_duration(at)),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(sz(15.5))
-                                            .line_height(sz(25.))
-                                            .when(is_active, |d| d.font_semibold())
-                                            .text_color(if is_active {
-                                                ink
-                                            } else {
-                                                ink.opacity(0.68)
-                                            })
-                                            .child(line.text.clone()),
-                                    )
-                                    .when_some(
-                                        show_romaji.then(|| line.romaji.clone()).flatten(),
-                                        |d, rm| {
-                                            d.child(
-                                                div()
-                                                    .text_size(sz(12.5))
-                                                    .line_height(sz(19.))
-                                                    .text_color(ink.opacity(if is_active {
-                                                        0.62
-                                                    } else {
-                                                        0.34
-                                                    }))
-                                                    .child(rm),
-                                            )
-                                        },
-                                    )
-                                    .when_some(
-                                        show_translation
-                                            .then(|| line.translation.clone())
-                                            .flatten(),
-                                        |d, tr| {
-                                            d.child(
-                                                div()
-                                                    .text_size(sz(13.))
-                                                    .line_height(sz(20.))
-                                                    .text_color(ink.opacity(if is_active {
-                                                        0.72
-                                                    } else {
-                                                        0.42
-                                                    }))
-                                                    .child(tr),
-                                            )
-                                        },
-                                    ),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                div()
-                    .id("lyrics-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.lyrics.handle)
-                    .child(div().h(sz(16.)))
-                    .children(rows)
-                    .child(div().h(viewport_h * 0.45))
-                    .into_any_element()
-            }
-            Load::Ready(l) if !l.is_empty() => {
+            Load::Ready(l) if has_lyrics => {
                 let mut rows: Vec<AnyElement> = Vec::with_capacity(l.lines.len());
                 for (i, line) in l.lines.iter().enumerate() {
                     let is_active = Some(i) == active;
@@ -701,9 +609,9 @@ impl MonoApp {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.lyrics.handle)
-                    .child(div().h(viewport_h * 0.4))
+                    .child(div().h((viewport_h * 0.08).clamp(sz(24.), sz(56.))))
                     .children(rows)
-                    .child(div().h(viewport_h * 0.6))
+                    .child(div().h(viewport_h * 0.55))
                     .into_any_element()
             }
             Load::Loading | Load::Idle => div()
@@ -718,15 +626,10 @@ impl MonoApp {
         };
 
         // Slides up from the bottom edge.
+        // Full window: the player bar overlays the frosted bottom of the mesh.
         let offset = page_h * (1.0 - progress);
         let in_flight = self.flight_active;
         let cover_cell = self.lyrics_cover_bounds.clone();
-        if playing && progress > 0.05 && !super::motion::reduced_motion() {
-            self.backdrop
-                .tick_flow(window, cx, |this| &mut this.backdrop);
-        } else if !playing {
-            self.backdrop.pause_flow(Some(window), cx);
-        }
         let backdrop_layer = self.backdrop.render(window);
         let glass_layer = self.backdrop.render_glass(window);
         let state_like = state.clone();
@@ -743,7 +646,6 @@ impl MonoApp {
             .occlude()
             // Cover-derived color-blended Oklab mesh backdrop (opaque, no OS blur).
             .child(backdrop_layer)
-            // Aligned GPU-blurred mesh strip under the bottom player bar.
             .child(
                 div()
                     .absolute()
@@ -777,37 +679,28 @@ impl MonoApp {
                             .flex_none()
                             .h_full()
                             .items_center()
+                            .relative()
+                            .left(((vw - left_col_w) * 0.5 - horizontal_inset) * slide)
                             .child(
                                 v_flex()
                                     .w(left_col_w)
-                                    .gap(if layout.compact_left { sz(16.) } else { sz(22.) })
+                                    .gap(if layout.compact_left { sz(20.) } else { sz(28.) })
                                     .child(
                                         div()
                                             .relative()
                                             .size(left_col_w)
-                                            .when(lyrics_crystal.is_none(), |d| {
-                                                d.rounded(sz(16.)).shadow(artwork_shadow(1.))
-                                            })
                                             .when(in_flight, |d| d.opacity(0.))
-                                            .child(
-                                                if let Some((stage_px, crystal)) = lyrics_crystal {
-                                                    let inset = (stage_px - cover_size) * 0.5;
-                                                    div()
-                                                        .absolute()
-                                                        .left(sz(-inset))
-                                                        .top(sz(-inset - LYRICS_CRYSTAL_Y_LIFT))
-                                                        .child(crystal)
-                                                        .into_any_element()
-                                                } else {
-                                                    layered_cover(
-                                                        track.album.cover_url.as_deref(),
-                                                        cover_size,
-                                                        BIG_COVER,
-                                                        cx,
-                                                    )
-                                                    .into_any_element()
-                                                },
-                                            )
+                                            .when(!crystal_ready, |d| {
+                                                d.child(
+                                                    flat_artwork(cover_url, cover_radius(cover_size, cx), 1.)
+                                                        .size_full()
+                                                        ,
+                                                )
+                                            })
+                                            .when_some(lyrics_crystal, |d, (stage_px, crystal)| {
+                                                let inset = (stage_px - cover_size) * 0.5;
+                                                d.child(div().absolute().left(sz(-inset)).top(sz(-inset)).child(crystal))
+                                            })
                                             // Record the resting position (minus the slide offset).
                                             .child(
                                                 canvas(
@@ -845,10 +738,10 @@ impl MonoApp {
                                                     .bottom(sz(8.))
                                                     .rounded_full()
                                                     .shadow(vec![BoxShadow {
-                                                        color: black().opacity(0.42),
+                                                        color: black().opacity(0.30),
                                                         offset: point(px(0.), sz(2.)),
-                                                        blur_radius: sz(44.),
-                                                        spread_radius: sz(16.),
+                                                        blur_radius: sz(48.),
+                                                        spread_radius: sz(14.),
                                                         inset: false,
                                                     }]),
                                             )
@@ -935,81 +828,211 @@ impl MonoApp {
                                                             ),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .id("np-like")
-                                                            .h(if layout.compact_left {
-                                                                sz(28.)
-                                                            } else {
-                                                                sz(34.)
-                                                            })
-                                                            .min_w(if layout.compact_left {
-                                                                sz(32.)
-                                                            } else {
-                                                                sz(38.)
-                                                            })
-                                                            .px(if layout.compact_left {
-                                                                sz(6.)
-                                                            } else {
-                                                                sz(8.)
-                                                            })
-                                                            .gap(if layout.compact_left {
-                                                                sz(4.)
-                                                            } else {
-                                                                sz(6.)
-                                                            })
-                                                            .when(layout.compact_left, |d| {
-                                                                d.text_xs()
-                                                            })
-                                                            .when(!layout.compact_left, |d| {
-                                                                d.text_sm()
-                                                            })
-                                                            .font_semibold()
+                                                        v_flex()
                                                             .flex_none()
-                                                            .rounded_full()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .cursor_pointer()
-                                                            .text_color(if liked {
-                                                                accent
-                                                            } else {
-                                                                ink.opacity(0.80)
-                                                            })
-                                                            .hover(|s| {
-                                                                s.bg(ink.opacity(0.10)).text_color(
-                                                                    if liked { accent } else { ink },
-                                                                )
-                                                            })
-                                                            .tooltip(move |window, cx| {
-                                                                Tooltip::new(
-                                                                    if liked {
-                                                                        t!("player.unlike")
-                                                                    } else {
-                                                                        t!("player.like")
-                                                                    }
-                                                                    .to_string(),
-                                                                )
-                                                                .build(window, cx)
-                                                            })
-                                                            .on_click(move |_, _, cx| {
-                                                                state_like.update(cx, |s, cx| {
-                                                                    s.toggle_like(&track_like, cx)
-                                                                })
-                                                            })
+                                                            .items_end()
+                                                            .gap(sz(4.))
                                                             .child(
-                                                                if liked {
-                                                                    own_icon(own::HEART_FILL)
-                                                                } else {
-                                                                    Icon::new(IconName::Heart)
-                                                                }
-                                                                .size(if layout.compact_left {
-                                                                    sz(18.)
-                                                                } else {
-                                                                    sz(21.)
-                                                                }),
+                                                                div()
+                                                                    .id("np-like")
+                                                                    .h(if layout.compact_left {
+                                                                        sz(28.)
+                                                                    } else {
+                                                                        sz(34.)
+                                                                    })
+                                                                    .min_w(if layout.compact_left {
+                                                                        sz(32.)
+                                                                    } else {
+                                                                        sz(36.)
+                                                                    })
+                                                                    .px(if layout.compact_left {
+                                                                        sz(6.)
+                                                                    } else {
+                                                                        sz(8.)
+                                                                    })
+                                                                    .mr(if layout.compact_left {
+                                                                        sz(-6.)
+                                                                    } else {
+                                                                        sz(-8.)
+                                                                    })
+                                                                    .gap(if layout.compact_left {
+                                                                        sz(4.)
+                                                                    } else {
+                                                                        sz(5.)
+                                                                    })
+                                                                    .when(layout.compact_left, |d| {
+                                                                        d.text_xs()
+                                                                    })
+                                                                    .when(!layout.compact_left, |d| {
+                                                                        d.text_sm()
+                                                                    })
+                                                                    .font_semibold()
+                                                                    .flex_none()
+                                                                    .rounded_full()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .text_color(if liked {
+                                                                        accent
+                                                                    } else {
+                                                                        ink.opacity(0.82)
+                                                                    })
+                                                                    .hover(|s| {
+                                                                        s.bg(ink.opacity(0.10))
+                                                                            .text_color(if liked {
+                                                                                accent
+                                                                            } else {
+                                                                                ink
+                                                                            })
+                                                                    })
+                                                                    .tooltip(move |window, cx| {
+                                                                        Tooltip::new(
+                                                                            if liked {
+                                                                                t!("player.unlike")
+                                                                            } else {
+                                                                                t!("player.like")
+                                                                            }
+                                                                            .to_string(),
+                                                                        )
+                                                                        .build(window, cx)
+                                                                    })
+                                                                    .on_click(move |_, _, cx| {
+                                                                        state_like.update(
+                                                                            cx,
+                                                                            |s, cx| {
+                                                                                s.toggle_like(
+                                                                                    &track_like,
+                                                                                    cx,
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        if liked {
+                                                                            own_icon(own::HEART_FILL)
+                                                                        } else {
+                                                                            Icon::new(
+                                                                                IconName::Heart,
+                                                                            )
+                                                                        }
+                                                                        .size(
+                                                                            if layout.compact_left {
+                                                                                sz(16.)
+                                                                            } else {
+                                                                                sz(19.)
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .when_some(
+                                                                        like_count,
+                                                                        |d, count| d.child(count),
+                                                                    ),
                                                             )
-                                                            .when_some(like_count, |d, count| {
-                                                                d.child(count)
+                                                            .when(supports_comments, |d| {
+                                                                let state_cmt = state.clone();
+                                                                let in_comments =
+                                                                    active_tab == NowTab::Comments;
+                                                                let cmt_label = comment_total
+                                                                    .map(
+                                                                        super::comments::group_digits,
+                                                                    );
+                                                                d.child(
+                                                                    div()
+                                                                        .id("np-comments")
+                                                                        .h(if layout.compact_left {
+                                                                            sz(20.)
+                                                                        } else {
+                                                                            sz(24.)
+                                                                        })
+                                                                        .px(if layout.compact_left {
+                                                                            sz(6.)
+                                                                        } else {
+                                                                            sz(8.)
+                                                                        })
+                                                                        .mr(if layout.compact_left {
+                                                                            sz(-6.)
+                                                                        } else {
+                                                                            sz(-8.)
+                                                                        })
+                                                                        .gap(if layout.compact_left {
+                                                                            sz(4.)
+                                                                        } else {
+                                                                            sz(5.)
+                                                                        })
+                                                                        .when(layout.compact_left, |d| {
+                                                                            d.text_xs()
+                                                                        })
+                                                                        .when(!layout.compact_left, |d| {
+                                                                            d.text_sm()
+                                                                        })
+                                                                        .font_medium()
+                                                                        .flex_none()
+                                                                        .rounded_full()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .cursor_pointer()
+                                                                        .when(in_comments, |d| {
+                                                                            d.bg(ink.opacity(0.14))
+                                                                                .text_color(accent)
+                                                                        })
+                                                                        .when(!in_comments, |d| {
+                                                                            d.text_color(
+                                                                                ink.opacity(0.76),
+                                                                            )
+                                                                            .hover(|s| {
+                                                                                s.bg(ink.opacity(
+                                                                                    0.10,
+                                                                                ))
+                                                                                .text_color(ink)
+                                                                            })
+                                                                        })
+                                                                        .tooltip(move |window, cx| {
+                                                                            Tooltip::new(
+                                                                                if in_comments {
+                                                                                    t!("lyrics.tab")
+                                                                                } else {
+                                                                                    t!(
+                                                                                        "comments.tab"
+                                                                                    )
+                                                                                }
+                                                                                .to_string(),
+                                                                            )
+                                                                            .build(window, cx)
+                                                                        })
+                                                                        .on_click(move |_, _, cx| {
+                                                                            state_cmt.update(
+                                                                                cx,
+                                                                                |s, cx| {
+                                                                                    let next = if in_comments {
+                                                                                        NowTab::Lyrics
+                                                                                    } else {
+                                                                                        NowTab::Comments
+                                                                                    };
+                                                                                    s.set_now_tab(
+                                                                                        next, cx,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                        })
+                                                                        .child(
+                                                                            lucide("message-square")
+                                                                                .size(
+                                                                                    if layout.compact_left {
+                                                                                        sz(14.)
+                                                                                    } else {
+                                                                                        sz(16.)
+                                                                                    },
+                                                                                ),
+                                                                        )
+                                                                        .when_some(
+                                                                            cmt_label,
+                                                                            |d, label| {
+                                                                                d.child(label)
+                                                                            },
+                                                                        ),
+                                                                )
                                                             }),
                                                     ),
                                             )
@@ -1017,6 +1040,8 @@ impl MonoApp {
                                                 active_chapter_title.clone(),
                                                 |d, ch_title| {
                                                     let state = state.clone();
+                                                    let in_chapters =
+                                                        active_tab == NowTab::Chapters;
                                                     d.child(
                                                         div()
                                                             .id("np-current-chapter")
@@ -1026,18 +1051,28 @@ impl MonoApp {
                                                             .px_3()
                                                             .py_1()
                                                             .rounded_full()
-                                                            .bg(ink.opacity(0.10))
+                                                            .bg(ink.opacity(if in_chapters {
+                                                                0.18
+                                                            } else {
+                                                                0.10
+                                                            }))
                                                             .hover(|s| s.bg(ink.opacity(0.16)))
                                                             .cursor_pointer()
                                                             .text_xs()
-                                                            .text_color(ink.opacity(0.85))
+                                                            .text_color(if in_chapters {
+                                                                accent
+                                                            } else {
+                                                                ink.opacity(0.85)
+                                                            })
                                                             .truncate()
                                                             .on_click(move |_, _, cx| {
                                                                 state.update(cx, |s, cx| {
-                                                                    s.set_now_tab(
-                                                                        NowTab::Chapters,
-                                                                        cx,
-                                                                    )
+                                                                    let next = if in_chapters {
+                                                                        NowTab::Lyrics
+                                                                    } else {
+                                                                        NowTab::Chapters
+                                                                    };
+                                                                    s.set_now_tab(next, cx)
                                                                 })
                                                             })
                                                             .child(ch_title),
@@ -1047,29 +1082,14 @@ impl MonoApp {
                                     ),
                             ),
                     )
-                    // Right: tabs share the leading edge of the lyrics.
-                    .child(
+                    // Right: open full-height lyrics / comments / chapters canvas (no top tab capsule).
+                    .children((!centered && slide < 0.15).then(|| {
                         v_flex()
+                            .opacity(1. - slide / 0.15)
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .gap_2()
                             .text_color(ink)
-                            .child(now_header_bar(
-                                ink,
-                                &state,
-                                active_tab,
-                                transcript_mode,
-                                supports_comments,
-                                comment_total,
-                                has_chapters.then_some(chapters.len()),
-                                has_translation,
-                                show_translation,
-                                has_romaji,
-                                show_romaji,
-                                layout.compact_header,
-                                layout.tight_header,
-                            ))
                             .child(
                                 div()
                                     .id("lyrics-viewport")
@@ -1077,7 +1097,6 @@ impl MonoApp {
                                     .group("lyric-tools-region")
                                     .flex_1()
                                     .min_h_0()
-                                    .mt_2()
                                     .child(
                                         div()
                                             .size_full()
@@ -1102,10 +1121,17 @@ impl MonoApp {
                                             ),
                                     )
                                     .when(active_tab == NowTab::Lyrics && has_lyrics, |d| {
-                                        d.child(lyric_tools(&state, lyric_offset_ms))
+                                        d.child(lyric_tools(
+                                            &state,
+                                            lyric_offset_ms,
+                                            has_translation,
+                                            show_translation,
+                                            has_romaji,
+                                            show_romaji,
+                                        ))
                                     }),
-                            ),
-                    ),
+                            )
+                    })),
             )
             // Own title bar so the window stays draggable / closable here.
             .child(
@@ -1139,218 +1165,22 @@ impl MonoApp {
     }
 }
 
-/// Top control strip on the right side of the now-playing page.
-/// Centered main tabs (`歌词 | 章节 | 评论`, omitting tabs not supported/present)
-/// with translation/romaji toggles and `逐行 | 全文` switch on the right.
-#[allow(clippy::too_many_arguments)]
-fn now_header_bar(
-    ink: Hsla,
+fn lyric_tools(
     state: &Entity<AppState>,
-    current: NowTab,
-    transcript_mode: bool,
-    supports_comments: bool,
-    comments: Option<u64>,
-    chapter_count: Option<usize>,
+    lyric_offset_ms: i64,
     has_translation: bool,
     show_translation: bool,
     has_romaji: bool,
     show_romaji: bool,
-    compact: bool,
-    tight: bool,
 ) -> impl IntoElement {
-    let tab_selection = Selection::default();
-    let mode_selection = Selection::default();
-    let tab = |id: &'static str, t: NowTab, label: String| {
-        let state = state.clone();
-        let active = t == current;
-        div()
-            .id(id)
-            .relative()
-            .when(compact, |d| d.px_2p5().py_1())
-            .when(!compact, |d| d.px_4().py_1p5())
-            .rounded_full()
-            .when(tight, |d| d.text_xs())
-            .when(!tight, |d| d.text_sm())
-            .cursor_pointer()
-            .font_semibold()
-            .when(active, |d| d.text_color(ink).child(tab_selection.target()))
-            .when(!active, |d| {
-                d.text_color(ink.opacity(0.6))
-                    .hover(|d| d.text_color(ink.opacity(0.9)))
-            })
-            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_now_tab(t, cx)))
-            .child(label)
-    };
-    let show_main_tabs = supports_comments || chapter_count.is_some();
-    let mode_btn = |id: &'static str, mode_val: bool, label: String| {
-        let state = state.clone();
-        let active = transcript_mode == mode_val;
-        div()
-            .id(id)
-            .relative()
-            .when(compact, |d| d.px_2())
-            .when(!compact, |d| d.px_2p5())
-            .py_1()
-            .rounded_full()
-            .text_xs()
-            .cursor_pointer()
-            .font_semibold()
-            .when(active, |d| d.text_color(ink).child(mode_selection.target()))
-            .when(!active, |d| {
-                d.text_color(ink.opacity(0.55))
-                    .hover(|d| d.text_color(ink.opacity(0.88)))
-            })
-            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_transcript_mode(mode_val, cx)))
-            .child(label)
-    };
-    let st_tr = state.clone();
-    let st_rm = state.clone();
-
-    h_flex()
-        .w_full()
-        .flex_wrap()
-        .gap_y_1p5()
-        .when(compact, |d| d.gap_x_2())
-        .when(!compact, |d| d.gap_x_3())
-        .when(current != NowTab::Comments, |d| d.pl_3())
-        .items_center()
-        .child(if show_main_tabs {
-            h_flex()
-                .relative()
-                .flex_none()
-                .p_1()
-                .gap_1()
-                .rounded_full()
-                .bg(ink.opacity(0.08))
-                .child(tab_selection.indicator(
-                    "now-tab-indicator",
-                    Marker::Pill,
-                    ink.opacity(0.18),
-                ))
-                .child(tab(
-                    "tab-lyrics",
-                    NowTab::Lyrics,
-                    t!("lyrics.tab").into_owned(),
-                ))
-                .when_some(chapter_count, |d, n| {
-                    d.child(tab(
-                        "tab-chapters",
-                        NowTab::Chapters,
-                        t!("chapters.tab_count", count = n).into_owned(),
-                    ))
-                })
-                .when(supports_comments, |d| {
-                    d.child(tab(
-                        "tab-comments",
-                        NowTab::Comments,
-                        match comments {
-                            Some(n) => t!(
-                                "comments.tab_count",
-                                count = super::comments::group_digits(n)
-                            )
-                            .into_owned(),
-                            None => t!("comments.tab").into_owned(),
-                        },
-                    ))
-                })
-                .into_any_element()
-        } else {
-            div().flex_none().into_any_element()
-        })
-        // Right: translation / romaji toggles + line-by-line / full-text mode switch
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .justify_end()
-                .items_center()
-                .when(compact, |d| d.gap_1())
-                .when(!compact, |d| d.gap_2())
-                .when(current == NowTab::Lyrics, |d| {
-                    d.when(has_translation, |d| {
-                        d.child(
-                            div()
-                                .id("lyric-toggle-tr")
-                                .flex_none()
-                                .when(compact, |d| d.px_1p5())
-                                .when(!compact, |d| d.px_2())
-                                .py_1()
-                                .rounded_md()
-                                .text_xs()
-                                .cursor_pointer()
-                                .when(show_translation, |el| {
-                                    el.bg(ink.opacity(0.16)).text_color(ink).font_semibold()
-                                })
-                                .when(!show_translation, |el| {
-                                    el.text_color(ink.opacity(0.55)).hover(|el| {
-                                        el.bg(ink.opacity(0.08)).text_color(ink.opacity(0.9))
-                                    })
-                                })
-                                .on_click(move |_, _, cx| {
-                                    st_tr.update(cx, |s, cx| s.toggle_lyric_translation(cx))
-                                })
-                                .child(t!("lyrics.toggle_translation").into_owned()),
-                        )
-                    })
-                    .when(has_romaji, |d| {
-                        d.child(
-                            div()
-                                .id("lyric-toggle-roma")
-                                .flex_none()
-                                .when(compact, |d| d.px_1p5())
-                                .when(!compact, |d| d.px_2())
-                                .py_1()
-                                .rounded_md()
-                                .text_xs()
-                                .cursor_pointer()
-                                .when(show_romaji, |el| {
-                                    el.bg(ink.opacity(0.16)).text_color(ink).font_semibold()
-                                })
-                                .when(!show_romaji, |el| {
-                                    el.text_color(ink.opacity(0.55)).hover(|el| {
-                                        el.bg(ink.opacity(0.08)).text_color(ink.opacity(0.9))
-                                    })
-                                })
-                                .on_click(move |_, _, cx| {
-                                    st_rm.update(cx, |s, cx| s.toggle_lyric_romaji(cx))
-                                })
-                                .child(t!("lyrics.toggle_romaji").into_owned()),
-                        )
-                    })
-                    .child(
-                        h_flex()
-                            .relative()
-                            .flex_none()
-                            .p_1()
-                            .gap_0p5()
-                            .rounded_full()
-                            .bg(ink.opacity(0.08))
-                            .child(mode_selection.indicator(
-                                "lyrics-mode-indicator",
-                                Marker::Pill,
-                                ink.opacity(0.18),
-                            ))
-                            .child(mode_btn(
-                                "mode-lyrics",
-                                false,
-                                t!("lyrics.mode_line_by_line").into_owned(),
-                            ))
-                            .child(mode_btn(
-                                "mode-transcript",
-                                true,
-                                t!("lyrics.mode_full_text").into_owned(),
-                            )),
-                    )
-                }),
-        )
-}
-
-fn lyric_tools(state: &Entity<AppState>, lyric_offset_ms: i64) -> impl IntoElement {
+    let ink = white();
     let offset_label = if lyric_offset_ms == 0 {
         "0.0s".to_string()
     } else {
         format!("{:+.1}s", lyric_offset_ms as f64 / 1000.0)
     };
+    let st_tr = state.clone();
+    let st_rm = state.clone();
     let st_minus = state.clone();
     let st_reset = state.clone();
     let st_plus = state.clone();
@@ -1361,18 +1191,65 @@ fn lyric_tools(state: &Entity<AppState>, lyric_offset_ms: i64) -> impl IntoEleme
         .invisible()
         .group_hover("lyric-tools-region", |d| d.visible())
         .items_center()
+        .gap_1()
         .p_1()
         .rounded_full()
         .bg(black().opacity(0.52))
         .border_1()
-        .border_color(white().opacity(0.15))
+        .border_color(ink.opacity(0.15))
+        .when(has_translation, |d| {
+            d.child(
+                div()
+                    .id("lyric-toggle-tr")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(show_translation, |el| {
+                        el.bg(ink.opacity(0.18))
+                            .text_color(ink)
+                            .font_semibold()
+                    })
+                    .when(!show_translation, |el| {
+                        el.text_color(ink.opacity(0.60))
+                            .hover(|el| el.bg(ink.opacity(0.10)).text_color(ink))
+                    })
+                    .on_click(move |_, _, cx| {
+                        st_tr.update(cx, |s, cx| s.toggle_lyric_translation(cx))
+                    })
+                    .child(t!("lyrics.toggle_translation").into_owned()),
+            )
+        })
+        .when(has_romaji, |d| {
+            d.child(
+                div()
+                    .id("lyric-toggle-roma")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(show_romaji, |el| {
+                        el.bg(ink.opacity(0.18))
+                            .text_color(ink)
+                            .font_semibold()
+                    })
+                    .when(!show_romaji, |el| {
+                        el.text_color(ink.opacity(0.60))
+                            .hover(|el| el.bg(ink.opacity(0.10)).text_color(ink))
+                    })
+                    .on_click(move |_, _, cx| st_rm.update(cx, |s, cx| s.toggle_lyric_romaji(cx)))
+                    .child(t!("lyrics.toggle_romaji").into_owned()),
+            )
+        })
         .child(
             h_flex()
                 .p_1()
                 .gap_0p5()
                 .items_center()
                 .rounded_full()
-                .bg(white().opacity(0.08))
+                .bg(ink.opacity(0.08))
                 .child(
                     div()
                         .id("lyric-offset-minus")
@@ -1381,8 +1258,8 @@ fn lyric_tools(state: &Entity<AppState>, lyric_offset_ms: i64) -> impl IntoEleme
                         .rounded_full()
                         .text_xs()
                         .cursor_pointer()
-                        .text_color(white().opacity(0.65))
-                        .hover(|el| el.bg(white().opacity(0.12)).text_color(white()))
+                        .text_color(ink.opacity(0.65))
+                        .hover(|el| el.bg(ink.opacity(0.12)).text_color(ink))
                         .on_click(move |_, _, cx| {
                             st_minus.update(cx, |s, cx| s.adjust_lyric_offset(-500, cx))
                         })
@@ -1397,12 +1274,12 @@ fn lyric_tools(state: &Entity<AppState>, lyric_offset_ms: i64) -> impl IntoEleme
                         .text_xs()
                         .cursor_pointer()
                         .when(lyric_offset_ms != 0, |el| {
-                            el.bg(white().opacity(0.18))
-                                .text_color(white())
+                            el.bg(ink.opacity(0.18))
+                                .text_color(ink)
                                 .font_semibold()
                         })
                         .when(lyric_offset_ms == 0, |el| {
-                            el.text_color(white().opacity(0.5))
+                            el.text_color(ink.opacity(0.5))
                         })
                         .on_click(move |_, _, cx| {
                             st_reset.update(cx, |s, cx| s.reset_lyric_offset(cx))
@@ -1417,8 +1294,8 @@ fn lyric_tools(state: &Entity<AppState>, lyric_offset_ms: i64) -> impl IntoEleme
                         .rounded_full()
                         .text_xs()
                         .cursor_pointer()
-                        .text_color(white().opacity(0.65))
-                        .hover(|el| el.bg(white().opacity(0.12)).text_color(white()))
+                        .text_color(ink.opacity(0.65))
+                        .hover(|el| el.bg(ink.opacity(0.12)).text_color(ink))
                         .on_click(move |_, _, cx| {
                             st_plus.update(cx, |s, cx| s.adjust_lyric_offset(500, cx))
                         })
@@ -1645,7 +1522,15 @@ fn render_word_sweep(
 
 #[cfg(test)]
 mod tests {
-    use super::LyricsLayout;
+    use super::{LyricsLayout, has_lyric_content};
+
+    #[test]
+    fn instrumental_notice_does_not_reserve_a_lyrics_column() {
+        assert!(!has_lyric_content(["", "纯音乐，请欣赏", " "].into_iter()));
+        assert!(!has_lyric_content(["纯音乐, 请欣赏。"].into_iter()));
+        assert!(has_lyric_content(["纯音乐，请欣赏", "Someone in the crowd"].into_iter()));
+        assert!(has_lyric_content(["纯音乐响起"].into_iter()));
+    }
 
     #[test]
     fn lyrics_layout_scales_cleanly_across_viewports_and_ui_scales() {
@@ -1704,10 +1589,9 @@ mod tests {
         assert!(hd_small_ui.left_col_w.as_f32() >= 540.);
         assert!(hd_small_ui.right_col_w.as_f32() >= 720.);
 
-        // Compact window at high UI scale activates compact header and preserves right-column room.
+        // Compact window at high UI scale activates compact left layout and preserves right-column room.
         let compact = LyricsLayout::compute(960., 444., 1.4, false);
         assert!(compact.compact_left);
-        assert!(compact.compact_header);
         assert!(compact.right_col_w.as_f32() >= 450.);
     }
 }
