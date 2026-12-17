@@ -45,7 +45,13 @@ impl SearchListState {
     /// (a lazily loaded platform finished), splice it so the scroll position
     /// stays put.
     fn sync(&mut self, key: (Option<ProviderId>, String, SearchKind, usize), segments: Vec<usize>) {
-        if self.key.as_ref() != Some(&key) || self.segments.len() != segments.len() {
+        if let Some((source, query, tab, old_cols)) = &self.key
+            && (*source, query, *tab) == (key.0, &key.1, key.2)
+            && *old_cols != key.3
+            && self.segments.len() == segments.len()
+        {
+            super::dynamic::reflow_grid(&self.list, *old_cols, key.3, segments.iter().sum());
+        } else if self.key.as_ref() != Some(&key) || self.segments.len() != segments.len() {
             self.list.reset(segments.iter().sum());
         } else {
             let starts: Vec<usize> = self
@@ -176,7 +182,16 @@ impl MonoApp {
             segments.push(rows.len() - before);
         }
         self.search_list.sync(
-            ((!all).then_some(provider), keyword.clone(), kind, cols),
+            (
+                (!all).then_some(provider),
+                keyword.clone(),
+                kind,
+                if all || kind == SearchKind::Tracks {
+                    1
+                } else {
+                    cols
+                },
+            ),
             segments,
         );
 

@@ -42,6 +42,16 @@ use gpui_kit::*;
 use super::motion::{self, SpringValue};
 use super::widgets::sz;
 
+/// Row zero is the header. Keep the first visible card in the top row.
+pub(super) fn reflow_grid(list: &ListState, old_cols: usize, cols: usize, rows: usize) {
+    let mut top = list.logical_scroll_top();
+    if top.item_ix > 0 {
+        top.item_ix = (1 + (top.item_ix - 1) * old_cols / cols).min(rows - 1);
+    }
+    list.splice(1..list.item_count(), rows - 1);
+    list.scroll_to(top);
+}
+
 /// Default vertical travel (design px) for a dynamic entrance reveal.
 const DEFAULT_REVEAL_OFFSET: f32 = 10.;
 /// Default entrance duration.
@@ -93,6 +103,7 @@ impl Default for DynamicConfig {
 struct ElementMotionState {
     reveal_started: Option<Instant>,
     last_origin: Option<Point<Pixels>>,
+    last_grid: Option<(Pixels, usize)>,
     last_seen: Instant,
     spring_x: SpringValue,
     spring_y: SpringValue,
@@ -106,6 +117,7 @@ impl ElementMotionState {
         Self {
             reveal_started: reveal.then_some(now),
             last_origin: None,
+            last_grid: None,
             last_seen: now,
             spring_x: SpringValue::critically_damped(GLIDE_RESPONSE),
             spring_y: SpringValue::critically_damped(GLIDE_RESPONSE),
@@ -369,16 +381,24 @@ impl<E: Styled + IntoElement + 'static> Element for DynamicElement<E> {
                 .entry(key)
                 .or_insert_with(|| ElementMotionState::new(now, self.config.reveal));
 
+            let grid = (
+                window.viewport_size().width,
+                super::home::grid_metrics(window).0,
+            );
+            let resizing = entry.last_grid.is_some_and(|old| old.0 != grid.0);
+            let reflow = entry.last_grid.is_some_and(|old| old.1 != grid.1);
+            entry.last_grid = Some(grid);
             let was_continuous =
                 now.saturating_duration_since(entry.last_seen) <= FLIP_CONTINUITY_WINDOW;
 
             if self.config.glide != GlideAxis::None
                 && !reduced
                 && was_continuous
+                && (!resizing || reflow)
                 && let Some(prev) = entry.last_origin
             {
                 let dx = (prev.x - logical_origin.x).as_f32();
-                let dy = if self.config.glide == GlideAxis::Both {
+                let dy = if self.config.glide == GlideAxis::Both || reflow {
                     (prev.y - logical_origin.y).as_f32()
                 } else {
                     0.
@@ -393,9 +413,11 @@ impl<E: Styled + IntoElement + 'static> Element for DynamicElement<E> {
                     entry.spring_y = SpringValue::critically_damped(GLIDE_RESPONSE);
                     entry.spring_y.snap_to(entry.offset_y);
                 }
-            } else if reduced {
+            } else if reduced || !was_continuous {
                 entry.offset_x = 0.;
                 entry.offset_y = 0.;
+                entry.spring_x.snap_to(0.);
+                entry.spring_y.snap_to(0.);
             }
 
             entry.last_origin = Some(logical_origin);
@@ -676,6 +698,21 @@ mod tests {
     use super::{ElementMotionState, LazySlotState, REVEAL_DURATION, intersects_viewport};
     use gpui_kit::{Bounds, point, px, size};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn reflow_keeps_visible_card_and_partial_scroll() {
+        use super::{ListAlignment, ListState, reflow_grid};
+        let list = ListState::new(21, ListAlignment::Top, px(300.));
+        let mut initial = list.logical_scroll_top();
+        initial.item_ix = 9;
+        initial.offset_in_item = px(22.);
+        list.scroll_to(initial);
+        reflow_grid(&list, 5, 6, 18);
+        let top = list.logical_scroll_top();
+        assert_eq!(top.item_ix, 7);
+        assert_eq!(top.offset_in_item, px(22.));
+        assert_eq!(list.item_count(), 18);
+    }
 
     #[test]
     fn reveal_progress_respects_reduced_motion_and_completes() {

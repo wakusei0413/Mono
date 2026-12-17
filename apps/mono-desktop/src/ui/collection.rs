@@ -38,6 +38,7 @@ impl LibraryKind {
 }
 
 pub(super) struct LibraryGrid {
+    cols: usize,
     key: (LibraryKind, PlaylistTab, Option<ProviderId>),
     scroll: ListState,
 }
@@ -136,14 +137,19 @@ impl MonoApp {
             .is_none_or(|grid| grid.key != key)
         {
             self.library_grid = Some(LibraryGrid {
+                cols,
                 key,
                 scroll: ListState::new(rows, ListAlignment::Top, sz(300.)),
             });
         }
-        let scroll = &self.library_grid.as_ref().unwrap().scroll;
+        let grid = self.library_grid.as_mut().unwrap();
+        let scroll = &grid.scroll;
         let old_rows = scroll.item_count();
-        if old_rows != rows {
-            scroll.splice(1..old_rows, rows.saturating_sub(1));
+        if grid.cols != cols {
+            super::dynamic::reflow_grid(scroll, grid.cols, cols, rows);
+            grid.cols = cols;
+        } else if old_rows != rows {
+            scroll.splice(old_rows.min(rows)..old_rows, rows.saturating_sub(old_rows));
         }
         list(scroll.clone(), move |ix, _, cx| {
             let s = state.read(cx);
@@ -202,18 +208,21 @@ impl MonoApp {
                             )
                         }
                     };
-                    Some(
-                        div()
-                            .id(SharedString::from(format!("lib-{}-{key}", pid.key())))
-                            .relative()
-                            .child(el)
-                            .when(mixed, |d| d.child(source_badge(pid)))
+                    let wrapper = div()
+                        .id(SharedString::from(format!("lib-{}-{key}", pid.key())))
+                        .relative()
+                        .child(el)
+                        .when(mixed, |d| d.child(source_badge(pid)));
+                    Some(if matches!(kind, LibraryKind::Playlists) {
+                        wrapper
                             .dynamic_grid_item(SharedString::from(format!(
                                 "dyn-lib-{}-{key}",
                                 pid.key()
                             )))
-                            .into_any_element(),
-                    )
+                            .into_any_element()
+                    } else {
+                        wrapper.into_any_element()
+                    })
                 }));
             }
             let app = app.clone();
