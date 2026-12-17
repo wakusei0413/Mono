@@ -101,6 +101,8 @@ pub struct AppState {
     queued_next: Option<QueuedNextTrack>,
     /// Active local lossless file transparently substituted for the current online track.
     pub current_takeover: Option<LocalTakeoverInfo>,
+    /// Actual online source and whether the original only offered a preview.
+    pub current_substitute: Option<(ProviderId, bool)>,
     /// If set to the current track key, skip local lossless auto-takeover for this play.
     bypass_local_takeover: Option<TrackKey>,
     /// Last output device name seen by per-device EQ auto-switching.
@@ -127,6 +129,7 @@ pub struct AppState {
     chart_loaded_at: HashMap<(ProviderId, String), Instant>,
     pages: HashMap<Route, Load<TrackPage>>,
     searches: HashMap<(ProviderId, String, SearchKind), Load<SearchPage>>,
+    search_slots: Arc<tokio::sync::Semaphore>,
     search_loading_more: HashSet<(ProviderId, String, SearchKind)>,
     search_exhausted: HashSet<(ProviderId, String, SearchKind)>,
     /// Active tab on the search page.
@@ -462,6 +465,7 @@ impl AppState {
             prefetching: None,
             queued_next: None,
             current_takeover: None,
+            current_substitute: None,
             bypass_local_takeover: None,
             last_eq_device: initial_device,
             last_playback_save: Instant::now(),
@@ -477,6 +481,7 @@ impl AppState {
             chart_loaded_at: HashMap::new(),
             pages: HashMap::new(),
             searches: HashMap::new(),
+            search_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             search_loading_more: HashSet::new(),
             search_exhausted: HashSet::new(),
             search_kind: SearchKind::Tracks,

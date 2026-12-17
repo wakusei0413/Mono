@@ -92,8 +92,6 @@ loading = "歌词加载中…"
 instrumental = "暂无歌词或字幕"
 hide = "收起 (Ctrl+L)"
 tab = "歌词"
-mode_line_by_line = "逐行"
-mode_full_text = "全文"
 toggle_translation = "译"
 toggle_romaji = "音"
 

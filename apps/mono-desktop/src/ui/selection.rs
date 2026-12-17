@@ -79,6 +79,7 @@ pub(super) struct Selection(Rc<Cell<Option<Bounds<Pixels>>>>);
 #[derive(Clone, Copy)]
 pub(super) enum Marker {
     Underline,
+    #[allow(dead_code)]
     Pill,
 }
 

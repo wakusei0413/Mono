@@ -57,6 +57,7 @@ preview = "Preview"
 preview_tooltip = "Still in preview — undiscovered issues may occur"
 
 [search]
+source_hit = "%{provider} · %{count} results"
 placeholder = "Search tracks, creators, playlists"
 title = "Search"
 results = "Found %{count} results in %{provider}"
@@ -92,8 +93,6 @@ loading = "Loading lyrics…"
 instrumental = "No lyrics or subtitles"
 hide = "Hide (Ctrl+L)"
 tab = "Lyrics"
-mode_line_by_line = "Line by line"
-mode_full_text = "Full text"
 toggle_translation = "TR"
 toggle_romaji = "RO"
 
@@ -102,6 +101,9 @@ tab = "Chapters"
 tab_count = "Chapters %{count}"
 
 [player]
+actual_source = "Playing from %{provider}"
+substitute_preview = "%{provider} only offers a preview, so Mono is playing the same recording from another source. Likes and comments still apply to the original on %{provider}."
+substitute_unavailable = "Playback from %{provider} was unavailable, so Mono is playing the same recording from another source. Likes and comments still apply to the original on %{provider}."
 quality_standard = "Standard · 128k"
 quality_higher = "Very High · 320k"
 quality_lossless = "Lossless · FLAC"

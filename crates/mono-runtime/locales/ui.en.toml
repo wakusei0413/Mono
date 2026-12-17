@@ -92,8 +92,6 @@ loading = "Loading lyrics…"
 instrumental = "No lyrics or subtitles"
 hide = "Hide (Ctrl+L)"
 tab = "Lyrics"
-mode_line_by_line = "Line by line"
-mode_full_text = "Full text"
 toggle_translation = "TR"
 toggle_romaji = "RO"
 

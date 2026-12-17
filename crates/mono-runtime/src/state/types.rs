@@ -284,8 +284,6 @@ pub struct Settings {
     pub desktop_lyrics_font_size: f32,
     /// Playback speed multiplier (1.0 = normal, pitch-preserving).
     pub speed: f32,
-    /// Render subtitles/lyrics as a readable transcript instead of centered scrolling lyrics.
-    pub transcript_mode: bool,
     /// Preferred WASAPI/Shared audio output device name (`None` = follow system default).
     pub output_device: Option<String>,
     /// Preferred ASIO driver name (`None` = first installed ASIO driver).
@@ -336,7 +334,6 @@ impl Default for Settings {
             show_lyric_romaji: true,
             desktop_lyrics_font_size: 24.0,
             speed: 1.0,
-            transcript_mode: false,
             output_device: None,
             asio_device: None,
             output_mode: OutputMode::Shared,

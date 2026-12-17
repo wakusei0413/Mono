@@ -117,9 +117,7 @@ impl AppState {
         cx.notify();
     }
 
-    /// Switch the search page to one section per platform. Only the first
-    /// (primary) platform is queried right away; the other sections load as
-    /// they scroll into view (`load_search_from` from the page).
+    /// Search each source and display its results in a separate section.
     pub fn set_search_all(&mut self, cx: &mut Events) {
         if self.search_all {
             return;
@@ -147,13 +145,8 @@ impl AppState {
             if let Some(&first) = platforms.first() {
                 self.search_provider = first;
             }
-            // A refresh re-runs the sections that already ran; the rest
-            // still wait until they are shown.
-            for (i, pid) in platforms.into_iter().enumerate() {
-                let started = self.searches.contains_key(&(pid, keyword.clone(), kind));
-                if i == 0 || (force && started) {
-                    self.load_search_from(pid, keyword.clone(), kind, force, cx);
-                }
+            for pid in platforms {
+                self.load_search_from(pid, keyword.clone(), kind, force, cx);
             }
             return;
         }
@@ -171,13 +164,10 @@ impl AppState {
         cx: &mut Events,
     ) {
         let key = (pid, keyword.clone(), kind);
-        if !force
-            && matches!(
-                self.searches.get(&key),
-                Some(Load::Ready(_) | Load::Loading)
-            )
-        {
-            return;
+        match self.searches.get(&key) {
+            Some(Load::Loading) => return,
+            Some(Load::Ready(_)) if !force => return,
+            _ => {}
         }
         let Some(p) = self.provider(pid) else {
             return;
@@ -192,9 +182,16 @@ impl AppState {
         } else {
             60
         };
+        let slots = self.search_slots.clone();
         self.io(
             cx,
-            async move { p.search(&keyword, kind, 0, limit).await },
+            async move {
+                let _slot = slots.acquire().await?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    p.search(&keyword, kind, 0, limit),
+                ).await?
+            },
             move |this, res, cx| {
                 let autoplay = kind == SearchKind::Tracks
                     && pid == this.search_provider

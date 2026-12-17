@@ -412,15 +412,6 @@ impl AppState {
         }
     }
 
-    pub fn set_transcript_mode(&mut self, on: bool, cx: &mut Events) {
-        if self.settings.transcript_mode == on {
-            return;
-        }
-        self.settings.transcript_mode = on;
-        self.save_settings();
-        cx.notify();
-    }
-
     pub fn toggle_desktop_lyrics_translation(&mut self, cx: &mut Events) {
         self.settings.desktop_lyrics_translation = !self.settings.desktop_lyrics_translation;
         self.save_settings();

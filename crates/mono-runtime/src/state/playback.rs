@@ -111,6 +111,7 @@ impl AppState {
                 self.remember_track_position(track.key.clone(), position);
             }
         }
+        self.current_substitute = None;
         self.play_token += 1;
         self.clear_prefetch();
         if self.loaded_generation.take().is_some() {
@@ -478,6 +479,7 @@ impl AppState {
         self.current_stream = None;
         self.current_takeover = None;
         self.bypass_local_takeover = None;
+        self.current_substitute = None;
         self.play_token += 1;
         self.loaded_generation = None;
         self.position_updated_at_ms = 0;
@@ -825,6 +827,7 @@ impl AppState {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
+        self.current_substitute = None;
         self.play_token += 1;
         let token = self.play_token;
         self.loaded_generation = None;
@@ -1061,9 +1064,7 @@ impl AppState {
                     alt.key.provider.name(),
                     track.key.provider.name()
                 );
-                cx.emit(AppEvent::Notify(
-                    t!("state.substituted", provider = alt.key.provider.name()).into_owned(),
-                ));
+                this.current_substitute = Some((alt.key.provider, fallback.is_ok()));
                 match route {
                     // No disk cache: the cache key names the original platform.
                     PlaybackRoute::Stream(info) => this.load_into_engine(
@@ -1378,6 +1379,7 @@ impl AppState {
                 .saved_track_position()
                 .filter(|saved| !resume_is_fresh(saved.updated_at_ms, now_ms()))
                 .map(|saved| saved.position_ms);
+            self.current_substitute = None;
             self.play_token += 1;
             let token = self.play_token;
             self.loaded_generation = Some(next_gen);

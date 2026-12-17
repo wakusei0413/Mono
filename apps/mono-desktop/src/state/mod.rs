@@ -398,7 +398,6 @@ forward! {
     import_autoeq(text: &str) -> Result<(), String>;
     set_auto_switch_device_eq(on: bool);
     delete_device_eq_profile(device: &str);
-    set_transcript_mode(on: bool);
     toggle_desktop_lyrics_translation();
     set_sleep_timer(timer: SleepTimer);
 }
