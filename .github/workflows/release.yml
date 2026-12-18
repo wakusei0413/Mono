@@ -496,3 +496,21 @@ jobs:
           make_latest: ${{ steps.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: false
           files: upload/*
+
+      - name: Publish static channel feed after uploading packages
+        shell: bash
+        env:
+          CHANNEL: ${{ steps.meta.outputs.vpk_channel }}
+        run: |
+          set -euo pipefail
+          branch="updates-$CHANNEL"
+          file="releases.$CHANNEL.json"
+          blob=$(git hash-object -w "upload/$file")
+          tree=$(printf '100644 blob %s\t%s\n' "$blob" "$file" | git mktree)
+          parent=()
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+            git fetch --no-tags origin "refs/heads/$branch"
+            parent=(-p FETCH_HEAD)
+          fi
+          commit=$(git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit-tree "$tree" "${parent[@]}" -m "Publish $CHANNEL feed")
+          git push origin "$commit:refs/heads/$branch"

@@ -5,14 +5,13 @@
 //! Windows/macOS system proxy (e.g. Clash / v2rayN) can check and download
 //! GitHub Releases seamlessly without extra proxy env vars.
 
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
 use semver::Version;
 use serde::Deserialize;
 use velopack::locator::{self, LocationContext};
@@ -30,10 +29,6 @@ const DEFAULT_GITHUB_REPO: &str = "wakusei0413/Mono";
 
 /// Explicit Windows AppUserModelID shared with `app_identity.rs` and `vpk pack --aumid`.
 pub const AUMID: &str = "Mono.Desktop";
-
-/// Maximum number of recent GitHub releases whose `releases.<channel>.json`
-/// feeds are merged (covers delta chains without excessive API/download calls).
-const MAX_FEED_RELEASES: usize = 5;
 
 /// User-selectable update channel preference.
 pub use mono_runtime::preferences::UpdateChannel;
@@ -293,10 +288,6 @@ fn detect_installation() -> (bool, Option<String>, Option<VelopackAsset>) {
 
 #[derive(Deserialize)]
 struct GhRelease {
-    tag_name: String,
-    name: Option<String>,
-    body: Option<String>,
-    html_url: String,
     draft: bool,
     prerelease: bool,
     published_at: Option<String>,
@@ -315,9 +306,6 @@ struct ReqwestGithubSource {
     token: Option<String>,
     include_prerelease: bool,
     client: reqwest::Client,
-    /// Cached asset filename (lowercased) -> direct download URL populated
-    /// during `get_release_feed`, avoiding a second GitHub API call on download.
-    asset_urls: std::sync::Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl ReqwestGithubSource {
@@ -328,7 +316,8 @@ impl ReqwestGithubSource {
             .filter(|s| !s.is_empty());
         let client = reqwest::Client::builder()
             .user_agent(format!("Mono/{APP_VERSION}"))
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| format!("HTTP client init failed: {e}"))?;
         Ok(Self {
@@ -336,7 +325,6 @@ impl ReqwestGithubSource {
             token,
             include_prerelease,
             client,
-            asset_urls: std::sync::Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -375,21 +363,81 @@ impl ReqwestGithubSource {
         Ok(releases)
     }
 
-    async fn fetch_text_async(&self, url: &str) -> Result<String, String> {
-        let mut req = self.client.get(url).timeout(Duration::from_secs(25));
-        if let Some(ref token) = self.token {
-            req = req.bearer_auth(token);
-        }
-        let resp = req
+    async fn read_feed(&self, url: &str, channel: &str) -> Result<VelopackAssetFeed, String> {
+        let response = self
+            .client
+            .get(url)
+            .timeout(Duration::from_secs(7))
             .send()
             .await
-            .map_err(|e| format!("Request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| e.to_string())?;
+        let mut feed: VelopackAssetFeed = response.json().await.map_err(|e| e.to_string())?;
+        feed.Assets.retain(|a| {
+            let kind = a.Type.to_ascii_lowercase();
+            matches!(kind.as_str(), "full" | "delta")
+                && Version::parse(&a.Version).is_ok()
+                && infer_track_from_version(&a.Version) == track_from_channel(channel)
+                && a.FileName == format!("Mono-{}-{channel}-{kind}.nupkg", a.Version)
+                && a.Size > 0
+                && a.SHA256.len() == 64
+                && a.SHA256.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if !feed
+            .Assets
+            .iter()
+            .any(|a| a.Type.eq_ignore_ascii_case("full"))
+        {
+            return Err(format!("No valid package for {channel}"));
         }
-        resp.text()
-            .await
-            .map_err(|e| format!("Read body failed: {e}"))
+        Ok(feed)
+    }
+
+    async fn static_feed(
+        &self,
+        primary: &str,
+        cdn: &str,
+        channel: &str,
+    ) -> Result<VelopackAssetFeed, String> {
+        let direct = self.read_feed(primary, channel);
+        tokio::pin!(direct);
+        if self.repo != DEFAULT_GITHUB_REPO {
+            return direct.await;
+        }
+        // Give the origin a head start because CDN caches may lag behind a release.
+        let backup = async {
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            self.read_feed(cdn, channel).await
+        };
+        tokio::pin!(backup);
+        tokio::select! {
+            result = &mut direct => match result { Ok(feed) => Ok(feed), Err(_) => backup.await },
+            result = &mut backup => match result { Ok(feed) => Ok(feed), Err(_) => direct.await },
+        }
+    }
+
+    async fn feed(&self, channel: &str) -> Result<VelopackAssetFeed, String> {
+        let file = format!("releases.{channel}.json");
+        let repo = &self.repo;
+        let branch = format!("updates-{channel}");
+        let primary = if self.include_prerelease {
+            format!("https://raw.githubusercontent.com/{repo}/{branch}/{file}")
+        } else {
+            format!("https://github.com/{repo}/releases/latest/download/{file}")
+        };
+        let cdn = format!("https://cdn.jsdelivr.net/gh/{repo}@{branch}/{file}");
+        match self.static_feed(&primary, &cdn, channel).await {
+            Ok(feed) => return Ok(feed),
+            Err(e) => log::warn!("updater: static feeds unavailable: {e}"),
+        }
+        // Compatibility with older nightly releases and forks.
+        let releases = self.fetch_releases_async().await?;
+        let asset = releases
+            .iter()
+            .flat_map(|r| &r.assets)
+            .find(|a| a.name.eq_ignore_ascii_case(&file))
+            .ok_or_else(|| format!("No release feed for {channel}"))?;
+        self.read_feed(&asset.browser_download_url, channel).await
     }
 
     async fn download_file_async(
@@ -397,11 +445,10 @@ impl ReqwestGithubSource {
         url: &str,
         local_file: &Path,
         progress_sender: Option<Sender<i16>>,
+        asset: &VelopackAsset,
     ) -> Result<(), String> {
-        let mut req = self.client.get(url);
-        if let Some(ref token) = self.token {
-            req = req.bearer_auth(token);
-        }
+        let req = self.client.get(url);
+        let mut hash = Sha256::new();
         let mut resp = req
             .send()
             .await
@@ -409,7 +456,7 @@ impl ReqwestGithubSource {
         if !resp.status().is_success() {
             return Err(format!("Download returned HTTP {}", resp.status().as_u16()));
         }
-        let total = resp.content_length();
+        let total = Some(asset.Size);
         let mut file = File::create(local_file).map_err(|e| format!("Create file failed: {e}"))?;
         let mut downloaded: u64 = 0;
         let mut last_pct: i16 = -1;
@@ -419,13 +466,17 @@ impl ReqwestGithubSource {
             .await
             .map_err(|e| format!("Download stream interrupted: {e}"))?
         {
+            if downloaded + chunk.len() as u64 > asset.Size {
+                return Err("Package exceeds declared size".into());
+            }
+            hash.update(&chunk);
             file.write_all(&chunk)
                 .map_err(|e| format!("Write file failed: {e}"))?;
             downloaded += chunk.len() as u64;
             if let Some(total) = total.filter(|&t| t > 0) {
                 let pct = ((downloaded as f64 / total as f64) * 100.0)
                     .floor()
-                    .clamp(0.0, 100.0) as i16;
+                    .clamp(0.0, 99.0) as i16;
                 if pct != last_pct {
                     last_pct = pct;
                     if let Some(ref tx) = progress_sender {
@@ -433,6 +484,11 @@ impl ReqwestGithubSource {
                     }
                 }
             }
+        }
+        if downloaded != asset.Size
+            || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&asset.SHA256)
+        {
+            return Err("Update package checksum or size mismatch".into());
         }
         file.flush()
             .map_err(|e| format!("Flush file failed: {e}"))?;
@@ -442,11 +498,34 @@ impl ReqwestGithubSource {
         Ok(())
     }
 
+    async fn download_from(
+        &self,
+        urls: &[String],
+        path: &Path,
+        progress: Option<Sender<i16>>,
+        asset: &VelopackAsset,
+    ) -> Result<(), String> {
+        let mut last = String::from("No package source");
+        for url in urls {
+            match self
+                .download_file_async(url, path, progress.clone(), asset)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    log::warn!("updater: {} failed: {e}", asset.FileName);
+                    last = e;
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        Err(last)
+    }
+
     /// Fallback check when Mono is running outside a Velopack installation.
     fn check_manual_github(&self, channel: &str) -> Result<CheckOutcome, String> {
         let handle = crate::runtime::handle();
-        let releases = handle.block_on(self.fetch_releases_async())?;
-        let feed_name = format!("releases.{channel}.json");
+        let feed = handle.block_on(self.feed(channel))?;
         let current = Version::parse(APP_VERSION.trim_start_matches('v'))
             .ok()
             .map(|mut v| {
@@ -459,34 +538,16 @@ impl ReqwestGithubSource {
                 v
             });
 
-        let mut best: Option<(Version, String, String)> = None;
-        for rel in &releases {
-            // Prefer Velopack feed if present, otherwise inspect the GitHub tag itself.
-            let candidate_ver = rel.tag_name.trim_start_matches('v').parse::<Version>().ok();
-            let has_matching_feed = rel
-                .assets
-                .iter()
-                .any(|a| a.name.eq_ignore_ascii_case(&feed_name));
-            let matches_track = match track_from_channel(channel) {
-                "nightly" => rel.tag_name.contains("-nightly"),
-                _ => !rel.prerelease,
-            };
-            if !has_matching_feed && !matches_track {
-                continue;
-            }
-            if let Some(ver) = candidate_ver {
-                let is_newer_than_best = best.as_ref().is_none_or(|(b, _, _)| ver > *b);
-                if is_newer_than_best {
-                    let notes = rel
-                        .body
-                        .clone()
-                        .filter(|b| !b.trim().is_empty())
-                        .or_else(|| rel.name.clone())
-                        .unwrap_or_default();
-                    best = Some((ver, notes, rel.html_url.clone()));
-                }
-            }
-        }
+        let best = feed
+            .Assets
+            .into_iter()
+            .filter(|a| a.Type.eq_ignore_ascii_case("full"))
+            .filter_map(|a| {
+                let version = Version::parse(&a.Version).ok()?;
+                let url = format!("https://github.com/{}/releases/tag/v{version}", self.repo);
+                Some((version, a.NotesMarkdown, url))
+            })
+            .max_by(|a, b| a.0.cmp(&b.0));
 
         if let Some((latest, notes, release_url)) = best {
             let is_newer = current.as_ref().is_none_or(|cur| latest > *cur);
@@ -509,68 +570,9 @@ impl UpdateSource for ReqwestGithubSource {
         _app: &velopack::bundle::Manifest,
         _staged_user_id: &str,
     ) -> Result<VelopackAssetFeed, VpkError> {
-        // NOTE: Always executed on a non-Tokio background thread (GPUI background
-        // executor / std::thread), so `runtime::handle().block_on` is safe.
-        let handle = crate::runtime::handle();
-        let releases = handle
-            .block_on(self.fetch_releases_async())
-            .map_err(VpkError::Other)?;
-
-        let feed_file = format!("releases.{channel}.json");
-        let mut all_assets: Vec<VelopackAsset> = Vec::new();
-        let mut feeds_found = 0usize;
-
-        {
-            let mut cache = self.asset_urls.lock();
-            for rel in &releases {
-                for a in &rel.assets {
-                    cache
-                        .entry(a.name.to_ascii_lowercase())
-                        .or_insert_with(|| a.browser_download_url.clone());
-                }
-            }
-        }
-
-        for rel in &releases {
-            if feeds_found >= MAX_FEED_RELEASES {
-                break;
-            }
-            let Some(feed_asset) = rel
-                .assets
-                .iter()
-                .find(|a| a.name.eq_ignore_ascii_case(&feed_file))
-            else {
-                continue;
-            };
-            match handle.block_on(self.fetch_text_async(&feed_asset.browser_download_url)) {
-                Ok(json) => match serde_json::from_str::<VelopackAssetFeed>(&json) {
-                    Ok(mut feed) => {
-                        feeds_found += 1;
-                        let fallback_notes = rel.body.as_deref().unwrap_or_default();
-                        for asset in &mut feed.Assets {
-                            if asset.NotesMarkdown.trim().is_empty() && !fallback_notes.is_empty() {
-                                asset.NotesMarkdown = fallback_notes.to_string();
-                            }
-                        }
-                        all_assets.extend(feed.Assets);
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "updater: failed to parse {feed_file} from {}: {e}",
-                            rel.tag_name
-                        );
-                    }
-                },
-                Err(e) => {
-                    log::warn!(
-                        "updater: failed to fetch {feed_file} from {}: {e}",
-                        rel.tag_name
-                    );
-                }
-            }
-        }
-
-        Ok(VelopackAssetFeed { Assets: all_assets })
+        crate::runtime::handle()
+            .block_on(self.feed(channel))
+            .map_err(VpkError::Other)
     }
 
     fn download_release_entry(
@@ -580,34 +582,16 @@ impl UpdateSource for ReqwestGithubSource {
         progress_sender: Option<Sender<i16>>,
     ) -> Result<(), VpkError> {
         let handle = crate::runtime::handle();
-        let key = asset.FileName.to_ascii_lowercase();
-        let mut url = self.asset_urls.lock().get(&key).cloned();
-
-        if url.is_none() {
-            let releases = handle
-                .block_on(self.fetch_releases_async())
-                .map_err(VpkError::Other)?;
-            let mut cache = self.asset_urls.lock();
-            for rel in &releases {
-                for a in &rel.assets {
-                    cache
-                        .entry(a.name.to_ascii_lowercase())
-                        .or_insert_with(|| a.browser_download_url.clone());
-                }
-            }
-            url = cache.get(&key).cloned();
+        let url = format!(
+            "https://github.com/{}/releases/download/v{}/{}",
+            self.repo, asset.Version, asset.FileName
+        );
+        let mut urls = vec![url.clone()];
+        if self.repo == DEFAULT_GITHUB_REPO {
+            urls.push(format!("https://gh-proxy.com/{url}"));
         }
-
-        let Some(url) = url else {
-            return Err(VpkError::Other(format!(
-                "Could not find asset '{}' in GitHub Releases",
-                asset.FileName
-            )));
-        };
-
-        log::info!("updater: downloading '{}' from {url}", asset.FileName);
         handle
-            .block_on(self.download_file_async(&url, local_file, progress_sender))
+            .block_on(self.download_from(&urls, local_file, progress_sender, asset))
             .map_err(VpkError::Other)
     }
 }
@@ -718,6 +702,61 @@ pub fn stage_apply_and_restart(asset: &VelopackAsset, silent: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn serve(status: u16, body: String) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            socket.read(&mut buf).await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn static_failover_and_verified_package_retry() {
+        let mut source = ReqwestGithubSource::new(DEFAULT_GITHUB_REPO.into(), false).unwrap();
+        source.client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let channel = "win-x64-stable";
+        let asset = VelopackAsset {
+            PackageId: "Mono".into(),
+            Version: "1.2.3".into(),
+            Type: "Full".into(),
+            FileName: format!("Mono-1.2.3-{channel}-full.nupkg"),
+            SHA256: format!("{:X}", Sha256::digest(b"good")),
+            Size: 4,
+            ..Default::default()
+        };
+        let body = serde_json::json!({"Assets":[asset]}).to_string();
+        let blocked = serve(429, String::new()).await;
+        let backup = serve(200, body.clone()).await;
+        let feed = source
+            .static_feed(&blocked, &backup, channel)
+            .await
+            .unwrap();
+        assert_eq!(feed.Assets[0].Version, "1.2.3");
+        let wrong = serve(200, body).await;
+        assert!(source.read_feed(&wrong, "win-x64-nightly").await.is_err());
+        let path = std::env::temp_dir().join(format!("mono-update-{}.tmp", std::process::id()));
+        let urls = [
+            "http://127.0.0.1:0".to_string(),
+            serve(200, "fake".into()).await,
+            serve(200, "good".into()).await,
+        ];
+        source
+            .download_from(&urls, &path, None, &asset)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"good");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn infer_track_matches_release_tags() {
