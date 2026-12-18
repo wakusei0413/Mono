@@ -19,7 +19,7 @@ use crate::{
 };
 
 const DB_FILE: &str = "mono.db";
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 const PAGE_CACHE_MAX: usize = 200;
 const LYRICS_CACHE_MAX: usize = 2000;
 const TRACK_POSITIONS_MAX: usize = 2000;
@@ -144,6 +144,39 @@ pub struct Database {
 static SHARED_DB: OnceLock<Arc<Database>> = OnceLock::new();
 
 impl Database {
+    /// Inspect the existing library without running migrations or recovery.
+    pub fn open_read_only() -> Result<Self> {
+        let path = storage::data_dir().join(DB_FILE);
+        let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context(
+            "cannot open Mono library; check MONO_DATA_DIR or initialize Mono first",
+        )?;
+        conn.execute_batch("BEGIN")?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path: Some(path),
+            startup_warning: Mutex::new(None),
+        })
+    }
+
+    pub fn history_entries(&self, provider: Option<ProviderId>) -> Result<Vec<(Track, u64, u64)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT track_json, played_at_ms, play_count FROM play_history
+            WHERE ?1 IS NULL OR provider = ?1 ORDER BY played_at_ms DESC, provider, track_id",
+        )?;
+        let mut rows = stmt.query([provider.map(ProviderId::key)])?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next()? {
+            entries.push((
+                serde_json::from_str(&row.get::<_, String>(0)?)?,
+                row.get(1)?,
+                row.get(2)?,
+            ));
+        }
+        Ok(entries)
+    }
+
     /// Process-wide database under `storage::data_dir()/mono.db`.
     ///
     /// If the existing file is unreadable/corrupt, backs it up to
@@ -303,6 +336,19 @@ impl Database {
         if version < 5 {
             tx.execute_batch("ALTER TABLE local_playlists ADD COLUMN query TEXT;")?;
         }
+        if version < 6 {
+            tx.execute_batch(
+                "CREATE TABLE listening_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_ms INTEGER NOT NULL,
+                provider TEXT NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE INDEX listening_time ON listening_events(started_ms, id);
+            CREATE TABLE listening_epoch (since_ms INTEGER NOT NULL);",
+            )?;
+            tx.execute("INSERT INTO listening_epoch VALUES (?)", [now_ms()])?;
+        }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
@@ -384,9 +430,63 @@ impl Database {
     }
 
     pub fn clear_play_history(&self) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM play_history", [])?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM play_history", [])?;
+        tx.execute("DELETE FROM listening_events", [])?;
+        tx.execute("UPDATE listening_epoch SET since_ms=?", [now_ms()])?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn start_listen(
+        &self,
+        provider: ProviderId,
+        started: u64,
+        event: &impl Serialize,
+    ) -> Result<i64> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO listening_events(started_ms,provider,payload) VALUES(?,?,?)",
+            params![started, provider.key(), serde_json::to_string(event)?],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_listen(&self, id: i64, event: &impl Serialize) -> Result<()> {
+        self.conn.lock().execute(
+            "UPDATE listening_events SET payload=? WHERE id=?",
+            params![serde_json::to_string(event)?, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn listening_since(&self) -> Result<u64> {
+        self.conn.lock().query_row("SELECT since_ms FROM listening_epoch",[],|r|r.get(0))
+            .context("start the updated Mono desktop or mono-cli serve first to enable listening history")
+    }
+
+    pub fn listens<T: DeserializeOwned>(
+        &self,
+        from: u64,
+        to: u64,
+        p: Option<ProviderId>,
+    ) -> Result<Vec<(i64, T)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id,payload FROM listening_events
+            WHERE started_ms>=?1 AND started_ms<?2 AND (?3 IS NULL OR provider=?3)
+            ORDER BY started_ms DESC,id DESC",
+        )?;
+        let mut rows = stmt.query(params![from, to, p.map(ProviderId::key)])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push((
+                row.get(0)?,
+                serde_json::from_str(&row.get::<_, String>(1)?)?,
+            ));
+        }
+        Ok(out)
     }
 
     // --------------------------------------------------------------- playback
@@ -622,17 +722,23 @@ impl Database {
         provider: ProviderId,
         kind: &str,
     ) -> Option<T> {
-        let conn = self.conn.lock();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM account_collections WHERE provider = ?1 AND kind = ?2",
-                params![provider.key(), kind],
-                |r| r.get(0),
-            )
-            .optional()
+        self.collection_snapshot(provider, kind)
             .ok()
-            .flatten();
-        raw.and_then(|s| serde_json::from_str(&s).ok())
+            .flatten()
+            .map(|(data, _)| data)
+    }
+
+    pub fn collection_snapshot<T: DeserializeOwned>(
+        &self,
+        provider: ProviderId,
+        kind: &str,
+    ) -> Result<Option<(T, u64)>> {
+        let raw = self.conn.lock().query_row(
+            "SELECT payload_json, updated_at_ms FROM account_collections WHERE provider = ?1 AND kind = ?2",
+            params![provider.key(),kind], |r| Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?))
+        ).optional()?;
+        raw.map(|(json, time)| Ok((serde_json::from_str(&json)?, time)))
+            .transpose()
     }
 
     pub fn save_collection<T: Serialize>(

@@ -3,13 +3,36 @@ use mono_runtime::{Command as C, ipc};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 
-const HELP: &str = "mono-cli [--json] serve | providers | search QUERY [--provider KEY] [--limit 1..50] | play PROVIDER:ID | play FILE... | status | watch | history | library search QUERY | queue [list|jump INDEX|clear] | mode all|one|shuffle | pause | resume | next | previous | seek MILLISECONDS | volume 0..100 | shutdown";
+const HELP: &str = "mono-cli [--json] serve | providers | search QUERY [--provider KEY] [--limit 1..50] | play PROVIDER:ID | play FILE... | status | watch | history | library search QUERY | queue [list|jump INDEX|clear] | mode all|one|shuffle | pause | resume | next | previous | seek MILLISECONDS | volume 0..100 | shutdown
+Offline: accounts list | likes list | playlists list | playlists tracks PROVIDER:ID | history list | stats artists | stats tracks
+Options: [--provider KEY] (except playlists tracks) [--limit 1..100] [--offset N]
+listening summary|events|tracks|artists|providers [--days N | --from-ms N] [--to-ms N] [--min-ms N] [--provider KEY] [--limit 1..100] [--offset N]";
+
+fn inspect(query: mono_runtime::insights::Query, options: &[&str]) -> Result<Value> {
+    let mut provider = None;
+    let mut limit = 20;
+    let mut offset = 0;
+    for pair in options.chunks(2) {
+        match pair {
+            ["--provider", key] if provider.is_none() => provider = Some(*key),
+            ["--limit", n] => limit = n.parse().context("invalid limit")?,
+            ["--offset", n] => offset = n.parse().context("invalid offset")?,
+            _ => bail!(HELP),
+        }
+    }
+    let data = mono_runtime::insights::read(query, provider, limit, offset)?;
+    Ok(json!({"ok":true,"data":data}))
+}
 
 fn run() -> Result<Value> {
+    use mono_runtime::insights::Query;
     let args: Vec<_> = std::env::args().skip(1).filter(|a| a != "--json").collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let cmd = match args.as_slice() {
         [] | ["--help" | "-h"] => return Ok(json!({"ok":true,"usage":HELP})),
+        ["listening", args @ ..] => {
+            return Ok(json!({"ok":true,"data":mono_runtime::listening::report(args)?}));
+        }
         ["serve"] => {
             mono_runtime::serve()?;
             return Ok(json!({"ok":true}));
@@ -63,6 +86,15 @@ fn run() -> Result<Value> {
             }
         }
         ["history"] => C::History,
+        ["history", "list", opts @ ..] | ["history", opts @ ..] => {
+            return inspect(Query::History, opts);
+        }
+        ["accounts", "list", opts @ ..] => return inspect(Query::Accounts, opts),
+        ["likes", "list", opts @ ..] => return inspect(Query::Likes, opts),
+        ["playlists", "list", opts @ ..] => return inspect(Query::Playlists, opts),
+        ["playlists", "tracks", id, opts @ ..] => return inspect(Query::Playlist(id), opts),
+        ["stats", "artists", opts @ ..] => return inspect(Query::Artists, opts),
+        ["stats", "tracks", opts @ ..] => return inspect(Query::Tracks, opts),
         ["library", "search", q] => C::Library(q.to_string()),
         ["mode", mode] => C::mode(mode)?,
         ["queue", "jump", i] => C::Jump(i.parse()?),

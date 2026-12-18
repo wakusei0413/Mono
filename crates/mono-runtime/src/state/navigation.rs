@@ -218,7 +218,11 @@ impl AppState {
 
     pub fn clear_recent(&mut self, cx: &mut Events) {
         self.recent.clear();
-        let _ = self.db.clear_play_history();
+        if let Err(e) = self.db.clear_play_history() {
+            cx.emit(AppEvent::Error(e.to_string()));
+        } else {
+            self.listening = Default::default();
+        }
         cx.notify();
     }
 

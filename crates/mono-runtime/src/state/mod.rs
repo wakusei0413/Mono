@@ -109,6 +109,7 @@ pub struct AppState {
     last_eq_device: Option<String>,
     /// Last time playback position was written to SQLite (throttles periodic saves).
     last_playback_save: Instant,
+    listening: crate::listening::Recorder,
     /// Time of the last playback activity at the current position.
     position_updated_at_ms: u64,
     /// Previous listening position shown on the current track's timeline.
@@ -404,13 +405,13 @@ impl AppState {
         let (queue, status, restored_session, queue_dirty) =
             if !dev_autoplay && let Some(mut snap) = db.load_playback() {
                 snap.queue.sanitize();
-                if let Some(track_dur_ms) = snap.queue.current().map(|t| t.duration_ms) {
                 let original_len = snap.queue.len();
                 if !retain_enabled_sources(&mut snap.queue) {
                     snap.progress.position_ms = 0;
                     snap.progress.duration_ms = 0;
                     snap.progress.updated_at_ms = 0;
                 }
+                if let Some(track_dur_ms) = snap.queue.current().map(|t| t.duration_ms) {
                     let mut dirty = original_len != snap.queue.len();
                     if snap.queue.mode() != settings.mode {
                         snap.queue.set_mode(settings.mode);
@@ -475,6 +476,7 @@ impl AppState {
             bypass_local_takeover: None,
             last_eq_device: initial_device,
             last_playback_save: Instant::now(),
+            listening: Default::default(),
             position_updated_at_ms,
             expired_position_ms: None,
             queue_dirty,
@@ -551,12 +553,12 @@ impl AppState {
         }
         if let Some(mut incoming) = incoming {
             incoming.queue.sanitize();
-            this.set_volume(incoming.volume, cx);
-            this.queue = incoming.queue;
             if !retain_enabled_sources(&mut incoming.queue) {
                 incoming.position_ms = 0;
                 incoming.playing = false;
             }
+            this.set_volume(incoming.volume, cx);
+            this.queue = incoming.queue;
             this.settings.mode = this.queue.mode();
             if this.queue.current().is_some() {
                 this.load_current(
@@ -690,6 +692,7 @@ impl AppState {
 
     /// Save playback state and cleanly stop playback backends right before the process exits.
     pub fn prepare_for_quit(&mut self) {
+        self.listening.finish(&self.db, "shutdown");
         self.flush_updated_sessions();
         self.save_playback();
         for backend in &self.backends {

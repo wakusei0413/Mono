@@ -48,6 +48,10 @@ fn control() {
         thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(run(&["status"])["data"]["owner"], "headless");
+    let report = run(&["listening", "summary", "--days", "3"]);
+    assert_eq!(report["data"]["totals"]["plays"], 0, "{report}");
+    assert_eq!(report["data"]["partial"], true);
+    assert_eq!(run(&["listening", "events", "--days", "0"])["ok"], false);
     assert_eq!(run(&["serve"])["ok"], false);
     assert_eq!(run(&["play", "missing.wav"])["ok"], false);
     assert_eq!(run(&["volume", "101"])["ok"], false);

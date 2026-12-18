@@ -44,6 +44,64 @@ controller, SQLite queue, resume rules, account selection and settings.
 Restoring the saved queue does not automatically start playback. Online
 tracks are resolved through their provider when loaded.
 
+## Offline queries
+
+These commands read an existing Mono database without starting Desktop or
+`serve`. No network refresh is performed. Use the same `MONO_DATA_DIR`.
+
+```text
+mono-cli accounts list
+mono-cli likes list --provider netease --limit 5
+mono-cli playlists list --provider spotify
+mono-cli playlists tracks PROVIDER:ID --offset 20
+mono-cli history list --limit 10
+mono-cli stats tracks
+mono-cli stats artists --provider qqmusic
+```
+
+Use `data.next_offset` until null. Limits are 1..100 (default 20).
+All except playlist detail accept an optional provider key. Account summaries
+describe cached data, not live login status. Null counts indicate missing data.
+Use playlist refs as returned, including local and hybrid lists. Online details
+require a cached page. Dynamic local playlists need the library engine.
+
+Likes are grouped by provider, in cached playlist order, followed by IDs
+outside the page marked `unordered` (null name if unknown). Local likes are
+newest first. Source times are cache writes, not individual likes.
+History lists distinct tracks by last play. Stats use lifetime counts in Mono
+history, crediting each distinct artist name once per play. Bare `history`
+retains its original IPC behavior.
+
+## Listening journal
+
+Start the updated player once to migrate the library. Both Desktop and
+`serve` record locally. Clearing Recent also deletes journal entries.
+Old lifetime counts cannot be reconstructed into plays. Check
+`recording_since_ms` and `partial` before comparing periods.
+
+```text
+mono-cli listening summary --days 3
+mono-cli listening events --days 3 --limit 50
+mono-cli listening artists --days 30 --min-ms 30000
+mono-cli listening tracks --provider netease --days 7
+mono-cli listening providers --from-ms 1797292800000 --to-ms 1797552000000
+```
+
+Windows select whole plays by start time, inclusive from and exclusive to
+(Unix milliseconds, default last 7 rolling days). Pin both bounds when
+paging with --offset. --min-ms filters by measured listening time before
+aggregation. Rankings use listening time, then plays. Collaborators each
+receive full credit. Repeat plays count starts beyond the first per track
+and provider, including manual replays.
+
+Recording starts on observed Playing. Duration estimates use sampled
+media progress, excluding pause and seek jumps. Checkpoints every 10s
+can lag; open events include interruptions without a final checkpoint.
+Rates use natural endings plus manual skips as denominator (null if none).
+Completion requires natural end and at least 90% of known duration played;
+quick skips are manual switches under 30s. Shutdown, stop and errors
+are excluded from rates. Very short plays between polls may be missed.
+
 ## Building another frontend
 
 Use `mono_runtime::state::AppState` with `Events::default()`. Drive `pump`

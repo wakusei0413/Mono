@@ -474,6 +474,7 @@ impl AppState {
     }
 
     fn stop_playback(&mut self) {
+        self.listening.finish(&self.db, "stopped");
         self.clear_prefetch();
         self.backend().stop();
         self.current_stream = None;
@@ -525,6 +526,7 @@ impl AppState {
             PlaybackState::Playing | PlaybackState::Loading => {
                 self.record_playing_position();
                 self.backend().pause();
+                self.listening.pause(&self.db);
                 self.status.state = PlaybackState::Paused;
                 self.save_playback();
             }
@@ -563,6 +565,7 @@ impl AppState {
     pub fn seek(&mut self, to: Duration, cx: &mut Events) {
         if self.loaded_generation.is_some() {
             self.backend().seek(to);
+            self.listening.seek(&self.db);
         }
         self.status.position = to;
         if self.status.state != PlaybackState::Playing {
@@ -827,6 +830,11 @@ impl AppState {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
+        if kind == LoadKind::Fresh {
+            self.listening.finish(&self.db, "skipped");
+        } else {
+            self.listening.reset_sample();
+        }
         self.current_substitute = None;
         self.play_token += 1;
         let token = self.play_token;
@@ -1010,6 +1018,7 @@ impl AppState {
     }
 
     fn on_stream_failed(&mut self, track: &Track, error: String, kind: LoadKind, cx: &mut Events) {
+        self.listening.finish(&self.db, "error");
         self.status.state = PlaybackState::Error(error.clone());
         cx.emit(AppEvent::Error(
             t!("state.track_play_failed", name = track.name, error = error).into_owned(),
@@ -1356,6 +1365,7 @@ impl AppState {
                         self.load_current(at, autoplay, LoadKind::Refresh, cx);
                         return;
                     }
+                    self.listening.finish(&self.db, "error");
                     self.status.state = PlaybackState::Error(error.clone());
                     self.loaded_generation = None;
                     cx.emit(AppEvent::Error(error));
@@ -1372,6 +1382,7 @@ impl AppState {
                 .is_some_and(|q| q.generation == next_gen)
         {
             let queued = self.queued_next.take().unwrap();
+            self.listening.finish(&self.db, "ended");
             self.clear_current_position();
             self.queue.advance(true);
             self.position_updated_at_ms = 0;
@@ -1403,6 +1414,8 @@ impl AppState {
             let s = self.backend().status();
             let prev_dev = self.status.output_device.clone();
             self.status = s;
+            self.listening
+                .observe(&self.db, &queued.track, &self.status);
             if self.status.duration.is_zero() && queued.track.duration_ms > 0 {
                 self.status.duration = Duration::from_millis(queued.track.duration_ms);
             }
@@ -1412,6 +1425,9 @@ impl AppState {
             }
             cx.notify();
             return;
+        }
+        if ended {
+            self.listening.finish(&self.db, "ended");
         }
         if ended && self.sleep == SleepTimer::AfterTrack {
             // Sleep timer "after this track": stop instead of advancing.
@@ -1438,6 +1454,9 @@ impl AppState {
         let s = self.backend().status();
         if s.generation != generation {
             return;
+        }
+        if let Some(track) = self.queue.current() {
+            self.listening.observe(&self.db, track, &s);
         }
         let dev_changed = s.output_device != self.status.output_device;
         let changed = s.state != self.status.state

@@ -61,6 +61,8 @@ pub mod progress;
 pub fn restart_on_previous(position: Duration) -> bool {
     position > Duration::from_secs(5)
 }
+pub mod insights;
+pub mod listening;
 pub mod online;
 use anyhow::{Result, bail, ensure};
 use mono_audio::{LoadRequest, PlaybackState, Status};
