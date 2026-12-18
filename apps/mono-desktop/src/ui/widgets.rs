@@ -30,6 +30,13 @@ pub fn sz(v: f32) -> Pixels {
     px(v * scale())
 }
 
+/// Snap once per side so opposite edges advance together on fractional DPI.
+pub(super) fn zoom_inset(distance: f32, progress: f32) -> Pixels {
+    let dpi = device_scale();
+    let growth = distance * scale() * dpi * progress.clamp(0., 1.);
+    px(-growth.round() / dpi)
+}
+
 /// Blend two colors in RGB space. Shared by the player bar and the audio
 /// popover: both animate hover/press states with the same color arithmetic.
 pub fn blend(a: Hsla, b: Hsla, t: f32) -> Hsla {

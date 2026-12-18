@@ -523,6 +523,7 @@ impl MonoApp {
                                 let app_more = app.clone();
                                 let t_like = t.clone();
                                 let t_more = t.clone();
+                                let radius = cover_radius(super::widgets::BAR_COVER, cx);
                                 let cover_target = if motion.is_hovered("cover") { 1.0 } else { 0.0 };
 
                                 let this = this
@@ -553,12 +554,10 @@ impl MonoApp {
                                                 .when(cover_in_flight, |d| d.opacity(0.))
                                                 .child(
                                                     div()
-                                                        .relative()
-                                                        .size(sz(super::widgets::BAR_COVER))
-                                                        .child(div().relative().size(sz(super::widgets::BAR_COVER))
-                                                            .when_some(t.album.cover_url.as_deref(), |d, url| {
-                                                                d.child(cover_image(url, super::widgets::BAR_COVER, cover_radius(super::widgets::BAR_COVER, cx)))
-                                                            }))
+                                                        .absolute()
+                                                        .when_some(t.album.cover_url.as_deref(), |d, url| {
+                                                            d.child(cover_image(url, super::widgets::BAR_COVER, radius))
+                                                        })
                                                         .with_spring(
                                                             "now-cover-spring",
                                                             SpringAnimation::new(SPRING_GLIDE)
@@ -566,33 +565,27 @@ impl MonoApp {
                                                                 .with_epsilon(0.004),
                                                             move |el, h| {
                                                                 let c = h.clamp(0., 1.);
-                                                                el.top(sz(-1.5 * c)).child(
-                                                                    div()
-                                                                        .absolute()
-                                                                        .inset_0()
-                                                                        .rounded(sz(8.))
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .bg(black()
-                                                                            .opacity(0.36 * c))
-                                                                        .text_color(white())
-                                                                        .opacity(c)
-                                                                        .child(
-                                                                            div()
-                                                                                .relative()
-                                                                                .top(sz(
-                                                                                    3. * (1. - c),
-                                                                                ))
-                                                                                .child(Icon::new(
-                                                                                    if show_lyrics {
-                                                                                        IconName::ChevronDown
-                                                                                    } else {
-                                                                                        IconName::ChevronUp
-                                                                                    },
-                                                                                )),
-                                                                        ),
-                                                                )
+                                                                let inset = super::widgets::zoom_inset(super::widgets::BAR_COVER * 0.02, c);
+                                                                let arrow = if show_lyrics {
+                                                                    IconName::ChevronDown
+                                                                } else {
+                                                                    IconName::ChevronUp
+                                                                };
+                                                                let overlay = div()
+                                                                    .absolute()
+                                                                    .inset_0()
+                                                                    .rounded(radius)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .bg(black().opacity(0.36 * c))
+                                                                    .text_color(white())
+                                                                    .opacity(c)
+                                                                    .child(Icon::new(arrow).size(sz(16.)));
+                                                                el.left(inset)
+                                                                    .top(inset)
+                                                                    .size(sz(super::widgets::BAR_COVER) - inset * 2.)
+                                                                    .child(overlay)
                                                             },
                                                         ),
                                                 )
@@ -988,7 +981,9 @@ impl MonoApp {
                         let play_pressure = self.play_button_spring.sample(play_target, window);
                         let hover_t = play_pressure.clamp(0., 1.);
                         let press_t = (-play_pressure).clamp(0., 1.);
-                        let play_size = sz(44. + 1.4 * hover_t - 3. * press_t);
+                        let play_size = sz(44.)
+                            - super::widgets::zoom_inset(0.7, hover_t) * 2.
+                            + super::widgets::zoom_inset(1.5, press_t) * 2.;
                         let pause_alpha = self.play_glyph_spring.sample(f32::from(playing), window).clamp(0., 1.);
 
                         h_flex()
@@ -1506,11 +1501,13 @@ impl MonoApp {
                             .absolute()
                             .top(sz(-28.))
                             .ml(sz(-22.))
+                            .w(sz(44.))
+                            .h(sz(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .child(
                                 div()
-                                    .min_w(sz(44.))
-                                    .px(sz(6.))
-                                    .h(sz(22.))
                                     .rounded(sz(6.))
                                     .flex()
                                     .items_center()
@@ -1518,7 +1515,6 @@ impl MonoApp {
                                     .whitespace_nowrap()
                                     .bg(preview_bg)
                                     .text_color(preview_fg)
-                                    .text_size(sz(11.))
                                     .font_medium()
                                     .shadow_md()
                                     .child(format_duration(preview_ms))
@@ -1529,7 +1525,13 @@ impl MonoApp {
                                             .with_epsilon(0.005),
                                         |pill, a| {
                                             let c = a.clamp(0., 1.);
-                                            pill.relative().top(sz(4. * (1. - c))).opacity(c)
+                                            let inset = super::widgets::zoom_inset(2., 1. - c);
+                                            pill.flex_none()
+                                                .min_w(sz(44.) + inset * 2.)
+                                                .px(sz(6.) + inset)
+                                                .h(sz(22.) + inset * 2.)
+                                                .text_size(sz(11.))
+                                                .opacity(c)
                                         },
                                     ),
                             )

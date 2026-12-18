@@ -37,9 +37,9 @@ const STEP_REST: f32 = 34.;
 const STEP_SPREAD: f32 = 60.;
 
 /// Hover zoom: quick and nearly critically damped.
-const HOVER_SPRING: SpringConfig = SpringConfig::new(340., 32., 1.);
+const HOVER_SPRING: SpringConfig = SpringConfig::new(340., 37., 1.);
 /// Deck fan-out: a touch of overshoot so the covers settle playfully.
-const DECK_SPRING: SpringConfig = SpringConfig::new(210., 19., 1.);
+const DECK_SPRING: SpringConfig = SpringConfig::new(210., 29., 1.);
 
 /// Responsive card grid for the content area: `(columns, card size)` in
 /// design units (before UI scale; `sz()` scales at draw time).
@@ -636,7 +636,7 @@ fn home_card(
             SharedString::from(format!("{key}-zoom")),
             hover_spring(hovered),
             move |el, h| {
-                let grow = size * zoom * h;
+                let inset = super::widgets::zoom_inset(size * zoom, h);
                 // Fixed request size: zooming must not refetch.
                 let art = cover_frame(
                     radius,
@@ -647,9 +647,10 @@ fn home_card(
                 );
                 el.child(
                     art.absolute()
-                        .left(sz(-grow))
-                        .top(sz(-grow))
-                        .size(sz(size + 2. * grow))
+                        .left(inset)
+                        .top(inset)
+                        .right(inset)
+                        .bottom(inset)
                         .when_some(count, |d, count| {
                             d.child(
                                 h_flex()
@@ -746,7 +747,7 @@ fn home_track_card(
             SharedString::from(format!("{key}-zoom")),
             hover_spring(hovered),
             move |el, h| {
-                let grow = size * zoom * h;
+                let inset = super::widgets::zoom_inset(size * zoom, h);
                 let art = cover_frame(
                     radius,
                     muted,
@@ -756,9 +757,10 @@ fn home_track_card(
                 );
                 el.child(
                     art.absolute()
-                        .left(sz(-grow))
-                        .top(sz(-grow))
-                        .size(sz(size + 2. * grow))
+                        .left(inset)
+                        .top(inset)
+                        .right(inset)
+                        .bottom(inset)
                         .when_some(dur, |d, dur| {
                             d.child(
                                 div()

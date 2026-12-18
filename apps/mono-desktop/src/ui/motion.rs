@@ -821,7 +821,7 @@ impl FrameStats {
 pub const SPRING_SILK: SpringConfig = SpringConfig::new(420., 40., 1.);
 
 /// Slightly softer critically-damped spring for larger spatial moves
-/// (scrubber preview pill, rail expansion, cover lift).
+/// (scrubber preview pill, rail expansion, cover zoom).
 pub const SPRING_GLIDE: SpringConfig = SpringConfig::new(320., 35., 1.);
 
 #[cfg(test)]
