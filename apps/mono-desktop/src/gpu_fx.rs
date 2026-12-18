@@ -171,6 +171,10 @@ fn create_pipeline(
 }
 
 fn create_engine() -> Option<WgpuFxEngine> {
+    #[cfg(windows)]
+    if std::env::var("MONO_FORCE_WARP").is_ok_and(|value| value == "1") {
+        return None;
+    }
     #[cfg(all(test, windows))]
     let descriptor = wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,

@@ -1,19 +1,20 @@
 use anyhow::{Context, Result};
+#[cfg(debug_assertions)]
 use gpui_util::ResultExt;
 use itertools::Itertools;
 use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
         Direct3D::{
-            D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+            D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
+            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
         },
         Direct3D11::{
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
             D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS,
             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         },
-        Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1},
+        Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1},
     },
 };
 use windows::core::Interface;
@@ -42,23 +43,48 @@ pub(crate) struct DirectXDevices {
 
 impl DirectXDevices {
     pub(crate) fn new() -> Result<Self> {
-        let debug_layer_available = check_debug_layer_available();
-        let dxgi_factory = get_dxgi_factory().context("Creating DXGI factory")?;
-        let (adapter, device, device_context, feature_level) =
-            get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
-        match feature_level {
-            D3D_FEATURE_LEVEL_11_1 => {
-                log::info!("Created device with Direct3D 11.1 feature level.")
+        if !std::env::var("MONO_FORCE_WARP").is_ok_and(|value| value == "1") {
+            match Self::hardware() {
+                Ok(devices) => return Ok(devices),
+                Err(err) => log::warn!("Hardware rendering unavailable ({err:#}), trying WARP"),
             }
-            D3D_FEATURE_LEVEL_11_0 => {
-                log::info!("Created device with Direct3D 11.0 feature level.")
-            }
-            D3D_FEATURE_LEVEL_10_1 => {
-                log::info!("Created device with Direct3D 10.1 feature level.")
-            }
-            _ => unreachable!(),
         }
+        Self::warp().context("Creating Direct3D WARP software renderer")
+    }
 
+    fn hardware() -> Result<Self> {
+        let factory = get_dxgi_factory().context("Creating DXGI factory")?;
+        let debug = check_debug_layer_available();
+        for index in 0.. {
+            let adapter = unsafe { factory.EnumAdapters1(index)? };
+            match get_device(Some(&adapter), debug) {
+                Ok((device, device_context)) => {
+                    if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                        log::info!(
+                            "Using GPU: {}",
+                            String::from_utf16_lossy(&desc.Description).trim_end_matches('\0')
+                        );
+                    }
+                    return Ok(Self {
+                        adapter,
+                        dxgi_factory: factory,
+                        device,
+                        device_context,
+                    });
+                }
+                Err(err) => log::warn!("Skipping DXGI adapter {index}: {err:#}"),
+            }
+        }
+        unreachable!()
+    }
+
+    fn warp() -> Result<Self> {
+        // WARP can work even when DXGI enumerates no physical adapters.
+        let (device, device_context) = get_device(None, false)?;
+        let dxgi: IDXGIDevice = device.cast()?;
+        let adapter: IDXGIAdapter1 = unsafe { dxgi.GetAdapter()? }.cast()?;
+        let dxgi_factory = unsafe { adapter.GetParent::<IDXGIFactory1>()? };
+        log::info!("Using Direct3D WARP (CPU rendering)");
         Ok(Self {
             adapter,
             dxgi_factory,
@@ -96,75 +122,52 @@ fn get_dxgi_factory() -> Result<IDXGIFactory1> {
     unsafe { Ok(CreateDXGIFactory1()?) }
 }
 
-#[inline]
-fn get_adapter(
-    dxgi_factory: &IDXGIFactory1,
-    debug_layer_available: bool,
-) -> Result<(
-    IDXGIAdapter1,
-    ID3D11Device,
-    ID3D11DeviceContext,
-    D3D_FEATURE_LEVEL,
-)> {
-    for adapter_index in 0.. {
-        let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapters(adapter_index)?.cast()? };
-        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
-            let gpu_name = String::from_utf16_lossy(&desc.Description)
-                .trim_matches(char::from(0))
-                .to_string();
-            log::info!("Using GPU: {}", gpu_name);
-        }
-        // Check to see whether the adapter supports Direct3D 11 and create
-        // the device if it does.
-        let mut context: Option<ID3D11DeviceContext> = None;
-        let mut feature_level = D3D_FEATURE_LEVEL::default();
-        if let Some(device) = get_device(
-            &adapter,
-            Some(&mut context),
-            Some(&mut feature_level),
-            debug_layer_available,
-        )
-        .log_err()
-        {
-            return Ok((adapter, device, context.unwrap(), feature_level));
-        }
-    }
-
-    unreachable!()
-}
-
-#[inline]
 fn get_device(
-    adapter: &IDXGIAdapter1,
-    context: Option<*mut Option<ID3D11DeviceContext>>,
-    feature_level: Option<*mut D3D_FEATURE_LEVEL>,
+    adapter: Option<&IDXGIAdapter>,
     debug_layer_available: bool,
-) -> Result<ID3D11Device> {
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let driver = if adapter.is_some() {
+        D3D_DRIVER_TYPE_UNKNOWN
+    } else {
+        D3D_DRIVER_TYPE_WARP
+    };
+    let mut context = None;
+    let mut feature_level = D3D_FEATURE_LEVEL::default();
     let mut device: Option<ID3D11Device> = None;
     let device_flags = if debug_layer_available {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
     } else {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT
     };
-    unsafe {
+    let mut create = |levels: &[D3D_FEATURE_LEVEL]| unsafe {
         D3D11CreateDevice(
             adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
+            driver,
             HMODULE::default(),
             device_flags,
-            // 4x MSAA is required for Direct3D Feature Level 10.1 or better
-            Some(&[
-                D3D_FEATURE_LEVEL_11_1,
-                D3D_FEATURE_LEVEL_11_0,
-                D3D_FEATURE_LEVEL_10_1,
-            ]),
+            Some(levels),
             D3D11_SDK_VERSION,
             Some(&mut device),
-            feature_level,
-            context,
-        )?;
+            Some(&mut feature_level),
+            Some(&mut context),
+        )
+    };
+    // The original Windows 7 runtime rejects the entire list if it contains 11.1.
+    let levels = [
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+    ];
+    match create(&levels) {
+        Err(err) if err.code() == windows::Win32::Foundation::E_INVALIDARG => create(&levels[1..])?,
+        result => result?,
     }
-    let device = device.unwrap();
+    let device = device.context("Missing D3D11 device")?;
+    let context = context.context("Missing D3D11 context")?;
+    // Structured buffers are mandatory from feature level 11.0 onwards.
+    if feature_level != D3D_FEATURE_LEVEL_10_1 {
+        return Ok((device, context));
+    }
     let mut data = D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS::default();
     unsafe {
         device
@@ -179,7 +182,7 @@ fn get_device(
         .ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x
         .as_bool()
     {
-        Ok(device)
+        Ok((device, context))
     } else {
         Err(anyhow::anyhow!(
             "Required feature StructuredBuffer is not supported by GPU/driver"
