@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="68" viewBox="0 0 180 68" role="img" aria-label="Mono 单声道">
+  <style>
+    text { font-family: -apple-system, "Segoe UI", sans-serif; text-anchor: middle; fill: #1f2328; }
+    .subtitle { fill: #59636e; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #f0f6fc; }
+      .subtitle { fill: #a5afbb; }
+    }
+  </style>
+  <text x="90" y="34" font-size="34" font-weight="700" letter-spacing="-1">Mono</text>
+  <text class="subtitle" x="92" y="58" font-size="14" letter-spacing="4">单声道</text>
+</svg>

@@ -425,6 +425,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path stage, dist, upload | Out-Null
           Copy-Item "target/release/mono.exe" "stage/mono.exe"
           Copy-Item "target/release/mono-cli.exe" "stage/mono-cli.exe"
+          Copy-Item -Path LICENSE, COPYRIGHT.md, THIRD_PARTY_NOTICES.md -Destination stage/
+          Copy-Item "apps/mono-desktop/assets/brands/README.md" "stage/BRAND_ICONS.md"
+          Copy-Item "compat/win7/gpui-pre-windows/LICENSE-APACHE" "stage/LICENSE-APACHE"
+          "Mono source code: https://github.com/$env:GITHUB_REPOSITORY/tree/$(git rev-parse HEAD)" |
+            Set-Content -Encoding utf8 "stage/SOURCE.txt"
           Copy-Item "target/ffmpeg-dist/ffmpeg" "stage/ffmpeg" -Recurse
 
           # Pull the previous release for this channel so Velopack generates a small delta patch.

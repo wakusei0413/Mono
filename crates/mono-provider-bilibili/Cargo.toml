@@ -2,6 +2,7 @@
 name = "mono-provider-bilibili"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Bilibili provider for Mono: videos as audio (DASH audio streams), favourites as playlists, uploaders as creators, subtitles as lyrics."
 

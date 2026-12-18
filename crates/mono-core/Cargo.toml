@@ -2,6 +2,7 @@
 name = "mono-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Mono shared core: domain models, provider abstraction, play queue, lyrics."
 

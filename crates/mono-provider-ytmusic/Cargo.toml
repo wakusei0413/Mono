@@ -2,6 +2,7 @@
 name = "mono-provider-ytmusic"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "YouTube Music provider for Mono (pure Rust InnerTube client + SAPISIDHASH cookie auth)."
 

@@ -1,5 +1,32 @@
 # Development notes
 
+## Build and run
+
+Requirements: Rust (pinned by `rust-toolchain.toml`). On Windows you also need
+the MSVC build tools with the x64 libraries.
+
+```sh
+cargo run              # runs apps/mono-desktop (binary: `mono`)
+cargo run --release    # optimized build
+cargo test --workspace
+```
+
+The first build compiles GPUI and takes several minutes. Incremental builds
+after that take a few seconds. See [Fast iteration](#fast-iteration)
+for linker tips and developer shortcuts.
+
+### Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+P` | Play / pause |
+| `Ctrl+←` / `Ctrl+→` | Previous / next track |
+| `Ctrl+L` | Toggle the lyrics page |
+| `Ctrl+F` | Focus search |
+| `Alt+←` | Back |
+
+Windows installers and portable builds include the FFmpeg helpers. When running Mono from source, install [FFmpeg](https://ffmpeg.org/download.html) and put both `ffmpeg` and `ffprobe` on `PATH`, or place them in a directory called `ffmpeg` next to the Mono executable.
+
 ## Fast iteration
 
 - **Dev profile** (root `Cargo.toml`): workspace crates build at `opt-level=0`
