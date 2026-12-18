@@ -29,13 +29,12 @@
 ## 开发与反馈
 
 - [从源码构建](docs/DEVELOPMENT.md) · [桌面端](apps/mono-desktop) · [命令行工具](apps/mono-cli) · [核心组件](crates)
-- [插件授权](COPYRIGHT.md#插件)
 - [提交问题](https://github.com/wakusei0413/Mono/issues/new)时，请附上版本号、操作系统和复现步骤。请移除日志中的账号信息和登录凭据。
 
 ## 许可与版权
 
 Copyright © 2026 wakusei0413 and Mono contributors.
 
-Mono 源代码采用 [Mozilla Public License 2.0](LICENSE)。独立插件可自行选择开源或专有许可。
+Mono 源代码采用 [Mozilla Public License 2.0](LICENSE)。
 
 [版权与品牌使用](COPYRIGHT.md) · [第三方声明](THIRD_PARTY_NOTICES.md)
