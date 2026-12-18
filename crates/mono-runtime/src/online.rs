@@ -7,6 +7,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
+    if !id.enabled() {
+        return None;
+    }
     Some(match id {
         ProviderId::NetEase => Arc::new(mono_provider_netease::NetEaseProvider::new()),
         ProviderId::QqMusic => Arc::new(mono_provider_qqmusic::QqMusicProvider::new()),
@@ -19,7 +22,7 @@ pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
 }
 
 pub fn provider(key: &str) -> Result<ProviderId> {
-    ProviderId::from_key(key)
+    ProviderId::from_enabled_key(key)
         .filter(|id| *id != ProviderId::Local)
         .context("unknown online provider; run providers")
 }
@@ -84,7 +87,7 @@ impl Catalog {
     }
 }
 pub fn keys() -> Vec<&'static str> {
-    ProviderId::ALL
+    ProviderId::ENABLED
         .into_iter()
         .filter(|id| *id != ProviderId::Local)
         .map(ProviderId::key)

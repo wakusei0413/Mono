@@ -16,6 +16,17 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
+    /// Sources enabled in this build. Keep ALL for persisted IDs and metadata.
+    pub const ENABLED: [Self; 3] = [Self::NetEase, Self::Bilibili, Self::Local];
+
+    pub fn enabled(self) -> bool {
+        Self::ENABLED.contains(&self)
+    }
+
+    pub fn from_enabled_key(key: &str) -> Option<Self> {
+        Self::from_key(key).filter(|id| id.enabled())
+    }
+
     /// Every platform Mono plans to support, in display order.
     pub const ALL: [ProviderId; 7] = [
         ProviderId::NetEase,

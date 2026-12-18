@@ -15,7 +15,7 @@ impl AppState {
     /// signed-in platforms, then remaining chart-capable platforms.
     pub fn chart_platforms(&self) -> Vec<ProviderId> {
         let primary = self.primary();
-        let mut out: Vec<ProviderId> = ProviderId::ALL
+        let mut out: Vec<ProviderId> = ProviderId::ENABLED
             .into_iter()
             .filter(|pid| {
                 self.accounts

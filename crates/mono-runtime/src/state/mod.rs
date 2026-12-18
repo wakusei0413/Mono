@@ -79,7 +79,7 @@ pub struct AppState {
     catalog: Arc<crate::online::Catalog>,
     /// Local-First SQLite database shared across desktop and providers.
     db: Arc<Database>,
-    /// Implemented providers. Platforms in `ProviderId::ALL` that are
+    /// Implemented providers. Platforms in `ProviderId::ENABLED` that are
     /// missing here are shown as "coming soon" in settings.
     accounts: BTreeMap<ProviderId, Account>,
     profiles: BTreeMap<ProviderId, profiles::Profiles>,
@@ -293,7 +293,7 @@ impl AppState {
         let db = Database::shared();
         let mut accounts = BTreeMap::new();
         let mut profiles = BTreeMap::new();
-        for &id in ProviderId::ALL.iter() {
+        for &id in ProviderId::ENABLED.iter() {
             if let Some(client) = Self::new_client(id) {
                 accounts.insert(id, Account::new(client));
             }
@@ -405,7 +405,13 @@ impl AppState {
             if !dev_autoplay && let Some(mut snap) = db.load_playback() {
                 snap.queue.sanitize();
                 if let Some(track_dur_ms) = snap.queue.current().map(|t| t.duration_ms) {
-                    let mut dirty = false;
+                let original_len = snap.queue.len();
+                if !retain_enabled_sources(&mut snap.queue) {
+                    snap.progress.position_ms = 0;
+                    snap.progress.duration_ms = 0;
+                    snap.progress.updated_at_ms = 0;
+                }
+                    let mut dirty = original_len != snap.queue.len();
                     if snap.queue.mode() != settings.mode {
                         snap.queue.set_mode(settings.mode);
                         dirty = true;
@@ -547,6 +553,10 @@ impl AppState {
             incoming.queue.sanitize();
             this.set_volume(incoming.volume, cx);
             this.queue = incoming.queue;
+            if !retain_enabled_sources(&mut incoming.queue) {
+                incoming.position_ms = 0;
+                incoming.playing = false;
+            }
             this.settings.mode = this.queue.mode();
             if this.queue.current().is_some() {
                 this.load_current(
@@ -574,7 +584,7 @@ impl AppState {
     /// `MONO_DEV_PROVIDER=<key>` targets another platform than the primary one.
     fn apply_dev_start(&mut self, cx: &mut Events) {
         if let Ok(key) = std::env::var("MONO_DEV_CHART_PROVIDER")
-            && let Some(pid) = ProviderId::from_key(&key)
+            && let Some(pid) = ProviderId::from_enabled_key(&key)
         {
             self.select_chart_provider(pid, cx);
         }
@@ -583,7 +593,7 @@ impl AppState {
         };
         let dev_provider = std::env::var("MONO_DEV_PROVIDER")
             .ok()
-            .and_then(|k| ProviderId::from_key(&k));
+            .and_then(|k| ProviderId::from_enabled_key(&k));
         let primary = dev_provider.unwrap_or(self.settings.primary);
         self.search_provider = primary;
         // A targeted platform searches only that platform.
@@ -740,4 +750,25 @@ impl AppState {
 
         self.db.shrink_memory();
     }
+}
+
+/// Preserve playback order and report whether the old position still applies.
+fn retain_enabled_sources(queue: &mut PlayQueue) -> bool {
+    if queue.tracks().iter().all(|t| t.key.provider.enabled()) {
+        return true;
+    }
+    let keep_current = queue.current().is_some_and(|t| t.key.provider.enabled());
+    let mut tracks = Vec::new();
+    let indices: Vec<_> = queue.tracks().iter().map(|track| {
+        track.key.provider.enabled().then(|| {
+            tracks.push(track.clone());
+            tracks.len() - 1
+        })
+    }).collect();
+    let cursor = queue.cursor().unwrap_or(0);
+    let before = queue.order()[..cursor].iter().filter(|&&i| indices[i].is_some()).count();
+    let order: Vec<_> = queue.order().iter().filter_map(|&i| indices[i]).collect();
+    let next = (!order.is_empty()).then(|| if before < order.len() { before } else { 0 });
+    *queue = PlayQueue::from_parts(tracks, order, next, queue.mode());
+    keep_current
 }
