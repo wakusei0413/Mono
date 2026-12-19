@@ -26,7 +26,7 @@ on:
           - nightly
           - stable
       tag:
-        description: "Optional custom tag (leave blank to auto-generate v<base>-<channel>.<YYYYMMDD>.<run>; required for stable e.g. v0.0.1)"
+        description: "Optional custom tag (leave blank to auto-generate v<base>-<channel>.<YYYYMMDD>.<run>; required for stable e.g. v0.0.3)"
         required: false
         type: string
 
@@ -153,6 +153,14 @@ jobs:
 
             const files = comparison.files || [];
             const isShippableFile = (filename) => {
+              if (
+                filename === 'LICENSE' ||
+                filename === 'COPYRIGHT.md' ||
+                filename === 'THIRD_PARTY_NOTICES.md' ||
+                filename === 'apps/mono-desktop/assets/brands/README.md'
+              ) {
+                return true;
+              }
               if (filename.endsWith('.md')) return false;
               if (/^crates\/[^/]+\/examples\//.test(filename)) return false;
               return (
@@ -234,7 +242,7 @@ jobs:
               }
               $tag = "v$nightlyBase-$channel.$dateCompact.$runNumber"
             } else {
-              throw "channel=stable requires a tag input (e.g. v0.0.1 or v0.0.2)"
+              throw "channel=stable requires a tag input (e.g. v0.0.3)"
             }
             $syncTag = $true
           } else {
@@ -255,10 +263,10 @@ jobs:
             throw "Stable release tag '$tag' does not match Cargo.toml version '$baseVersion'. Please update Cargo.toml to '$semverCore' first."
           }
 
-          if ($suffix -match '^-nightly') {
-            $track = "nightly"
-            $releaseName = "Mono Nightly $appVersion ($shortSha)"
-          } elseif ($isPrerelease -eq "true") {
+          # Commit beee940 simplified update channels to stable/nightly only:
+          # any non-empty SemVer prerelease (-nightly, -beta, -rc, -alpha, etc.)
+          # publishes to the nightly track (matches updater.rs::infer_track_from_version).
+          if ($isPrerelease -eq "true") {
             $track = "nightly"
             $releaseName = "Mono Nightly $appVersion ($shortSha)"
           } else {
@@ -361,6 +369,12 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File compat/win7/fetch_yy_thunks.ps1
 
+      - name: Run clippy (strict)
+        env:
+          CARGO_BUILD_JOBS: 4
+          MONO_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Run workspace tests (release)
         env:
           CARGO_BUILD_JOBS: 4
@@ -383,6 +397,8 @@ jobs:
           $env:PATH = "$($icd.DirectoryName);$env:PATH"
           Write-Host "Registered SwiftShader Vulkan ICD: $($icd.FullName) (vulkan-1.dll present: $(Test-Path (Join-Path $icd.DirectoryName 'vulkan-1.dll')))"
           cargo test --workspace --lib --bins --tests --release -- --show-output
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --workspace --doc --release
 
       - name: Build release binary
         env:
@@ -428,6 +444,7 @@ jobs:
           Copy-Item -Path LICENSE, COPYRIGHT.md, THIRD_PARTY_NOTICES.md -Destination stage/
           Copy-Item "apps/mono-desktop/assets/brands/README.md" "stage/BRAND_ICONS.md"
           Copy-Item "compat/win7/gpui-pre-windows/LICENSE-APACHE" "stage/LICENSE-APACHE"
+          Copy-Item "compat/win7/LICENSE-YY-THUNKS" "stage/LICENSE-YY-THUNKS"
           "Mono source code: https://github.com/$env:GITHUB_REPOSITORY/tree/$(git rev-parse HEAD)" |
             Set-Content -Encoding utf8 "stage/SOURCE.txt"
           Copy-Item "target/ffmpeg-dist/ffmpeg" "stage/ffmpeg" -Recurse
@@ -451,6 +468,10 @@ jobs:
           # Remove any previously downloaded installers so upload/ only receives freshly packed installers.
           Get-ChildItem -Path dist -Include *.exe, *.zip -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
 
+          # NOTE: Authenticode code signing is not yet configured.
+          # To eliminate Windows SmartScreen warnings in future releases, add
+          # `--signTemplate "<signtool/trusted-signing command>"` (or `--signParams`)
+          # to the `vpk pack` invocation below using CI secrets.
           vpk pack `
             --packId "Mono" `
             --packTitle "Mono" `
@@ -479,7 +500,7 @@ jobs:
           Get-ChildItem -Path dist -Filter "Mono-$appVersion-*.nupkg" | Copy-Item -Destination "upload/"
 
           $checksumLines = Get-ChildItem -Path upload -File |
-            Where-Object { $_.Extension -in ".exe", ".zip", ".nupkg", ".gz" } |
+            Where-Object { $_.Extension -in ".exe", ".zip", ".nupkg", ".gz", ".json" } |
             Sort-Object Name |
             ForEach-Object {
               $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
