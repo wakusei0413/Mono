@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <vector>
 
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
@@ -105,15 +106,21 @@ struct MonoStretcher {
     size_t out_offset = 0;
 
     MonoStretcher(uint32_t sr, uint32_t ch)
-        : sample_rate(sr > 0 ? sr : 1), channels(ch > 0 ? ch : 1) {
-        size_t w = static_cast<size_t>(static_cast<double>(sample_rate) * kWindowSecs);
+        : sample_rate(sr > 0 ? sr : 1), channels(ch > 0 ? std::min<uint32_t>(ch, 32) : 1) {
+        size_t w = static_cast<size_t>(std::min<double>(
+            static_cast<double>(sample_rate) * kWindowSecs,
+            16384.0
+        ));
         if (w < 64) {
             w = 64;
         }
         w &= ~static_cast<size_t>(1);
         window = w;
         hop = window / 2;
-        search = static_cast<size_t>(static_cast<double>(sample_rate) * kSearchSecs);
+        search = static_cast<size_t>(std::min<double>(
+            static_cast<double>(sample_rate) * kSearchSecs,
+            8192.0
+        ));
 
         hann.resize(window);
         for (size_t i = 0; i < window; ++i) {
@@ -214,7 +221,7 @@ struct MonoStretcher {
     }
 
     size_t input_needed() const {
-        if (eof) {
+        if (eof || !std::isfinite(next_pos) || next_pos < 0.0) {
             return 0;
         }
         const uint64_t nominal = static_cast<uint64_t>(std::llround(next_pos));
@@ -223,7 +230,7 @@ struct MonoStretcher {
         if (end >= required_end) {
             return 0;
         }
-        return static_cast<size_t>(required_end - end);
+        return static_cast<size_t>(std::min<uint64_t>(required_end - end, 65536));
     }
 
     void append_output(const float* samples, size_t sample_count) {
@@ -237,6 +244,9 @@ struct MonoStretcher {
     }
 
     bool produce_hop() {
+        if (!std::isfinite(next_pos) || next_pos < 0.0 || !std::isfinite(speed)) {
+            return false;
+        }
         const uint64_t n = static_cast<uint64_t>(window);
         const uint64_t nominal = static_cast<uint64_t>(std::llround(next_pos));
         const uint64_t end = input_end();
@@ -364,7 +374,11 @@ int mono_dsp_has_simd(void) {
 }
 
 MonoStretcher* mono_stretch_create(uint32_t sample_rate, uint32_t channels) {
-    return new (std::nothrow) MonoStretcher(sample_rate, channels);
+    try {
+        return new (std::nothrow) MonoStretcher(sample_rate, channels);
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void mono_stretch_destroy(MonoStretcher* handle) {
@@ -375,11 +389,19 @@ void mono_stretch_reset(MonoStretcher* handle, uint64_t start_frame) {
     if (!handle) {
         return;
     }
-    handle->reset(start_frame);
+    try {
+        handle->reset(start_frame);
+    } catch (...) {
+        // Never allow C++ exceptions to cross extern "C".
+    }
 }
 
 void mono_stretch_set_speed(MonoStretcher* handle, float speed) {
     if (!handle) {
+        return;
+    }
+    if (!std::isfinite(speed)) {
+        handle->speed = 1.0f;
         return;
     }
     handle->speed = std::clamp(speed, kMinSpeed, kMaxSpeed);
@@ -389,7 +411,11 @@ void mono_stretch_push_input(MonoStretcher* handle, const float* interleaved, si
     if (!handle) {
         return;
     }
-    handle->push_input(interleaved, frames);
+    try {
+        handle->push_input(interleaved, frames);
+    } catch (...) {
+        // Drop chunk on allocation failure rather than aborting via std::terminate.
+    }
 }
 
 void mono_stretch_mark_eof(MonoStretcher* handle) {
@@ -417,29 +443,33 @@ size_t mono_stretch_process(
     }
 
     size_t written = 0;
-    while (written < max_out_frames) {
-        size_t avail = handle->available_output_frames();
-        if (avail == 0) {
-            if (!handle->produce_hop()) {
-                break;
-            }
-            avail = handle->available_output_frames();
+    try {
+        while (written < max_out_frames) {
+            size_t avail = handle->available_output_frames();
             if (avail == 0) {
-                break;
+                if (!handle->produce_hop()) {
+                    break;
+                }
+                avail = handle->available_output_frames();
+                if (avail == 0) {
+                    break;
+                }
+            }
+            const size_t take = std::min(avail, max_out_frames - written);
+            std::memcpy(
+                out_interleaved + written * handle->channels,
+                handle->out_buf.data() + handle->out_offset * handle->channels,
+                take * handle->channels * sizeof(float)
+            );
+            handle->out_offset += take;
+            written += take;
+            if (handle->out_offset * handle->channels >= handle->out_buf.size()) {
+                handle->out_buf.clear();
+                handle->out_offset = 0;
             }
         }
-        const size_t take = std::min(avail, max_out_frames - written);
-        std::memcpy(
-            out_interleaved + written * handle->channels,
-            handle->out_buf.data() + handle->out_offset * handle->channels,
-            take * handle->channels * sizeof(float)
-        );
-        handle->out_offset += take;
-        written += take;
-        if (handle->out_offset * handle->channels >= handle->out_buf.size()) {
-            handle->out_buf.clear();
-            handle->out_offset = 0;
-        }
+    } catch (...) {
+        // Return frames written so far instead of terminating across extern "C".
     }
 
     if (out_media_frame) {
@@ -467,11 +497,12 @@ void mono_biquad_process_block(
     if (!interleaved || frames == 0 || channels == 0) {
         return;
     }
+    const double safe_preamp = std::isfinite(preamp) ? std::clamp(preamp, 0.0, 16.0) : 1.0;
     if (!stages || !states || stage_count == 0) {
-        if (preamp != 1.0) {
+        if (safe_preamp != 1.0) {
             const size_t total = frames * channels;
             for (size_t i = 0; i < total; ++i) {
-                const double y = static_cast<double>(interleaved[i]) * preamp;
+                const double y = static_cast<double>(interleaved[i]) * safe_preamp;
                 interleaved[i] = std::isfinite(y)
                     ? static_cast<float>(std::clamp(y, -1.0, 1.0))
                     : 0.0f;
@@ -482,22 +513,40 @@ void mono_biquad_process_block(
 
     if (channels == 2) {
         for (size_t f = 0; f < frames; ++f) {
-            double x0 = static_cast<double>(interleaved[f * 2]) * preamp;
-            double x1 = static_cast<double>(interleaved[f * 2 + 1]) * preamp;
+            double x0 = static_cast<double>(interleaved[f * 2]) * safe_preamp;
+            double x1 = static_cast<double>(interleaved[f * 2 + 1]) * safe_preamp;
+            if (!std::isfinite(x0)) x0 = 0.0;
+            if (!std::isfinite(x1)) x1 = 0.0;
             for (size_t s = 0; s < stage_count; ++s) {
                 const MonoBiquadCoeffs& c = stages[s];
                 MonoBiquadState& st0 = states[s * 2];
                 MonoBiquadState& st1 = states[s * 2 + 1];
 
                 const double y0 = c.b0 * x0 + st0.z1;
-                st0.z1 = c.b1 * x0 - c.a1 * y0 + st0.z2;
-                st0.z2 = c.b2 * x0 - c.a2 * y0;
-                x0 = y0;
+                const double z1_0 = c.b1 * x0 - c.a1 * y0 + st0.z2;
+                const double z2_0 = c.b2 * x0 - c.a2 * y0;
+                if (std::isfinite(y0) && std::isfinite(z1_0) && std::isfinite(z2_0)) {
+                    st0.z1 = z1_0;
+                    st0.z2 = z2_0;
+                    x0 = y0;
+                } else {
+                    st0.z1 = 0.0;
+                    st0.z2 = 0.0;
+                    x0 = 0.0;
+                }
 
                 const double y1 = c.b0 * x1 + st1.z1;
-                st1.z1 = c.b1 * x1 - c.a1 * y1 + st1.z2;
-                st1.z2 = c.b2 * x1 - c.a2 * y1;
-                x1 = y1;
+                const double z1_1 = c.b1 * x1 - c.a1 * y1 + st1.z2;
+                const double z2_1 = c.b2 * x1 - c.a2 * y1;
+                if (std::isfinite(y1) && std::isfinite(z1_1) && std::isfinite(z2_1)) {
+                    st1.z1 = z1_1;
+                    st1.z2 = z2_1;
+                    x1 = y1;
+                } else {
+                    st1.z1 = 0.0;
+                    st1.z2 = 0.0;
+                    x1 = 0.0;
+                }
             }
             interleaved[f * 2] = std::isfinite(x0)
                 ? static_cast<float>(std::clamp(x0, -1.0, 1.0))
@@ -512,14 +561,23 @@ void mono_biquad_process_block(
     for (size_t f = 0; f < frames; ++f) {
         float* frame = interleaved + f * channels;
         for (size_t ch = 0; ch < channels; ++ch) {
-            double x = static_cast<double>(frame[ch]) * preamp;
+            double x = static_cast<double>(frame[ch]) * safe_preamp;
+            if (!std::isfinite(x)) x = 0.0;
             for (size_t s = 0; s < stage_count; ++s) {
                 const MonoBiquadCoeffs& c = stages[s];
                 MonoBiquadState& st = states[s * channels + ch];
                 const double y = c.b0 * x + st.z1;
-                st.z1 = c.b1 * x - c.a1 * y + st.z2;
-                st.z2 = c.b2 * x - c.a2 * y;
-                x = y;
+                const double z1 = c.b1 * x - c.a1 * y + st.z2;
+                const double z2 = c.b2 * x - c.a2 * y;
+                if (std::isfinite(y) && std::isfinite(z1) && std::isfinite(z2)) {
+                    st.z1 = z1;
+                    st.z2 = z2;
+                    x = y;
+                } else {
+                    st.z1 = 0.0;
+                    st.z2 = 0.0;
+                    x = 0.0;
+                }
             }
             frame[ch] = std::isfinite(x)
                 ? static_cast<float>(std::clamp(x, -1.0, 1.0))

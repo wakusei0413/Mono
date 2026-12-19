@@ -487,10 +487,13 @@ impl Player {
             cache.clone(),
         );
         let loop_tx = tx.clone();
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("mono-audio".into())
             .spawn(move || audio_thread(rx, loop_tx, s, e, sp, eq_ref, cf, om, c, open_initial_output))
-            .expect("spawn audio thread");
+        {
+            log::error!("failed to spawn audio thread: {e}");
+            status.lock().state = PlaybackState::Error(format!("audio thread spawn failed: {e}"));
+        }
         Self {
             tx,
             status,
@@ -998,18 +1001,49 @@ fn should_reopen_device(
 
 // ------------------------------------------------------------------ probing
 
-fn local_file_path(url: &str) -> Option<PathBuf> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        return None;
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn local_file_path(url: &str) -> Option<PathBuf> {
     if let Some(rest) = url.strip_prefix("file:///") {
+        let decoded = percent_decode_utf8(rest);
         #[cfg(target_os = "windows")]
-        return Some(PathBuf::from(rest.replace('/', "\\")));
+        return Some(PathBuf::from(decoded.replace('/', "\\")));
         #[cfg(not(target_os = "windows"))]
-        return Some(PathBuf::from(format!("/{rest}")));
+        return Some(PathBuf::from(format!("/{decoded}")));
     }
     if let Some(rest) = url.strip_prefix("file://") {
-        return Some(PathBuf::from(rest));
+        let decoded = percent_decode_utf8(rest);
+        return Some(PathBuf::from(decoded));
+    }
+    // Reject any other explicit URL scheme (http://, https://, data:, etc.).
+    if url.contains("://") {
+        return None;
     }
     Some(PathBuf::from(url))
 }
@@ -1078,7 +1112,8 @@ fn spawn_file_probe(
     for_next: bool,
     tx: Sender<Command>,
 ) {
-    std::thread::Builder::new()
+    let tx_err = tx.clone();
+    if let Err(e) = std::thread::Builder::new()
         .name("mono-audio-probe".into())
         .spawn(move || {
             let file = match File::open(&path) {
@@ -1155,7 +1190,16 @@ fn spawn_file_probe(
                 }
             }
         })
-        .expect("spawn probe thread");
+    {
+        log::error!("failed to spawn file probe thread: {e}");
+        if !for_next {
+            let _ = tx_err.send(Command::Failed {
+                generation,
+                error: t!("playback.decode_failed", error = e).into_owned(),
+                expired: false,
+            });
+        }
+    }
 }
 
 fn spawn_http_probe(
@@ -1165,7 +1209,8 @@ fn spawn_http_probe(
     for_next: bool,
     tx: Sender<Command>,
 ) {
-    std::thread::Builder::new()
+    let tx_err = tx.clone();
+    if let Err(e) = std::thread::Builder::new()
         .name("mono-audio-probe".into())
         .spawn(move || {
             let reader = AudioReader::Http(StreamReader::new(shared.clone()));
@@ -1217,7 +1262,16 @@ fn spawn_http_probe(
                 }
             }
         })
-        .expect("spawn probe thread");
+    {
+        log::error!("failed to spawn HTTP probe thread: {e}");
+        if !for_next {
+            let _ = tx_err.send(Command::Failed {
+                generation,
+                error: t!("playback.decode_failed", error = e).into_owned(),
+                expired: false,
+            });
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1957,11 +2011,13 @@ fn audio_thread(
         }
 
         // Poll periodically for hot-plugged or default-changed audio output devices.
-        // Skip WASAPI hotplug polling when ASIO mode is requested so we don't fight the ASIO driver.
+        // Skip WASAPI hotplug polling when ASIO mode is requested, or when active device
+        // uses the synthetic fallback label "Default Audio Device", to avoid reopen loops.
         hotplug_ticks = hotplug_ticks.wrapping_add(1);
         if hotplug_ticks >= HOTPLUG_POLL_TICKS {
             hotplug_ticks = 0;
-            if output_mode_requested != OutputMode::Asio {
+            let using_synthetic_default = active_device.as_deref() == Some("Default Audio Device");
+            if output_mode_requested != OutputMode::Asio && !using_synthetic_default {
                 let sys_default = default_output_device_name();
                 let avail_names: Option<Vec<String>> = selected_device
                     .as_ref()

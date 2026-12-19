@@ -54,15 +54,21 @@ impl FolderWatcher {
                 let _ = watcher.unwatch(old);
             }
         }
+        let mut next_watched = Vec::with_capacity(folders.len());
         for folder in folders {
-            if !self.watched.contains(folder)
-                && folder.is_dir()
-                && let Err(e) = watcher.watch(folder, RecursiveMode::Recursive)
-            {
-                log::warn!("watch {} failed: {e}", folder.display());
+            if self.watched.contains(folder) {
+                next_watched.push(folder.clone());
+                continue;
+            }
+            if !folder.is_dir() {
+                continue;
+            }
+            match watcher.watch(folder, RecursiveMode::Recursive) {
+                Ok(()) => next_watched.push(folder.clone()),
+                Err(e) => log::warn!("watch {} failed: {e}", folder.display()),
             }
         }
-        self.watched = folders.to_vec();
+        self.watched = next_watched;
     }
 
     /// Returns `true` once filesystem activity has settled past the debounce

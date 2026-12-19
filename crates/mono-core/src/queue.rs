@@ -82,11 +82,14 @@ impl PlayQueue {
     }
 
     pub fn current(&self) -> Option<&Track> {
-        self.cursor.map(|c| &self.tracks[self.order[c]])
+        let c = self.cursor?;
+        let &idx = self.order.get(c)?;
+        self.tracks.get(idx)
     }
 
     pub fn current_index(&self) -> Option<usize> {
-        self.cursor.map(|c| self.order[c])
+        let c = self.cursor?;
+        self.order.get(c).copied()
     }
 
     pub fn len(&self) -> usize {
@@ -144,8 +147,15 @@ impl PlayQueue {
             self.replace(vec![track], 0);
             return;
         };
-        let cur_idx = self.order[cur_pos];
-        if self.tracks[cur_idx].key == track.key {
+        let Some(&cur_idx) = self.order.get(cur_pos) else {
+            self.replace(vec![track], 0);
+            return;
+        };
+        if self
+            .tracks
+            .get(cur_idx)
+            .is_some_and(|t| t.key == track.key)
+        {
             return;
         }
         // If already in the queue, move its order slot right after `cur_pos`.

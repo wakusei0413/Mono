@@ -28,7 +28,18 @@ pub fn decode_text(bytes: &[u8]) -> String {
 
 /// Parse a `.cue` file at `cue_path` and resolve its referenced audio file(s).
 pub fn parse_cue_file(cue_path: &Path) -> Option<Vec<CueTrack>> {
-    let bytes = std::fs::read(cue_path).ok()?;
+    use std::io::Read as _;
+    const MAX_CUE_BYTES: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(cue_path)
+        .ok()?
+        .take(MAX_CUE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CUE_BYTES {
+        log::warn!("skipping oversized CUE file: {}", cue_path.display());
+        return None;
+    }
     let text = decode_text(&bytes);
     let tracks = parse_cue(&text, cue_path);
     if tracks.is_empty() {
@@ -175,7 +186,9 @@ fn parse_cue_time(s: &str) -> Option<u64> {
     let mm: u64 = parts.next()?.trim().parse().ok()?;
     let ss: u64 = parts.next()?.trim().parse().ok()?;
     let ff: u64 = parts.next()?.trim().parse().ok()?;
-    Some((mm * 60 + ss) * 1000 + (ff * 1000) / 75)
+    let secs = mm.saturating_mul(60).saturating_add(ss);
+    let frames_ms = ff.saturating_mul(1000) / 75;
+    Some(secs.saturating_mul(1000).saturating_add(frames_ms))
 }
 
 fn extract_quoted_or_first(rest: &str) -> Option<String> {
@@ -198,20 +211,41 @@ fn extract_quoted_or_rest(rest: &str) -> Option<String> {
     (!rest.is_empty()).then(|| rest.to_string())
 }
 
+fn is_within_dir(dir: &Path, candidate: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    let Ok(resolved) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    resolved.starts_with(&root)
+}
+
 /// Resolve the audio filename referenced by `FILE "..."` inside `dir`.
+/// Rejects paths escaping `dir` (e.g. `..` traversal or absolute paths).
 /// Handles common CUE sheets whose `FILE` line still says `.wav` after the
 /// user compressed the image to `.flac`.
 fn resolve_audio_file(dir: &Path, filename: &str) -> Option<PathBuf> {
-    let direct = dir.join(filename);
-    if direct.is_file() {
+    use std::path::Component;
+    let rel = Path::new(filename);
+    // Reject absolute paths, drive prefixes, and parent-dir traversal.
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir))
+    {
+        return None;
+    }
+    let direct = dir.join(rel);
+    if direct.is_file() && is_within_dir(dir, &direct) {
         return Some(direct);
     }
-    let stem = Path::new(filename).file_stem()?.to_str()?;
+    let stem = rel.file_stem()?.to_str()?;
     const CANDIDATES: &[&str] = &["flac", "wav", "mp3", "m4a", "ogg", "opus", "aiff", "aac"];
     let candidates = || CANDIDATES.iter().chain(mono_core::ffmpeg::AUDIO_EXTENSIONS);
     for ext in candidates() {
         let candidate = dir.join(format!("{stem}.{ext}"));
-        if candidate.is_file() {
+        if candidate.is_file() && is_within_dir(dir, &candidate) {
             return Some(candidate);
         }
     }
@@ -220,7 +254,7 @@ fn resolve_audio_file(dir: &Path, filename: &str) -> Option<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            if !path.is_file() || !is_within_dir(dir, &path) {
                 continue;
             }
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -278,5 +312,24 @@ FILE "album.wav" WAVE
         assert_eq!(tracks[1].performer, "周杰伦");
         assert_eq!(tracks[1].start_ms, 342_493);
         assert_eq!(tracks[1].end_ms, None);
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_saturates_huge_timestamps() {
+        assert_eq!(parse_cue_time("9999999999999999:00:00"), Some(u64::MAX));
+        let tmp = std::env::temp_dir().join(format!("mono_cue_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sub = tmp.join("album");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(tmp.join("outside.flac"), b"").unwrap();
+        let cue = sub.join("evil.cue");
+        let src = r#"
+FILE "../outside.flac" WAVE
+  TRACK 01 AUDIO
+    TITLE "Escape"
+    INDEX 01 00:00:00
+"#;
+        assert!(parse_cue(src, &cue).is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

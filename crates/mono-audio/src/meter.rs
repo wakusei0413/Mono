@@ -143,6 +143,11 @@ impl<S: Source<Item = f32>> MeterSource<S> {
 
     #[inline]
     fn process_mono_frame(&mut self, mono: f32) {
+        if !mono.is_finite() {
+            self.lp_bass = 0.0;
+            self.lp_mid = 0.0;
+            return;
+        }
         self.lp_bass += self.alpha_bass * (mono - self.lp_bass);
         self.lp_mid += self.alpha_mid * (mono - self.lp_mid);
 
@@ -170,6 +175,19 @@ impl<S: Source<Item = f32>> MeterSource<S> {
         self.sq_mid = 0.0;
         self.sq_high = 0.0;
         self.frames_in_window = 0;
+
+        if !rms_bass.is_finite() || !rms_mid.is_finite() || !rms_high.is_finite() {
+            self.lp_bass = 0.0;
+            self.lp_mid = 0.0;
+            self.bass_avg = 0.04;
+            self.prev_bass = 0.0;
+            self.env_bass = 0.0;
+            self.env_mid = 0.0;
+            self.env_high = 0.0;
+            self.env_beat = 0.0;
+            LIVE_METER.store(0.0, 0.0, 0.0, 0.0, false);
+            return;
+        }
 
         // Perceptual compression so quiet acoustic tracks and loud masters both feel alive.
         let norm_bass = (rms_bass * 3.1).powf(0.76).clamp(0.0, 1.0);

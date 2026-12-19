@@ -32,7 +32,10 @@ fn http_client() -> anyhow::Result<&'static reqwest::blocking::Client> {
         return Ok(client);
     }
     let built = reqwest::blocking::Client::builder()
-        .timeout(None)
+        // reqwest 0.12 blocking::ClientBuilder lacks `read_timeout`; use a generous
+        // overall request timeout so half-open TCP sockets cannot leak threads forever
+        // while still allowing large lossless tracks on slower connections to finish.
+        .timeout(Duration::from_secs(180))
         .connect_timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(2)
         .pool_idle_timeout(Duration::from_secs(30))
@@ -303,19 +306,39 @@ impl Shared {
 
     /// Write the completed buffer to `file` in chunks under brief locks so we
     /// never duplicate the full audio buffer in RAM.
+    ///
+    /// Returns an error if the stream is cancelled or rebased mid-write or if
+    /// the written byte count does not match the known total length, preventing
+    /// truncated files from ever being committed to the disk cache.
     fn write_to_file(&self, file: &mut File) -> io::Result<u64> {
         let mut offset = 0u64;
         let mut scratch = vec![0u8; 256 * 1024];
         loop {
-            let n = {
+            let (n, expected_total) = {
                 let mut i = self.inner.lock();
-                if i.cancelled || offset >= i.store.len() {
-                    0
+                if i.cancelled || i.rebased {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "stream cancelled during cache write",
+                    ));
+                }
+                let expected = i.total;
+                if offset >= i.store.len() {
+                    (0, expected)
                 } else {
-                    i.store.read_at(offset, &mut scratch)?
+                    (i.store.read_at(offset, &mut scratch)?, expected)
                 }
             };
             if n == 0 {
+                if let Some(total) = expected_total
+                    && total > 0
+                    && offset != total
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("incomplete stream cache write ({offset} of {total} bytes)"),
+                    ));
+                }
                 return Ok(offset);
             }
             file.write_all(&scratch[..n])?;
@@ -353,7 +376,7 @@ pub fn spawn_download(
         cv: Condvar::new(),
     });
     let s = shared.clone();
-    std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("mono-audio-download".into())
         .spawn(move || {
             let finished_ok = match download(&url, &headers, &s) {
@@ -364,18 +387,17 @@ pub fn spawn_download(
                     false
                 }
             };
-            {
+            let should_cache = {
                 let mut i = s.inner.lock();
                 i.done = true;
                 if finished_ok && i.total.is_none() {
                     i.total = Some(i.base + i.store.len());
                 }
-            }
+                finished_ok && !i.cancelled && !i.rebased
+            };
             s.cv.notify_all();
 
-            if finished_ok
-                && !s.inner.lock().cancelled
-                && !s.inner.lock().rebased
+            if should_cache
                 && let Some(target) = cache_target
                 && let Err(e) = target
                     .cache
@@ -384,7 +406,13 @@ pub fn spawn_download(
                 log::warn!("audio cache store failed ({}): {e}", target.key);
             }
         })
-        .expect("spawn download thread");
+    {
+        log::error!("failed to spawn download thread: {e}");
+        let mut i = shared.inner.lock();
+        i.done = true;
+        i.error = Some(format!("failed to spawn download thread: {e}"));
+        shared.cv.notify_all();
+    }
     shared
 }
 
@@ -585,9 +613,9 @@ impl Read for StreamReader {
 
 impl Seek for StreamReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let new = match pos {
-            SeekFrom::Start(p) => p as i64,
-            SeekFrom::Current(d) => self.pos as i64 + d,
+        let new: i128 = match pos {
+            SeekFrom::Start(p) => i128::from(p),
+            SeekFrom::Current(d) => i128::from(self.pos) + i128::from(d),
             SeekFrom::End(d) => {
                 let mut i = self.shared.inner.lock();
                 let total = loop {
@@ -602,7 +630,7 @@ impl Seek for StreamReader {
                     }
                     self.shared.wait_for_data(&mut i, STREAM_IDLE_TIMEOUT)?;
                 };
-                total as i64 + d
+                i128::from(total) + i128::from(d)
             }
         };
         if new < 0 {
@@ -611,7 +639,9 @@ impl Seek for StreamReader {
                 "seek before start",
             ));
         }
-        self.pos = new as u64;
+        let target = u64::try_from(new)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek offset overflow"))?;
+        self.pos = target;
         Ok(self.pos)
     }
 }
@@ -711,5 +741,46 @@ mod tests {
         shared.cancel();
         assert!(!path.exists(), "cancel should remove spool file promptly");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_to_file_rejects_cancelled_and_incomplete_streams() {
+        let dir = std::env::temp_dir().join(format!("mono-cache-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.bin");
+        let mut out_file = File::create(&out_path).unwrap();
+
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                store: StreamStore::Memory(vec![1u8; 64]),
+                total: Some(128),
+                ..Default::default()
+            }),
+            cv: Condvar::new(),
+        });
+        // Incomplete stream must fail instead of committing truncated bytes.
+        assert!(shared.write_to_file(&mut out_file).is_err());
+
+        // Cancelled stream must also fail.
+        shared.cancel();
+        assert!(shared.write_to_file(&mut out_file).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_reader_seek_rejects_overflow_without_panicking() {
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(Inner {
+                total: Some(100),
+                done: true,
+                ..Default::default()
+            }),
+            cv: Condvar::new(),
+        });
+        let mut reader = StreamReader::new(shared);
+        assert!(reader.seek(SeekFrom::Start(u64::MAX)).is_ok());
+        assert!(reader.seek(SeekFrom::Current(1)).is_err());
+        assert!(reader.seek(SeekFrom::End(i64::MIN)).is_err());
     }
 }

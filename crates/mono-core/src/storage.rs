@@ -273,15 +273,16 @@ mod dpapi {
         if ok == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let result = if out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
-            Vec::new()
-        } else {
-            unsafe {
-                let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
-                let vec = slice.to_vec();
+        let result = unsafe {
+            let vec = if out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+            };
+            if !out_blob.pb_data.is_null() {
                 LocalFree(out_blob.pb_data.cast());
-                vec
             }
+            vec
         };
         Ok(result)
     }
@@ -314,15 +315,16 @@ mod dpapi {
         if ok == 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let result = if out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
-            Vec::new()
-        } else {
-            unsafe {
-                let slice = std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize);
-                let vec = slice.to_vec();
+        let result = unsafe {
+            let vec = if out_blob.pb_data.is_null() || out_blob.cb_data == 0 {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec()
+            };
+            if !out_blob.pb_data.is_null() {
                 LocalFree(out_blob.pb_data.cast());
-                vec
             }
+            vec
         };
         Ok(result)
     }

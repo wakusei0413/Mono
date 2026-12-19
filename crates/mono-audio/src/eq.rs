@@ -147,7 +147,11 @@ impl EqConfig {
         if !self.enabled {
             return false;
         }
-        self.preamp_db.abs() >= 0.05 || self.bands.iter().any(|b| b.gain_db.abs() >= 0.05)
+        (self.preamp_db.is_finite() && self.preamp_db.abs() >= 0.05)
+            || self
+                .bands
+                .iter()
+                .any(|b| b.gain_db.is_finite() && b.gain_db.abs() >= 0.05)
     }
 
     /// Parse an EqualizerAPO / AutoEQ ParametricEQ text file.
@@ -173,7 +177,9 @@ impl EqConfig {
                     .trim_end_matches("db")
                     .trim()
                     .parse::<f32>()
-                    .map_err(|_| format!("invalid Preamp line: {line}"))?;
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("invalid Preamp line: {line}"))?;
                 preamp_db = num.clamp(MIN_GAIN_DB, MAX_GAIN_DB);
                 continue;
             }
@@ -216,11 +222,15 @@ impl EqConfig {
                     _ => i += 1,
                 }
             }
-            if let (Some(f), Some(g)) = (freq_hz, gain_db) {
+            if let (Some(f), Some(g)) = (freq_hz, gain_db)
+                && f.is_finite()
+                && g.is_finite()
+            {
+                let safe_q = q.filter(|v| v.is_finite()).unwrap_or(1.41);
                 bands.push(EqBand {
                     freq_hz: f.clamp(MIN_FREQ_HZ, MAX_FREQ_HZ),
                     gain_db: g.clamp(MIN_GAIN_DB, MAX_GAIN_DB),
-                    q: q.unwrap_or(1.41).clamp(MIN_Q, MAX_Q),
+                    q: safe_q.clamp(MIN_Q, MAX_Q),
                     kind,
                 });
             }
@@ -431,19 +441,26 @@ impl<S: Source<Item = f32>> EqSource<S> {
         }
 
         self.active = true;
-        self.preamp = 10f64.powf(cfg.preamp_db as f64 / 20.0);
+        self.preamp = if cfg.preamp_db.is_finite() {
+            10f64.powf(cfg.preamp_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB) as f64 / 20.0)
+        } else {
+            1.0
+        };
         let mut next_coeffs = Vec::with_capacity(cfg.bands.len());
         let mut next_states = Vec::with_capacity(cfg.bands.len() * ch);
-        for (i, band) in cfg.bands.iter().enumerate() {
+        let mut prev_active_idx = 0usize;
+        for band in &cfg.bands {
             if let Some(coeffs) = BiquadCoeffs::compute(band, sr as f64) {
                 next_coeffs.push(coeffs);
-                // Preserve delay lines when tweaking an existing stage to avoid zipper clicks.
-                if !rate_or_ch_changed && i < prev_stage_count {
-                    let start = i * ch;
+                // Preserve delay lines aligned by active stage order to avoid zipper clicks
+                // and state misalignment when earlier bands are bypassed.
+                if !rate_or_ch_changed && prev_active_idx < prev_stage_count {
+                    let start = prev_active_idx * ch;
                     next_states.extend_from_slice(&self.stage_states[start..start + ch]);
                 } else {
                     next_states.extend(std::iter::repeat_n(BiquadState::default(), ch));
                 }
+                prev_active_idx += 1;
             }
         }
         self.stage_coeffs = next_coeffs;
@@ -678,5 +695,56 @@ mod tests {
         assert_eq!(cfg.bands[0].kind, EqFilterKind::LowShelf);
         assert_eq!(cfg.bands[1].kind, EqFilterKind::Peaking);
         assert_eq!(cfg.bands[2].kind, EqFilterKind::HighShelf);
+    }
+
+    #[test]
+    fn nan_preamp_and_filters_are_rejected_and_biquad_recovers() {
+        let bad = "Preamp: NaN dB\nFilter 1: ON PK Fc 1000 Hz Gain 3.0 dB Q 1.0";
+        assert!(EqConfig::parse_autoeq(bad).is_err());
+
+        let mut cfg = EqConfig::flat();
+        cfg.enabled = true;
+        cfg.bands[5].gain_db = 6.0;
+        let shared = Arc::new(SharedEq::new(cfg));
+        let mut samples = vec![f32::NAN, f32::INFINITY];
+        samples.extend(std::iter::repeat_n(0.25f32, 256));
+        let out: Vec<f32> = EqSource::new(
+            SineSource {
+                freq: 1000.0,
+                rate: 48_000,
+                total: 0,
+                pos: 0,
+            },
+            shared.clone(),
+        )
+        .collect();
+        assert!(out.is_empty());
+
+        struct VecSource(Vec<f32>, usize);
+        impl Iterator for VecSource {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                let v = *self.0.get(self.1)?;
+                self.1 += 1;
+                Some(v)
+            }
+        }
+        impl Source for VecSource {
+            fn current_span_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+        let processed: Vec<f32> = EqSource::new(VecSource(samples, 0), shared).collect();
+        assert!(processed.iter().all(|s| s.is_finite()));
+        assert!(processed[128..].iter().any(|s| s.abs() > 0.01));
     }
 }

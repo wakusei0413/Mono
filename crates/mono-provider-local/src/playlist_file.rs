@@ -168,6 +168,27 @@ impl LocalProvider {
     }
 }
 
+fn lexical_key(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let name = normalized.to_string_lossy();
+        PathBuf::from(name.strip_prefix(r"\\?\").unwrap_or(&name).to_lowercase())
+    }
+    #[cfg(not(windows))]
+    normalized
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,25 +211,4 @@ mod tests {
             lexical_key(Path::new("music/song.wav"))
         );
     }
-}
-
-fn lexical_key(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            _ => normalized.push(component),
-        }
-    }
-    #[cfg(windows)]
-    {
-        let name = normalized.to_string_lossy();
-        PathBuf::from(name.strip_prefix(r"\\?\").unwrap_or(&name).to_lowercase())
-    }
-    #[cfg(not(windows))]
-    normalized
 }

@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -143,6 +143,62 @@ pub struct AudioInfo {
     pub tags: HashMap<String, String>,
 }
 
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn run_with_timeout(mut command: Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ffprobe timed out",
+                ));
+            }
+            None => std::thread::sleep(Duration::from_millis(15)),
+        }
+    };
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 pub fn probe(dir: &Path, path: &Path) -> io::Result<AudioInfo> {
     let mut command = command(dir, "ffprobe");
     command.args([
@@ -152,7 +208,7 @@ pub fn probe(dir: &Path, path: &Path) -> io::Result<AudioInfo> {
             "-of", "json",
         ]);
     input(&mut command, path)?;
-    let output = command.output()?;
+    let output = run_with_timeout(command, FFPROBE_TIMEOUT)?;
     if !output.status.success() {
         return Err(io::Error::other(
             String::from_utf8_lossy(&output.stderr).trim(),

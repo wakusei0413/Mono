@@ -75,13 +75,46 @@ impl ExclusiveWireFormat {
     }
 }
 
+struct OwnedEvent(HANDLE);
+
+// SAFETY: Win32 auto-reset event handles may be waited on and signaled across threads;
+// `CloseHandle` runs exactly once when the final `Arc<OwnedEvent>` drops.
+unsafe impl Send for OwnedEvent {}
+unsafe impl Sync for OwnedEvent {}
+
+impl OwnedEvent {
+    fn create() -> Result<Self, String> {
+        unsafe { CreateEventW(None, false, false, None) }
+            .map(Self)
+            .map_err(|e| format!("CreateEventW failed: {e}"))
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// Active native WASAPI Exclusive output stream backed by a `rodio::mixer::Mixer`.
 pub struct WasapiExclusiveStream {
     mixer: Mixer,
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
-    event_raw: usize,
+    event: Arc<OwnedEvent>,
     thread: Option<JoinHandle<()>>,
     pub device_name: String,
     pub sample_rate: u32,
@@ -106,11 +139,12 @@ impl WasapiExclusiveStream {
         let alive_thread = alive.clone();
         let last_error = Arc::new(Mutex::new(None));
         let last_error_thread = last_error.clone();
+        let event = Arc::new(OwnedEvent::create()?);
+        let event_thread = event.clone();
         let wanted = wanted_device.map(str::to_string);
 
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<
-            Result<(String, ExclusiveWireFormat, usize), String>,
-        >(1);
+        let (init_tx, init_rx) =
+            std::sync::mpsc::sync_channel::<Result<(String, ExclusiveWireFormat), String>>(1);
 
         let thread = std::thread::Builder::new()
             .name("mono-wasapi-exclusive".into())
@@ -123,18 +157,19 @@ impl WasapiExclusiveStream {
                     stop_thread,
                     alive_thread,
                     last_error_thread,
+                    event_thread,
                     init_tx,
                 );
             })
             .map_err(|e| format!("spawn WASAPI thread failed: {e}"))?;
 
         match init_rx.recv() {
-            Ok(Ok((device_name, wire_format, event_raw))) => Ok(Self {
+            Ok(Ok((device_name, wire_format))) => Ok(Self {
                 mixer,
                 stop,
                 alive,
                 last_error,
-                event_raw,
+                event,
                 thread: Some(thread),
                 device_name,
                 sample_rate: rate,
@@ -171,14 +206,11 @@ impl WasapiExclusiveStream {
 impl Drop for WasapiExclusiveStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if self.event_raw != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(self.event_raw as *mut core::ffi::c_void));
-            }
-        }
+        self.event.signal();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        // `self.event` drops strictly after the render thread has joined.
     }
 }
 
@@ -420,7 +452,8 @@ fn wasapi_render_thread(
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
-    init_tx: std::sync::mpsc::SyncSender<Result<(String, ExclusiveWireFormat, usize), String>>,
+    event: Arc<OwnedEvent>,
+    init_tx: std::sync::mpsc::SyncSender<Result<(String, ExclusiveWireFormat), String>>,
 ) {
     let _alive = AliveGuard(alive);
     let _com = match ComGuard::init() {
@@ -448,18 +481,7 @@ fn wasapi_render_thread(
             }
         };
 
-    let event = match unsafe { CreateEventW(None, false, false, None) } {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = init_tx.send(Err(format!("CreateEventW failed: {e}")));
-            return;
-        }
-    };
-
-    if let Err(e) = unsafe { client.SetEventHandle(event) } {
-        unsafe {
-            let _ = CloseHandle(event);
-        }
+    if let Err(e) = unsafe { client.SetEventHandle(event.raw()) } {
         let _ = init_tx.send(Err(format!("SetEventHandle failed: {e}")));
         return;
     }
@@ -467,36 +489,39 @@ fn wasapi_render_thread(
     let render_client: IAudioRenderClient = match unsafe { client.GetService() } {
         Ok(rc) => rc,
         Err(e) => {
-            unsafe {
-                let _ = CloseHandle(event);
-            }
             let _ = init_tx.send(Err(format!("GetService<IAudioRenderClient> failed: {e}")));
             return;
         }
     };
 
     // Pre-fill initial buffer before starting the hardware stream.
-    unsafe {
-        if let Ok(buf) = render_client.GetBuffer(buffer_frames) {
-            write_samples(
-                buf,
-                buffer_frames as usize * channels as usize,
-                wire_format,
-                &mut source,
-            );
-            let _ = render_client.ReleaseBuffer(buffer_frames, 0);
+    let prefill_res: Result<(), String> = unsafe {
+        match render_client.GetBuffer(buffer_frames) {
+            Ok(buf) => {
+                write_samples(
+                    buf,
+                    buffer_frames as usize * channels as usize,
+                    wire_format,
+                    &mut source,
+                );
+                render_client
+                    .ReleaseBuffer(buffer_frames, 0)
+                    .map_err(|e| format!("WASAPI pre-fill ReleaseBuffer failed: {e}"))
+            }
+            Err(e) => Err(format!("WASAPI pre-fill GetBuffer failed: {e}")),
         }
+    };
+    if let Err(e) = prefill_res {
+        let _ = init_tx.send(Err(e));
+        return;
     }
 
     if let Err(e) = unsafe { client.Start() } {
-        unsafe {
-            let _ = CloseHandle(event);
-        }
         let _ = init_tx.send(Err(format!("IAudioClient::Start failed: {e}")));
         return;
     }
 
-    let _ = init_tx.send(Ok((device_name, wire_format, event.0 as usize)));
+    let _ = init_tx.send(Ok((device_name, wire_format)));
 
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -504,7 +529,7 @@ fn wasapi_render_thread(
 
     let samples_per_buf = buffer_frames as usize * channels as usize;
     while !stop.load(Ordering::Acquire) {
-        let wait = unsafe { WaitForSingleObject(event, 100) };
+        let wait = unsafe { WaitForSingleObject(event.raw(), 100) };
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -534,7 +559,6 @@ fn wasapi_render_thread(
 
     unsafe {
         let _ = client.Stop();
-        let _ = CloseHandle(event);
     }
 }
 

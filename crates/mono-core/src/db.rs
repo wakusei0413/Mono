@@ -151,6 +151,8 @@ impl Database {
             .context(
             "cannot open Mono library; check MONO_DATA_DIR or initialize Mono first",
         )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .context("configure sqlite busy_timeout")?;
         conn.execute_batch("BEGIN")?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -200,7 +202,7 @@ impl Database {
                     dir.display()
                 );
                 let db_path = dir.join(DB_FILE);
-                if db_path.exists() {
+                if db_path.exists() && is_sqlite_corruption_error(&first_err) {
                     let ts = now_ms();
                     let backup_path = dir.join(format!("{DB_FILE}.corrupt.{ts}"));
                     if std::fs::rename(&db_path, &backup_path).is_ok() {
@@ -232,6 +234,10 @@ impl Database {
                             }
                         }
                     }
+                } else if db_path.exists() {
+                    log::warn!(
+                        "leaving existing database untouched because error was not corruption: {first_err:#}"
+                    );
                 }
                 log::error!(
                     "falling back to temporary in-memory SQLite DB; changes will not be saved"
@@ -358,11 +364,16 @@ impl Database {
 
     pub fn kv_get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         let conn = self.conn.lock();
-        let raw: Option<String> = conn
+        let raw: Option<String> = match conn
             .query_row("SELECT value FROM kv WHERE key = ?1", [key], |r| r.get(0))
             .optional()
-            .ok()
-            .flatten();
+        {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("sqlite kv_get({key}) failed: {e}");
+                return None;
+            }
+        };
         raw.and_then(|s| serde_json::from_str(&s).ok())
     }
 
@@ -407,13 +418,21 @@ impl Database {
     /// Return up to `limit` most recently played tracks.
     pub fn list_play_history(&self, limit: usize) -> Vec<Track> {
         let conn = self.conn.lock();
-        let Ok(mut stmt) =
-            conn.prepare("SELECT track_json FROM play_history ORDER BY played_at_ms DESC LIMIT ?1")
-        else {
-            return Vec::new();
+        let mut stmt = match conn
+            .prepare("SELECT track_json FROM play_history ORDER BY played_at_ms DESC LIMIT ?1")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("sqlite list_play_history prepare failed: {e}");
+                return Vec::new();
+            }
         };
-        let Ok(rows) = stmt.query_map([limit as i64], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
+        let rows = match stmt.query_map([limit as i64], |r| r.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("sqlite list_play_history query failed: {e}");
+                return Vec::new();
+            }
         };
         rows.flatten()
             .filter_map(|json| serde_json::from_str::<Track>(&json).ok())
@@ -422,11 +441,15 @@ impl Database {
 
     pub fn play_history_count(&self) -> u64 {
         let conn = self.conn.lock();
-        conn.query_row("SELECT COUNT(*) FROM play_history", [], |r| {
+        match conn.query_row("SELECT COUNT(*) FROM play_history", [], |r| {
             r.get::<_, i64>(0)
-        })
-        .unwrap_or(0)
-        .max(0) as u64
+        }) {
+            Ok(n) => n.max(0) as u64,
+            Err(e) => {
+                log::warn!("sqlite play_history_count failed: {e}");
+                0
+            }
+        }
     }
 
     pub fn clear_play_history(&self) -> Result<()> {
@@ -777,15 +800,20 @@ impl Database {
 
     pub fn load_page<T: DeserializeOwned>(&self, cache_key: &str) -> Option<(T, u64)> {
         let conn = self.conn.lock();
-        let row: Option<(String, i64)> = conn
+        let row: Option<(String, i64)> = match conn
             .query_row(
                 "SELECT payload_json, updated_at_ms FROM page_cache WHERE cache_key = ?1",
                 [cache_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .ok()
-            .flatten();
+        {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("sqlite load_page({cache_key}) failed: {e}");
+                return None;
+            }
+        };
         let (json, ts) = row?;
         let value = serde_json::from_str(&json).ok()?;
         Some((value, ts.max(0) as u64))
@@ -830,7 +858,7 @@ impl Database {
 
     pub fn load_lyrics(&self, provider: ProviderId, track_id: &str) -> Option<CachedLyrics> {
         let conn = self.conn.lock();
-        let row: Option<(String, i64, i64)> = conn
+        let row: Option<(String, i64, i64)> = match conn
             .query_row(
                 "SELECT lyrics_json, has_word_timing, updated_at_ms
                  FROM lyrics_cache WHERE provider = ?1 AND track_id = ?2",
@@ -838,8 +866,13 @@ impl Database {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .ok()
-            .flatten();
+        {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("sqlite load_lyrics({}, {track_id}) failed: {e}", provider.key());
+                return None;
+            }
+        };
         let (json, word_timing, ts) = row?;
         let mut lyrics: Lyrics = serde_json::from_str(&json).ok()?;
         // Entries cached before placeholder translations were filtered.
@@ -880,12 +913,20 @@ impl Database {
 
     pub fn local_folders(&self) -> Vec<PathBuf> {
         let conn = self.conn.lock();
-        let Ok(mut stmt) = conn.prepare("SELECT path FROM local_folders ORDER BY added_at_ms ASC")
-        else {
-            return Vec::new();
+        let mut stmt = match conn.prepare("SELECT path FROM local_folders ORDER BY added_at_ms ASC")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("sqlite local_folders prepare failed: {e}");
+                return Vec::new();
+            }
         };
-        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
+        let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("sqlite local_folders query failed: {e}");
+                return Vec::new();
+            }
         };
         rows.flatten().map(PathBuf::from).collect()
     }
@@ -921,7 +962,7 @@ impl Database {
 
     pub fn local_load_tracks(&self) -> Vec<LocalTrackRecord> {
         let conn = self.conn.lock();
-        let Ok(mut stmt) = conn.prepare(
+        let mut stmt = match conn.prepare(
             "SELECT path, file_mtime_ms, file_size, cue_path, cue_mtime_ms,
                     track_json, format, bitrate, size, quality,
                     range_start_ms, range_end_ms, embedded_lyrics,
@@ -929,10 +970,14 @@ impl Database {
                     sample_rate, bit_depth, channels,
                     rg_track_gain_mb, rg_track_peak_ppm, rg_album_gain_mb, rg_album_peak_ppm
              FROM local_tracks",
-        ) else {
-            return Vec::new();
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("sqlite local_load_tracks prepare failed: {e}");
+                return Vec::new();
+            }
         };
-        let Ok(rows) = stmt.query_map([], |r| {
+        let rows = match stmt.query_map([], |r| {
             let track_json = r.get::<_, String>(5)?;
             let Ok(track) = serde_json::from_str::<Track>(&track_json) else {
                 return Ok(None);
@@ -973,8 +1018,12 @@ impl Database {
                     .get::<_, Option<i64>>(23)?
                     .and_then(|v| u32::try_from(v).ok()),
             }))
-        }) else {
-            return Vec::new();
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("sqlite local_load_tracks query failed: {e}");
+                return Vec::new();
+            }
         };
 
         let mut out: Vec<LocalTrackRecord> = rows.flatten().flatten().collect();
@@ -1062,13 +1111,21 @@ impl Database {
 
     pub fn local_liked_ids(&self) -> Vec<String> {
         let conn = self.conn.lock();
-        let Ok(mut stmt) =
-            conn.prepare("SELECT track_id FROM local_liked ORDER BY liked_at_ms DESC")
-        else {
-            return Vec::new();
+        let mut stmt = match conn
+            .prepare("SELECT track_id FROM local_liked ORDER BY liked_at_ms DESC")
+        {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("sqlite local_liked_ids prepare failed: {e}");
+                return Vec::new();
+            }
         };
-        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
+        let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("sqlite local_liked_ids query failed: {e}");
+                return Vec::new();
+            }
         };
         rows.flatten().collect()
     }
@@ -1091,19 +1148,27 @@ impl Database {
 
     pub fn local_playlists(&self) -> Vec<LocalPlaylistRecord> {
         let conn = self.conn.lock();
-        let Ok(mut pl_stmt) = conn.prepare(
+        let mut pl_stmt = match conn.prepare(
             "SELECT id, name, query FROM local_playlists ORDER BY created_at_ms ASC, id ASC",
-        ) else {
-            return Vec::new();
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("sqlite local_playlists prepare failed: {e}");
+                return Vec::new();
+            }
         };
-        let Ok(pl_rows) = pl_stmt.query_map([], |r| {
+        let pl_rows = match pl_stmt.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
             ))
-        }) else {
-            return Vec::new();
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("sqlite local_playlists query failed: {e}");
+                return Vec::new();
+            }
         };
         let mut playlists: Vec<LocalPlaylistRecord> = pl_rows
             .flatten()
@@ -1392,15 +1457,14 @@ impl Database {
     pub fn hybrid_add_track(&self, playlist_id: &str, track: &Track) -> Result<bool> {
         let json = serde_json::to_string(track)?;
         let ts = now_ms() as i64;
-        let conn = self.conn.lock();
-        let next_pos: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(position) + 1, 0) FROM hybrid_playlist_tracks WHERE playlist_id = ?1",
-                [playlist_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let inserted = conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM hybrid_playlist_tracks WHERE playlist_id = ?1",
+            [playlist_id],
+            |r| r.get(0),
+        )?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO hybrid_playlist_tracks
                 (playlist_id, position, provider, track_id, track_json, added_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1414,11 +1478,12 @@ impl Database {
             ],
         )?;
         if inserted > 0 {
-            conn.execute(
+            tx.execute(
                 "UPDATE hybrid_playlists SET updated_at_ms = ?1 WHERE id = ?2",
                 params![ts, playlist_id],
             )?;
         }
+        tx.commit()?;
         Ok(inserted > 0)
     }
 
@@ -1644,6 +1709,19 @@ impl Database {
             legacy.enrichment.len(),
         );
     }
+}
+
+fn is_sqlite_corruption_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(ffi, _))
+                if matches!(
+                    ffi.code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                )
+        )
+    })
 }
 
 fn backup_legacy_file(path: &Path) {

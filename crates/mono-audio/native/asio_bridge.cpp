@@ -78,6 +78,9 @@ inline IASIO* as_iasio(MonoAsioDriver* driver) {
 }
 
 inline int32_t quantize_pcm(double sample, uint8_t bits) {
+    if (!std::isfinite(sample)) {
+        return 0;
+    }
     const double clamped = std::clamp(sample, -1.0, 1.0);
     const double scale = static_cast<double>(uint64_t{1} << (bits - 1));
     const double rounded = std::round(clamped * scale);

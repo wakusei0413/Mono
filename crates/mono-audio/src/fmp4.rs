@@ -34,6 +34,11 @@ struct BoxHeader {
     end: u64,
 }
 
+const MAX_HEADER_BOX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MOOF_BOX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SAMPLE_BYTES: u32 = 32 * 1024 * 1024;
+const MAX_TRUN_SAMPLES: u32 = 1_000_000;
+
 fn read_header<R: Read + Seek>(r: &mut R, at: u64) -> io::Result<Option<BoxHeader>> {
     r.seek(SeekFrom::Start(at))?;
     let mut h = [0u8; 8];
@@ -52,14 +57,30 @@ fn read_header<R: Read + Seek>(r: &mut R, at: u64) -> io::Result<Option<BoxHeade
     let size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
     let kind = [h[4], h[5], h[6], h[7]];
     let (body, end) = match size {
-        0 => (at + 8, u64::MAX),
+        0 => (
+            at.checked_add(8).ok_or_else(|| bad("box offset overflow"))?,
+            u64::MAX,
+        ),
         1 => {
             let mut l = [0u8; 8];
             r.read_exact(&mut l)?;
-            (at + 16, at + u64::from_be_bytes(l))
+            let ext = u64::from_be_bytes(l);
+            if ext < 16 {
+                return Err(bad("invalid extended box size"));
+            }
+            let body = at
+                .checked_add(16)
+                .ok_or_else(|| bad("box offset overflow"))?;
+            let end = at
+                .checked_add(ext)
+                .ok_or_else(|| bad("box size overflow"))?;
+            (body, end)
         }
         s if s < 8 => return Err(bad("invalid box size")),
-        s => (at + 8, at + s),
+        s => (
+            at.checked_add(8).ok_or_else(|| bad("box offset overflow"))?,
+            at.checked_add(s).ok_or_else(|| bad("box size overflow"))?,
+        ),
     };
     Ok(Some(BoxHeader {
         kind,
@@ -80,11 +101,9 @@ impl<'a> Cur<'a> {
         Self { d, p: 0 }
     }
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
-        let s = self
-            .d
-            .get(self.p..self.p + n)
-            .ok_or_else(|| bad("short box"))?;
-        self.p += n;
+        let end = self.p.checked_add(n).ok_or_else(|| bad("short box"))?;
+        let s = self.d.get(self.p..end).ok_or_else(|| bad("short box"))?;
+        self.p = end;
         Ok(s)
     }
     fn u8(&mut self) -> io::Result<u8> {
@@ -116,23 +135,29 @@ impl<'a> Cur<'a> {
 fn children(d: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
     let mut p = 0usize;
-    while p + 8 <= d.len() {
+    while p.checked_add(8).is_some_and(|e| e <= d.len()) {
         let size = u32::from_be_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]) as usize;
         let kind = [d[p + 4], d[p + 5], d[p + 6], d[p + 7]];
         let (hdr, size) = match size {
             0 => (8, d.len() - p),
-            1 if p + 16 <= d.len() => {
+            1 if p.checked_add(16).is_some_and(|e| e <= d.len()) => {
                 let mut l = [0u8; 8];
                 l.copy_from_slice(&d[p + 8..p + 16]);
-                (16, u64::from_be_bytes(l) as usize)
+                let Ok(ext) = usize::try_from(u64::from_be_bytes(l)) else {
+                    break;
+                };
+                (16, ext)
             }
             s => (8, s),
         };
-        if size < hdr || p + size > d.len() {
+        let Some(box_end) = p.checked_add(size) else {
+            break;
+        };
+        if size < hdr || box_end > d.len() {
             break;
         }
-        out.push((kind, &d[p + hdr..p + size]));
-        p += size;
+        out.push((kind, &d[p + hdr..box_end]));
+        p = box_end;
     }
     out
 }
@@ -322,21 +347,30 @@ fn parse_sidx(d: &[u8], sidx_end: u64, track_timescale: u32) -> io::Result<Vec<S
     };
     c.skip(2)?;
     let count = c.u16()?;
-    let scale = |t: u64| t * track_timescale as u64 / timescale as u64;
-    let mut offset = sidx_end + first_offset;
-    let mut ts = scale(earliest);
+    let scale = |t: u64| -> io::Result<u64> {
+        u64::try_from(u128::from(t) * u128::from(track_timescale) / u128::from(timescale))
+            .map_err(|_| bad("sidx timestamp overflow"))
+    };
+    let mut offset = sidx_end
+        .checked_add(first_offset)
+        .ok_or_else(|| bad("sidx offset overflow"))?;
+    let mut ts = scale(earliest)?;
     let mut out = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let size = (c.u32()? & 0x7fff_ffff) as u64;
-        let dur = scale(c.u32()? as u64);
+        let dur = scale(c.u32()? as u64)?;
         c.skip(4)?;
         out.push(Segment {
             offset,
             start_ts: ts,
             duration: dur,
         });
-        offset += size;
-        ts += dur;
+        offset = offset
+            .checked_add(size)
+            .ok_or_else(|| bad("sidx offset overflow"))?;
+        ts = ts
+            .checked_add(dur)
+            .ok_or_else(|| bad("sidx timestamp overflow"))?;
     }
     Ok(out)
 }
@@ -396,9 +430,17 @@ fn parse_moof(moof: &[u8], moof_start: u64, t: &TrackInfo) -> io::Result<Vec<Sam
             let mut c = Cur::new(trun);
             let tf = c.u32()? & 0x00ff_ffff;
             let count = c.u32()?;
+            if count > MAX_TRUN_SAMPLES {
+                return Err(bad("trun sample count exceeds limit"));
+            }
+            if out.len().saturating_add(count as usize) > MAX_TRUN_SAMPLES as usize {
+                return Err(bad("moof sample count exceeds limit"));
+            }
             let mut pos = base;
             if tf & 0x01 != 0 {
-                pos = (base as i64 + c.u32()? as i32 as i64) as u64;
+                let rel = c.u32()? as i32;
+                let adjusted = i128::from(base) + i128::from(rel);
+                pos = u64::try_from(adjusted).map_err(|_| bad("trun data offset overflow"))?;
             }
             if tf & 0x04 != 0 {
                 c.skip(4)?;
@@ -412,9 +454,16 @@ fn parse_moof(moof: &[u8], moof_start: u64, t: &TrackInfo) -> io::Result<Vec<Sam
                 if tf & 0x800 != 0 {
                     c.skip(4)?;
                 }
+                if size > MAX_SAMPLE_BYTES {
+                    return Err(bad("fmp4 sample exceeds size limit"));
+                }
                 out.push(Sample { pos, size, ts, dur });
-                pos += size as u64;
-                ts += dur as u64;
+                pos = pos
+                    .checked_add(size as u64)
+                    .ok_or_else(|| bad("trun sample offset overflow"))?;
+                ts = ts
+                    .checked_add(dur as u64)
+                    .ok_or_else(|| bad("trun sample timestamp overflow"))?;
             }
         }
     }
@@ -483,11 +532,14 @@ impl<R: Read + Seek> Fmp4Source<R> {
             let h = read_header(&mut reader, at)?.ok_or_else(|| bad("no audio fragments"))?;
             match &h.kind {
                 b"moov" | b"sidx" => {
-                    let len = (h.end - h.body) as usize;
-                    if len > 16 * 1024 * 1024 {
+                    if h.end == u64::MAX || h.end < h.body {
+                        return Err(bad("invalid header box size"));
+                    }
+                    let len = h.end - h.body;
+                    if len > MAX_HEADER_BOX_BYTES {
                         return Err(bad("oversized header box"));
                     }
-                    let mut d = vec![0u8; len];
+                    let mut d = vec![0u8; len as usize];
                     reader.seek(SeekFrom::Start(h.body))?;
                     reader.read_exact(&mut d)?;
                     if &h.kind == b"moov" {
@@ -555,14 +607,17 @@ impl<R: Read + Seek> Fmp4Source<R> {
                 if h.end == u64::MAX || h.end < h.body {
                     return Err(bad("invalid moof box size"));
                 }
-                let len = (h.end - h.body) as usize;
-                let mut d = vec![0u8; len];
+                let len = h.end - h.body;
+                if len > MAX_MOOF_BOX_BYTES {
+                    return Err(bad("oversized moof box"));
+                }
+                let mut d = vec![0u8; len as usize];
                 self.reader.seek(SeekFrom::Start(h.body))?;
                 self.reader.read_exact(&mut d)?;
                 let samples = parse_moof(&d, h.start, &self.track)?;
                 let end = samples
                     .iter()
-                    .map(|s| s.pos + s.size as u64)
+                    .filter_map(|s| s.pos.checked_add(s.size as u64))
                     .max()
                     .unwrap_or(h.end);
                 self.samples.extend(samples);
@@ -613,6 +668,11 @@ impl<R: Read + Seek> Fmp4Source<R> {
                     break;
                 }
             };
+            if sample.size > MAX_SAMPLE_BYTES {
+                log::warn!("fmp4: oversized sample ({} bytes), stopping", sample.size);
+                self.ended = true;
+                break;
+            }
             let mut data = vec![0u8; sample.size as usize];
             if let Err(e) = self
                 .reader
@@ -682,12 +742,6 @@ impl<R: Read + Seek> Fmp4Source<R> {
                 .unwrap_or(0);
             self.next_seg = idx;
         } else {
-            // No index: walk the fragments from the start.
-            self.next_box = self
-                .segments
-                .first()
-                .map(|s| s.offset)
-                .unwrap_or(self.next_box);
             return Err(io::Error::new(io::ErrorKind::Unsupported, "unindexed seek"));
         }
         // Drop whole packets before the target, then the frames before it
@@ -697,9 +751,11 @@ impl<R: Read + Seek> Fmp4Source<R> {
                 self.ended = true;
                 return Ok(());
             };
-            if s.ts + s.dur as u64 > ts {
+            if s.ts.saturating_add(s.dur as u64) > ts {
                 let into = ts.saturating_sub(s.ts);
-                self.skip_frames = into * self.rate as u64 / self.track.timescale as u64;
+                self.skip_frames =
+                    (u128::from(into) * u128::from(self.rate) / u128::from(self.track.timescale))
+                        .min(u64::MAX as u128) as u64;
                 self.samples.push_front(s);
                 break;
             }
@@ -798,5 +854,48 @@ mod tests {
         assert_eq!(segs[1].offset, 610);
         assert_eq!(segs[1].start_ts, 5 * 48_000);
         assert_eq!(segs[1].duration, 4 * 48_000);
+    }
+
+    #[test]
+    fn corrupt_headers_and_oversized_boxes_return_errors_instead_of_panicking() {
+        // Extended box size smaller than 16 bytes.
+        let mut bad_ext = vec![0, 0, 0, 1, b'm', b'o', b'o', b'f'];
+        bad_ext.extend(8u64.to_be_bytes());
+        assert!(read_header(&mut io::Cursor::new(bad_ext), 0).is_err());
+
+        // Extended box size overflowing u64 offset.
+        let mut ovf_ext = vec![0u8; 16];
+        ovf_ext.extend([0, 0, 0, 1, b'm', b'o', b'o', b'f']);
+        ovf_ext.extend(u64::MAX.to_be_bytes());
+        assert!(read_header(&mut io::Cursor::new(ovf_ext), 16).is_err());
+
+        // Cur::take overflow does not panic.
+        let mut cur = Cur::new(&[1, 2, 3]);
+        assert!(cur.take(usize::MAX).is_err());
+
+        // Oversized trun sample count rejected before allocation.
+        let mut moof = Vec::new();
+        let mut tfhd = vec![0, 0, 0, 0];
+        tfhd.extend(1u32.to_be_bytes()); // track_id = 1
+        let mut trun = vec![0, 0, 0, 0];
+        trun.extend((MAX_TRUN_SAMPLES + 1).to_be_bytes());
+        let mut traf = Vec::new();
+        for (tag, body) in [(b"tfhd", tfhd.as_slice()), (b"trun", trun.as_slice())] {
+            traf.extend(((8 + body.len()) as u32).to_be_bytes());
+            traf.extend(tag);
+            traf.extend(body);
+        }
+        moof.extend(((8 + traf.len()) as u32).to_be_bytes());
+        moof.extend(b"traf");
+        moof.extend(&traf);
+        let track = TrackInfo {
+            track_id: 1,
+            timescale: 48_000,
+            duration: 0,
+            params: CodecParameters::new(),
+            default_duration: 1024,
+            default_size: 16,
+        };
+        assert!(parse_moof(&moof, 0, &track).is_err());
     }
 }

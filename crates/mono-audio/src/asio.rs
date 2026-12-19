@@ -478,12 +478,13 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
         return;
     }
 
-    let total_samples = state.buffer_size * state.num_channels;
+    let total_samples = state.buffer_size.saturating_mul(state.num_channels);
     let Some(mut scratch) = state.scratch.try_lock() else {
         return;
     };
+    // Never allocate inside the real-time ASIO audio callback.
     if scratch.len() < total_samples {
-        scratch.resize(total_samples, 0.0);
+        return;
     }
 
     if let Some(mut src) = state.mixer_source.try_lock() {
@@ -519,8 +520,9 @@ unsafe extern "C" fn asio_buffer_switch(double_buffer_index: i32, _direct_proces
 }
 
 unsafe extern "C" fn asio_sample_rate_changed(rate: f64) {
-    log::info!("ASIO driver reported sample rate change: {rate} Hz");
-    if rate >= 8_000.0
+    // Avoid logging/locking inside the driver callback thread; signal STA thread instead.
+    if rate.is_finite()
+        && (8_000.0..=768_000.0).contains(&rate)
         && let Some(guard) = ACTIVE_CALLBACK.try_read()
         && let Some(state) = guard.as_ref()
         && (rate.round() as u32) != state.sample_rate
@@ -592,6 +594,39 @@ static ASIO_CALLBACKS: AsioCallbacks = AsioCallbacks {
 
 // ------------------------------------------------------------ AsioStream API
 
+struct OwnedAsioEvent(HANDLE);
+
+// SAFETY: Win32 auto-reset event handles can be signaled and waited on across threads;
+// closed exactly once after both `AsioStream` and the STA thread release their `Arc`.
+unsafe impl Send for OwnedAsioEvent {}
+unsafe impl Sync for OwnedAsioEvent {}
+
+impl OwnedAsioEvent {
+    fn create() -> Result<Self, String> {
+        unsafe { CreateEventW(None, false, false, None) }
+            .map(Self)
+            .map_err(|e| format!("CreateEventW failed: {e}"))
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.0);
+        }
+    }
+}
+
+impl Drop for OwnedAsioEvent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// Active native Windows ASIO output stream backed by a `rodio::mixer::Mixer`.
 pub struct AsioStream {
     mixer: Mixer,
@@ -599,7 +634,7 @@ pub struct AsioStream {
     alive: Arc<AtomicBool>,
     open_panel: Arc<AtomicBool>,
     reset_requested: Arc<AtomicBool>,
-    event_raw: usize,
+    event: Arc<OwnedAsioEvent>,
     thread: Option<JoinHandle<()>>,
     pub device_name: String,
     pub sample_rate: u32,
@@ -640,8 +675,10 @@ impl AsioStream {
         let open_panel_thread = open_panel.clone();
         let reset_requested = Arc::new(AtomicBool::new(false));
         let reset_thread = reset_requested.clone();
+        let event = Arc::new(OwnedAsioEvent::create()?);
+        let event_thread = event.clone();
 
-        type InitOk = (Mixer, String, u32, u16, AsioSampleType, usize, usize);
+        type InitOk = (Mixer, String, u32, u16, AsioSampleType, usize);
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<InitOk, String>>(1);
 
         let thread = std::thread::Builder::new()
@@ -655,34 +692,29 @@ impl AsioStream {
                     alive_thread,
                     open_panel_thread,
                     reset_thread,
+                    event_thread,
                     init_tx,
                 );
             })
             .map_err(|e| format!("spawn ASIO thread failed: {e}"))?;
 
         match init_rx.recv() {
-            Ok(Ok((
-                mixer,
-                device_name,
-                sample_rate,
-                channels,
-                sample_type,
-                buffer_size,
-                event_raw,
-            ))) => Ok(Self {
-                mixer,
-                stop,
-                alive,
-                open_panel,
-                reset_requested,
-                event_raw,
-                thread: Some(thread),
-                device_name,
-                sample_rate,
-                channels,
-                sample_type,
-                buffer_size,
-            }),
+            Ok(Ok((mixer, device_name, sample_rate, channels, sample_type, buffer_size))) => {
+                Ok(Self {
+                    mixer,
+                    stop,
+                    alive,
+                    open_panel,
+                    reset_requested,
+                    event,
+                    thread: Some(thread),
+                    device_name,
+                    sample_rate,
+                    channels,
+                    sample_type,
+                    buffer_size,
+                })
+            }
             Ok(Err(err)) => {
                 let _ = thread.join();
                 Err(err)
@@ -712,25 +744,18 @@ impl AsioStream {
     /// Ask the ASIO STA thread to open the driver's native control panel dialog.
     pub fn open_control_panel(&self) {
         self.open_panel.store(true, Ordering::Release);
-        if self.event_raw != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(self.event_raw as *mut c_void));
-            }
-        }
+        self.event.signal();
     }
 }
 
 impl Drop for AsioStream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if self.event_raw != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(self.event_raw as *mut c_void));
-            }
-        }
+        self.event.signal();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+        // `self.event` drops strictly after the STA thread has joined.
     }
 }
 
@@ -856,8 +881,9 @@ fn asio_sta_thread(
     alive: Arc<AtomicBool>,
     open_panel: Arc<AtomicBool>,
     reset_requested: Arc<AtomicBool>,
+    event: Arc<OwnedAsioEvent>,
     init_tx: std::sync::mpsc::SyncSender<
-        Result<(Mixer, String, u32, u16, AsioSampleType, usize, usize), String>,
+        Result<(Mixer, String, u32, u16, AsioSampleType, usize), String>,
     >,
 ) {
     let _alive = AliveGuard(alive);
@@ -930,10 +956,13 @@ fn asio_sta_thread(
         )));
         return;
     }
+    const MAX_ASIO_BUFFER_SIZE: usize = 65_536;
     let buffer_size = if pref_sz > 0 {
-        pref_sz as usize
+        (pref_sz as usize).clamp(16, MAX_ASIO_BUFFER_SIZE)
     } else if min_sz > 0 && max_sz >= min_sz {
-        512usize.clamp(min_sz as usize, max_sz as usize)
+        512usize
+            .clamp(min_sz as usize, max_sz as usize)
+            .clamp(16, MAX_ASIO_BUFFER_SIZE)
     } else {
         512
     };
@@ -1047,23 +1076,6 @@ fn asio_sta_thread(
         return;
     }
 
-    let event = match unsafe { CreateEventW(None, false, false, None) } {
-        Ok(h) => h,
-        Err(e) => {
-            cb_state.stopping.store(true, Ordering::Release);
-            unsafe {
-                let _ = mono_asio_stop(driver.0);
-            }
-            *ACTIVE_CALLBACK.write() = None;
-            unsafe {
-                let _ = mono_asio_dispose_buffers(driver.0);
-            }
-            let _ = init_tx.send(Err(format!("CreateEventW failed: {e}")));
-            return;
-        }
-    };
-    let event_raw = event.0 as usize;
-
     if init_tx
         .send(Ok((
             mixer,
@@ -1072,7 +1084,6 @@ fn asio_sta_thread(
             num_channels,
             primary_sample_type,
             buffer_size,
-            event_raw,
         )))
         .is_err()
     {
@@ -1083,13 +1094,12 @@ fn asio_sta_thread(
         *ACTIVE_CALLBACK.write() = None;
         unsafe {
             let _ = mono_asio_dispose_buffers(driver.0);
-            let _ = CloseHandle(event);
         }
         return;
     }
 
     // Pump STA messages while waiting for shutdown or control-panel requests.
-    let handles = [event];
+    let handles = [event.raw()];
     while !stop.load(Ordering::Acquire) {
         let wait = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, 200, QS_ALLINPUT) };
         if wait == WAIT_OBJECT_0 && open_panel.swap(false, Ordering::AcqRel) {
@@ -1107,7 +1117,7 @@ fn asio_sta_thread(
     }
 
     // Tear down in strict order: silence callbacks -> stop driver -> drain &
-    // clear `ACTIVE_CALLBACK` -> dispose hardware buffers -> close handle.
+    // clear `ACTIVE_CALLBACK` -> dispose hardware buffers.
     cb_state.stopping.store(true, Ordering::Release);
     unsafe {
         let _ = mono_asio_stop(driver.0);
@@ -1115,7 +1125,6 @@ fn asio_sta_thread(
     *ACTIVE_CALLBACK.write() = None;
     unsafe {
         let _ = mono_asio_dispose_buffers(driver.0);
-        let _ = CloseHandle(event);
     }
     let _ = ASE_SUCCESS;
 }

@@ -31,20 +31,23 @@ impl LibraryStore {
     pub fn add_folders(&mut self, db: &Database, folders: &[PathBuf]) -> Result<()> {
         let mut added = Vec::new();
         for f in folders {
-            if f.is_dir() && !self.folders.contains(f) {
-                self.folders.push(f.clone());
+            if f.is_dir() && !self.folders.contains(f) && !added.contains(f) {
                 added.push(f.clone());
             }
         }
-        db.local_add_folders(&added)
+        db.local_add_folders(&added)?;
+        self.folders.extend(added);
+        Ok(())
     }
 
     pub fn remove_folder(&mut self, db: &Database, folder: &Path) -> Result<()> {
+        db.local_remove_folder(folder)?;
         self.folders.retain(|f| f != folder);
-        db.local_remove_folder(folder)
+        Ok(())
     }
 
     pub fn set_liked(&mut self, db: &Database, track_id: &str, liked: bool) -> Result<()> {
+        db.local_set_liked(track_id, liked)?;
         if liked {
             if !self.liked_ids.iter().any(|id| id == track_id) {
                 self.liked_ids.insert(0, track_id.to_string());
@@ -52,7 +55,7 @@ impl LibraryStore {
         } else {
             self.liked_ids.retain(|id| id != track_id);
         }
-        db.local_set_liked(track_id, liked)
+        Ok(())
     }
 
     pub fn upsert_enrichment(
@@ -63,19 +66,20 @@ impl LibraryStore {
         lrc: Option<String>,
         tlyric: Option<String>,
     ) -> Result<()> {
-        let entry = self.enrichment.entry(track_id.to_string()).or_default();
+        let mut record = self.enrichment.get(track_id).cloned().unwrap_or_default();
         if cover_url.is_some() {
-            entry.cover_url = cover_url;
+            record.cover_url = cover_url;
         }
         if lrc.is_some() {
-            entry.lrc = lrc;
+            record.lrc = lrc;
         }
         if tlyric.is_some() {
-            entry.tlyric = tlyric;
+            record.tlyric = tlyric;
         }
-        entry.attempted = true;
-        let record = entry.clone();
-        db.local_upsert_enrichment(track_id, &record)
+        record.attempted = true;
+        db.local_upsert_enrichment(track_id, &record)?;
+        self.enrichment.insert(track_id.to_string(), record);
+        Ok(())
     }
 
     pub fn create_playlist(&mut self, db: &Database, pl: LocalPlaylist) -> Result<()> {
@@ -94,8 +98,9 @@ impl LibraryStore {
     }
 
     pub fn delete_playlist(&mut self, db: &Database, id: &str) -> Result<()> {
+        db.local_delete_playlist(id)?;
         self.playlists.retain(|p| p.id != id);
-        db.local_delete_playlist(id)
+        Ok(())
     }
 
     pub fn add_track_to_playlist(

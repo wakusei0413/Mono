@@ -55,9 +55,9 @@ struct NativeStretcher(NonNull<MonoStretcher>);
 unsafe impl Send for NativeStretcher {}
 
 impl NativeStretcher {
-    fn new(sample_rate: u32, channels: u32) -> Self {
+    fn new(sample_rate: u32, channels: u32) -> Option<Self> {
         let ptr = unsafe { mono_stretch_create(sample_rate, channels) };
-        Self(NonNull::new(ptr).expect("mono_stretch_create failed"))
+        NonNull::new(ptr).map(Self)
     }
 
     fn reset(&mut self, start_frame: u64) {
@@ -131,8 +131,12 @@ impl Clock {
     }
 
     pub fn set_speed(&self, s: f32) {
-        self.speed
-            .store(s.clamp(MIN_SPEED, MAX_SPEED).to_bits(), Ordering::Relaxed);
+        let safe = if s.is_finite() {
+            s.clamp(MIN_SPEED, MAX_SPEED)
+        } else {
+            1.0
+        };
+        self.speed.store(safe.to_bits(), Ordering::Relaxed);
     }
 
     pub fn position(&self) -> Duration {
@@ -140,7 +144,8 @@ impl Clock {
     }
 
     fn set_position(&self, d: Duration) {
-        self.pos_us.store(d.as_micros() as u64, Ordering::Relaxed);
+        self.pos_us
+            .store(d.as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
     }
 }
 
@@ -217,12 +222,19 @@ impl<S: Source<Item = f32>> Stretch<S> {
     }
 
     /// Switch to the C++ WSOLA engine at the current pass-through position.
-    fn start_wsola(&mut self, speed: f32) {
+    /// Returns `false` if native stretcher allocation failed (stay in pass-through).
+    fn start_wsola(&mut self, speed: f32) -> bool {
         let rate = self.rate;
         let channels = self.channels as u32;
-        let native = self
-            .native
-            .get_or_insert_with(|| NativeStretcher::new(rate, channels));
+        if self.native.is_none() {
+            let Some(created) = NativeStretcher::new(rate, channels) else {
+                return false;
+            };
+            self.native = Some(created);
+        }
+        let Some(native) = self.native.as_mut() else {
+            return false;
+        };
         native.reset(self.frames_out);
         native.set_speed(speed);
         if self.staging_out.len() != PROCESS_BLOCK_FRAMES * self.channels {
@@ -232,6 +244,7 @@ impl<S: Source<Item = f32>> Stretch<S> {
         self.out_cursor = 0;
         self.out_len = 0;
         self.active = true;
+        true
     }
 
     /// Return to 1.0x pass-through once buffered output has finished playing.
@@ -257,7 +270,7 @@ impl<S: Source<Item = f32>> Stretch<S> {
 
         loop {
             if !self.inner_done {
-                let needed = native.input_needed();
+                let needed = native.input_needed().min(65_536);
                 if needed > 0 {
                     let pull_frames = needed.max(PROCESS_BLOCK_FRAMES);
                     self.staging_in.clear();
@@ -306,7 +319,12 @@ impl<S: Source<Item = f32>> Iterator for Stretch<S> {
 
     #[inline]
     fn next(&mut self) -> Option<f32> {
-        let speed = self.clock.speed();
+        let raw_speed = self.clock.speed();
+        let speed = if raw_speed.is_finite() {
+            raw_speed.clamp(MIN_SPEED, MAX_SPEED)
+        } else {
+            1.0
+        };
         let normal = (speed - 1.0).abs() < 0.01;
         if self.active {
             if self.out_cursor < self.out_len {
@@ -322,8 +340,7 @@ impl<S: Source<Item = f32>> Iterator for Stretch<S> {
                 self.out_cursor += 1;
                 return Some(s);
             }
-        } else if !normal && self.sample_in_frame == 0 {
-            self.start_wsola(speed);
+        } else if !normal && self.sample_in_frame == 0 && self.start_wsola(speed) {
             if !self.refill_native(speed) {
                 return None;
             }
@@ -460,5 +477,16 @@ mod tests {
         assert!(dsp_has_simd());
         #[cfg(not(target_arch = "x86_64"))]
         let _ = dsp_has_simd();
+    }
+
+    #[test]
+    fn nan_and_inf_speed_fall_back_safely_to_normal() {
+        let clock = Arc::new(Clock::default());
+        clock.set_speed(f32::NAN);
+        assert_eq!(clock.speed(), 1.0);
+        clock.set_speed(f32::INFINITY);
+        assert_eq!(clock.speed(), 1.0);
+        clock.set_speed(f32::NEG_INFINITY);
+        assert_eq!(clock.speed(), 1.0);
     }
 }

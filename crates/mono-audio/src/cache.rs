@@ -17,6 +17,14 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CACHE_LIMIT_MB: u64 = 512;
 
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_safe_cache_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.contains(['/', '\\', '\0', ':'])
+        && !key.contains("..")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedAudioMeta {
     pub format: String,
@@ -135,6 +143,9 @@ impl AudioCache {
 
     /// Look up a completed cached track. Touches the file mtime on hit (LRU).
     pub fn lookup(&self, key: &str) -> Option<CachedAudio> {
+        if !is_safe_cache_key(key) {
+            return None;
+        }
         let bin = self.bin_path(key);
         let meta_path = self.meta_path(key);
         let file_meta = fs::metadata(&bin).ok()?;
@@ -165,18 +176,28 @@ impl AudioCache {
         meta: &CachedAudioMeta,
         writer: impl FnOnce(&mut File) -> std::io::Result<u64>,
     ) -> Result<()> {
+        if !is_safe_cache_key(key) {
+            anyhow::bail!("invalid audio cache key");
+        }
         let budget = self.max_bytes();
         if budget == 0 {
             return Ok(());
         }
         let _ = fs::create_dir_all(&self.dir);
+        let pid = std::process::id();
+        let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let bin = self.bin_path(key);
-        let tmp_bin = self.dir.join(format!("{key}.bin.tmp"));
-        let written = {
-            let mut f = File::create(&tmp_bin)?;
+        let tmp_bin = self.dir.join(format!("{key}.{pid}.{seq}.bin.tmp"));
+        let written = match File::create(&tmp_bin).and_then(|mut f| {
             let n = writer(&mut f)?;
             f.flush()?;
-            n
+            Ok(n)
+        }) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_bin);
+                return Err(e.into());
+            }
         };
         if written == 0 {
             let _ = fs::remove_file(&tmp_bin);
@@ -186,11 +207,29 @@ impl AudioCache {
         let mut stored_meta = meta.clone();
         stored_meta.size = written;
         let meta_path = self.meta_path(key);
-        let tmp_meta = self.dir.join(format!("{key}.meta.tmp"));
-        fs::write(&tmp_meta, serde_json::to_vec(&stored_meta)?)?;
+        let tmp_meta = self.dir.join(format!("{key}.{pid}.{seq}.meta.tmp"));
+        let meta_bytes = match serde_json::to_vec(&stored_meta) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_bin);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = fs::write(&tmp_meta, meta_bytes) {
+            let _ = fs::remove_file(&tmp_bin);
+            let _ = fs::remove_file(&tmp_meta);
+            return Err(e.into());
+        }
 
-        fs::rename(&tmp_bin, &bin)?;
-        fs::rename(&tmp_meta, &meta_path)?;
+        if let Err(e) = fs::rename(&tmp_bin, &bin) {
+            let _ = fs::remove_file(&tmp_bin);
+            let _ = fs::remove_file(&tmp_meta);
+            return Err(e.into());
+        }
+        if let Err(e) = fs::rename(&tmp_meta, &meta_path) {
+            let _ = fs::remove_file(&tmp_meta);
+            return Err(e.into());
+        }
         self.evict_if_needed();
         Ok(())
     }
@@ -306,6 +345,28 @@ mod tests {
 
         cache.clear().unwrap();
         assert_eq!(cache.stats().files, 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn rejects_path_traversal_keys() {
+        let tmp =
+            std::env::temp_dir().join(format!("mono-audio-cache-key-test-{}", std::process::id()));
+        let cache = AudioCache::in_dir(tmp.clone(), 1024);
+        let meta = CachedAudioMeta {
+            format: "mp3".into(),
+            quality: Some(Quality::Higher),
+            bitrate: 128_000,
+            size: 4,
+            duration_ms: None,
+            gain_mb: None,
+            decrypt: None,
+            body_offset: 0,
+        };
+        for bad in ["", "../escape", "a/b", "a\\b", "c:drive"] {
+            assert!(cache.lookup(bad).is_none());
+            assert!(cache.store_with(bad, &meta, |_| Ok(4)).is_err());
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

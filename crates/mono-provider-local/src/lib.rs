@@ -149,6 +149,7 @@ struct Inner {
 pub struct LocalProvider {
     db: Arc<Database>,
     inner: RwLock<Inner>,
+    scan_lock: parking_lot::Mutex<()>,
 }
 
 impl Default for LocalProvider {
@@ -184,6 +185,7 @@ impl LocalProvider {
                 by_id,
                 watcher,
             }),
+            scan_lock: parking_lot::Mutex::new(()),
         }
     }
 
@@ -218,6 +220,7 @@ impl LocalProvider {
     /// Incrementally scan all configured folders (blocking I/O; run on a background thread).
     /// Unchanged files reuse their cached SQLite index without re-opening audio tags.
     pub fn rescan_blocking(&self) -> usize {
+        let _scan_guard = self.scan_lock.lock();
         let (folders, cached) = {
             let inner = self.inner.read();
             (inner.store.folders.clone(), inner.tracks.clone())
@@ -234,6 +237,7 @@ impl LocalProvider {
             let records: Vec<_> = outcome.tracks.iter().map(ScannedTrack::to_record).collect();
             if let Err(e) = self.db.local_replace_tracks(&records) {
                 log::warn!("persist local track index failed: {e}");
+                return cached.len();
             }
         }
         let mut by_id = HashMap::with_capacity(count);
@@ -249,6 +253,7 @@ impl LocalProvider {
 
     /// Scan offline and commit the results atomically. Never rewrite audio files.
     pub fn scan_loudness(&self) -> Result<(usize, usize)> {
+        let _scan_guard = self.scan_lock.lock();
         use mono_audio::loudness::{gain, measure};
         let mut tracks = self.inner.read().tracks.clone();
         let mut albums = HashMap::new();
@@ -574,9 +579,13 @@ impl LocalProvider {
 
     /// Full technical & file properties for a local track.
     pub fn track_details(&self, track_id: &str) -> Option<LocalTrackDetails> {
-        let inner = self.inner.read();
-        let &ix = inner.by_id.get(track_id)?;
-        let st = &inner.tracks[ix];
+        let (st, resolved_track) = {
+            let inner = self.inner.read();
+            let &ix = inner.by_id.get(track_id)?;
+            let st = inner.tracks[ix].clone();
+            let resolved = Self::resolved_track(&inner, &st);
+            (st, resolved)
+        };
         let mut sample_rate = st.sample_rate;
         let mut bit_depth = st.bit_depth;
         let mut channels = st.channels;
@@ -585,7 +594,7 @@ impl LocalProvider {
         let mut rg_album_gain_mb = st.rg_album_gain_mb;
         let mut rg_album_peak_ppm = st.rg_album_peak_ppm;
 
-        // Backfill live for rows cached before Schema v4.
+        // Backfill live for rows cached before Schema v4 (outside the RwLock).
         if sample_rate.is_none()
             && st.path.is_file()
             && let Some(probed) = scanner::probe_audio_props(&st.path)
@@ -600,12 +609,12 @@ impl LocalProvider {
         }
 
         Some(LocalTrackDetails {
-            track: Self::resolved_track(&inner, st),
-            path: st.path.clone(),
-            cue_path: st.cue_path.clone(),
+            track: resolved_track,
+            path: st.path,
+            cue_path: st.cue_path,
             range_start_ms: st.range_start_ms,
             range_end_ms: st.range_end_ms,
-            format: st.format.clone(),
+            format: st.format,
             quality: st.quality,
             bitrate: st.bitrate,
             file_size: st.file_size,
@@ -618,7 +627,7 @@ impl LocalProvider {
             rg_album_peak: rg_album_peak_ppm.map(|p| p as f32 / 1_000_000.0),
             has_local_cover: st.has_local_cover,
             has_local_lyrics: st.has_local_lyrics,
-            sidecar_lrc: st.sidecar_lrc.clone(),
+            sidecar_lrc: st.sidecar_lrc,
         })
     }
 
@@ -1089,16 +1098,18 @@ impl MusicProvider for LocalProvider {
     }
 
     async fn stream(&self, track_id: &str, _quality: Quality) -> Result<PlaybackRoute> {
-        let inner = self.inner.read();
-        let &ix = inner
-            .by_id
-            .get(track_id)
-            .ok_or_else(|| anyhow!(t!("error.track_missing").into_owned()))?;
-        let st = &inner.tracks[ix];
+        let st = {
+            let inner = self.inner.read();
+            let &ix = inner
+                .by_id
+                .get(track_id)
+                .ok_or_else(|| anyhow!(t!("error.track_missing").into_owned()))?;
+            inner.tracks[ix].clone()
+        };
         if !st.path.is_file() {
             bail!(t!("error.file_missing", path = st.path.display()).into_owned());
         }
-        Ok(PlaybackRoute::Stream(build_stream_source(st)))
+        Ok(PlaybackRoute::Stream(build_stream_source(&st)))
     }
 
     async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>> {
@@ -1110,21 +1121,33 @@ impl MusicProvider for LocalProvider {
     }
 
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
-        let inner = self.inner.read();
-        let Some(&ix) = inner.by_id.get(track_id) else {
-            return Ok(Lyrics::default());
+        let (embedded_lyrics, sidecar_lrc, enriched_lrc) = {
+            let inner = self.inner.read();
+            let Some(&ix) = inner.by_id.get(track_id) else {
+                return Ok(Lyrics::default());
+            };
+            let st = &inner.tracks[ix];
+            let enriched = inner
+                .store
+                .enrichment
+                .get(track_id)
+                .and_then(|e| e.lrc.clone().map(|lrc| (lrc, e.tlyric.clone())));
+            (
+                st.embedded_lyrics.clone(),
+                st.sidecar_lrc.clone(),
+                enriched,
+            )
         };
-        let st = &inner.tracks[ix];
         // 1. Embedded lyrics tag.
-        if let Some(raw) = &st.embedded_lyrics {
+        if let Some(raw) = &embedded_lyrics {
             let parsed = Lyrics::from_lrc(raw, None);
             if !parsed.is_empty() {
                 return Ok(parsed);
             }
         }
-        // 2. Sidecar .lrc file.
-        if let Some(lrc_path) = &st.sidecar_lrc
-            && let Ok(bytes) = std::fs::read(lrc_path)
+        // 2. Sidecar .lrc file (bounded to 16 MiB, read outside RwLock).
+        if let Some(lrc_path) = &sidecar_lrc
+            && let Some(bytes) = read_bounded_bytes(lrc_path, 16 * 1024 * 1024)
         {
             let text = cue::decode_text(&bytes);
             let parsed = Lyrics::from_lrc(&text, None);
@@ -1133,10 +1156,8 @@ impl MusicProvider for LocalProvider {
             }
         }
         // 3. Cached online-matched lyrics.
-        if let Some(enriched) = inner.store.enrichment.get(track_id)
-            && let Some(lrc) = &enriched.lrc
-        {
-            return Ok(Lyrics::from_lrc(lrc, enriched.tlyric.as_deref()));
+        if let Some((lrc, tlyric)) = enriched_lrc {
+            return Ok(Lyrics::from_lrc(&lrc, tlyric.as_deref()));
         }
         Ok(Lyrics::default())
     }
@@ -1252,17 +1273,42 @@ fn build_stream_source(st: &ScannedTrack) -> StreamSource {
     }
 }
 
+fn read_bounded_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > limit {
+        log::warn!("skipping oversized sidecar file: {}", path.display());
+        return None;
+    }
+    Some(bytes)
+}
+
 fn normalize_path_key(path: &Path) -> PathBuf {
-    let raw = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component),
+        }
+    }
     #[cfg(target_os = "windows")]
     {
-        let s = raw.to_string_lossy();
+        let s = normalized.to_string_lossy();
         let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
         PathBuf::from(stripped.to_ascii_lowercase())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        raw
+        normalized
     }
 }
 

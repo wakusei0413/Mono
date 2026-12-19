@@ -17,6 +17,8 @@
 #include "ffmpeg_bridge.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,6 +113,7 @@ typedef struct MonoAVFrameHead {
 typedef struct MonoFfmpegApi {
     int loaded;
     int attempted;
+    char attempted_search_dir[1024];
     unsigned int ver_avformat;
     unsigned int ver_avcodec;
     unsigned int ver_avutil;
@@ -228,10 +231,14 @@ static MonoDynLib load_lib_candidate(const char* dir, const char* filename) {
     }
 #ifdef _WIN32
     char full_utf8[1024];
+    int n = 0;
     if (dir && dir[0]) {
-        snprintf(full_utf8, sizeof(full_utf8), "%s\\%s", dir, filename);
+        n = snprintf(full_utf8, sizeof(full_utf8), "%s\\%s", dir, filename);
     } else {
-        snprintf(full_utf8, sizeof(full_utf8), "%s", filename);
+        n = snprintf(full_utf8, sizeof(full_utf8), "%s", filename);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(full_utf8)) {
+        return NULL;
     }
     int wlen = MultiByteToWideChar(CP_UTF8, 0, full_utf8, -1, NULL, 0);
     if (wlen <= 0 || wlen > 1024) {
@@ -248,28 +255,14 @@ static MonoDynLib load_lib_candidate(const char* dir, const char* filename) {
 #else
     char full[1024];
     if (dir && dir[0]) {
-        snprintf(full, sizeof(full), "%s/%s", dir, filename);
+        int n = snprintf(full, sizeof(full), "%s/%s", dir, filename);
+        if (n <= 0 || (size_t)n >= sizeof(full)) {
+            return NULL;
+        }
         return dlopen(full, RTLD_NOW | RTLD_LOCAL);
     }
     return dlopen(filename, RTLD_NOW | RTLD_LOCAL);
 #endif
-}
-
-static MonoDynLib load_lib_versions(const char* search_dir, const char* const* names, size_t count) {
-    const char* env_dir = getenv("MONO_FFMPEG_LIB_DIR");
-    const char* dirs[3] = {env_dir, search_dir, NULL};
-    for (int d = 0; d < 3; ++d) {
-        if (d < 2 && (!dirs[d] || !dirs[d][0])) {
-            continue;
-        }
-        for (size_t i = 0; i < count; ++i) {
-            MonoDynLib lib = load_lib_candidate(dirs[d], names[i]);
-            if (lib) {
-                return lib;
-            }
-        }
-    }
-    return NULL;
 }
 
 static void close_lib(MonoDynLib lib) {
@@ -294,6 +287,54 @@ static void* load_sym(MonoDynLib lib, const char* name) {
 #endif
 }
 
+static int versions_match_ffmpeg_release(
+    unsigned int maj_u,
+    unsigned int maj_s,
+    unsigned int maj_c,
+    unsigned int maj_f
+) {
+    /* FFmpeg 6.x / 7.x / 8.x exact compatible major-version tuples. */
+    if (maj_f == 62 && maj_c == 62 && maj_u == 60 && maj_s == 6) return 1; /* FFmpeg 8 */
+    if (maj_f == 61 && maj_c == 61 && maj_u == 59 && maj_s == 5) return 1; /* FFmpeg 7 */
+    if (maj_f == 60 && maj_c == 60 && maj_u == 58 && maj_s == 4) return 1; /* FFmpeg 6 */
+    return 0;
+}
+
+typedef struct MonoFfmpegLibSet {
+    const char* avutil;
+    const char* swresample;
+    const char* avcodec;
+    const char* avformat;
+} MonoFfmpegLibSet;
+
+static int try_load_set_from_dir(const char* dir, const MonoFfmpegLibSet* set) {
+    MonoDynLib lu = load_lib_candidate(dir, set->avutil);
+    if (!lu) return 0;
+    MonoDynLib ls = load_lib_candidate(dir, set->swresample);
+    if (!ls) {
+        close_lib(lu);
+        return 0;
+    }
+    MonoDynLib lc = load_lib_candidate(dir, set->avcodec);
+    if (!lc) {
+        close_lib(ls);
+        close_lib(lu);
+        return 0;
+    }
+    MonoDynLib lf = load_lib_candidate(dir, set->avformat);
+    if (!lf) {
+        close_lib(lc);
+        close_lib(ls);
+        close_lib(lu);
+        return 0;
+    }
+    g_api.lib_avutil = lu;
+    g_api.lib_swresample = ls;
+    g_api.lib_avcodec = lc;
+    g_api.lib_avformat = lf;
+    return 1;
+}
+
 #define BIND_SYM(lib, field)                                     \
     do {                                                         \
         void* p__ = load_sym((lib), #field);                     \
@@ -303,45 +344,7 @@ static void* load_sym(MonoDynLib lib, const char* name) {
         memcpy(&g_api.field, &p__, sizeof(void*));               \
     } while (0)
 
-static void init_api_locked(const char* search_dir) {
-    if (g_api.loaded) {
-        return;
-    }
-
-#ifdef _WIN32
-    static const char* const kAvUtil[] = {"avutil-60.dll", "avutil-59.dll", "avutil-58.dll", "avutil.dll"};
-    static const char* const kSwResample[] = {"swresample-6.dll", "swresample-5.dll", "swresample-4.dll", "swresample.dll"};
-    static const char* const kAvCodec[] = {"avcodec-62.dll", "avcodec-61.dll", "avcodec-60.dll", "avcodec.dll"};
-    static const char* const kAvFormat[] = {"avformat-62.dll", "avformat-61.dll", "avformat-60.dll", "avformat.dll"};
-#elif defined(__APPLE__)
-    static const char* const kAvUtil[] = {"libavutil.60.dylib", "libavutil.59.dylib", "libavutil.58.dylib", "libavutil.dylib"};
-    static const char* const kSwResample[] = {"libswresample.6.dylib", "libswresample.5.dylib", "libswresample.4.dylib", "libswresample.dylib"};
-    static const char* const kAvCodec[] = {"libavcodec.62.dylib", "libavcodec.61.dylib", "libavcodec.60.dylib", "libavcodec.dylib"};
-    static const char* const kAvFormat[] = {"libavformat.62.dylib", "libavformat.61.dylib", "libavformat.60.dylib", "libavformat.dylib"};
-#else
-    static const char* const kAvUtil[] = {"libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so"};
-    static const char* const kSwResample[] = {"libswresample.so.6", "libswresample.so.5", "libswresample.so.4", "libswresample.so"};
-    static const char* const kAvCodec[] = {"libavcodec.so.62", "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so"};
-    static const char* const kAvFormat[] = {"libavformat.so.62", "libavformat.so.61", "libavformat.so.60", "libavformat.so"};
-#endif
-
-    g_api.lib_avutil = load_lib_versions(search_dir, kAvUtil, sizeof(kAvUtil) / sizeof(kAvUtil[0]));
-    if (!g_api.lib_avutil) {
-        goto fail;
-    }
-    g_api.lib_swresample = load_lib_versions(search_dir, kSwResample, sizeof(kSwResample) / sizeof(kSwResample[0]));
-    if (!g_api.lib_swresample) {
-        goto fail;
-    }
-    g_api.lib_avcodec = load_lib_versions(search_dir, kAvCodec, sizeof(kAvCodec) / sizeof(kAvCodec[0]));
-    if (!g_api.lib_avcodec) {
-        goto fail;
-    }
-    g_api.lib_avformat = load_lib_versions(search_dir, kAvFormat, sizeof(kAvFormat) / sizeof(kAvFormat[0]));
-    if (!g_api.lib_avformat) {
-        goto fail;
-    }
-
+static int bind_and_verify_loaded_libs(void) {
     BIND_SYM(g_api.lib_avutil, avutil_version);
     BIND_SYM(g_api.lib_avutil, av_dict_set);
     BIND_SYM(g_api.lib_avutil, av_dict_free);
@@ -393,28 +396,84 @@ static void init_api_locked(const char* search_dir) {
     g_api.ver_avcodec = g_api.avcodec_version();
     g_api.ver_avformat = g_api.avformat_version();
 
-    /* Strict ABI major version gating for FFmpeg 6 / 7 / 8. */
     const unsigned int maj_u = (g_api.ver_avutil >> 16) & 0xFF;
     const unsigned int maj_s = (g_api.ver_swresample >> 16) & 0xFF;
     const unsigned int maj_c = (g_api.ver_avcodec >> 16) & 0xFF;
     const unsigned int maj_f = (g_api.ver_avformat >> 16) & 0xFF;
-    if (maj_u < 58 || maj_u > 60 || maj_s < 4 || maj_s > 6 || maj_c < 60 || maj_c > 62 ||
-        maj_f < 60 || maj_f > 62) {
+    if (!versions_match_ffmpeg_release(maj_u, maj_s, maj_c, maj_f)) {
         goto fail;
     }
 
     /* Silence noisy stderr spam (AV_LOG_ERROR = 16). */
     g_api.av_log_set_level(16);
     g_api.loaded = 1;
-    return;
+    return 1;
 
 fail:
     close_lib(g_api.lib_avformat);
     close_lib(g_api.lib_avcodec);
     close_lib(g_api.lib_swresample);
     close_lib(g_api.lib_avutil);
+    g_api.lib_avformat = NULL;
+    g_api.lib_avcodec = NULL;
+    g_api.lib_swresample = NULL;
+    g_api.lib_avutil = NULL;
+    return 0;
+}
+
+static void init_api_locked(const char* search_dir) {
+    if (g_api.loaded) {
+        return;
+    }
+    const char* cur_dir = search_dir ? search_dir : "";
+    if (g_api.attempted && strcmp(g_api.attempted_search_dir, cur_dir) == 0) {
+        return;
+    }
+
+#ifdef _WIN32
+    static const MonoFfmpegLibSet kSets[] = {
+        {"avutil-60.dll", "swresample-6.dll", "avcodec-62.dll", "avformat-62.dll"},
+        {"avutil-59.dll", "swresample-5.dll", "avcodec-61.dll", "avformat-61.dll"},
+        {"avutil-58.dll", "swresample-4.dll", "avcodec-60.dll", "avformat-60.dll"},
+        {"avutil.dll", "swresample.dll", "avcodec.dll", "avformat.dll"},
+    };
+#elif defined(__APPLE__)
+    static const MonoFfmpegLibSet kSets[] = {
+        {"libavutil.60.dylib", "libswresample.6.dylib", "libavcodec.62.dylib", "libavformat.62.dylib"},
+        {"libavutil.59.dylib", "libswresample.5.dylib", "libavcodec.61.dylib", "libavformat.61.dylib"},
+        {"libavutil.58.dylib", "libswresample.4.dylib", "libavcodec.60.dylib", "libavformat.60.dylib"},
+        {"libavutil.dylib", "libswresample.dylib", "libavcodec.dylib", "libavformat.dylib"},
+    };
+#else
+    static const MonoFfmpegLibSet kSets[] = {
+        {"libavutil.so.60", "libswresample.so.6", "libavcodec.so.62", "libavformat.so.62"},
+        {"libavutil.so.59", "libswresample.so.5", "libavcodec.so.61", "libavformat.so.61"},
+        {"libavutil.so.58", "libswresample.so.4", "libavcodec.so.60", "libavformat.so.60"},
+        {"libavutil.so", "libswresample.so", "libavcodec.so", "libavformat.so"},
+    };
+#endif
+
+    const char* env_dir = getenv("MONO_FFMPEG_LIB_DIR");
+    const char* dirs[3] = {env_dir, search_dir, NULL};
+    const size_t set_count = sizeof(kSets) / sizeof(kSets[0]);
+
+    for (int d = 0; d < 3; ++d) {
+        if (d < 2 && (!dirs[d] || !dirs[d][0])) {
+            continue;
+        }
+        for (size_t s = 0; s < set_count; ++s) {
+            if (!try_load_set_from_dir(dirs[d], &kSets[s])) {
+                continue;
+            }
+            if (bind_and_verify_loaded_libs()) {
+                return;
+            }
+        }
+    }
+
     memset(&g_api, 0, sizeof(g_api));
     g_api.attempted = 1;
+    snprintf(g_api.attempted_search_dir, sizeof(g_api.attempted_search_dir), "%s", cur_dir);
 }
 
 static int ensure_api(const char* search_dir) {
@@ -450,6 +509,9 @@ struct MonoFfmpegDecoder {
     int eof_demux;
     int eof_codec;
     int drained_swr;
+    int has_pending_pkt;
+    int eof_eagain_count;
+    int pkt_eagain_count;
 
     /* Scratch interleaved f32 buffer for frames decoded beyond caller's request. */
     float* pcm_buf;
@@ -458,15 +520,30 @@ struct MonoFfmpegDecoder {
     size_t pcm_len_frames;
 };
 
+#define MONO_FF_MAX_FRAME_FRAMES ((size_t)(1024U * 1024U))
+#define MONO_FF_MAX_PCM_CAP_FRAMES ((size_t)(16U * 1024U * 1024U))
+#define MONO_FF_MAX_EAGAIN_RETRIES 64
+
 static int ensure_pcm_capacity(MonoFfmpegDecoder* dec, size_t need_frames) {
-    if (need_frames <= dec->pcm_cap_frames) {
+    if (need_frames == 0 || need_frames <= dec->pcm_cap_frames) {
         return 0;
     }
-    size_t new_cap = dec->pcm_cap_frames ? dec->pcm_cap_frames * 2 : 4096;
+    if (dec->channels == 0 || need_frames > MONO_FF_MAX_PCM_CAP_FRAMES) {
+        return -1;
+    }
+    size_t new_cap = dec->pcm_cap_frames ? dec->pcm_cap_frames : 4096;
     while (new_cap < need_frames) {
+        if (new_cap >= MONO_FF_MAX_PCM_CAP_FRAMES / 2) {
+            new_cap = MONO_FF_MAX_PCM_CAP_FRAMES;
+            break;
+        }
         new_cap *= 2;
     }
-    float* next = (float*)realloc(dec->pcm_buf, new_cap * (size_t)dec->channels * sizeof(float));
+    const size_t sample_bytes = (size_t)dec->channels * sizeof(float);
+    if (sample_bytes == 0 || new_cap > SIZE_MAX / sample_bytes) {
+        return -1;
+    }
+    float* next = (float*)realloc(dec->pcm_buf, new_cap * sample_bytes);
     if (!next) {
         return -1;
     }
@@ -483,12 +560,22 @@ static int decode_next_frame_into_buffer(MonoFfmpegDecoder* dec) {
         if (!dec->eof_codec) {
             int ret = g_api.avcodec_receive_frame(dec->codec, dec->frame);
             if (ret == 0) {
+                dec->eof_eagain_count = 0;
+                int nb_samples = dec->frame->nb_samples;
                 int64_t delay = g_api.swr_get_delay(dec->swr, (int64_t)dec->sample_rate);
-                int max_out = dec->frame->nb_samples + (int)delay + 64;
-                if (max_out <= 0) {
+                if (nb_samples < 0 || delay < 0 ||
+                    (uint64_t)nb_samples > (uint64_t)MONO_FF_MAX_FRAME_FRAMES ||
+                    (uint64_t)delay > (uint64_t)MONO_FF_MAX_FRAME_FRAMES) {
                     g_api.av_frame_unref(dec->frame);
-                    continue;
+                    return -1;
                 }
+                int64_t max_out_64 = (int64_t)nb_samples + delay + 64;
+                if (max_out_64 <= 0 || max_out_64 > (int64_t)MONO_FF_MAX_FRAME_FRAMES ||
+                    max_out_64 > (int64_t)INT_MAX) {
+                    g_api.av_frame_unref(dec->frame);
+                    return -1;
+                }
+                int max_out = (int)max_out_64;
                 if (ensure_pcm_capacity(dec, (size_t)max_out) != 0) {
                     g_api.av_frame_unref(dec->frame);
                     return -1;
@@ -502,7 +589,7 @@ static int decode_next_frame_into_buffer(MonoFfmpegDecoder* dec) {
                     out_planes,
                     max_out,
                     in_planes,
-                    dec->frame->nb_samples
+                    nb_samples
                 );
                 g_api.av_frame_unref(dec->frame);
                 if (converted < 0) {
@@ -516,7 +603,13 @@ static int decode_next_frame_into_buffer(MonoFfmpegDecoder* dec) {
             }
             if (ret == MONO_AVERROR_EOF) {
                 dec->eof_codec = 1;
-            } else if (ret != MONO_AVERROR_EAGAIN) {
+            } else if (ret == MONO_AVERROR_EAGAIN) {
+                if (dec->eof_demux) {
+                    if (++dec->eof_eagain_count >= MONO_FF_MAX_EAGAIN_RETRIES) {
+                        dec->eof_codec = 1;
+                    }
+                }
+            } else {
                 return -1;
             }
         }
@@ -538,19 +631,46 @@ static int decode_next_frame_into_buffer(MonoFfmpegDecoder* dec) {
             return 0;
         }
 
+        if (dec->has_pending_pkt) {
+            int sret = g_api.avcodec_send_packet(dec->codec, dec->pkt);
+            if (sret == MONO_AVERROR_EAGAIN) {
+                if (++dec->pkt_eagain_count >= MONO_FF_MAX_EAGAIN_RETRIES) {
+                    g_api.av_packet_unref(dec->pkt);
+                    dec->has_pending_pkt = 0;
+                    dec->pkt_eagain_count = 0;
+                }
+                continue;
+            }
+            g_api.av_packet_unref(dec->pkt);
+            dec->has_pending_pkt = 0;
+            dec->pkt_eagain_count = 0;
+            if (sret == MONO_AVERROR_EOF) {
+                dec->eof_demux = 1;
+            }
+            continue;
+        }
+
         if (!dec->eof_demux) {
             int r = g_api.av_read_frame(dec->fmt, dec->pkt);
             if (r < 0) {
                 dec->eof_demux = 1;
-                g_api.avcodec_send_packet(dec->codec, NULL);
+                int dret = g_api.avcodec_send_packet(dec->codec, NULL);
+                if (dret < 0 && dret != MONO_AVERROR_EOF && dret != MONO_AVERROR_EAGAIN) {
+                    dec->eof_codec = 1;
+                }
             } else {
                 const MonoAVPacketHead* pkt_head = (const MonoAVPacketHead*)dec->pkt;
                 if (pkt_head->stream_index == dec->stream_index) {
                     int sret = g_api.avcodec_send_packet(dec->codec, dec->pkt);
-                    g_api.av_packet_unref(dec->pkt);
-                    if (sret < 0 && sret != MONO_AVERROR_EAGAIN && sret != MONO_AVERROR_EOF) {
-                        /* Skip corrupt packet and continue decoding. */
+                    if (sret == MONO_AVERROR_EAGAIN) {
+                        /* Keep packet buffered so receive_frame drains before retrying. */
+                        dec->has_pending_pkt = 1;
+                        dec->pkt_eagain_count = 0;
                         continue;
+                    }
+                    g_api.av_packet_unref(dec->pkt);
+                    if (sret == MONO_AVERROR_EOF) {
+                        dec->eof_demux = 1;
                     }
                 } else {
                     g_api.av_packet_unref(dec->pkt);
@@ -788,17 +908,18 @@ int mono_ff_open(
     out_info->channels = dec->channels;
     out_info->bitrate = bit_rate > 0 ? bit_rate : 0;
     out_info->bit_depth = (bits_raw > 0 && bits_raw <= 64) ? (uint8_t)bits_raw : 0;
-    if (stream->duration != MONO_AV_NOPTS_VALUE && stream->duration > 0 && stream->time_base.den > 0) {
-        out_info->duration_us =
-            (int64_t)(((double)stream->duration * (double)stream->time_base.num /
-                       (double)stream->time_base.den) *
-                      (double)MONO_AV_TIME_BASE);
-    } else {
-        int64_t fmt_dur = 0;
-        if (g_api.av_opt_get_int(dec->fmt, "duration", 0, &fmt_dur) >= 0 && fmt_dur > 0) {
-            out_info->duration_us = fmt_dur;
+    if (stream->duration != MONO_AV_NOPTS_VALUE && stream->duration > 0 && stream->time_base.den > 0 &&
+        stream->time_base.num > 0) {
+        double dur_us = ((double)stream->duration * (double)stream->time_base.num /
+                         (double)stream->time_base.den) *
+                        (double)MONO_AV_TIME_BASE;
+        if (isfinite(dur_us) && dur_us > 0.0 && dur_us < (double)INT64_MAX) {
+            out_info->duration_us = (int64_t)dur_us;
         }
     }
+    /* Note: AVFormatContext.duration is a struct field, not an AVOption, and its offset
+     * shifts across FFmpeg 6/7/8. When stream->duration is absent, report 0 (unknown) and
+     * let callers fall back to metadata duration instead of risking ABI mismatch. */
     if (dec->fmt->iformat && dec->fmt->iformat->name) {
         snprintf(out_info->demuxer, sizeof(out_info->demuxer), "%s", dec->fmt->iformat->name);
     }
@@ -878,9 +999,15 @@ int mono_ff_seek(MonoFfmpegDecoder* dec, int64_t position_us, int trim_pcm) {
     }
 
     g_api.avcodec_flush_buffers(dec->codec);
+    if (dec->has_pending_pkt) {
+        g_api.av_packet_unref(dec->pkt);
+        dec->has_pending_pkt = 0;
+    }
     dec->eof_demux = 0;
     dec->eof_codec = 0;
     dec->drained_swr = 0;
+    dec->eof_eagain_count = 0;
+    dec->pkt_eagain_count = 0;
     dec->pcm_head_frame = 0;
     dec->pcm_len_frames = 0;
 

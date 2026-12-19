@@ -585,7 +585,11 @@ fn parse_stamp(tag: &str) -> Option<u64> {
         2 => frac.parse::<u64>().ok()? * 10,
         _ => frac.get(..3)?.parse::<u64>().ok()?,
     };
-    Some(min * 60_000 + sec * 1000 + frac_ms)
+    Some(
+        min.saturating_mul(60_000)
+            .saturating_add(sec.saturating_mul(1000))
+            .saturating_add(frac_ms),
+    )
 }
 
 // ---------------------------------------------------------------- TTML parser
@@ -606,7 +610,7 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
         let line_end = xml_attr(p_attrs, "end").and_then(parse_ttml_time_ms);
         let key = xml_attr(p_attrs, "itunes:key").or_else(|| xml_attr(p_attrs, "key"));
 
-        let parsed = parse_ttml_p_inner(p_inner);
+        let parsed = parse_ttml_p_inner(p_inner, 0);
         let text = parsed.text.trim().to_string();
         if text.is_empty() {
             continue;
@@ -657,11 +661,21 @@ struct ParsedTtmlP {
     romaji: Option<String>,
 }
 
-fn parse_ttml_p_inner(inner: &str) -> ParsedTtmlP {
+const MAX_TTML_DEPTH: usize = 32;
+
+fn parse_ttml_p_inner(inner: &str, depth: usize) -> ParsedTtmlP {
     let mut text = String::new();
     let mut words: Vec<LyricWord> = Vec::new();
     let mut translation: Option<String> = None;
     let mut romaji: Option<String> = None;
+    if depth >= MAX_TTML_DEPTH {
+        return ParsedTtmlP {
+            text,
+            words,
+            translation,
+            romaji,
+        };
+    }
 
     let mut pos = 0usize;
     let bytes = inner.as_bytes();
@@ -749,7 +763,7 @@ fn parse_ttml_p_inner(inner: &str) -> ParsedTtmlP {
                     });
                 }
             } else {
-                let nested = parse_ttml_p_inner(elem_inner);
+                let nested = parse_ttml_p_inner(elem_inner, depth + 1);
                 if !nested.text.is_empty() {
                     text.push_str(&nested.text);
                 }
@@ -1290,5 +1304,25 @@ mod tests {
         assert_eq!(l.lines[2].duration_ms, 2_050);
         assert_eq!(l.lines[2].text, "Plain line");
         assert!(l.lines[2].words.is_empty());
+    }
+
+    #[test]
+    fn oversized_timestamps_saturate_and_deep_ttml_does_not_stack_overflow() {
+        let lrc = "[99999999999999999:00.00]overflow";
+        let parsed = Lyrics::from_lrc(lrc, None);
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].time_ms, u64::MAX);
+
+        let depth = 128;
+        let mut xml = String::from("<body><p begin=\"0s\" end=\"1s\">");
+        for _ in 0..depth {
+            xml.push_str("<span>");
+        }
+        xml.push_str("deep");
+        for _ in 0..depth {
+            xml.push_str("</span>");
+        }
+        xml.push_str("</p></body>");
+        let _ = Lyrics::from_ttml(&xml);
     }
 }

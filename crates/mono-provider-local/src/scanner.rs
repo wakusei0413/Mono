@@ -153,7 +153,15 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
 
     for root in folders {
         if root.is_dir() {
-            walk_dir(root, &mut seen_dirs, &mut cue_files, &mut audio_files);
+            let mut visited_entries = 0usize;
+            walk_dir(
+                root,
+                0,
+                &mut visited_entries,
+                &mut seen_dirs,
+                &mut cue_files,
+                &mut audio_files,
+            );
         }
     }
 
@@ -379,12 +387,20 @@ fn standalone_unchanged(
     cover_still_valid(prev, audio_path, folder_covers)
 }
 
+const MAX_SCAN_DEPTH: usize = 32;
+const MAX_SCAN_ENTRIES: usize = 200_000;
+
 fn walk_dir(
     dir: &Path,
+    depth: usize,
+    visited_entries: &mut usize,
     seen: &mut HashSet<PathBuf>,
     cue_files: &mut Vec<PathBuf>,
     audio_files: &mut Vec<PathBuf>,
 ) {
+    if depth > MAX_SCAN_DEPTH || *visited_entries >= MAX_SCAN_ENTRIES {
+        return;
+    }
     let canon = canonical_key(dir);
     if !seen.insert(canon) {
         return;
@@ -393,15 +409,33 @@ fn walk_dir(
         return;
     };
     for entry in entries.flatten() {
+        if *visited_entries >= MAX_SCAN_ENTRIES {
+            break;
+        }
+        *visited_entries += 1;
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str())
             && name.starts_with('.')
         {
             continue;
         }
-        if path.is_dir() {
-            walk_dir(&path, seen, cue_files, audio_files);
-        } else if path.is_file()
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            // Skip symlinks to prevent symlink loops and escaping configured roots.
+            continue;
+        }
+        if meta.is_dir() {
+            walk_dir(
+                &path,
+                depth + 1,
+                visited_entries,
+                seen,
+                cue_files,
+                audio_files,
+            );
+        } else if meta.is_file()
             && let Some(ext) = path.extension().and_then(|e| e.to_str())
         {
             let lower = ext.to_ascii_lowercase();
@@ -799,6 +833,9 @@ fn find_folder_cover(
 /// Maximum dimension (px) for cached embedded album art so huge 3000×3000+
 /// covers embedded in FLACs do not allocate 36+ MiB RGBA + GPU atlas textures.
 const MAX_LOCAL_COVER_PX: u32 = 720;
+const MAX_COVER_SRC_DIM: u32 = 8_192;
+const MAX_COVER_SRC_PIXELS: u64 = 64_000_000;
+const MAX_COVER_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 
 fn save_embedded_cover(data: &[u8], mime: Option<&str>, cover_dir: &Path) -> Option<String> {
     if data.is_empty() {
@@ -821,21 +858,37 @@ fn save_embedded_cover(data: &[u8], mime: Option<&str>, cover_dir: &Path) -> Opt
         return Some(raw_path.to_string_lossy().into_owned());
     }
 
-    if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()
-        && let Ok((w, h)) = reader.into_dimensions()
-        && w.max(h) > MAX_LOCAL_COVER_PX
-        && let Ok(img) = image::load_from_memory(data)
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_COVER_SRC_DIM);
+    limits.max_image_height = Some(MAX_COVER_SRC_DIM);
+    limits.max_alloc = Some(MAX_COVER_DECODE_ALLOC);
+
+    if let Ok(mut reader) =
+        image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()
     {
-        let thumb = img.resize(
-            MAX_LOCAL_COVER_PX,
-            MAX_LOCAL_COVER_PX,
-            image::imageops::FilterType::Triangle,
-        );
-        let rgb = thumb.to_rgb8();
-        let mut buf = Vec::new();
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 88);
-        if enc.encode_image(&rgb).is_ok() && std::fs::write(&resized_path, &buf).is_ok() {
-            return Some(resized_path.to_string_lossy().into_owned());
+        reader.limits(limits.clone());
+        if let Ok((w, h)) = reader.into_dimensions()
+            && w <= MAX_COVER_SRC_DIM
+            && h <= MAX_COVER_SRC_DIM
+            && (u64::from(w) * u64::from(h)) <= MAX_COVER_SRC_PIXELS
+            && w.max(h) > MAX_LOCAL_COVER_PX
+            && let Ok(mut decode_reader) =
+                image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()
+        {
+            decode_reader.limits(limits);
+            if let Ok(img) = decode_reader.decode() {
+                let thumb = img.resize(
+                    MAX_LOCAL_COVER_PX,
+                    MAX_LOCAL_COVER_PX,
+                    image::imageops::FilterType::Triangle,
+                );
+                let rgb = thumb.to_rgb8();
+                let mut buf = Vec::new();
+                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 88);
+                if enc.encode_image(&rgb).is_ok() && std::fs::write(&resized_path, &buf).is_ok() {
+                    return Some(resized_path.to_string_lossy().into_owned());
+                }
+            }
         }
     }
 
