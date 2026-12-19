@@ -117,14 +117,22 @@ pub struct PlaybackClock {
     status_pos_ms: u64,
     status_at: Instant,
     last_smooth_ms: u64,
+    /// Continuous phase-locked estimate in seconds for jitter-free 120+ FPS sweep.
+    pll_sec: f64,
+    pll_last_tick: Instant,
+    pll_initialized: bool,
 }
 
 impl Default for PlaybackClock {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             status_pos_ms: 0,
-            status_at: Instant::now(),
+            status_at: now,
             last_smooth_ms: 0,
+            pll_sec: 0.0,
+            pll_last_tick: now,
+            pll_initialized: false,
         }
     }
 }
@@ -132,9 +140,61 @@ impl Default for PlaybackClock {
 impl PlaybackClock {
     /// Snap to a fresh position (track change or explicit restart).
     pub fn reset(&mut self, pos_ms: u64) {
+        let now = Instant::now();
         self.status_pos_ms = pos_ms;
-        self.status_at = Instant::now();
+        self.status_at = now;
         self.last_smooth_ms = pos_ms;
+        self.pll_sec = pos_ms as f64 / 1000.0;
+        self.pll_last_tick = now;
+        self.pll_initialized = true;
+    }
+
+    /// Continuous phase-locked playback time in seconds. Advances strictly smoothly
+    /// by wall-clock delta between audio status polls and gently pulls out drift
+    /// without freezing or micro-jumping every 100 ms poll.
+    pub fn smooth_position_sec(&mut self, status_pos_ms: u64, playing: bool, speed: f32) -> f64 {
+        let now = Instant::now();
+        if !playing {
+            self.reset(status_pos_ms);
+            return self.pll_sec;
+        }
+        if !self.pll_initialized {
+            self.reset(status_pos_ms);
+            return self.pll_sec;
+        }
+        if status_pos_ms != self.status_pos_ms {
+            self.status_pos_ms = status_pos_ms;
+            self.status_at = now;
+        }
+        let tick_dt = now
+            .duration_since(self.pll_last_tick)
+            .as_secs_f64()
+            .clamp(0.0, 0.08);
+        self.pll_last_tick = now;
+
+        let sp = (speed as f64).clamp(0.25, 4.0);
+        let since_poll = now
+            .duration_since(self.status_at)
+            .as_secs_f64()
+            .min(MAX_EXTRAPOLATION_MS as f64 / 1000.0);
+        let audio_ref = status_pos_ms as f64 / 1000.0 + since_poll * sp;
+
+        // Advance continuously at playback speed, then softly phase-lock to audio_ref.
+        self.pll_sec += tick_dt * sp;
+        let err = audio_ref - self.pll_sec;
+        if err.abs() > SEEK_THRESHOLD_MS as f64 / 1000.0 {
+            self.pll_sec = audio_ref;
+        } else if tick_dt > 0.0 {
+            // Soft PLL pull (~180ms time constant) prevents 100ms poll micro-stutters.
+            let pull = 1.0 - (-tick_dt * 5.5).exp();
+            // Never step backwards on tiny audio jitter.
+            let next = self.pll_sec + err * pull;
+            if next >= self.pll_sec {
+                self.pll_sec = next;
+            }
+        }
+        self.last_smooth_ms = (self.pll_sec * 1000.0).round().max(0.0) as u64;
+        self.pll_sec
     }
 
     /// Advance between status polls. A seek/restart larger than 350 ms snaps
@@ -381,6 +441,9 @@ pub mod spec {
 // ─────────────────────────────────────────────────────────────────────────────
 // Monotonic frame clock with a shared delta-time contract
 // ─────────────────────────────────────────────────────────────────────────────
+
+mod pixel_grid;
+pub use pixel_grid::PixelGrid;
 
 /// High-resolution monotonic clock for continuous animation. `tick()` returns
 /// seconds since the previous tick, clamped so a minimized/stalled window does
