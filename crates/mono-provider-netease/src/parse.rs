@@ -1,5 +1,7 @@
 //! JSON -> domain model mapping.
 
+use std::collections::HashMap;
+
 use mono_core::{
     Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, PlaylistSummary, ProviderId,
     RankTrend, Track, TrackKey, UserProfile,
@@ -182,6 +184,17 @@ pub fn chart_trends(track_ids: &[Value]) -> Vec<Option<RankTrend>> {
         .collect()
 }
 
+/// Map each track ID in `playlist.trackIds` to its rank movement so filtered
+/// or missing songs from `/v3/song/detail` never shift subsequent trends.
+pub fn chart_trend_map(track_ids: &[Value]) -> HashMap<String, Option<RankTrend>> {
+    let trends = chart_trends(track_ids);
+    track_ids
+        .iter()
+        .zip(trends)
+        .filter_map(|(item, trend)| Some((id(&item["id"])?, trend)))
+        .collect()
+}
+
 pub fn album(v: &Value) -> Option<AlbumSummary> {
     let artist_name = v["artists"]
         .as_array()
@@ -297,5 +310,17 @@ mod tests {
         assert_eq!(c.name, "热歌榜");
         assert_eq!(c.update_hint.as_deref(), Some("每天更新"));
         assert_eq!(c.play_count, 14275346432);
+    }
+
+    #[test]
+    fn chart_trend_map_stays_aligned_by_track_id() {
+        let items = vec![
+            json!({ "id": 1, "lr": 0 }),
+            json!({ "id": 2, "lr": 5 }), // suppose track 2 is unavailable/missing
+            json!({ "id": 3, "ratio": 180 }),
+        ];
+        let map = chart_trend_map(&items);
+        assert_eq!(map.get("1").copied().flatten(), Some(RankTrend::Same));
+        assert_eq!(map.get("3").copied().flatten(), Some(RankTrend::Surge(180)));
     }
 }

@@ -167,12 +167,15 @@ impl BilibiliProvider {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|p| (u64_of(&p["cid"]), u64_of(&p["duration"]) * 1000))
+            .map(|p| (u64_of(&p["cid"]), u64_of(&p["duration"]).saturating_mul(1000)))
             .collect();
         let info = VideoInfo {
             aid: u64_of(&data["aid"]),
             parts: if parts.is_empty() {
-                vec![(u64_of(&data["cid"]), u64_of(&data["duration"]) * 1000)]
+                vec![(
+                    u64_of(&data["cid"]),
+                    u64_of(&data["duration"]).saturating_mul(1000),
+                )]
             } else {
                 parts
             },
@@ -578,7 +581,7 @@ fn deadline_ms(url: &str) -> Option<u64> {
     q.split('&')
         .find_map(|kv| kv.strip_prefix("deadline="))
         .and_then(|s| s.parse::<u64>().ok())
-        .map(|s| s * 1000)
+        .map(|s| s.saturating_mul(1000))
 }
 
 #[async_trait]
@@ -670,10 +673,16 @@ impl MusicProvider for BilibiliProvider {
             .await
         {
             Ok(v) => v,
-            Err(e) => return Ok(LoginStatus::Failed(e.to_string())),
+            Err(e) if e.downcast_ref::<client::BilibiliApiError>().is_some() => {
+                return Ok(LoginStatus::Failed(e.to_string()));
+            }
+            Err(e) => return Err(e),
         };
         let d = &v["data"];
-        Ok(match u64_of(&d["code"]) {
+        let Some(code) = d["code"].as_i64() else {
+            bail!("bilibili: qr poll response missing integer code");
+        };
+        Ok(match code {
             0 => {
                 // The cookies arrive as `Set-Cookie`; the redirect URL
                 // carries them too.
@@ -1096,7 +1105,21 @@ impl MusicProvider for BilibiliProvider {
         }
         let mut out = Vec::new();
         if mine {
-            let liked = self.find_liked_folder().await.ok().flatten();
+            let liked = match self.find_liked_folder().await {
+                Ok(id) => id,
+                Err(e) if mono_core::is_session_expired(&e) => return Err(e),
+                Err(e) => {
+                    log::warn!("bilibili find_liked_folder failed: {e}");
+                    let cached = *self.liked_folder.lock();
+                    cached.or_else(|| {
+                        created
+                            .iter()
+                            .find(|f| f["title"].as_str() == Some(LIKED_FOLDER))
+                            .map(|f| u64_of(&f["id"]))
+                            .filter(|&id| id != 0)
+                    })
+                }
+            };
             let liked_info = liked.and_then(|id| created.iter().find(|f| u64_of(&f["id"]) == id));
             let mut summary = liked_info
                 .and_then(|f| parse::folder(f, me.as_ref()))
@@ -1256,7 +1279,7 @@ impl MusicProvider for BilibiliProvider {
             .ok_or_else(|| anyhow!(t!("error.no_audio").into_owned()))?;
         let url =
             Self::pick_url(&audio).ok_or_else(|| anyhow!(t!("error.no_audio").into_owned()))?;
-        let duration_ms = u64_of(&dash["duration"]) * 1000;
+        let duration_ms = u64_of(&dash["duration"]).saturating_mul(1000);
         Ok(PlaybackRoute::Stream(StreamSource {
             expires_at: deadline_ms(&url).map(|d| d.saturating_sub(60_000)),
             url,

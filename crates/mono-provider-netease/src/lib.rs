@@ -38,6 +38,17 @@ const LOGIN_METHODS: &[LoginMethod] = &[
 ];
 /// Cookies that make up a signed-in session.
 const SESSION_COOKIES: [&str; 4] = ["MUSIC_U", "__csrf", "MUSIC_R_T", "MUSIC_A_T"];
+/// Cookies accepted from server responses and persisted sessions.
+const ALLOWED_COOKIES: [&str; 6] = [
+    "MUSIC_U",
+    "__csrf",
+    "NMTID",
+    "MUSIC_R_T",
+    "MUSIC_A_T",
+    "_ntes_nuid",
+];
+/// Maximum size of a JSON API response body we will buffer into memory.
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Home,
     Capability::Daily,
@@ -78,6 +89,7 @@ impl NetEaseProvider {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .gzip(true)
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(20))
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(std::time::Duration::from_secs(30))
@@ -129,23 +141,47 @@ impl NetEaseProvider {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            if v.is_empty() || v == "deleted" {
-                continue;
-            }
-            if matches!(
+            if !matches!(
                 k,
                 "MUSIC_U" | "__csrf" | "NMTID" | "MUSIC_R_T" | "MUSIC_A_T"
             ) {
-                log::debug!("cookie received: {k}");
-                cookies.insert(k.to_string(), v.to_string());
+                continue;
             }
+            if v.is_empty() || v == "deleted" {
+                log::debug!("cookie cleared: {k}");
+                cookies.remove(k);
+                continue;
+            }
+            if !is_valid_cookie_value(v) {
+                log::warn!("ignoring invalid cookie value for {k}");
+                continue;
+            }
+            log::debug!("cookie received: {k}");
+            cookies.insert(k.to_string(), v.to_string());
         }
     }
 
     async fn read_json(&self, resp: reqwest::Response) -> Result<Value> {
         self.absorb_cookies(resp.headers());
         let status = resp.status();
-        let text = resp.text().await?;
+        let retry_after = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = read_body_limited(resp, MAX_JSON_BYTES).await?;
+        let text = String::from_utf8_lossy(&bytes);
+        if !status.is_success() {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                && let Some(ra) = retry_after
+            {
+                bail!(
+                    "NetEase HTTP error ({status}, retry-after: {ra}): {}",
+                    truncate(&text)
+                );
+            }
+            bail!("NetEase HTTP error ({status}): {}", truncate(&text));
+        }
         let v: Value = serde_json::from_str(&text).with_context(|| {
             format!("NetEase returned non-JSON ({status}): {}", truncate(&text))
         })?;
@@ -178,11 +214,11 @@ impl NetEaseProvider {
             map.insert("csrf_token".into(), Value::String(csrf.clone()));
         }
         let (params, enc_sec_key) = crypto::weapi(&data.to_string());
-        let sep = if path.contains('?') { '&' } else { '?' };
-        let url = format!("https://music.163.com/weapi{path}{sep}csrf_token={csrf}");
+        let url = format!("https://music.163.com/weapi{path}");
         let resp = self
             .http
             .post(url)
+            .query(&[("csrf_token", csrf.as_str())])
             .header(header::USER_AGENT, WEB_UA)
             .header(header::REFERER, "https://music.163.com")
             .header(header::COOKIE, self.cookie_header(&[("os", "pc")]))
@@ -266,11 +302,11 @@ impl NetEaseProvider {
     }
 
     /// Account-changing call: weapi first, falling back to the desktop eapi
-    /// when weapi is rejected by risk control (-460 / -462).
+    /// only when weapi is explicitly rejected by risk control (-460 / -462).
     async fn write(&self, path: &str, data: Value) -> Result<Value> {
         match self.weapi(path, data.clone()).await {
-            Err(e) if e.to_string().contains("-46") => {
-                log::info!("{path}: weapi blocked, retrying via eapi");
+            Err(e) if is_api_code(&e, &[-460, -462]) => {
+                log::info!("{path}: weapi blocked by risk control, retrying via eapi");
                 self.eapi(path, data).await
             }
             other => other,
@@ -296,7 +332,7 @@ impl NetEaseProvider {
             let v = self
                 .weapi(
                     "/v3/song/detail",
-                    json!({ "c": Value::Array(c).to_string() }),
+                    json!({ "c": serde_json::to_string(&c)? }),
                 )
                 .await?;
             out.extend(parse::tracks(&v["songs"]));
@@ -305,21 +341,78 @@ impl NetEaseProvider {
     }
 }
 
+#[derive(Debug)]
+struct NetEaseApiError {
+    code: i64,
+    message: String,
+}
+
+impl std::fmt::Display for NetEaseApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NetEaseApiError {}
+
+fn is_api_code(err: &anyhow::Error, codes: &[i64]) -> bool {
+    err.downcast_ref::<NetEaseApiError>()
+        .is_some_and(|e| codes.contains(&e.code))
+}
+
+fn is_valid_cookie_value(v: &str) -> bool {
+    !v.is_empty() && v != "deleted" && v.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b';')
+}
+
+fn require_numeric_id<'a>(id: &'a str, label: &str) -> Result<&'a str> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid NetEase {label} id");
+    }
+    Ok(id)
+}
+
+fn json_id_list(id: &str, label: &str) -> Result<String> {
+    let id = require_numeric_id(id, label)?;
+    Ok(serde_json::to_string(&[id])?)
+}
+
+async fn read_body_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("NetEase response too large ({len} bytes, limit {max_bytes})");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("NetEase response exceeded {max_bytes} bytes limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn truncate(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
 /// Maps a sign-in / SMS response code to a user-facing error.
 fn login_result(v: &Value) -> Result<()> {
-    let code = v["code"].as_i64().unwrap_or(0);
+    let Some(code) = v["code"].as_i64() else {
+        log::warn!("netease login: missing integer code in response");
+        bail!("NetEase login response missing integer code");
+    };
     if code == 200 {
         return Ok(());
     }
-    log::warn!("netease login: code {code}: {v}");
     let server = v["message"]
         .as_str()
         .or_else(|| v["msg"].as_str())
         .filter(|m| !m.is_empty());
+    match server {
+        Some(m) => log::warn!("netease login: code {code}: {}", truncate(m)),
+        None => log::warn!("netease login: code {code}"),
+    }
     let msg = match (code, server) {
         (8821 | 8810 | 10004 | -460 | -462, _) => t!("login.needs_verification").into_owned(),
         (_, Some(m)) => m.to_string(),
@@ -334,7 +427,9 @@ fn login_result(v: &Value) -> Result<()> {
 }
 
 fn check_code(v: &Value, path: &str) -> Result<()> {
-    let code = v["code"].as_i64().unwrap_or(200);
+    let Some(code) = v["code"].as_i64() else {
+        bail!("NetEase API response missing integer code ({path})");
+    };
     // QR login uses 800..=803 as status codes.
     if code == 200 || (800..=803).contains(&code) {
         return Ok(());
@@ -347,7 +442,11 @@ fn check_code(v: &Value, path: &str) -> Result<()> {
     if code == 301 {
         return Err(SessionExpired(t!("error.login_required", path = path).into_owned()).into());
     }
-    bail!(t!("error.api", code = code, msg = msg, path = path).into_owned())
+    Err(NetEaseApiError {
+        code,
+        message: t!("error.api", code = code, msg = msg, path = path).into_owned(),
+    }
+    .into())
 }
 
 #[async_trait]
@@ -370,7 +469,12 @@ impl MusicProvider for NetEaseProvider {
 
     fn import_session(&self, session: &str) {
         if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(session) {
-            self.cookies.lock().extend(map);
+            let mut cookies = self.cookies.lock();
+            for (k, v) in map {
+                if ALLOWED_COOKIES.contains(&k.as_str()) && is_valid_cookie_value(&v) {
+                    cookies.insert(k, v);
+                }
+            }
         }
     }
 
@@ -429,12 +533,18 @@ impl MusicProvider for NetEaseProvider {
             .await;
         let v = match v {
             Ok(v) => v,
-            Err(e) => {
-                log::warn!("qr login check failed: {e}");
+            Err(e) if e.downcast_ref::<NetEaseApiError>().is_some() => {
+                log::warn!("qr login rejected: {e}");
                 return Ok(LoginStatus::Failed(e.to_string()));
             }
+            Err(e) => {
+                log::warn!("qr login check failed: {e}");
+                return Err(e);
+            }
         };
-        let code = v["code"].as_i64().unwrap_or(0);
+        let Some(code) = v["code"].as_i64() else {
+            bail!("NetEase qr login response missing integer code");
+        };
         log::info!("qr login status {code}");
         if code == 803 {
             if let Some(c) = v["cookie"].as_str() {
@@ -453,7 +563,13 @@ impl MusicProvider for NetEaseProvider {
                 nickname: v["nickname"].as_str().map(str::to_string),
             },
             803 => LoginStatus::Confirmed,
-            c => LoginStatus::Failed(format!("{c}: {}", v["message"].as_str().unwrap_or(""))),
+            c => {
+                let msg = v["message"]
+                    .as_str()
+                    .or_else(|| v["msg"].as_str())
+                    .unwrap_or("");
+                LoginStatus::Failed(format!("{c}: {msg}"))
+            }
         })
     }
 
@@ -611,6 +727,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn chart(&self, id: &str) -> Result<Chart> {
+        let id = require_numeric_id(id, "chart")?;
         let v = self
             .weapi(
                 "/v6/playlist/detail",
@@ -630,13 +747,13 @@ impl MusicProvider for NetEaseProvider {
         if ids.len() > tracks.len() {
             tracks = self.song_details(&ids).await?;
         }
-        let trends = parse::chart_trends(&raw_track_ids);
+        let trends = parse::chart_trend_map(&raw_track_ids);
         let entries = tracks
             .into_iter()
             .enumerate()
             .map(|(i, track)| ChartEntry {
                 rank: (i + 1) as u32,
-                trend: trends.get(i).copied().flatten(),
+                trend: trends.get(track.id()).copied().flatten(),
                 track,
             })
             .collect();
@@ -655,6 +772,7 @@ impl MusicProvider for NetEaseProvider {
                 Ok(parse::tracks(&v["data"]))
             }
             Some(id) => {
+                let id = require_numeric_id(id, "track")?;
                 let v = self
                     .weapi(
                         "/v1/discovery/simiSong",
@@ -674,6 +792,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn user_playlists(&self, user_id: &str) -> Result<Vec<PlaylistSummary>> {
+        let user_id = require_numeric_id(user_id, "user")?;
         let v = self
             .weapi(
                 "/user/playlist",
@@ -726,17 +845,17 @@ impl MusicProvider for NetEaseProvider {
                     .weapi("/v1/cloud/get", json!({ "limit": limit, "offset": offset }))
                     .await?;
                 total = v["count"].as_u64().unwrap_or(total);
-                let batch: Vec<Track> = v["data"]
-                    .as_array()
+                let raw_arr = v["data"].as_array();
+                let raw_len = raw_arr.map_or(0, Vec::len) as u64;
+                let batch: Vec<Track> = raw_arr
                     .map(|a| a.iter().filter_map(parse::cloud_track).collect())
                     .unwrap_or_default();
-                let batch_len = batch.len() as u64;
                 tracks.extend(batch);
                 let has_more = v["hasMore"].as_bool().unwrap_or(false);
-                if !has_more || batch_len == 0 || tracks.len() as u64 >= total {
+                offset = offset.saturating_add(raw_len);
+                if !has_more || raw_len == 0 || (total > 0 && offset >= total) {
                     break;
                 }
-                offset += batch_len;
             }
             let uid = self.user_id.lock().clone();
             let summary = PlaylistSummary {
@@ -758,6 +877,7 @@ impl MusicProvider for NetEaseProvider {
                 tracks,
             });
         }
+        let id = require_numeric_id(id, "playlist")?;
         let v = self
             .weapi(
                 "/v6/playlist/detail",
@@ -794,9 +914,9 @@ impl MusicProvider for NetEaseProvider {
 
     async fn search_suggestions(&self, keyword: &str) -> Result<Vec<String>> {
         let data = json!({ "s": keyword });
-        // eapi when the web endpoint is rejected by risk control.
+        // eapi when the web endpoint is explicitly rejected by risk control.
         let v = match self.weapi("/search/suggest/keyword", data.clone()).await {
-            Err(e) if e.to_string().contains("-46") => {
+            Err(e) if is_api_code(&e, &[-460, -462]) => {
                 self.eapi("/search/suggest/keyword", data).await?
             }
             other => other?,
@@ -853,6 +973,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn album(&self, id: &str) -> Result<(AlbumSummary, Vec<Track>)> {
+        let id = require_numeric_id(id, "album")?;
         let v = self.weapi(&format!("/v1/album/{id}"), json!({})).await?;
         let album = parse::album(&v["album"])
             .ok_or_else(|| anyhow!(t!("error.album_missing").into_owned()))?;
@@ -860,6 +981,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn artist(&self, id: &str) -> Result<(ArtistSummary, Vec<Track>)> {
+        let id = require_numeric_id(id, "artist")?;
         let v = self.weapi(&format!("/v1/artist/{id}"), json!({})).await?;
         let artist = parse::artist(&v["artist"])
             .ok_or_else(|| anyhow!(t!("error.artist_missing").into_owned()))?;
@@ -867,6 +989,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn artist_albums(&self, id: &str) -> Result<Vec<AlbumSummary>> {
+        let id = require_numeric_id(id, "artist")?;
         let v = self
             .weapi(
                 &format!("/artist/albums/{id}"),
@@ -877,6 +1000,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<PlaybackRoute> {
+        let ids = json_id_list(track_id, "track")?;
         let level = match quality {
             Quality::Standard => "standard",
             Quality::Higher => "exhigh",
@@ -886,7 +1010,7 @@ impl MusicProvider for NetEaseProvider {
         let v = self
             .eapi(
                 "/song/enhance/player/url/v1",
-                json!({ "ids": format!("[{track_id}]"), "level": level, "encodeType": "flac" }),
+                json!({ "ids": ids, "level": level, "encodeType": "flac" }),
             )
             .await?;
         let d = &v["data"][0];
@@ -928,7 +1052,8 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>> {
-        let c = Value::Array(vec![json!({ "id": track_id })]).to_string();
+        let track_id = require_numeric_id(track_id, "track")?;
+        let c = serde_json::to_string(&[json!({ "id": track_id })])?;
         let v = self.weapi("/v3/song/detail", json!({ "c": c })).await?;
         // `plLevel`: the best level this account may play for this song.
         let max = match v["privileges"][0]["plLevel"].as_str().unwrap_or("none") {
@@ -942,6 +1067,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
+        let track_id = require_numeric_id(track_id, "track")?;
         // Request desktop eapi `/song/lyric/v1` first so we get word-by-word YRC
         // lyrics when available; fall back to the public LRC endpoint otherwise.
         if let Ok(v) = self
@@ -988,9 +1114,14 @@ impl MusicProvider for NetEaseProvider {
 
         let resp = self
             .http
-            .get(format!(
-                "https://music.163.com/api/song/lyric?id={track_id}&lv=-1&tv=-1&rv=-1&kv=-1"
-            ))
+            .get("https://music.163.com/api/song/lyric")
+            .query(&[
+                ("id", track_id),
+                ("lv", "-1"),
+                ("tv", "-1"),
+                ("rv", "-1"),
+                ("kv", "-1"),
+            ])
             .header(header::USER_AGENT, WEB_UA)
             .header(header::REFERER, "https://music.163.com")
             .header(header::COOKIE, self.cookie_header(&[("os", "pc")]))
@@ -1008,6 +1139,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn liked_track_ids(&self, user_id: &str) -> Result<Vec<String>> {
+        let user_id = require_numeric_id(user_id, "user")?;
         let v = self
             .weapi("/song/like/get", json!({ "uid": user_id }))
             .await?;
@@ -1018,6 +1150,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn set_liked(&self, track_id: &str, liked: bool) -> Result<()> {
+        let track_id = require_numeric_id(track_id, "track")?;
         // weapi `/radio/like` is rejected by risk control (-460); the desktop
         // client's eapi `/song/like` works and needs the user id.
         let cached = self.user_id.lock().clone();
@@ -1038,6 +1171,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn set_playlist_subscribed(&self, playlist_id: &str, subscribed: bool) -> Result<()> {
+        let playlist_id = require_numeric_id(playlist_id, "playlist")?;
         let action = if subscribed {
             "subscribe"
         } else {
@@ -1081,13 +1215,15 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn add_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        let playlist_id = require_numeric_id(playlist_id, "playlist")?;
+        let track_ids = json_id_list(track_id, "track")?;
         let res = self
             .write(
                 "/playlist/tracks",
                 json!({
                     "op": "add",
                     "pid": playlist_id,
-                    "trackIds": format!("[{track_id}]"),
+                    "trackIds": track_ids,
                     "imme": "true",
                 }),
             )
@@ -1095,7 +1231,13 @@ impl MusicProvider for NetEaseProvider {
         match res {
             Ok(v) => {
                 // eapi sometimes wraps inner status in `body.code`.
-                let inner = v["body"]["code"].as_i64().unwrap_or(200);
+                let inner = if v["body"].is_object() && !v["body"]["code"].is_null() {
+                    v["body"]["code"]
+                        .as_i64()
+                        .ok_or_else(|| anyhow!("NetEase API response invalid body.code"))?
+                } else {
+                    200
+                };
                 if inner == 502 {
                     bail!(t!("error.already_in_playlist").into_owned());
                 }
@@ -1108,7 +1250,7 @@ impl MusicProvider for NetEaseProvider {
                 }
                 Ok(())
             }
-            Err(e) if e.to_string().contains("502") => {
+            Err(e) if is_api_code(&e, &[502]) => {
                 bail!(t!("error.already_in_playlist").into_owned())
             }
             Err(e) => Err(e),
@@ -1116,12 +1258,14 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn remove_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
+        let playlist_id = require_numeric_id(playlist_id, "playlist")?;
+        let track_ids = json_id_list(track_id, "track")?;
         self.write(
             "/playlist/tracks",
             json!({
                 "op": "del",
                 "pid": playlist_id,
-                "trackIds": format!("[{track_id}]"),
+                "trackIds": track_ids,
                 "imme": "true",
             }),
         )
@@ -1140,6 +1284,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn set_album_saved(&self, album_id: &str, saved: bool) -> Result<()> {
+        let album_id = require_numeric_id(album_id, "album")?;
         let action = if saved { "sub" } else { "unsub" };
         self.write(&format!("/album/{action}"), json!({ "id": album_id }))
             .await?;
@@ -1157,16 +1302,19 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn set_artist_followed(&self, artist_id: &str, followed: bool) -> Result<()> {
+        let artist_id = require_numeric_id(artist_id, "artist")?;
+        let artist_ids = json_id_list(artist_id, "artist")?;
         let action = if followed { "sub" } else { "unsub" };
         self.write(
             &format!("/artist/{action}"),
-            json!({ "artistId": artist_id, "artistIds": format!("[{artist_id}]") }),
+            json!({ "artistId": artist_id, "artistIds": artist_ids }),
         )
         .await?;
         Ok(())
     }
 
     async fn track_like_count(&self, track_id: &str) -> Result<(u64, String)> {
+        let track_id = require_numeric_id(track_id, "track")?;
         let v = self
             .weapi("/song/red/count", json!({ "songId": track_id }))
             .await?;
@@ -1180,6 +1328,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn comments(&self, track_id: &str, offset: u32, limit: u32) -> Result<CommentPage> {
+        let track_id = require_numeric_id(track_id, "track")?;
         let v = self
             .weapi(
                 &format!("/v1/resource/comments/R_SO_4_{track_id}"),
@@ -1199,6 +1348,8 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn set_comment_liked(&self, track_id: &str, comment_id: &str, liked: bool) -> Result<()> {
+        let track_id = require_numeric_id(track_id, "track")?;
+        let comment_id = require_numeric_id(comment_id, "comment")?;
         let action = if liked { "like" } else { "unlike" };
         self.write(
             &format!("/v1/comment/{action}"),
@@ -1209,6 +1360,7 @@ impl MusicProvider for NetEaseProvider {
     }
 
     async fn post_comment(&self, track_id: &str, content: &str) -> Result<Comment> {
+        let track_id = require_numeric_id(track_id, "track")?;
         let v = self
             .write(
                 "/resource/comments/add",
@@ -1217,5 +1369,107 @@ impl MusicProvider for NetEaseProvider {
             .await?;
         parse::comment(&v["comment"])
             .ok_or_else(|| anyhow!(t!("error.comment_post_failed").into_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn serve_once(status: &'static str, headers: &'static str, body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+        });
+        format!("http://{addr}/test")
+    }
+
+    #[test]
+    fn check_code_requires_integer_and_uses_typed_error() {
+        assert!(check_code(&json!({}), "/x").is_err());
+        assert!(check_code(&json!({ "code": "200" }), "/x").is_err());
+        assert!(check_code(&json!({ "code": 200 }), "/x").is_ok());
+        assert!(check_code(&json!({ "code": 801 }), "/x").is_ok());
+
+        let err = check_code(&json!({ "code": -460, "msg": "blocked" }), "/x").unwrap_err();
+        assert!(is_api_code(&err, &[-460, -462]));
+        assert!(!is_api_code(&err, &[502]));
+
+        let fuzzy = anyhow!("timeout after -46ms, gateway 502");
+        assert!(!is_api_code(&fuzzy, &[-460, -462]));
+        assert!(!is_api_code(&fuzzy, &[502]));
+    }
+
+    #[test]
+    fn login_result_requires_integer_code() {
+        assert!(login_result(&json!({})).is_err());
+        assert!(login_result(&json!({ "code": "200" })).is_err());
+        assert!(login_result(&json!({ "code": 200 })).is_ok());
+        assert!(login_result(&json!({ "code": 502 })).is_err());
+    }
+
+    #[test]
+    fn numeric_id_and_json_list_validation() {
+        assert_eq!(require_numeric_id("12345", "track").unwrap(), "12345");
+        assert_eq!(json_id_list("12345", "track").unwrap(), r#"["12345"]"#);
+        for bad in ["", "12a", "1/2", "1?x=1", "1&b=2", "1,2", "1]", "../1"] {
+            assert!(
+                require_numeric_id(bad, "track").is_err(),
+                "expected err for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn cookies_clear_and_import_are_validated() {
+        let p = NetEaseProvider::new();
+        p.absorb_cookie_str("MUSIC_U=abc123; Path=/");
+        assert!(p.is_logged_in());
+        p.absorb_cookie_str("MUSIC_U=deleted; Path=/");
+        assert!(!p.is_logged_in());
+        p.absorb_cookie_str("MUSIC_U=xyz; Path=/");
+        p.absorb_cookie_str("MUSIC_U=; Max-Age=0; Path=/");
+        assert!(!p.is_logged_in());
+
+        p.import_session(
+            r#"{"MUSIC_U":"good_val","EVIL":"x","__csrf":"bad\r\nval","MUSIC_R_T":"a;b"}"#,
+        );
+        assert_eq!(p.cookie("MUSIC_U").as_deref(), Some("good_val"));
+        assert!(p.cookie("EVIL").is_none());
+        assert!(p.cookie("__csrf").is_none());
+        assert!(p.cookie("MUSIC_R_T").is_none());
+    }
+
+    #[tokio::test]
+    async fn read_json_rejects_http_error_and_oversized_body() {
+        let p = NetEaseProvider::new();
+        let url_500 = serve_once("500 Internal Server Error", "", b"{}".to_vec()).await;
+        let resp = p.http.get(&url_500).send().await.unwrap();
+        assert!(p.read_json(resp).await.is_err());
+
+        let url_429 = serve_once(
+            "429 Too Many Requests",
+            "Retry-After: 5\r\n",
+            b"{}".to_vec(),
+        )
+        .await;
+        let resp = p.http.get(&url_429).send().await.unwrap();
+        let err = p.read_json(resp).await.unwrap_err().to_string();
+        assert!(err.contains("429") && err.contains("retry-after: 5"));
+
+        let url_big = serve_once("200 OK", "", vec![b'a'; 1024]).await;
+        let resp = p.http.get(&url_big).send().await.unwrap();
+        assert!(read_body_limited(resp, 128).await.is_err());
     }
 }

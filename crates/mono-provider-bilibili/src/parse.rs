@@ -57,18 +57,29 @@ pub fn image_url(v: &Value) -> Option<String> {
 }
 
 /// Search results wrap matches in `<em class="keyword">…</em>` and escape
-/// entities.
+/// entities. Only well-formed HTML tags are stripped so an unclosed `<` (such
+/// as `"x < 5"`) keeps the rest of the text intact.
 pub fn plain_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for c in s.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+    let mut rest = s;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after_lt = &rest[lt + 1..];
+        let looks_like_tag = after_lt
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '/');
+        if looks_like_tag
+            && let Some(gt) = after_lt.find('>')
+            && !after_lt[..gt].contains('<')
+        {
+            rest = &after_lt[gt + 1..];
+            continue;
         }
+        out.push('<');
+        rest = after_lt;
     }
+    out.push_str(rest);
     out.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -84,11 +95,13 @@ pub fn duration_ms(v: &Value) -> u64 {
     if let Some(s) = v.as_str() {
         let mut secs = 0u64;
         for part in s.split(':') {
-            secs = secs * 60 + part.trim().parse::<u64>().unwrap_or(0);
+            secs = secs
+                .saturating_mul(60)
+                .saturating_add(part.trim().parse::<u64>().unwrap_or(0));
         }
-        return secs * 1000;
+        return secs.saturating_mul(1000);
     }
-    u64_of(v) * 1000
+    u64_of(v).saturating_mul(1000)
 }
 
 fn owner(v: &Value) -> Option<Artist> {
@@ -362,7 +375,7 @@ pub fn comment(v: &Value) -> Option<Comment> {
             .as_str()
             .unwrap_or_default()
             .to_string(),
-        time_ms: u64_of(&v["ctime"]) * 1000,
+        time_ms: u64_of(&v["ctime"]).saturating_mul(1000),
         liked_count: u64_of(&v["like"]),
         liked: u64_of(&v["action"]) == 1,
         location,
@@ -415,8 +428,8 @@ pub fn chapters(v: &Value) -> Vec<Chapter> {
         .filter_map(|c| {
             let title = c["content"].as_str()?.trim().to_string();
             (!title.is_empty()).then(|| Chapter {
-                start_ms: u64_of(&c["from"]) * 1000,
-                end_ms: u64_of(&c["to"]) * 1000,
+                start_ms: u64_of(&c["from"]).saturating_mul(1000),
+                end_ms: u64_of(&c["to"]).saturating_mul(1000),
                 title,
             })
         })
@@ -497,5 +510,27 @@ mod tests {
         assert_eq!(l.lines[0].time_ms, 500);
         assert_eq!(l.lines[0].duration_ms, 1750);
         assert_eq!(l.lines[0].text, "第一句 换行");
+    }
+
+    #[test]
+    fn plain_text_preserves_unclosed_angle_bracket() {
+        assert_eq!(
+            plain_text(r#"<em class="keyword">x</em> < 5 的教程"#),
+            "x < 5 的教程"
+        );
+        assert_eq!(plain_text("a < b > c"), "a < b > c");
+        assert_eq!(plain_text("<em>晴天</em> &amp; 钢琴"), "晴天 & 钢琴");
+    }
+
+    #[test]
+    fn duration_and_timestamps_saturate() {
+        assert_eq!(duration_ms(&json!(u64::MAX)), u64::MAX);
+        assert_eq!(duration_ms(&json!("9999999999999999999:00")), u64::MAX);
+        assert_eq!(duration_ms(&json!("99999999999999999999:00")), 0);
+        let c = comment(&json!({ "rpid": 1, "ctime": u64::MAX })).unwrap();
+        assert_eq!(c.time_ms, u64::MAX);
+        let ch = chapters(&json!([{ "content": "intro", "from": u64::MAX, "to": u64::MAX }]));
+        assert_eq!(ch[0].start_ms, u64::MAX);
+        assert_eq!(ch[0].end_ms, u64::MAX);
     }
 }

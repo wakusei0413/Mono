@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use md5::{Digest, Md5};
 use mono_core::SessionHealth;
 use parking_lot::Mutex;
@@ -41,6 +41,12 @@ const KEPT_COOKIES: [&str; 9] = [
 
 /// Re-fetch the WBI keys after this long (Bilibili rotates them daily).
 const WBI_TTL: Duration = Duration::from_secs(60 * 60);
+/// Cooldown preventing concurrent callers from repeatedly refreshing keys/buvid.
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
+/// Maximum size of a JSON API response body we will buffer into memory.
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of a subtitle JSON document we will buffer into memory.
+const MAX_SUBTITLE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Backoff delays before retrying a GET rejected by transient risk control.
 const RISK_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(600), Duration::from_millis(1500)];
@@ -55,11 +61,36 @@ const MIXIN_KEY_ENC_TAB: [usize; 64] = [
     54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ];
 
+pub struct BilibiliApiError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl std::fmt::Display for BilibiliApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::fmt::Debug for BilibiliApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BilibiliApiError")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .finish()
+    }
+}
+
+impl std::error::Error for BilibiliApiError {}
+
 pub struct Client {
     http: reqwest::Client,
     cookies: Mutex<BTreeMap<String, String>>,
+    buvid_fetched_at: Mutex<Option<Instant>>,
+    buvid_lock: tokio::sync::Mutex<()>,
     /// `(mixin key, fetched at)`.
     wbi: Mutex<Option<(String, Instant)>>,
+    wbi_lock: tokio::sync::Mutex<()>,
     pub health: SessionHealth,
 }
 
@@ -67,6 +98,7 @@ impl Client {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()
             .gzip(true)
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .pool_max_idle_per_host(2)
             .pool_idle_timeout(Duration::from_secs(30))
@@ -75,7 +107,10 @@ impl Client {
         Self {
             http,
             cookies: Mutex::new(BTreeMap::new()),
+            buvid_fetched_at: Mutex::new(None),
+            buvid_lock: tokio::sync::Mutex::new(()),
             wbi: Mutex::new(None),
+            wbi_lock: tokio::sync::Mutex::new(()),
             health: SessionHealth::default(),
         }
     }
@@ -89,7 +124,12 @@ impl Client {
     }
 
     pub fn set_cookies(&self, map: BTreeMap<String, String>) {
-        self.cookies.lock().extend(map);
+        let mut cookies = self.cookies.lock();
+        for (k, v) in map {
+            if KEPT_COOKIES.contains(&k.as_str()) && is_valid_cookie_value(&v) {
+                cookies.insert(k, v);
+            }
+        }
     }
 
     pub fn clear_session(&self) {
@@ -123,7 +163,16 @@ impl Client {
                 continue;
             };
             let (k, v) = (k.trim(), v.trim());
-            if v.is_empty() || !KEPT_COOKIES.contains(&k) {
+            if !KEPT_COOKIES.contains(&k) {
+                continue;
+            }
+            if v.is_empty() || v == "deleted" {
+                log::debug!("bilibili cookie cleared: {k}");
+                self.cookies.lock().remove(k);
+                continue;
+            }
+            if !is_valid_cookie_value(v) {
+                log::warn!("ignoring invalid bilibili cookie value for {k}");
                 continue;
             }
             log::debug!("bilibili cookie received: {k}");
@@ -137,26 +186,53 @@ impl Client {
         if self.cookies.lock().contains_key("buvid3") {
             return Ok(());
         }
-        self.refresh_buvid().await
+        self.refresh_buvid_from(&format!("{API}/x/frontend/finger/spi"), false)
+            .await
     }
 
     async fn refresh_buvid(&self) -> Result<()> {
+        self.refresh_buvid_from(&format!("{API}/x/frontend/finger/spi"), true)
+            .await
+    }
+
+    async fn refresh_buvid_from(&self, url: &str, force: bool) -> Result<()> {
+        let _guard = self.buvid_lock.lock().await;
+        if !force && self.cookies.lock().contains_key("buvid3") {
+            return Ok(());
+        }
+        if force
+            && let Some(at) = *self.buvid_fetched_at.lock()
+            && at.elapsed() < REFRESH_COOLDOWN
+            && self.cookies.lock().contains_key("buvid3")
+        {
+            return Ok(());
+        }
         let resp = self
             .http
-            .get(format!("{API}/x/frontend/finger/spi"))
+            .get(url)
             .header(header::USER_AGENT, UA)
             .header(header::REFERER, REFERER)
             .send()
             .await?;
-        let v: Value = resp.json().await?;
+        let v = self.read_json(resp).await?;
+        let Some(b3) = v["data"]["b_3"].as_str().filter(|s| !s.is_empty()) else {
+            bail!("bilibili: missing buvid3 in finger/spi response");
+        };
         let mut c = self.cookies.lock();
-        if let Some(b3) = v["data"]["b_3"].as_str() {
+        if is_valid_cookie_value(b3) {
             c.insert("buvid3".into(), b3.to_string());
+        } else {
+            bail!("bilibili: invalid buvid3 value in finger/spi response");
         }
-        if let Some(b4) = v["data"]["b_4"].as_str() {
+        if let Some(b4) = v["data"]["b_4"]
+            .as_str()
+            .filter(|s| is_valid_cookie_value(s))
+        {
             c.insert("buvid4".into(), b4.to_string());
         }
         c.insert("b_nut".into(), (mono_core::now_ms() / 1000).to_string());
+        drop(c);
+        *self.buvid_fetched_at.lock() = Some(Instant::now());
         Ok(())
     }
 
@@ -164,6 +240,12 @@ impl Client {
         if !force
             && let Some((key, at)) = self.wbi.lock().clone()
             && at.elapsed() < WBI_TTL
+        {
+            return Ok(key);
+        }
+        let _guard = self.wbi_lock.lock().await;
+        if let Some((key, at)) = self.wbi.lock().clone()
+            && ((!force && at.elapsed() < WBI_TTL) || (force && at.elapsed() < REFRESH_COOLDOWN))
         {
             return Ok(key);
         }
@@ -212,11 +294,18 @@ impl Client {
     pub async fn read_json(&self, resp: reqwest::Response) -> Result<Value> {
         self.absorb_cookies(resp.headers());
         let status = resp.status();
-        let text = resp.text().await?;
+        let retry_after = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = read_body_limited(resp, MAX_JSON_BYTES).await?;
+        let text = String::from_utf8_lossy(&bytes);
+        ensure_http_success(status, retry_after.as_deref(), &text)?;
         serde_json::from_str(&text).with_context(|| {
             format!(
                 "Bilibili returned non-JSON ({status}): {}",
-                text.chars().take(200).collect::<String>()
+                truncate(&text)
             )
         })
     }
@@ -226,7 +315,10 @@ impl Client {
         let mut attempts = RISK_RETRY_DELAYS.iter().enumerate();
         loop {
             let v = self.get_raw(url, params).await?;
-            let code = v["code"].as_i64().unwrap_or(0);
+            let Some(code) = v["code"].as_i64() else {
+                self.check(&v, url)?;
+                bail!("Bilibili API response missing integer code ({url})");
+            };
             if is_risk_control(code)
                 && let Some((attempt, delay)) = attempts.next()
             {
@@ -277,7 +369,10 @@ impl Client {
                 .map(|(k, v)| (k.as_str(), v.clone()))
                 .collect();
             let v = self.get_raw(url, &refs).await?;
-            let code = v["code"].as_i64().unwrap_or(0);
+            let Some(code) = v["code"].as_i64() else {
+                self.check(&v, url)?;
+                bail!("Bilibili API response missing integer code ({url})");
+            };
             if code == -403 && !force_wbi {
                 force_wbi = true;
                 continue;
@@ -329,6 +424,7 @@ impl Client {
 
     /// Fetch any JSON document (subtitle files live on a CDN without `code`).
     pub async fn get_json_plain(&self, url: &str) -> Result<Value> {
+        validate_subtitle_url(url)?;
         let resp = self
             .http
             .get(url)
@@ -336,11 +432,28 @@ impl Client {
             .header(header::REFERER, REFERER)
             .send()
             .await?;
-        Ok(resp.error_for_status()?.json().await?)
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = read_body_limited(resp, MAX_SUBTITLE_BYTES).await?;
+        let text = String::from_utf8_lossy(&bytes);
+        ensure_http_success(status, retry_after.as_deref(), &text)?;
+        serde_json::from_str(&text).with_context(|| {
+            format!(
+                "Bilibili subtitle returned non-JSON ({status}): {}",
+                truncate(&text)
+            )
+        })
     }
 
     pub fn check(&self, v: &Value, url: &str) -> Result<()> {
-        let code = v["code"].as_i64().unwrap_or(0);
+        let path = url.split("bilibili.com").nth(1).unwrap_or(url).to_string();
+        let Some(code) = v["code"].as_i64() else {
+            bail!("Bilibili API response missing integer code ({path})");
+        };
         if code == 0 {
             return Ok(());
         }
@@ -349,19 +462,91 @@ impl Client {
             .or_else(|| v["msg"].as_str())
             .unwrap_or_default()
             .to_string();
-        let path = url.split("bilibili.com").nth(1).unwrap_or(url).to_string();
         log::warn!("bilibili {path}: code {code} {msg}");
         match code {
             -101 | -111 if self.is_logged_in() => Err(self.health.expired(path)),
-            -101 => Err(anyhow!(t!("error.login_required").into_owned())),
-            c if is_risk_control(c) => {
-                Err(anyhow!(t!("error.risk_control", code = code).into_owned()))
+            -101 => Err(BilibiliApiError {
+                code,
+                message: t!("error.login_required").into_owned(),
             }
-            _ => Err(anyhow!(
-                t!("error.api", code = code, msg = msg, path = path).into_owned()
-            )),
+            .into()),
+            c if is_risk_control(c) => Err(BilibiliApiError {
+                code,
+                message: t!("error.risk_control", code = code).into_owned(),
+            }
+            .into()),
+            _ => Err(BilibiliApiError {
+                code,
+                message: t!("error.api", code = code, msg = msg, path = path).into_owned(),
+            }
+            .into()),
         }
     }
+}
+
+fn is_valid_cookie_value(v: &str) -> bool {
+    !v.is_empty() && v != "deleted" && v.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b';')
+}
+
+fn truncate(s: &str) -> String {
+    s.chars().take(200).collect()
+}
+
+fn ensure_http_success(
+    status: reqwest::StatusCode,
+    retry_after: Option<&str>,
+    body: &str,
+) -> Result<()> {
+    if status.is_success() {
+        return Ok(());
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        && let Some(ra) = retry_after
+    {
+        bail!(
+            "Bilibili HTTP error ({status}, retry-after: {ra}): {}",
+            truncate(body)
+        );
+    }
+    bail!("Bilibili HTTP error ({status}): {}", truncate(body));
+}
+
+async fn read_body_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        bail!("Bilibili response too large ({len} bytes, limit {max_bytes})");
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("Bilibili response exceeded {max_bytes} bytes limit");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) fn validate_subtitle_url(raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw).context("invalid Bilibili subtitle URL")?;
+    if parsed.scheme() != "https" {
+        bail!("Bilibili subtitle URL must use https");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("Bilibili subtitle URL must not contain credentials");
+    }
+    let Some(host) = parsed.host_str() else {
+        bail!("Bilibili subtitle URL missing host");
+    };
+    let host = host.to_ascii_lowercase();
+    let allowed = host == "hdslb.com"
+        || host.ends_with(".hdslb.com")
+        || host == "bilibili.com"
+        || host.ends_with(".bilibili.com");
+    if !allowed {
+        bail!("Bilibili subtitle URL host is not allowed: {host}");
+    }
+    Ok(())
 }
 
 /// `encodeURIComponent` for one value.
@@ -456,5 +641,198 @@ mod tests {
         assert!(!is_risk_control(0));
         assert!(!is_risk_control(-101));
         assert!(!is_risk_control(-403));
+    }
+
+    #[test]
+    fn check_requires_integer_code_and_returns_typed_error() {
+        let c = Client::new();
+        assert!(c.check(&serde_json::json!({}), "https://api.bilibili.com/x").is_err());
+        assert!(
+            c.check(
+                &serde_json::json!({ "code": "0" }),
+                "https://api.bilibili.com/x"
+            )
+            .is_err()
+        );
+        assert!(
+            c.check(
+                &serde_json::json!({ "code": 0 }),
+                "https://api.bilibili.com/x"
+            )
+            .is_ok()
+        );
+        let err = c
+            .check(
+                &serde_json::json!({ "code": -412, "message": "blocked" }),
+                "https://api.bilibili.com/x",
+            )
+            .unwrap_err();
+        assert_eq!(err.downcast_ref::<BilibiliApiError>().unwrap().code, -412);
+    }
+
+    #[test]
+    fn cookies_clear_and_validate() {
+        let c = Client::new();
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::SET_COOKIE,
+            header::HeaderValue::from_static("SESSDATA=ok; Path=/"),
+        );
+        c.absorb_cookies(&h);
+        assert!(c.is_logged_in());
+
+        let mut del = HeaderMap::new();
+        del.insert(
+            header::SET_COOKIE,
+            header::HeaderValue::from_static("SESSDATA=deleted; Path=/"),
+        );
+        c.absorb_cookies(&del);
+        assert!(!c.is_logged_in());
+
+        let mut empty = BTreeMap::new();
+        empty.insert("SESSDATA".into(), "good".into());
+        empty.insert("EVIL".into(), "bad".into());
+        empty.insert("bili_jct".into(), "a\r\nb".into());
+        empty.insert("DedeUserID".into(), "1;2".into());
+        c.set_cookies(empty);
+        assert_eq!(c.cookie("SESSDATA").as_deref(), Some("good"));
+        assert!(c.cookie("EVIL").is_none());
+        assert!(c.cookie("bili_jct").is_none());
+        assert!(c.cookie("DedeUserID").is_none());
+    }
+
+    #[test]
+    fn subtitle_url_validation() {
+        assert!(validate_subtitle_url("https://aisubtitle.hdslb.com/bfs/sub.json").is_ok());
+        assert!(validate_subtitle_url("https://i0.hdslb.com/sub.json").is_ok());
+        assert!(validate_subtitle_url("https://api.bilibili.com/sub.json").is_ok());
+        for bad in [
+            "http://aisubtitle.hdslb.com/sub.json",
+            "https://127.0.0.1/sub.json",
+            "https://evil.com/sub.json",
+            "https://hdslb.com.evil.com/sub.json",
+            "https://user:pass@aisubtitle.hdslb.com/sub.json",
+            "file:///etc/passwd",
+        ] {
+            assert!(validate_subtitle_url(bad).is_err(), "expected err for {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_json_and_buvid_singleflight_and_missing_b3() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_srv = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req).await;
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let body = br#"{"code":0,"data":{"b_3":"B3_TEST","b_4":"B4_TEST"}}"#;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let c = Arc::new(Client::new());
+        let url = format!("http://{addr}/spi");
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let c = c.clone();
+            let u = url.clone();
+            tasks.push(tokio::spawn(async move { c.refresh_buvid_from(&u, false).await }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(c.cookie("buvid3").as_deref(), Some("B3_TEST"));
+
+        // Missing b_3 must fail rather than returning Ok(()) without buvid3.
+        let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = bad_listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let body = br#"{"code":0,"data":{}}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        });
+        let c2 = Client::new();
+        assert!(
+            c2.refresh_buvid_from(&format!("http://{bad_addr}/spi"), false)
+                .await
+                .is_err()
+        );
+        assert!(c2.cookie("buvid3").is_none());
+
+        // Oversized body must fail.
+        let big_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let big_addr = big_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = big_listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let body = vec![b'x'; 1024];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body).await;
+        });
+        let resp = c
+            .http
+            .get(format!("http://{big_addr}/big"))
+            .send()
+            .await
+            .unwrap();
+        assert!(read_body_limited(resp, 128).await.is_err());
+
+        // Non-2xx JSON body must fail.
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = err_listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = sock.read(&mut req).await;
+            let body = br#"{"code":0}"#;
+            let head = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+        });
+        let resp = c
+            .http
+            .get(format!("http://{err_addr}/429"))
+            .send()
+            .await
+            .unwrap();
+        let err = c.read_json(resp).await.unwrap_err().to_string();
+        assert!(err.contains("429") && err.contains("retry-after: 3"));
     }
 }
