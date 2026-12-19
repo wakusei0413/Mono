@@ -10,6 +10,8 @@ mod home;
 mod local_tools;
 mod login;
 mod lyrics;
+mod lyrics_engine;
+mod lyrics_stage;
 mod mini;
 pub(crate) mod motion;
 mod player_bar;

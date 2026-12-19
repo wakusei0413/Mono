@@ -7,6 +7,7 @@
 // - Real-time raymarched floor reflection + soft contact shadow
 
 struct CrystalParams {
+    projection: vec4<f32>, // focal length, camera height, reserved
     // Rows of the 3x3 crystal-to-world rotation matrix.
     // rot_row0.w = shape_mode (0.0 = domed squircle crystal, 1.0 = domed crystal medallion)
     // rot_row1.w = content_mode (0.0 = cover texture, 1.0 = liked ruby heart, 2.0 = fallback crystal)
@@ -514,9 +515,9 @@ fn shade_ray_ex(uv_ndc: vec2<f32>, detect_edge: bool) -> RaySample {
     let is_dark = params.tint_theme.w;
     let bounce_y = params.audio_motion.x;
 
-    let cam_pos = vec3<f32>(-drag_off.x, 0.04 - drag_off.y, 2.26);
+    let cam_pos = vec3<f32>(-drag_off.x, params.projection.y - drag_off.y, 2.26);
     let crystal_origin = vec3<f32>(0.0, bounce_y, 0.0);
-    let fov = 2.16;
+    let fov = params.projection.x;
     let px_factor = 2.0 / (fov * max(params.viewport.y, 1.0));
     let rd_world = normalize(vec3<f32>(uv_ndc.x, uv_ndc.y, -fov));
 

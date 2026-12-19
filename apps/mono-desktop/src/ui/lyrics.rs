@@ -3,7 +3,8 @@
 use crate::theme::ThemeExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
@@ -17,17 +18,22 @@ use rust_i18n::t;
 
 use super::MonoApp;
 use super::crystal_cover::{CrystalContent, CrystalCoverView, CrystalSpec};
+use super::lyrics_engine::{
+    LYRIC_BOT_FADE_DIP, LYRIC_HIT_MIN_EDGE_FADE, LYRIC_TOP_FADE_DIP, LYRICS_REVEAL_DURATION_SEC,
+    LyricsAnimator, PreparedLyrics, SWEEP_HEADSTART_SEC, apply_reveal_extra_blur, eval_edge_fade,
+    eval_lyric_line_render_blur, eval_lyrics_reveal_params,
+};
+use super::lyrics_stage::{LINE_PAD_DIP, LyricsStage, SharpWordTex};
 use super::player_bar::player_bar_height;
 use super::title_bar::title_bar_height;
 use super::widgets::{
-    BAR_COVER, album_link, artist_links, cover_image, cover_radius,
-    lucide, own_icon, sz,
+    BAR_COVER, album_link, artist_links, cover_image, cover_radius, lucide, own_icon, sz,
 };
 use crate::assets::own;
 use crate::state::{AppState, Load, NowTab};
 use crate::theme::MonoTheme;
 
-use super::motion::{FrameClock, PlaybackClock, Smoother, lerp};
+use super::motion::{FrameClock, PlaybackClock, lerp};
 
 pub(super) const BIG_COVER: f32 = 512.;
 
@@ -45,6 +51,7 @@ struct LyricsLayout {
     bottom_gap: Pixels,
     viewport_h: Pixels,
     compact_left: bool,
+    #[allow(dead_code)]
     lyric_font_scale: f32,
 }
 
@@ -137,25 +144,25 @@ pub fn measure_bar(cell: BarCoverCell) -> impl IntoElement {
     .size_full()
 }
 
-/// How long auto-follow pauses after the user scrolls the lyrics manually.
-const MANUAL_SCROLL_HOLD: Duration = Duration::from_secs(3);
-
 pub struct LyricsScroll {
-    handle: ScrollHandle,
-    /// Offset we set last frame; any other value means the user scrolled.
-    last_set: Option<Pixels>,
-    user_scrolled_at: Option<Instant>,
     track_id: Option<String>,
+    /// Pre-subdivided lyrics model rebuilt once when the track/lyrics change.
+    prepared: Option<PreparedLyrics>,
+    /// Exact AM-Light spring physics coordinator (cascade stagger, duets,
+    /// interlude dots, optical blur targets, per-unit lifts).
+    animator: LyricsAnimator,
+    /// Unified cross-platform `cosmic-text` + `wgpu` (`shaders/lyrics.wgsl`) optical stage
+    /// (cached low-res DoF bokeh + throttled low-res dual-sigma bloom).
+    stage: Option<LyricsStage>,
+    retired_imgs: Vec<Arc<RenderImage>>,
+    hovered_line: Option<usize>,
+    reveal_progress: f32,
+    phase: f32,
+    last_seek_ms: Option<u64>,
     /// Smooth 60/120 fps playback clock shared with the floating desktop
     /// lyrics, so both windows land on the same syllable.
     playback_clock: PlaybackClock,
-    /// Real delta-time clock for follow motion. The old per-frame
-    /// `current += delta * stiffness` made following 2.4x faster on 144 Hz;
-    /// this makes the same setting feel identical at every refresh rate.
     clock: FrameClock,
-    /// Owns the follow value so retargeting (track change, stiffness edit)
-    /// cannot introduce a positional jump.
-    smoother: Smoother,
     cover_slide: super::motion::SpringValue,
     center_target: bool,
     crystal_cover: Option<Entity<CrystalCoverView>>,
@@ -164,13 +171,17 @@ pub struct LyricsScroll {
 impl Default for LyricsScroll {
     fn default() -> Self {
         Self {
-            handle: ScrollHandle::new(),
-            last_set: None,
-            user_scrolled_at: None,
             track_id: None,
+            prepared: None,
+            animator: LyricsAnimator::default(),
+            stage: None,
+            retired_imgs: Vec::new(),
+            hovered_line: None,
+            reveal_progress: 1.0,
+            phase: 0.0,
+            last_seek_ms: None,
             playback_clock: PlaybackClock::default(),
             clock: FrameClock::new(),
-            smoother: Smoother::new(0., 8.),
             crystal_cover: None,
             cover_slide: super::motion::SpringValue::critically_damped(18.),
             center_target: false,
@@ -196,74 +207,26 @@ impl LyricsScroll {
             }
         }
     }
-}
 
-impl LyricsScroll {
-    /// Follow the active lyric line with frame-rate-independent exponential
-    /// smoothing. `stiffness` is the user-facing 0.04..=0.40 feel knob; it is
-    /// converted once into a rate (1/s) that reproduces the old 60 Hz response
-    /// exactly, then integrated against the real delta time.
-    fn follow(
-        &mut self,
-        active: Option<usize>,
-        stiffness: f32,
-        playing: bool,
-        window: &mut Window,
-    ) {
-        let dt = self.clock.tick();
-        let current = self.handle.offset().y;
-        // Keep the smoother anchored to the real scroll offset: a user drag or
-        // a viewport resize can change it without going through the smoother.
-        if (self.smoother.value() - current.as_f32()).abs() > sz(1.).as_f32() {
-            self.smoother = Smoother::new(current.as_f32(), 8.);
-        }
-        if let Some(last) = self.last_set
-            && (last - current).abs() > sz(1.)
-        {
-            self.user_scrolled_at = Some(Instant::now());
-        }
-        if self
-            .user_scrolled_at
-            .is_some_and(|t| t.elapsed() < MANUAL_SCROLL_HOLD)
-        {
-            self.last_set = Some(current);
-            if playing {
-                window.request_animation_frame();
-            }
+    fn ensure_stage(&mut self) -> &mut LyricsStage {
+        self.stage.get_or_insert_with(LyricsStage::new)
+    }
+
+    fn flush_retired(&mut self, cx: &mut Context<MonoApp>) {
+        if self.retired_imgs.is_empty() {
             return;
         }
-        let viewport = self.handle.bounds();
-        // Children: [top spacer, lines..., bottom spacer].
-        let Some(line) = self.handle.bounds_for_item(active.map_or(0, |i| i + 1)) else {
-            self.last_set = None;
-            if playing {
-                window.request_animation_frame();
+        let to_drop = std::mem::take(&mut self.retired_imgs);
+        cx.defer(move |cx| {
+            for img in to_drop {
+                cx.drop_image(img, None);
             }
-            return;
-        };
-        let anchor = viewport.top() + viewport.size.height * 0.38;
-        let max = self.handle.max_offset().y.max(sz(0.));
-        let target = (anchor - (line.top() + line.size.height / 2.)).clamp(-max, sz(0.));
-        let delta = target - current;
-        let next = if delta.abs() < sz(0.5) || super::motion::reduced_motion() {
-            target
-        } else {
-            // Solve k so a 60 Hz step is identical to the legacy
-            // `current + delta * stiffness`, then integrate with real dt.
-            let s = stiffness.clamp(0.02, 0.98);
-            self.smoother.set_rate(-60.0 * (1.0 - s).ln());
-            px(self.smoother.advance(target.as_f32(), dt))
-        };
-        if next != current {
-            self.handle.set_offset(point(sz(0.), next));
-            window.request_animation_frame();
-        }
-        self.last_set = Some(next);
+        });
     }
 }
 
 /// Stage-to-cover scale ratio for the large 3D crystal on the now-playing page.
-const LYRICS_CRYSTAL_SCALE: f32 = 1.44;
+const LYRICS_CRYSTAL_SCALE: f32 = 1.44 * crate::gpu_fx::CRYSTAL_OVERSCAN;
 
 fn crystal_track_key(key: &mono_core::TrackKey) -> u64 {
     use std::hash::{Hash as _, Hasher as _};
@@ -277,21 +240,33 @@ fn crystal_stage(cover_size: f32) -> u32 {
 }
 
 fn flat_artwork(url: Option<&str>, radius: Pixels, large_opacity: f32) -> Div {
-    div().relative().rounded(radius).overflow_hidden().when_some(url, |d, url| {
-        d.child(cover_image(url, BAR_COVER, radius))
-            .child(div().absolute().inset_0().opacity(large_opacity)
-                .child(cover_image(url, BIG_COVER, radius)))
-    })
+    div()
+        .relative()
+        .rounded(radius)
+        .overflow_hidden()
+        .when_some(url, |d, url| {
+            d.child(cover_image(url, BAR_COVER, radius)).child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(large_opacity)
+                    .child(cover_image(url, BIG_COVER, radius)),
+            )
+        })
 }
 
 fn has_lyric_content<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
     lines.any(|line| {
         let text = line.trim_matches(|c: char| c.is_whitespace() || "。.!！~～".contains(c));
         if text.starts_with("纯音乐") || text.starts_with("純音樂") {
-            let label: String = text.chars()
+            let label: String = text
+                .chars()
                 .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '，'))
                 .collect();
-            return !matches!(label.as_str(), "纯音乐请欣赏" | "純音樂請欣賞" | "纯音乐" | "純音樂");
+            return !matches!(
+                label.as_str(),
+                "纯音乐请欣赏" | "純音樂請欣賞" | "纯音乐" | "純音樂"
+            );
         }
         !text.is_empty()
     })
@@ -392,9 +367,9 @@ impl MonoApp {
         let show_romaji = s.settings.show_lyric_romaji;
         let lyric_offset_ms = s.lyric_offset_ms;
         let lyrics = s.lyrics.clone();
-        let has_lyrics = lyrics.ready().is_some_and(|l| {
-            has_lyric_content(l.lines.iter().map(|line| line.text.as_ref()))
-        });
+        let has_lyrics = lyrics
+            .ready()
+            .is_some_and(|l| has_lyric_content(l.lines.iter().map(|line| line.text.as_ref())));
         let has_translation = lyrics.ready().is_some_and(|l| l.has_translation());
         let has_romaji = lyrics.ready().is_some_and(|l| l.has_romaji());
         let chapters = s.chapters.clone();
@@ -418,39 +393,57 @@ impl MonoApp {
             self.lyrics.center_target = false;
         }
         let centered = self.lyrics.center_target;
-        let slide = self.lyrics.cover_slide.sample(f32::from(centered), window).clamp(0., 1.);
+        let slide = self
+            .lyrics
+            .cover_slide
+            .sample(f32::from(centered), window)
+            .clamp(0., 1.);
         let comment_total = s.comments.ready().map(|c| c.total);
         let accent = cx.theme().primary;
 
         if self.lyrics.track_id.as_deref() != Some(track.id()) {
             self.lyrics.track_id = Some(track.id().to_string());
-            self.lyrics.user_scrolled_at = None;
-            self.lyrics.last_set = None;
+            self.lyrics.prepared = None;
+            self.lyrics.hovered_line = None;
+            self.lyrics.reveal_progress = 0.0;
+            self.lyrics.last_seek_ms = None;
+            if let Some(stage) = self.lyrics.stage.as_mut() {
+                stage.clear_cache(&mut self.lyrics.retired_imgs);
+            }
             self.lyrics.playback_clock.reset(status_pos_ms);
             self.lyrics.clock.reset();
-            self.lyrics.smoother = Smoother::new(0., 8.);
-            self.lyrics.handle.set_offset(point(sz(0.), sz(0.)));
         }
 
-        let smooth_ms =
-            self.lyrics
-                .playback_clock
-                .smooth_position_ms(status_pos_ms, playing, speed);
-        let has_words = lyrics.ready().is_some_and(|l| l.has_word_timing());
-        // Line-level LRC feels snappier ~150ms ahead; word-by-word YRC/QRC is
-        // already syllable-accurate so keep a tiny 40ms audio-buffer compensation.
-        let lead_ms = if has_words { 40 } else { 150 };
-        let position_ms =
-            (smooth_ms.saturating_add(lead_ms) as i64 + lyric_offset_ms).max(0) as u64;
+        // Detect external seek (progress bar drag / jump) so word clamps reset immediately.
+        if let Some(prev) = self.lyrics.last_seek_ms
+            && status_pos_ms.abs_diff(prev) > 900
+        {
+            self.lyrics.animator.reset_word_clamps();
+        }
+        self.lyrics.last_seek_ms = Some(status_pos_ms);
 
-        let active = lyrics.ready().and_then(|l| l.line_at(position_ms));
-        if active_tab == NowTab::Lyrics && has_lyrics {
-            self.lyrics
-                .follow(active, mono.lyric_scroll_stiffness, playing, window);
-            if has_words && playing {
-                window.request_animation_frame();
+        let dt = self.lyrics.clock.tick().clamp(0.0, 0.12);
+        let reduce_motion = super::motion::reduced_motion();
+        if playing && !reduce_motion {
+            self.lyrics.phase = (self.lyrics.phase + dt) % (std::f32::consts::TAU * 100.0);
+        }
+        if self.lyrics.reveal_progress < 1.0 {
+            if reduce_motion {
+                self.lyrics.reveal_progress = 1.0;
+            } else {
+                self.lyrics.reveal_progress =
+                    (self.lyrics.reveal_progress + dt / LYRICS_REVEAL_DURATION_SEC).min(1.0);
             }
         }
+
+        let smooth_sec =
+            self.lyrics
+                .playback_clock
+                .smooth_position_sec(status_pos_ms, playing, speed);
+        let playhead_sec = (smooth_sec + lyric_offset_ms as f64 / 1000.0).max(0.0);
+        let dpi_scale = window.scale_factor().clamp(1.0, 3.0);
+        let grid = super::motion::PixelGrid::new(dpi_scale);
+
         let active_chapter_idx = chapters.iter().rposition(|c| c.start_ms <= status_pos_ms);
         let active_chapter_title =
             active_chapter_idx.and_then(|i| chapters.get(i).map(|c| c.title.clone()));
@@ -467,6 +460,7 @@ impl MonoApp {
         let cover_size = layout.cover_design_px;
         let left_col_w = layout.left_col_w;
         let column_gap = layout.column_gap;
+        let right_col_w_f = layout.right_col_w.as_f32();
         let advanced_fx = self.state.read(cx).settings.theme.advanced_visual_effects;
         let lyrics_crystal = (advanced_fx && crate::gpu_fx::is_available()).then(|| {
             let stage_px = crystal_stage(cover_size);
@@ -485,7 +479,7 @@ impl MonoApp {
                 face_front: true,
                 interactive: true,
                 animate_on_init: false,
-                music_reactive: playing && progress >= 1. && !super::motion::reduced_motion(),
+                music_reactive: playing && progress >= 1. && !reduce_motion,
             };
             (stage_px as f32, self.lyrics.ensure_crystal_cover(spec, cx))
         });
@@ -499,133 +493,469 @@ impl MonoApp {
         let horizontal_inset = layout.horizontal_inset;
         let top_gap = layout.top_gap;
         let bottom_gap = layout.bottom_gap;
-        let viewport_h = layout.viewport_h;
-        let fs = sz(mono.lyric_font_size * layout.lyric_font_scale);
-        let active_fs = fs * 1.18;
-        let active_lh = active_fs * 1.36;
-        let inactive_fs = fs * 0.90;
-        let inactive_lh = inactive_fs * 1.35;
-        let mut active_font = window.text_style().font();
-        let theme_font = &cx.theme().font_family;
-        if !theme_font.is_empty() {
-            active_font.family = theme_font.clone();
-        }
-        active_font.weight = FontWeight::BOLD;
+        let _viewport_h = layout.viewport_h;
+        // Full-height lyrics stage (title bar -> player bar), matching AM-Light's open canvas.
+        let stage_h = avail_h.max(sz(240.)).as_f32();
+        // Generous Apple Music bold typography balanced against the large album cover.
+        let user_font_mul = (mono.lyric_font_size / 26.0).clamp(0.82, 1.38);
+        let base_font_sz = ((right_col_w_f * 0.063)
+            .min((stage_h * 0.067).max(40.0))
+            .clamp(38.0, 58.0)
+            * user_font_mul)
+            .clamp(32.0, 64.0);
+        let vocal_max_w = (right_col_w_f * 0.92).max(180.0);
+        let fs = px(base_font_sz);
+        let theme_font = cx.theme().font_family.clone();
 
         let lines: AnyElement = match &lyrics {
             Load::Ready(l) if has_lyrics => {
-                let mut rows: Vec<AnyElement> = Vec::with_capacity(l.lines.len());
-                for (i, line) in l.lines.iter().enumerate() {
-                    let is_active = Some(i) == active;
-                    let state = state.clone();
-                    let at = line.time_ms;
-                    let dim_opacity = match active {
-                        Some(act) => match i.abs_diff(act) {
-                            0 => 1.0,
+                // Rebuild pre-subdivided `PreparedLyrics` whenever track/content/upgrade changes
+                // (including LRC -> YRC/QRC/TTML word-sync upgrades with the same line count).
+                let content_hash = PreparedLyrics::core_content_hash(l);
+                let needs_rebuild = self
+                    .lyrics
+                    .prepared
+                    .as_ref()
+                    .is_none_or(|p| p.content_hash != content_hash);
+                if needs_rebuild {
+                    let prep = PreparedLyrics::from_core(l);
+                    self.lyrics.animator.bind(track.id(), &prep);
+                    self.lyrics.prepared = Some(prep);
+                    self.lyrics.reveal_progress = 0.0;
+                } else if let Some(ref prep) = self.lyrics.prepared {
+                    self.lyrics.animator.bind(track.id(), prep);
+                }
+
+                let prep = self.lyrics.prepared.clone().unwrap();
+                let (_reveal_eased, reveal_extra_blur, reveal_opacity_mul, reveal_slide_dy) =
+                    eval_lyrics_reveal_params(self.lyrics.reveal_progress, reduce_motion);
+                let origin_x_left = 16.0_f32;
+                let origin_x_right = (right_col_w_f - vocal_max_w - 16.0).max(0.0);
+
+                // Ensure low-res `cosmic-text` layouts exist & backfill exact logical DIP heights.
+                let mut retired = std::mem::take(&mut self.lyrics.retired_imgs);
+                let heights: Vec<f32> = {
+                    let stage = self.lyrics.ensure_stage();
+                    stage.ensure_layouts(
+                        &prep,
+                        theme_font.as_ref(),
+                        vocal_max_w,
+                        base_font_sz,
+                        show_translation,
+                        show_romaji,
+                        &mut retired,
+                    );
+                    stage.line_heights().collect()
+                };
+                self.lyrics.retired_imgs = retired;
+                for (i, h) in heights.into_iter().enumerate() {
+                    if let Some(st) = self.lyrics.animator.line_states.get_mut(i) {
+                        st.measured_height = h;
+                    }
+                }
+
+                if self.lyrics.animator.needs_initial_height_snap() {
+                    self.lyrics
+                        .animator
+                        .step(&prep, playhead_sec, stage_h, 0.0, reduce_motion);
+                    self.lyrics
+                        .animator
+                        .snap_y_layout_to_measured_heights(stage_h);
+                }
+
+                self.lyrics.animator.hovered_line = self.lyrics.hovered_line;
+                self.lyrics
+                    .animator
+                    .step(&prep, playhead_sec, stage_h, dt, reduce_motion);
+
+                let user_scrolling = self.lyrics.animator.is_user_scrolling();
+                let anchor_idx = self.lyrics.animator.anchor_idx();
+                let t_sweep = playhead_sec + SWEEP_HEADSTART_SEC;
+                let scroll_off = self.lyrics.animator.user_scroll_offset;
+
+                let mut visual_layers: Vec<AnyElement> = Vec::new();
+                let mut hit_targets: Vec<AnyElement> = Vec::new();
+
+                // Animated 3-dot instrumental break countdown indicator (>= 7.0s).
+                if self.lyrics.animator.interlude.visible
+                    && self.lyrics.animator.interlude.scale_alpha > 0.02
+                {
+                    let env = self.lyrics.animator.interlude.scale_alpha;
+                    let prog = self.lyrics.animator.interlude.progress;
+                    let dots_y = match self.lyrics.animator.interlude.after_line_idx {
+                        None => self
+                            .lyrics
+                            .animator
+                            .line_states
+                            .first()
+                            .map(|s| s.y_spring.value - 44.0)
+                            .unwrap_or(80.0),
+                        Some(pi) => self
+                            .lyrics
+                            .animator
+                            .line_states
+                            .get(pi)
+                            .map(|s| s.y_spring.value + s.measured_height + 16.0)
+                            .unwrap_or(120.0),
+                    } - scroll_off
+                        + reveal_slide_dy;
+                    let edge_mul = eval_edge_fade(
+                        dots_y + 14.0,
+                        0.0,
+                        stage_h,
+                        LYRIC_TOP_FADE_DIP,
+                        LYRIC_BOT_FADE_DIP,
+                    );
+                    if edge_mul > 0.02 {
+                        // Only opacity changes. Keep every circle on the same device-pixel
+                        // row and keep its advance independent of the countdown.
+                        let diameter = grid.snap((base_font_sz * 0.27).clamp(9.0, 14.0));
+                        let pitch = diameter * 1.85;
+                        let top = grid.centered(dots_y + 18.0, diameter).origin;
+                        for d in 0..3 {
+                            let t = (prog * 3.0 - d as f32).clamp(0.0, 1.0);
+                            let fill = t * t * (3.0 - 2.0 * t);
+                            let alpha = (0.30 + 0.62 * fill) * env * reveal_opacity_mul * edge_mul;
+                            visual_layers.push(
+                                div()
+                                    .absolute()
+                                    .left(px(grid.slot(origin_x_left, pitch, d)))
+                                    .top(px(top))
+                                    .size(px(diameter))
+                                    .rounded_full()
+                                    .bg(ink.opacity(alpha))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+
+                let interlude = &self.lyrics.animator.interlude;
+                let preview_idx = interlude.after_line_idx.map_or(0, |idx| idx + 1);
+                let preview_alpha = if interlude.visible && !user_scrolling {
+                    interlude.scale_alpha * (0.64 + 0.10 * interlude.progress)
+                } else {
+                    0.0
+                };
+
+                // Render visible lines (O(1) frustum culling, max 1 bokeh blur bake/frame!).
+                let top_fade_dip = LYRIC_TOP_FADE_DIP + 12.0;
+                let bot_fade_dip = LYRIC_BOT_FADE_DIP + 12.0;
+                let mut blur_bakes_this_frame = 0usize;
+                for i in 0..prep.lines.len() {
+                    let st = self.lyrics.animator.line_states[i].clone();
+                    let line = &prep.lines[i];
+                    // Share one physical baseline across the row, including all word masks.
+                    let screen_y = grid.snap(st.y_spring.value - scroll_off + reveal_slide_dy);
+                    let total_h = st.measured_height;
+                    if screen_y + total_h < -96.0 || screen_y > stage_h + 96.0 {
+                        continue;
+                    }
+                    let edge_fade = eval_edge_fade(
+                        screen_y + total_h * 0.5,
+                        0.0,
+                        stage_h,
+                        top_fade_dip,
+                        bot_fade_dip,
+                    );
+                    if edge_fade <= 0.01 {
+                        continue;
+                    }
+
+                    let is_right = line.is_duet_secondary || line.is_rtl;
+                    let origin_x = if is_right {
+                        origin_x_right
+                    } else {
+                        origin_x_left
+                    };
+                    let active_w = st.active_blend.value.clamp(0.0, 1.0);
+                    let line_t_sweep = st.clamped_word_time(t_sweep);
+                    let is_hov = self.lyrics.hovered_line == Some(i);
+                    let preview = i == preview_idx && preview_alpha > 0.0;
+                    let is_selected = st.active_blend.target > 0.5;
+                    let is_bg_live = !self.lyrics.animator.interlude.visible
+                        && line.is_bg_active_at(line_t_sweep);
+                    let (base_vec, base_sigma) = eval_lyric_line_render_blur(
+                        line.has_word_sync,
+                        !line.bg_units.is_empty(),
+                        is_selected,
+                        is_bg_live,
+                        active_w,
+                        if preview { 0.0 } else { st.blur_spring.value },
+                        reduce_motion,
+                        is_hov,
+                        user_scrolling,
+                    );
+                    let (use_vector_layer, render_sigma) = apply_reveal_extra_blur(
+                        base_vec,
+                        base_sigma,
+                        reveal_extra_blur,
+                        reduce_motion,
+                    );
+                    let dist = i.abs_diff(anchor_idx);
+                    let inactive_base_alpha: f32 = if is_hov {
+                        0.94
+                    } else if user_scrolling {
+                        0.68
+                    } else {
+                        match dist {
+                            0 => 0.56,
                             1 => 0.46,
-                            2 => 0.30,
-                            3 => 0.20,
-                            _ => 0.13,
-                        },
-                        None => {
-                            if i <= 1 {
-                                0.38
-                            } else {
-                                0.22
+                            2 => 0.34,
+                            3 => 0.24,
+                            _ => 0.15,
+                        }
+                    };
+                    let inactive_base_alpha = if preview {
+                        inactive_base_alpha.max(preview_alpha)
+                    } else {
+                        inactive_base_alpha
+                    };
+                    let line_vis_alpha = reveal_opacity_mul * edge_fade;
+                    let clickable = edge_fade >= LYRIC_HIT_MIN_EDGE_FADE;
+                    let combined_scale = st.scale_spring.value * st.press_spring.value;
+                    let at_ms = (line.start_sec * 1000.0).round() as u64;
+                    let state_click = state.clone();
+                    let pivot_x = if is_right { vocal_max_w } else { 0.0 };
+                    // Anchor vertical scale to the line top (0.0) so scaled height `total_h * scale`
+                    // matches `rel_y_scratch` 1:1 with zero vertical drift or uneven gaps!
+                    let pivot_y = 0.0_f32;
+                    let hit_h = (total_h * combined_scale).max(24.0);
+                    let sung_a = (inactive_base_alpha + (0.99 - inactive_base_alpha) * active_w)
+                        * line_vis_alpha;
+                    let up_a = (inactive_base_alpha + (0.40 - inactive_base_alpha) * active_w)
+                        * line_vis_alpha;
+
+                    // All visuals are painted in a single stationary stage-space layer (origin 0,0),
+                    // completely bypassing per-line Taffy layout rounding during spring scroll!
+                    let mut drew_blur = false;
+                    if !use_vector_layer && render_sigma >= 0.70 {
+                        let mut retired = std::mem::take(&mut self.lyrics.retired_imgs);
+                        let allow_bake = blur_bakes_this_frame < 1;
+                        let hit = self.lyrics.stage.as_mut().and_then(|stage| {
+                            stage.get_or_bake_blurred_line(
+                                i,
+                                vocal_max_w,
+                                render_sigma,
+                                allow_bake,
+                                &mut retired,
+                            )
+                        });
+                        self.lyrics.retired_imgs = retired;
+                        if let Some((frame, dw, dh, did_bake)) = hit {
+                            if did_bake {
+                                blur_bakes_this_frame += 1;
+                            }
+                            let left = origin_x - LINE_PAD_DIP * combined_scale
+                                + (1.0 - combined_scale) * pivot_x;
+                            let top = screen_y - LINE_PAD_DIP * combined_scale
+                                + (1.0 - combined_scale) * pivot_y;
+                            let (sx, sy, sw, sh) =
+                                (left, top, dw * combined_scale, dh * combined_scale);
+                            visual_layers.push(paint_subpixel_image(frame, sx, sy, sw, sh, sung_a));
+                            drew_blur = true;
+                        }
+                    }
+
+                    if !drew_blur {
+                        if use_vector_layer && (line.has_word_sync || !line.bg_units.is_empty()) {
+                            let mut retired = std::mem::take(&mut self.lyrics.retired_imgs);
+                            let wl = self.lyrics.stage.as_mut().and_then(|stage| {
+                                stage.get_or_bake_sharp_words(
+                                    i,
+                                    line,
+                                    vocal_max_w,
+                                    base_font_sz,
+                                    dpi_scale,
+                                    show_translation,
+                                    show_romaji,
+                                    &mut retired,
+                                )
+                            });
+                            self.lyrics.retired_imgs = retired;
+                            if let Some(wl) = wl {
+                                if line.has_word_sync {
+                                    push_gpu_karaoke_words(
+                                        &mut visual_layers,
+                                        &mut self.lyrics.retired_imgs,
+                                        dpi_scale,
+                                        &wl.main_words,
+                                        &line.units,
+                                        line_t_sweep,
+                                        line.is_rtl,
+                                        reduce_motion,
+                                        true,
+                                        sung_a,
+                                        up_a,
+                                        combined_scale,
+                                        pivot_x,
+                                        pivot_y,
+                                        origin_x,
+                                        screen_y,
+                                    );
+                                }
+                                if !line.bg_units.is_empty() {
+                                    let bg_a = (inactive_base_alpha * 0.74
+                                        + (0.78 - inactive_base_alpha * 0.74) * active_w)
+                                        * line_vis_alpha;
+                                    let bg_up_a = (inactive_base_alpha * 0.74
+                                        + (0.26 - inactive_base_alpha * 0.74) * active_w)
+                                        * line_vis_alpha;
+                                    push_gpu_karaoke_words(
+                                        &mut visual_layers,
+                                        &mut self.lyrics.retired_imgs,
+                                        dpi_scale,
+                                        &wl.bg_words,
+                                        &line.bg_units,
+                                        line_t_sweep,
+                                        line.is_rtl,
+                                        reduce_motion,
+                                        false,
+                                        bg_a,
+                                        bg_up_a,
+                                        combined_scale,
+                                        pivot_x,
+                                        pivot_y,
+                                        origin_x,
+                                        screen_y,
+                                    );
+                                }
+                                if let Some(ref sub) = wl.sub_tex {
+                                    let sub_a = (inactive_base_alpha * 0.88
+                                        + (0.98 - inactive_base_alpha * 0.88) * active_w)
+                                        * line_vis_alpha;
+                                    let left = origin_x - sub.pad_dip * combined_scale
+                                        + (1.0 - combined_scale) * pivot_x;
+                                    let top = screen_y - sub.pad_dip * combined_scale
+                                        + (1.0 - combined_scale) * pivot_y;
+                                    let (sx, sy, sw, sh) = (
+                                        left,
+                                        top,
+                                        sub.dip_w * combined_scale,
+                                        sub.dip_h * combined_scale,
+                                    );
+                                    visual_layers.push(paint_subpixel_image(
+                                        sub.img.clone(),
+                                        sx,
+                                        sy,
+                                        sw,
+                                        sh,
+                                        sub_a,
+                                    ));
+                                }
+                            }
+                        } else {
+                            let mut retired = std::mem::take(&mut self.lyrics.retired_imgs);
+                            let tex = self.lyrics.stage.as_mut().and_then(|stage| {
+                                stage.get_or_bake_sharp_line(
+                                    i,
+                                    line,
+                                    vocal_max_w,
+                                    base_font_sz,
+                                    dpi_scale,
+                                    show_translation,
+                                    show_romaji,
+                                    &mut retired,
+                                )
+                            });
+                            self.lyrics.retired_imgs = retired;
+                            if let Some(tex) = tex {
+                                let left = origin_x - tex.pad_dip * combined_scale
+                                    + (1.0 - combined_scale) * pivot_x;
+                                let top = screen_y - tex.pad_dip * combined_scale
+                                    + (1.0 - combined_scale) * pivot_y;
+                                let (sx, sy, sw, sh) = (
+                                    left,
+                                    top,
+                                    tex.dip_w * combined_scale,
+                                    tex.dip_h * combined_scale,
+                                );
+                                visual_layers
+                                    .push(paint_subpixel_image(tex.img, sx, sy, sw, sh, sung_a));
                             }
                         }
-                    };
-                    let text_el: AnyElement = if is_active && !line.words.is_empty() {
-                        let mut word_els: Vec<AnyElement> = Vec::with_capacity(line.words.len());
-                        for w in &line.words {
-                            let p = if position_ms <= w.time_ms {
-                                0.0
-                            } else if w.duration_ms == 0
-                                || position_ms >= w.time_ms.saturating_add(w.duration_ms)
-                            {
-                                1.0
-                            } else {
-                                (position_ms - w.time_ms) as f32 / w.duration_ms as f32
-                            };
-                            word_els.push(render_word_sweep(
-                                ink,
-                                &w.text,
-                                p,
-                                &active_font,
-                                active_fs,
-                                active_lh,
-                                window,
-                            ));
-                        }
+                    }
+
+                    let view_hov = cx.entity().clone();
+                    let view_down = cx.entity().clone();
+                    let view_up = cx.entity().clone();
+
+                    // Transparent boxless hit target for hover/click (zero visual jitter!).
+                    hit_targets.push(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_end()
-                            .children(word_els)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_size(if is_active { active_fs } else { inactive_fs })
-                            .line_height(if is_active { active_lh } else { inactive_lh })
-                            .font_bold()
-                            .text_color(ink.opacity(dim_opacity))
-                            .child(line.text.clone())
-                            .into_any_element()
-                    };
-                    rows.push(
-                        v_flex()
-                            .id(("lyric", i))
-                            .py_3()
-                            .px_3()
-                            .gap_1()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ink.opacity(0.06)))
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |s, cx| s.seek(Duration::from_millis(at), cx))
+                            .id(("lyric-line", i))
+                            .absolute()
+                            .left(px(origin_x))
+                            .top(px(screen_y.round()))
+                            .w(px(vocal_max_w))
+                            .h(px(hit_h))
+                            .when(clickable, |d| {
+                                d.cursor_pointer()
+                                    .on_hover(move |hovered, _, cx| {
+                                        view_hov.update(cx, |this, cx| {
+                                            if *hovered {
+                                                if this.lyrics.hovered_line != Some(i) {
+                                                    this.lyrics.hovered_line = Some(i);
+                                                    cx.notify();
+                                                }
+                                            } else if this.lyrics.hovered_line == Some(i) {
+                                                this.lyrics.hovered_line = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        view_down.update(cx, |this, cx| {
+                                            this.lyrics.animator.set_pressed_line(Some(i));
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                                        view_up.update(cx, |this, cx| {
+                                            this.lyrics.animator.set_pressed_line(None);
+                                            this.lyrics.animator.commit_line_seek(i);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        state_click.update(cx, |s, cx| {
+                                            s.seek(Duration::from_millis(at_ms), cx)
+                                        });
+                                    })
                             })
-                            .child(text_el)
-                            .when_some(
-                                show_romaji.then(|| line.romaji.clone()).flatten(),
-                                |d, rm| {
-                                    d.child(
-                                        div()
-                                            .text_size(fs * 0.56)
-                                            .text_color(ink.opacity(if is_active {
-                                                0.66
-                                            } else {
-                                                (dim_opacity * 0.62).max(0.12)
-                                            }))
-                                            .child(rm),
-                                    )
-                                },
-                            )
-                            .when_some(
-                                show_translation.then(|| line.translation.clone()).flatten(),
-                                |d, tr| {
-                                    d.child(
-                                        div()
-                                            .text_size(fs * 0.62)
-                                            .text_color(ink.opacity(if is_active {
-                                                0.78
-                                            } else {
-                                                (dim_opacity * 0.72).max(0.14)
-                                            }))
-                                            .child(tr),
-                                    )
-                                },
-                            )
                             .into_any_element(),
                     );
                 }
+
+                self.lyrics.flush_retired(cx);
+
+                if active_tab == NowTab::Lyrics
+                    && (playing
+                        || self.lyrics.reveal_progress < 1.0
+                        || self.lyrics.animator.has_animating_springs()
+                        || self.lyrics.animator.is_user_scrolling())
+                {
+                    window.request_animation_frame();
+                }
+
+                let view_wheel = cx.entity().clone();
                 div()
-                    .id("lyrics-scroll")
+                    .id("lyrics-stage")
+                    .relative()
                     .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.lyrics.handle)
-                    .child(div().h((viewport_h * 0.08).clamp(sz(24.), sz(56.))))
-                    .children(rows)
-                    .child(div().h(viewport_h * 0.55))
+                    .overflow_hidden()
+                    .on_scroll(move |event, _, cx| {
+                        let dy = event.delta.pixel_delta(px(22.)).y.as_f32();
+                        if dy.abs() > 0.01 {
+                            cx.stop_propagation();
+                            view_wheel.update(cx, |this, cx| {
+                                this.lyrics.animator.on_user_wheel(dy);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child(div().absolute().inset_0().children(visual_layers))
+                    .children(hit_targets)
                     .into_any_element()
             }
             Load::Loading | Load::Idle => div()
@@ -634,7 +964,7 @@ impl MonoApp {
                 .into_any_element(),
             _ => div()
                 .text_color(ink.opacity(0.5))
-                .text_size(fs)
+                .text_size(fs * 0.72)
                 .child(t!("lyrics.instrumental"))
                 .into_any_element(),
         };
@@ -682,16 +1012,18 @@ impl MonoApp {
                 h_flex()
                     .relative()
                     .size_full()
-                    .pb(player_bar_height() + bottom_gap)
-                    .pt(title_bar_height() + top_gap)
+                    .pb(player_bar_height())
+                    .pt(title_bar_height())
                     .px(horizontal_inset)
                     .gap(column_gap)
-                    // Left: centered artwork + aligned track title / artist·album / like button
+                    // Left: optically centered artwork + aligned track title / artist·album / like button
                     .child(
                         v_flex()
                             .w(left_col_w)
                             .flex_none()
                             .h_full()
+                            .pt(top_gap)
+                            .pb(bottom_gap)
                             .items_center()
                             .relative()
                             .left(((vw - left_col_w) * 0.5 - horizontal_inset) * slide)
@@ -1221,9 +1553,7 @@ fn lyric_tools(
                     .text_xs()
                     .cursor_pointer()
                     .when(show_translation, |el| {
-                        el.bg(ink.opacity(0.18))
-                            .text_color(ink)
-                            .font_semibold()
+                        el.bg(ink.opacity(0.18)).text_color(ink).font_semibold()
                     })
                     .when(!show_translation, |el| {
                         el.text_color(ink.opacity(0.60))
@@ -1245,9 +1575,7 @@ fn lyric_tools(
                     .text_xs()
                     .cursor_pointer()
                     .when(show_romaji, |el| {
-                        el.bg(ink.opacity(0.18))
-                            .text_color(ink)
-                            .font_semibold()
+                        el.bg(ink.opacity(0.18)).text_color(ink).font_semibold()
                     })
                     .when(!show_romaji, |el| {
                         el.text_color(ink.opacity(0.60))
@@ -1288,13 +1616,9 @@ fn lyric_tools(
                         .text_xs()
                         .cursor_pointer()
                         .when(lyric_offset_ms != 0, |el| {
-                            el.bg(ink.opacity(0.18))
-                                .text_color(ink)
-                                .font_semibold()
+                            el.bg(ink.opacity(0.18)).text_color(ink).font_semibold()
                         })
-                        .when(lyric_offset_ms == 0, |el| {
-                            el.text_color(ink.opacity(0.5))
-                        })
+                        .when(lyric_offset_ms == 0, |el| el.text_color(ink.opacity(0.5)))
                         .on_click(move |_, _, cx| {
                             st_reset.update(cx, |s, cx| s.reset_lyric_offset(cx))
                         })
@@ -1387,162 +1711,275 @@ fn render_chapters_column(
         .into_any_element()
 }
 
-/// Render a single word/syllable of the active lyric line using GPUI's native
-/// text shaping (`ShapedLine`) and `with_content_mask` pixel clipping.
-///
-/// Produces a smooth, jitter-free left-to-right feathered glow sweep and a
-/// subtle upward float as each syllable is sung (Apple Music style).
-fn render_word_sweep(
-    ink: Hsla,
-    raw_text: &str,
-    progress: f32,
-    font: &Font,
-    font_size: Pixels,
-    line_height: Pixels,
-    window: &mut Window,
+fn paint_subpixel_image(
+    frame: Arc<RenderImage>,
+    rel_x: f32,
+    rel_y: f32,
+    w: f32,
+    h: f32,
+    opacity: f32,
 ) -> AnyElement {
-    let clean: SharedString = if raw_text.contains(['\r', '\n']) {
-        raw_text.replace(['\r', '\n'], " ").into()
-    } else {
-        raw_text.to_string().into()
-    };
-    let len = clean.len();
-    let make_run = |color: Hsla| TextRun {
-        len,
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-
-    let p = progress.clamp(0.0, 1.0);
-    let base_line = window.text_system().shape_line(
-        clean.clone(),
-        font_size,
-        &[make_run(ink.opacity(0.28))],
-        None,
-    );
-    let width = base_line.width();
-    let top_pad = sz(4.);
-    let total_h = line_height + top_pad;
-    // Ease-out gentle upward float as the syllable is sung.
-    let lift_y = sz(2.5) * (1.0 - (1.0 - p).powi(3));
-
-    if p <= 0.0 {
-        return canvas(
-            |_, _, _| {},
-            move |bounds, _, window, cx| {
-                let origin = point(bounds.origin.x, bounds.origin.y + top_pad);
-                let _ = base_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-            },
+    div()
+        .absolute()
+        .inset_0()
+        .opacity(opacity.clamp(0.0, 1.0))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let img_bounds = Bounds {
+                        origin: point(bounds.origin.x + px(rel_x), bounds.origin.y + px(rel_y)),
+                        size: size(px(w), px(h)),
+                    };
+                    let _ = window.paint_image(
+                        img_bounds,
+                        img_bounds,
+                        Corners::default(),
+                        frame.clone(),
+                        0,
+                        false,
+                    );
+                },
+            )
+            .size_full(),
         )
-        .w(width)
-        .h(total_h)
-        .flex_none()
-        .into_any_element();
+        .into_any_element()
+}
+
+/// A single traveling lens in device pixels. Its extent depends on glyph
+/// height, so a long Latin word does not swell across its entire width.
+fn sweep_mask(
+    src: &RenderImage,
+    w: usize,
+    h: usize,
+    progress: f32,
+    rtl: bool,
+    motion: bool,
+    sung: f32,
+    upcoming: f32,
+) -> (Arc<RenderImage>, usize) {
+    let size = src.size(0);
+    let sw = size.width.0 as usize;
+    let sh = size.height.0 as usize;
+    let pixels = src.as_bytes(0).expect("cached lyric mask");
+    let radius = (h as f32 * 0.62).min(w as f32 * 0.65).max(1.0);
+    let dir = if rtl { -1.0 } else { 1.0 };
+    let center = w as f32 * 0.5 + dir * (progress - 0.5) * (w as f32 + 2.0 * radius);
+    let blur = (h as f32 * 0.10).round().max(1.0) as usize;
+    let pad = if motion { 3 * blur + 2 } else { 0 };
+    let dw = w + 2 * pad;
+    let dh = h + 2 * pad;
+    let mut out = vec![255; dw * dh * 4];
+    let mut light = vec![0.0f32; dw * dh];
+    let axis = |v: f32, n: usize| {
+        let pos = (v * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+        let lo = pos as usize;
+        (lo, (lo + 1).min(n - 1), pos - lo as f32)
+    };
+    for x in 0..dw {
+        let dx = x as f32 + 0.5 - pad as f32 - center;
+        let u = (dx / radius).abs().min(1.0);
+        let weight = if motion { (1.0 - u * u).powi(2) } else { 0.0 };
+        let inv = 1.0 / (1.0 + 0.08 * weight);
+        let (x0, x1, fx) = axis((center + dx * inv) / w as f32, sw);
+        let t = (0.5 - dir * dx / radius).clamp(0.0, 1.0);
+        let a = upcoming + (sung - upcoming) * t * t * (3.0 - 2.0 * t);
+        for y in 0..dh {
+            let dy = y as f32 + 0.5 - dh as f32 * 0.5;
+            let (y0, y1, fy) = axis(0.5 + dy * inv / h as f32, sh);
+            let sample = |row: usize| {
+                let l = pixels[(row * sw + x0) * 4 + 3] as f32;
+                let r = pixels[(row * sw + x1) * 4 + 3] as f32;
+                l + (r - l) * fx
+            };
+            let top = sample(y0);
+            let cov = top + (sample(y1) - top) * fy;
+            let i = y * dw + x;
+            out[i * 4 + 3] = (cov * a).round() as u8;
+            light[i] = cov * weight * (sung - upcoming).max(0.0) * 0.46;
+        }
     }
-
-    let lit_line =
-        window
-            .text_system()
-            .shape_line(clean.clone(), font_size, &[make_run(ink)], None);
-
-    if p >= 1.0 {
-        return canvas(
-            |_, _, _| {},
-            move |bounds, _, window, cx| {
-                let origin = point(bounds.origin.x, bounds.origin.y + top_pad - lift_y);
-                let _ = lit_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-            },
-        )
-        .w(width)
-        .h(total_h)
-        .flex_none()
-        .into_any_element();
+    // Two separable box passes form a soft tent kernel. Use this frame's
+    // deformed coverage so there is no delayed or offset duplicate glyph.
+    if motion {
+        let mut tmp = vec![0.0; light.len()];
+        for _ in 0..2 {
+            box_rows_transposed(&light, &mut tmp, dw, dh, blur);
+            box_rows_transposed(&tmp, &mut light, dh, dw, blur);
+        }
+        for (pixel, glow) in out.chunks_exact_mut(4).zip(light) {
+            let a = pixel[3] as f32;
+            pixel[3] = (a + glow * (1.0 - a / 255.0)).round() as u8;
+        }
     }
-
-    let mid1_line = window.text_system().shape_line(
-        clean.clone(),
-        font_size,
-        &[make_run(ink.opacity(0.76))],
-        None,
-    );
-    let mid2_line =
-        window
-            .text_system()
-            .shape_line(clean, font_size, &[make_run(ink.opacity(0.48))], None);
-
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
-            let origin = point(bounds.origin.x, bounds.origin.y + top_pad - lift_y);
-            // 1. Unsung dim base across the full word width.
-            let _ = base_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-
-            let w = bounds.size.width;
-            let h = bounds.size.height;
-            let sweep_x = w * p;
-            let feather = (font_size * 0.45).min(w * 0.45);
-            let step = feather * 0.5;
-
-            // 2. Pure white sung portion: [0 .. sweep_x]
-            if sweep_x > px(0.) {
-                let mask = ContentMask {
-                    bounds: Bounds {
-                        origin: bounds.origin,
-                        size: size(sweep_x, h),
-                    },
-                };
-                window.with_content_mask(Some(mask), |window| {
-                    let _ = lit_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-                });
-            }
-
-            // 3. Soft feathered front edge band 1: [sweep_x .. sweep_x + step]
-            let b1_end = (sweep_x + step).min(w);
-            if b1_end > sweep_x {
-                let mask = ContentMask {
-                    bounds: Bounds {
-                        origin: point(bounds.origin.x + sweep_x, bounds.origin.y),
-                        size: size(b1_end - sweep_x, h),
-                    },
-                };
-                window.with_content_mask(Some(mask), |window| {
-                    let _ = mid1_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-                });
-            }
-
-            // 4. Soft feathered front edge band 2: [sweep_x + step .. sweep_x + feather]
-            let b2_end = (sweep_x + feather).min(w);
-            if b2_end > b1_end {
-                let mask = ContentMask {
-                    bounds: Bounds {
-                        origin: point(bounds.origin.x + b1_end, bounds.origin.y),
-                        size: size(b2_end - b1_end, h),
-                    },
-                };
-                window.with_content_mask(Some(mask), |window| {
-                    let _ = mid2_line.paint(origin, line_height, TextAlign::Left, None, window, cx);
-                });
-            }
-        },
+    let img = image::RgbaImage::from_raw(dw as u32, dh as u32, out).unwrap();
+    (
+        Arc::new(RenderImage::new(vec![image::Frame::new(img)])),
+        pad,
     )
-    .w(width)
-    .h(total_h)
-    .flex_none()
-    .into_any_element()
+}
+
+fn box_rows_transposed(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let norm = 1.0 / (2 * r + 1) as f32;
+    for (y, row) in src.chunks_exact(w).enumerate() {
+        let mut sum: f32 = row.iter().take(r).sum();
+        for x in 0..w {
+            if x + r < w {
+                sum += row[x + r];
+            }
+            if x > r {
+                sum -= row[x - r - 1];
+            }
+            dst[x * h + y] = sum * norm;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_gpu_karaoke_words(
+    layers: &mut Vec<AnyElement>,
+    retired: &mut Vec<Arc<RenderImage>>,
+    dpi: f32,
+    words: &[SharpWordTex],
+    units: &[super::lyrics_engine::LyricCharUnit],
+    t_sweep: f64,
+    is_rtl: bool,
+    reduce_motion: bool,
+    allow_emphasis: bool,
+    sung_a: f32,
+    up_a: f32,
+    combined_scale: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    origin_x: f32,
+    screen_y: f32,
+) {
+    for word in words {
+        let Some(cu) = units.get(word.unit_idx) else {
+            continue;
+        };
+        let prog = cu.sweep_progress(t_sweep);
+        let cx_local = word.x_dip + word.w_dip * 0.5;
+        let cy_local = word.y_dip + word.h_dip * 0.5;
+        let cx_line = origin_x + pivot_x + (cx_local - pivot_x) * combined_scale;
+        let cy_line = screen_y + pivot_y + (cy_local - pivot_y) * combined_scale;
+        let grid = super::motion::PixelGrid::new(dpi);
+        let horizontal = grid.centered(cx_line, word.w_dip * combined_scale);
+        let vertical = grid.centered(cy_line, word.h_dip * combined_scale);
+        let (x, y) = (horizontal.origin, vertical.origin);
+        let (w, h) = (horizontal.extent, vertical.extent);
+        if prog <= 0.0 || prog >= 1.0 {
+            layers.push(paint_subpixel_image(
+                word.img.clone(),
+                x,
+                y,
+                w,
+                h,
+                if prog >= 1.0 { sung_a } else { up_a },
+            ));
+            continue;
+        }
+        let (img, pad) = sweep_mask(
+            &word.img,
+            (w * dpi).round() as usize,
+            (h * dpi).round() as usize,
+            prog,
+            is_rtl,
+            allow_emphasis && !reduce_motion,
+            sung_a,
+            up_a,
+        );
+        retired.push(img.clone());
+        let pad = pad as f32 / dpi;
+        layers.push(paint_subpixel_image(
+            img,
+            x - pad,
+            y - pad,
+            w + 2.0 * pad,
+            h + 2.0 * pad,
+            1.0,
+        ));
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LyricsLayout, has_lyric_content};
+    use super::{LyricsLayout, RenderImage, has_lyric_content, sweep_mask};
+
+    #[test]
+    fn sweep_grows_only_local_strokes_and_returns_to_rest() {
+        let mut mask = image::RgbaImage::new(192, 64);
+        for y in 8..56 {
+            for x in 4..188 {
+                mask.put_pixel(x, y, image::Rgba([255; 4]));
+            }
+        }
+        let src = RenderImage::new(vec![image::Frame::new(mask)]);
+        for width in [47, 59, 71, 94] {
+            let sample = |p, rtl, motion| {
+                let (img, pad) = sweep_mask(&src, width * 3, width, p, rtl, motion, 1.0, 1.0);
+                let col = |x: usize| {
+                    let mut mass = 0.0;
+                    let mut moment = 0.0;
+                    for (y, row) in img
+                        .as_bytes(0)
+                        .unwrap()
+                        .chunks_exact((width * 3 + 2 * pad) * 4)
+                        .enumerate()
+                    {
+                        let a = row[(x + pad) * 4 + 3] as f32 / 255.0;
+                        mass += a;
+                        moment += (y as f32 + 0.5) * a;
+                    }
+                    assert!((moment / mass - (width as f32 * 0.5 + pad as f32)).abs() < 0.01);
+                    mass
+                };
+                [
+                    col(width / 2),
+                    col(3 * width / 2),
+                    col(3 * width - 1 - width / 2),
+                ]
+            };
+            let rest = sample(0.0, false, true);
+            assert_eq!(rest, sample(1.0, false, true));
+            assert_eq!(rest, sample(0.5, false, false));
+            let left = sample(0.265, false, true);
+            let right = sample(0.265, true, true);
+            let middle = sample(0.5, false, true);
+            assert!(left[0] > rest[0] + 1.0 && right[2] > rest[2] + 1.0);
+            assert_eq!(left[2], rest[2]);
+            assert_eq!(middle[0], rest[0]);
+            assert!(middle[1] > rest[1] + 1.0);
+            assert!((left[0] - right[2]).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn glow_is_local_and_clears_at_both_ends() {
+        let mut mask = image::RgbaImage::new(120, 40);
+        for y in 6..34 {
+            for x in 3..117 {
+                mask.put_pixel(x, y, image::Rgba([255; 4]));
+            }
+        }
+        let src = RenderImage::new(vec![image::Frame::new(mask)]);
+        for p in [0.0, 0.5, 1.0] {
+            let (img, pad) = sweep_mask(&src, 120, 40, p, false, true, 1.0, 0.4);
+            let alpha = |x: usize| {
+                img.as_bytes(0).unwrap()[((pad + 2) * (120 + 2 * pad) + pad + x) * 4 + 3]
+            };
+            assert_eq!(alpha(10usize), 0);
+            assert_eq!(alpha(60usize) > 0, p == 0.5);
+        }
+    }
 
     #[test]
     fn instrumental_notice_does_not_reserve_a_lyrics_column() {
         assert!(!has_lyric_content(["", "纯音乐，请欣赏", " "].into_iter()));
         assert!(!has_lyric_content(["纯音乐, 请欣赏。"].into_iter()));
-        assert!(has_lyric_content(["纯音乐，请欣赏", "Someone in the crowd"].into_iter()));
+        assert!(has_lyric_content(
+            ["纯音乐，请欣赏", "Someone in the crowd"].into_iter()
+        ));
         assert!(has_lyric_content(["纯音乐响起"].into_iter()));
     }
 
@@ -1568,8 +2005,7 @@ mod tests {
         for (vw, page_h, ui_scale, has_chapter) in cases {
             let avail_h = (page_h - 140. * ui_scale).max(200. * ui_scale);
             let l = LyricsLayout::compute(vw, avail_h, ui_scale, has_chapter);
-            let used_w =
-                l.left_col_w.as_f32() + l.column_gap.as_f32() + l.right_col_w.as_f32();
+            let used_w = l.left_col_w.as_f32() + l.column_gap.as_f32() + l.right_col_w.as_f32();
 
             // Outer padding is always preserved and columns never overflow viewport width.
             assert!(

@@ -53,6 +53,7 @@ raw-window-handle = "0.6"
 wgpu = "30.0.1"
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "0.4"
+cosmic-text = "0.19"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

@@ -20,10 +20,55 @@ use crate::backdrop::BackdropPalette;
 pub const WGSL_SOURCE: &str = include_str!("../shaders/backdrop.wgsl");
 /// Single cross-platform WGSL shader source for the interactive 3D skeuomorphic crystal cover.
 pub const CRYSTAL_WGSL_SOURCE: &str = include_str!("../shaders/crystal.wgsl");
+/// Single cross-platform WGSL shader source for the unified lyrics bloom, blur, and fade pipeline.
+pub const LYRICS_WGSL_SOURCE: &str = include_str!("../shaders/lyrics.wgsl");
+
+/// Parameters for rendering a single lyric line through the cross-platform WGSL shader.
+#[derive(Clone, Copy, Debug)]
+pub struct LyricsGpuParams {
+    /// Outer bloom sigma (active mode) or line depth-of-field blur sigma (inactive mode).
+    pub sigma_a: f32,
+    /// Inner tight halo sigma (active mode).
+    pub sigma_b: f32,
+    pub outer_alpha: f32,
+    pub inner_alpha: f32,
+    /// `false` = active line (dual-sigma bloom + foreground); `true` = inactive blurred line.
+    pub is_blurred_line: bool,
+    /// Optional `[fade_top_local, fade_bot_local, top_fade_dip, bot_fade_dip]`.
+    pub fade: Option<[f32; 4]>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LyricsUniforms {
+    u_size_sigma: [f32; 4],
+    u_bloom_mode: [f32; 4],
+    u_fade: [f32; 4],
+    u_pass: [f32; 4],
+}
+
+struct LyricsTargetSet {
+    alloc_w: u32,
+    alloc_h: u32,
+    tex_src: wgpu::Texture,
+    _view_src: wgpu::TextureView,
+    _tex_tmp: wgpu::Texture,
+    view_tmp: wgpu::TextureView,
+    _tex_bloom: wgpu::Texture,
+    view_bloom: wgpu::TextureView,
+    tex_out: wgpu::Texture,
+    view_out: wgpu::TextureView,
+    bg_blur_h: wgpu::BindGroup,
+    bg_blur_v: wgpu::BindGroup,
+    bg_comp: wgpu::BindGroup,
+    staging: wgpu::Buffer,
+    padded_bytes_per_row: u32,
+}
 
 /// Parameters for rendering a single frame of the 3D skeuomorphic crystal cover.
 #[derive(Clone, Copy, Debug)]
 pub struct CrystalRenderParams {
+    pub overscan: f32,
     /// 3x3 crystal-to-world rotation matrix in row-major order.
     pub rot: [[f32; 3]; 3],
     /// `false` = rounded beveled crystal slab; `true` = beveled crystal medallion/disc.
@@ -49,6 +94,7 @@ pub struct CrystalRenderParams {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CrystalUniforms {
+    projection: [f32; 4],
     rot_row0: [f32; 4],
     rot_row1: [f32; 4],
     rot_row2: [f32; 4],
@@ -123,6 +169,13 @@ struct WgpuFxEngine {
     pipeline_crystal: wgpu::RenderPipeline,
     crystal_target: Option<CrystalTarget>,
     crystal_cover: Option<CrystalCoverTex>,
+    lyrics_bgl: wgpu::BindGroupLayout,
+    lyrics_ub_h: wgpu::Buffer,
+    lyrics_ub_v: wgpu::Buffer,
+    lyrics_ub_comp: wgpu::Buffer,
+    pipeline_lyrics_blur: wgpu::RenderPipeline,
+    pipeline_lyrics_comp: wgpu::RenderPipeline,
+    lyrics_target_pool: Vec<LyricsTargetSet>,
 }
 
 static ENGINE: OnceLock<Option<Mutex<WgpuFxEngine>>> = OnceLock::new();
@@ -366,6 +419,80 @@ fn create_engine() -> Option<WgpuFxEngine> {
         "ps_crystal_cover",
     );
 
+    let lyrics_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("mono-lyrics-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(LYRICS_WGSL_SOURCE.into()),
+    });
+    let lyrics_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("mono-lyrics-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let lyrics_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("mono-lyrics-layout"),
+        bind_group_layouts: &[Some(&lyrics_bgl)],
+        immediate_size: 0,
+    });
+    let lyrics_ub_desc = |label| wgpu::BufferDescriptor {
+        label: Some(label),
+        size: std::mem::size_of::<LyricsUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    };
+    let lyrics_ub_h = device.create_buffer(&lyrics_ub_desc("mono-lyrics-ub-h"));
+    let lyrics_ub_v = device.create_buffer(&lyrics_ub_desc("mono-lyrics-ub-v"));
+    let lyrics_ub_comp = device.create_buffer(&lyrics_ub_desc("mono-lyrics-ub-comp"));
+    let pipeline_lyrics_blur = create_pipeline(
+        &device,
+        "mono-lyrics-blur-pipeline",
+        &lyrics_layout,
+        &lyrics_shader,
+        "ps_lyrics_blur",
+    );
+    let pipeline_lyrics_comp = create_pipeline(
+        &device,
+        "mono-lyrics-comp-pipeline",
+        &lyrics_layout,
+        &lyrics_shader,
+        "ps_lyrics_composite",
+    );
+
     Some(WgpuFxEngine {
         device,
         queue,
@@ -382,6 +509,13 @@ fn create_engine() -> Option<WgpuFxEngine> {
         pipeline_crystal,
         crystal_target: None,
         crystal_cover: None,
+        lyrics_bgl,
+        lyrics_ub_h,
+        lyrics_ub_v,
+        lyrics_ub_comp,
+        pipeline_lyrics_blur,
+        pipeline_lyrics_comp,
+        lyrics_target_pool: Vec::new(),
     })
 }
 
@@ -899,6 +1033,10 @@ pub fn render_ambient_wave(
     eng.readback_buffer(&targets.staging_mesh, width, height, padded)
 }
 
+// Extend the render target and the displayed quad by the same fixed
+// factor. This preserves the original perspective at every rotation.
+pub const CRYSTAL_OVERSCAN: f32 = 1.25;
+
 /// Render a 3D skeuomorphic optical crystal cover into a transparent BGRA8 buffer.
 ///
 /// `cover` is `Some((cache_key, width, height, bgra_pixels))` when album art is ready;
@@ -917,6 +1055,7 @@ pub fn render_crystal_cover(
     eng.ensure_crystal_cover(cover);
 
     let uniforms = CrystalUniforms {
+        projection: [2.16 / params.overscan.max(1.0), 0.04, 0.0, 0.0],
         rot_row0: [
             params.rot[0][0],
             params.rot[0][1],
@@ -982,6 +1121,198 @@ pub fn render_crystal_cover(
     eng.readback_buffer(&target.staging, width, height, padded)
 }
 
+impl WgpuFxEngine {
+    fn acquire_lyrics_target(&mut self, width: u32, height: u32) -> usize {
+        if let Some(pos) = self
+            .lyrics_target_pool
+            .iter()
+            .position(|t| t.alloc_w == width && t.alloc_h == height)
+        {
+            return pos;
+        }
+        let desc = |label, extra_usage: wgpu::TextureUsages| wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: extra_usage,
+            view_formats: &[],
+        };
+        let rt_bind = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING;
+        let tex_src = self.device.create_texture(&desc(
+            "mono-lyrics-src",
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        ));
+        let tex_tmp = self.device.create_texture(&desc("mono-lyrics-tmp", rt_bind));
+        let tex_bloom = self.device.create_texture(&desc("mono-lyrics-bloom", rt_bind));
+        let tex_out = self.device.create_texture(&desc(
+            "mono-lyrics-out",
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        ));
+        let view_src = tex_src.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_tmp = tex_tmp.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_bloom = tex_bloom.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_out = tex_out.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let make_bg = |label, ub: &wgpu::Buffer, bloom_view: &wgpu::TextureView| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &self.lyrics_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: ub.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view_src),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(bloom_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            })
+        };
+        let bg_blur_h = make_bg("mono-lyrics-bg-h", &self.lyrics_ub_h, &view_bloom);
+        let bg_blur_v = make_bg("mono-lyrics-bg-v", &self.lyrics_ub_v, &view_tmp);
+        let bg_comp = make_bg("mono-lyrics-bg-comp", &self.lyrics_ub_comp, &view_bloom);
+
+        let padded_bytes_per_row = align_bytes_per_row(width);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mono-lyrics-staging"),
+            size: (padded_bytes_per_row as u64) * (height as u64),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let entry = LyricsTargetSet {
+            alloc_w: width,
+            alloc_h: height,
+            tex_src,
+            _view_src: view_src,
+            _tex_tmp: tex_tmp,
+            view_tmp,
+            _tex_bloom: tex_bloom,
+            view_bloom,
+            tex_out,
+            view_out,
+            bg_blur_h,
+            bg_blur_v,
+            bg_comp,
+            staging,
+            padded_bytes_per_row,
+        };
+        if self.lyrics_target_pool.len() >= 8 {
+            self.lyrics_target_pool.remove(0);
+        }
+        self.lyrics_target_pool.push(entry);
+        self.lyrics_target_pool.len() - 1
+    }
+}
+
+/// Render a single lyric line through the unified cross-platform WGSL pipeline
+/// (dual-sigma optical bloom, depth-of-field Gaussian blur, and cubic smoothstep
+/// vertical edge fade). `src_bgra` packs `[0, emission_alpha, fg_alpha, 255]`.
+pub fn render_lyrics_line(
+    width: u32,
+    height: u32,
+    src_bgra: &[u8],
+    params: &LyricsGpuParams,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || src_bgra.len() != (width as usize) * (height as usize) * 4 {
+        return None;
+    }
+    let mut eng = engine()?.lock();
+    let slot = eng.acquire_lyrics_target(width, height);
+    let target_src = &eng.lyrics_target_pool[slot].tex_src;
+    eng.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: target_src,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        src_bgra,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    let (has_fade, fade_vec) = match params.fade {
+        Some(f) => (1.0, f),
+        None => (0.0, [0.0, height as f32, 1.0, 1.0]),
+    };
+    let mode = if params.is_blurred_line { 1.0 } else { 0.0 };
+    let base_bloom = [params.outer_alpha, params.inner_alpha, mode, has_fade];
+    let size_sigma = [width as f32, height as f32, params.sigma_a, params.sigma_b];
+    let src_ch = if params.is_blurred_line { 1.0 } else { 0.0 };
+
+    let ub_h = LyricsUniforms {
+        u_size_sigma: size_sigma,
+        u_bloom_mode: base_bloom,
+        u_fade: fade_vec,
+        u_pass: [1.0, 0.0, src_ch, 0.0],
+    };
+    let ub_v = LyricsUniforms {
+        u_size_sigma: size_sigma,
+        u_bloom_mode: base_bloom,
+        u_fade: fade_vec,
+        u_pass: [0.0, 1.0, src_ch, 0.0],
+    };
+    let ub_comp = LyricsUniforms {
+        u_size_sigma: size_sigma,
+        u_bloom_mode: base_bloom,
+        u_fade: fade_vec,
+        u_pass: [0.0, 0.0, src_ch, 0.0],
+    };
+    eng.queue
+        .write_buffer(&eng.lyrics_ub_h, 0, bytemuck::bytes_of(&ub_h));
+    eng.queue
+        .write_buffer(&eng.lyrics_ub_v, 0, bytemuck::bytes_of(&ub_v));
+    eng.queue
+        .write_buffer(&eng.lyrics_ub_comp, 0, bytemuck::bytes_of(&ub_comp));
+
+    let t = &eng.lyrics_target_pool[slot];
+    let padded = t.padded_bytes_per_row;
+    let mut encoder = eng
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mono-lyrics-encoder"),
+        });
+
+    WgpuFxEngine::record_pass(&mut encoder, &t.view_tmp, &eng.pipeline_lyrics_blur, &t.bg_blur_h);
+    WgpuFxEngine::record_pass(&mut encoder, &t.view_bloom, &eng.pipeline_lyrics_blur, &t.bg_blur_v);
+    WgpuFxEngine::record_pass(&mut encoder, &t.view_out, &eng.pipeline_lyrics_comp, &t.bg_comp);
+    WgpuFxEngine::record_copy_to_staging(
+        &mut encoder,
+        &t.tex_out,
+        &t.staging,
+        width,
+        height,
+        padded,
+    );
+    eng.queue.submit(std::iter::once(encoder.finish()));
+    eng.readback_buffer(&t.staging, width, height, padded)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,6 +1371,7 @@ mod tests {
 
         // 3D crystal cover shader compiles and renders a transparent-backed crystal block.
         let mut glass_params = CrystalRenderParams {
+                overscan: 1.0,
                 rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 round_shape: false,
                 content_mode: 1,
@@ -1060,10 +1392,30 @@ mod tests {
         assert!(glass.chunks_exact(4).any(|p| p[3] > face + 30));
         assert_eq!(glass[3], 0);
 
+        // At full beat and oblique yaw the near corners must fit inside the
+        // expanded render target. Ignore the translucent floor reflection.
+        glass_params.overscan = CRYSTAL_OVERSCAN;
+        glass_params.content_mode = 1;
+        glass_params.audio_fx = [1.0; 4];
+        glass_params.drag_offset = [0.04, -0.05];
+        for angle in (0..360).step_by(15) {
+            let (sn, cs) = (angle as f32).to_radians().sin_cos();
+            glass_params.rot = [[cs, 0., sn], [0., 1., 0.], [-sn, 0., cs]];
+            let frame = render_crystal_cover(128, 128, &glass_params, None).unwrap();
+            assert_eq!(frame[(64*128+64)*4+3], 255);
+            for (i, pixel) in frame.chunks_exact(4).enumerate() {
+                if pixel[3] > 240 {
+                    assert!((2..126).contains(&(i%128)) && (2..126).contains(&(i/128)),
+                        "crystal reached render target edge at {angle} degrees");
+                }
+            }
+        }
+
         let crystal = render_crystal_cover(
             128,
             128,
             &CrystalRenderParams {
+                overscan: 1.0,
                 rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
                 round_shape: false,
                 content_mode: 1,
@@ -1087,5 +1439,54 @@ mod tests {
         );
         let center = (64 * 128 + 64) * 4;
         assert_eq!(crystal[center + 3], 255, "center of crystal must be opaque");
+
+        // Unified cross-platform lyrics WGSL shader: dual-sigma bloom, DoF blur, and edge fade.
+        let lw = 128u32;
+        let lh = 96u32;
+        let mut src = vec![0u8; (lw * lh * 4) as usize];
+        for y in 40..56 {
+            for x in 48..80 {
+                let i = ((y * lw + x) * 4) as usize;
+                src[i + 1] = 220; // emission (.g)
+                src[i + 2] = 255; // crisp fg (.r)
+                src[i + 3] = 255;
+            }
+        }
+        let active_out = render_lyrics_line(
+            lw,
+            lh,
+            &src,
+            &LyricsGpuParams {
+                sigma_a: 10.0,
+                sigma_b: 4.5,
+                outer_alpha: 0.35,
+                inner_alpha: 0.25,
+                is_blurred_line: false,
+                fade: Some([0.0, lh as f32, 20.0, 20.0]),
+            },
+        )
+        .expect("wgpu active lyrics bloom pass must succeed");
+        assert_eq!(active_out.len(), src.len());
+        // Center stays crisp white, and halo spills outside the glyph box.
+        assert!(active_out[((48 * lw + 64) * 4 + 3) as usize] > 240);
+        assert!(active_out[((36 * lw + 64) * 4 + 3) as usize] > 10);
+        // Top fade apron reaches zero alpha.
+        assert_eq!(active_out[3], 0);
+
+        let blurred_out = render_lyrics_line(
+            lw,
+            lh,
+            &src,
+            &LyricsGpuParams {
+                sigma_a: 4.0,
+                sigma_b: 0.0,
+                outer_alpha: 0.0,
+                inner_alpha: 0.0,
+                is_blurred_line: true,
+                fade: None,
+            },
+        )
+        .expect("wgpu inactive blurred lyrics pass must succeed");
+        assert!(blurred_out[((37 * lw + 64) * 4 + 3) as usize] > 15);
     }
 }

@@ -849,6 +849,7 @@ impl Render for CrystalCoverView {
             };
 
             let render_params = CrystalRenderParams {
+                overscan: if self.spec.face_front { crate::gpu_fx::CRYSTAL_OVERSCAN } else { 1.0 },
                 rot: final_rot,
                 round_shape: self.spec.round_shape,
                 content_mode,
