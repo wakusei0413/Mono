@@ -8,7 +8,7 @@ the current track. A short playback interruption is possible.
 
 ```text
 mono-cli providers
-mono-cli search piano --provider qqmusic --limit 5
+mono-cli search piano --provider netease --limit 5
 mono-cli play PROVIDER:ID
 mono-cli play first.wav "second song.flac"
 mono-cli queue list
@@ -52,11 +52,11 @@ These commands read an existing Mono database without starting Desktop or
 ```text
 mono-cli accounts list
 mono-cli likes list --provider netease --limit 5
-mono-cli playlists list --provider spotify
+mono-cli playlists list --provider bilibili
 mono-cli playlists tracks PROVIDER:ID --offset 20
 mono-cli history list --limit 10
 mono-cli stats tracks
-mono-cli stats artists --provider qqmusic
+mono-cli stats artists --provider netease
 ```
 
 Use `data.next_offset` until null. Limits are 1..100 (default 20).
@@ -101,6 +101,27 @@ Rates use natural endings plus manual skips as denominator (null if none).
 Completion requires natural end and at least 90% of known duration played;
 quick skips are manual switches under 30s. Shutdown, stop and errors
 are excluded from rates. Very short plays between polls may be missed.
+
+## Analyze favorites from an agent
+
+```text
+mono-cli listening likes --provider netease
+mono-cli listening likes --provider netease --days 30 --min-ms 30000 --all
+mono-cli listening likes --help
+```
+
+This read-only report joins current cached likes to Mono history and logged
+plays by provider-qualified `ref`. Check `sources` for snapshot timestamps and
+`partial` / `recording_since_ms` for journal coverage. Missing cache metadata
+can leave names unknown. Collection duration sums known positive durations.
+History counts include starts across all available local history. Only
+`totals`, rates, unique/repeat plays and each track's `window` use the time
+and minimum-duration filters. Null history or window means no matching record.
+The first 20 likes are ordered by measured time (treating missing events as 0)
+then history starts, with zero-ms events ahead of completely unobserved likes
+at the end. Summary counts span every page.
+Use `--all` instead of pagination for a single export. The existing
+`listening tracks` view returns both `ref` and its original `key`.
 
 ## Building another frontend
 

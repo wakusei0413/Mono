@@ -174,29 +174,77 @@ pub fn report(args: &[&str]) -> Result<Value> {
     let mut limit = 20usize;
     let mut offset = 0usize;
     let mut min = 0u64;
+    let mut all = false;
+    let mut saw_limit = false;
+    let mut saw_offset = false;
     let (view, opts) = args
         .split_first()
-        .context("expected summary, events, tracks, artists or providers")?;
-    for pair in opts.chunks(2) {
-        match pair {
-            ["--days", n] => days = Some(n.parse::<u64>()?),
-            ["--from-ms", n] => from = Some(n.parse::<u64>()?),
-            ["--to-ms", n] => to = Some(n.parse::<u64>()?),
-            ["--provider", p] => {
-                provider = Some(ProviderId::from_enabled_key(p).context("unknown provider")?)
+        .context("expected summary, events, tracks, artists, providers or likes")?;
+    ensure!(
+        matches!(
+            *view,
+            "summary" | "events" | "tracks" | "artists" | "providers" | "likes"
+        ),
+        "unknown listening view"
+    );
+    let mut iter = opts.iter().copied();
+    while let Some(flag) = iter.next() {
+        match flag {
+            "--all" => {
+                ensure!(*view == "likes", "--all is only supported for listening likes");
+                ensure!(!all, "duplicate --all option");
+                all = true;
             }
-            ["--limit", n] => limit = n.parse()?,
-            ["--offset", n] => offset = n.parse()?,
-            ["--min-ms", n] => min = n.parse()?,
+            "--days" => {
+                let n = iter
+                    .next()
+                    .context("missing value for --days")?;
+                days = Some(n.parse::<u64>()?);
+            }
+            "--from-ms" => {
+                let n = iter
+                    .next()
+                    .context("missing value for --from-ms")?;
+                from = Some(n.parse::<u64>()?);
+            }
+            "--to-ms" => {
+                let n = iter
+                    .next()
+                    .context("missing value for --to-ms")?;
+                to = Some(n.parse::<u64>()?);
+            }
+            "--provider" => {
+                let p = iter
+                    .next()
+                    .context("missing value for --provider")?;
+                provider = Some(ProviderId::from_enabled_key(p).context("unknown provider")?);
+            }
+            "--limit" => {
+                let n = iter
+                    .next()
+                    .context("missing value for --limit")?;
+                limit = n.parse()?;
+                saw_limit = true;
+            }
+            "--offset" => {
+                let n = iter
+                    .next()
+                    .context("missing value for --offset")?;
+                offset = n.parse()?;
+                saw_offset = true;
+            }
+            "--min-ms" => {
+                let n = iter
+                    .next()
+                    .context("missing value for --min-ms")?;
+                min = n.parse()?;
+            }
             _ => anyhow::bail!("invalid listening option; see --help"),
         }
     }
     ensure!(
-        matches!(
-            *view,
-            "summary" | "events" | "tracks" | "artists" | "providers"
-        ),
-        "unknown listening view"
+        !all || (!saw_limit && !saw_offset),
+        "--all conflicts with --limit and --offset"
     );
     ensure!(
         days.is_none() || from.is_none(),
@@ -223,7 +271,7 @@ pub fn report(args: &[&str]) -> Result<Value> {
         },
         view,
         offset,
-        limit,
+        if all { usize::MAX } else { limit },
     )
 }
 
@@ -239,8 +287,26 @@ fn analyze(db: &Database, w: Window, view: &str, offset: usize, limit: usize) ->
     let mut unique = HashSet::new();
     let mut groups = BTreeMap::<String, (String, Totals)>::new();
     let mut items = Vec::new();
+    let mut likes = if view == "likes" {
+        Some(crate::insights::read_db(
+            db,
+            crate::insights::Query::Likes,
+            w.provider,
+            usize::MAX,
+            0,
+        )?)
+    } else {
+        None
+    };
+    let liked: HashSet<_> = likes
+        .as_ref()
+        .and_then(|v| v["tracks"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["ref"].as_str())
+        .collect();
     for (id, e) in db.listens::<Listen>(w.start, w.end, w.provider)? {
-        if e.listened_ms < w.min {
+        if e.listened_ms < w.min || (view == "likes" && !liked.contains(e.reference.as_str())) {
             continue;
         }
         totals.add(&e);
@@ -253,15 +319,15 @@ fn analyze(db: &Database, w: Window, view: &str, offset: usize, limit: usize) ->
                 .add(&e)
         };
         match view {
-            "events" => {
-                if totals.plays > offset as u64 && items.len() < limit {
-                    let mut row = json!(e);
-                    row["id"] = json!(id);
-                    row["completed"] = json!(e.complete());
-                    items.push(row);
-                }
+            "events"
+                if totals.plays > offset as u64 && items.len() < limit =>
+            {
+                let mut row = json!(e);
+                row["id"] = json!(id);
+                row["completed"] = json!(e.complete());
+                items.push(row);
             }
-            "tracks" => add(&e.reference, &e.name),
+            "tracks" | "likes" => add(&e.reference, &e.name),
             "artists" => {
                 for a in e
                     .artists
@@ -285,7 +351,21 @@ fn analyze(db: &Database, w: Window, view: &str, offset: usize, limit: usize) ->
     data["skip_rate"] = json!((decided > 0).then(|| totals.skipped as f64 / decided as f64));
     data["completion_rate"] =
         json!((decided > 0).then(|| totals.completed as f64 / decided as f64));
-    if view != "summary" {
+    if let Some(ref mut snapshot) = likes {
+        let history = db
+            .history_entries(w.provider)?
+            .into_iter()
+            .map(|(t, _, n)| (format!("{}:{}", t.key.provider.key(), t.id()), n))
+            .collect();
+        data["source"] = snapshot["source"].take();
+        data["sources"] = snapshot["sources"].take();
+        let rows = std::mem::take(
+            snapshot["tracks"]
+                .as_array_mut()
+                .context("missing likes tracks")?,
+        );
+        join_likes(&mut data, rows, history, groups, offset, limit);
+    } else if view != "summary" {
         let total = if view == "events" {
             totals.plays as usize
         } else {
@@ -296,7 +376,13 @@ fn analyze(db: &Database, w: Window, view: &str, offset: usize, limit: usize) ->
                 rows.into_iter()
                     .skip(offset)
                     .take(limit)
-                    .map(|(key, (name, t))| json!({"key":key,"name":name,"totals":t})),
+                    .map(|(key, (name, t))| {
+                        let mut row = json!({"key":key,"name":name,"totals":t});
+                        if view == "tracks" {
+                            row["ref"] = json!(key);
+                        }
+                        row
+                    }),
             );
             len
         };
@@ -308,10 +394,111 @@ fn analyze(db: &Database, w: Window, view: &str, offset: usize, limit: usize) ->
     Ok(data)
 }
 
+fn join_likes(
+    data: &mut Value,
+    mut rows: Vec<Value>,
+    history: BTreeMap<String, u64>,
+    mut groups: BTreeMap<String, (String, Totals)>,
+    offset: usize,
+    limit: usize,
+) {
+    let mut count = 0;
+    let mut plays = 0u64;
+    let mut duration = 0u64;
+    let mut known = 0;
+    let mut seen = HashSet::new();
+    rows.retain(|r| seen.insert(r["ref"].clone()));
+    for row in &mut rows {
+        let Some(key) = row["ref"].as_str() else {
+            continue;
+        };
+        let n = history.get(key);
+        let window = groups.remove(key).map(|(_, t)| t);
+        if let Some(n) = n {
+            count += 1;
+            plays += n;
+        }
+        if let Some(ms) = row["duration_ms"].as_u64().filter(|ms| *ms > 0) {
+            duration = duration.saturating_add(ms);
+            known += 1;
+        }
+        row["history_play_count"] = json!(n);
+        row["window"] = json!(window);
+    }
+    rows.sort_by_cached_key(|r| {
+        std::cmp::Reverse((
+            r["window"]["listened_ms"].as_u64().unwrap_or(0),
+            r["history_play_count"].as_u64().unwrap_or(0),
+            r["window"].is_object(),
+        ))
+    });
+    let next = offset.saturating_add(limit);
+    data["total"] = json!(rows.len());
+    data["offset"] = json!(offset);
+    data["next_offset"] = json!((next < rows.len()).then_some(next));
+    data["history"] =
+        json!({"matched_tracks":count,"play_count":plays,"scope":"local_history_all_dates"});
+    data["collection"] = json!({"duration_ms":duration,"known_durations":known});
+    data["tracks"] = Value::Array(rows.into_iter().skip(offset).take(limit).collect());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn likes_rank_by_time_and_keep_unplayed() {
+        let rows = vec![
+            json!({"ref":"local:1"}),
+            json!({"ref":"netease:1"}),
+            json!({"ref":"local:2"}),
+            json!({"ref":"local:3"}),
+        ];
+        let mut data = json!({});
+        let history = BTreeMap::from([("local:1".into(), 10), ("local:9".into(), 99)]);
+        let groups = BTreeMap::from([
+            (
+                "netease:1".into(),
+                (
+                    String::new(),
+                    Totals {
+                        listened_ms: 1000,
+                        ..Default::default()
+                    },
+                ),
+            ),
+            (
+                "local:3".into(),
+                (
+                    String::new(),
+                    Totals {
+                        listened_ms: 0,
+                        ..Default::default()
+                    },
+                ),
+            ),
+        ]);
+        join_likes(&mut data, rows, history, groups, 0, 4);
+        assert_eq!(data["total"], 4);
+        assert!(data["next_offset"].is_null());
+        assert_eq!(data["history"]["play_count"], 10);
+        assert_eq!(data["tracks"][0]["ref"], "netease:1");
+        assert!(data["tracks"][0]["history_play_count"].is_null());
+        // A 0ms window event must not jump ahead of a track with history plays.
+        assert_eq!(data["tracks"][1]["ref"], "local:1");
+        assert_eq!(data["tracks"][2]["ref"], "local:3");
+        assert_eq!(data["tracks"][3]["ref"], "local:2");
+    }
+
+    #[test]
+    fn rejects_invalid_all_flag_combinations() {
+        assert!(report(&["likes", "--all", "--all"]).is_err());
+        assert!(report(&["likes", "--all", "--limit", "5"]).is_err());
+        assert!(report(&["likes", "--all", "--offset", "1"]).is_err());
+        assert!(report(&["tracks", "--all"]).is_err());
+        assert!(report(&["likes", "--provider", "--all"]).is_err());
+    }
     #[test]
     fn repeated_track_pause_seek_and_clear() -> Result<()> {
         let db = Database::open_in_memory()?;

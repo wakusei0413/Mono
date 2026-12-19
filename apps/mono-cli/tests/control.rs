@@ -51,6 +51,18 @@ fn control() {
     let report = run(&["listening", "summary", "--days", "3"]);
     assert_eq!(report["data"]["totals"]["plays"], 0, "{report}");
     assert_eq!(report["data"]["partial"], true);
+    assert_eq!(run(&["listening", "--help"])["ok"], true);
+    assert_eq!(run(&["listening", "likes", "--help"])["ok"], true);
+    assert_eq!(
+        run(&["listening", "likes", "--provider", "netease", "--all"])["ok"],
+        true
+    );
+    assert_eq!(
+        run(&["listening", "likes", "--all", "--limit", "5"])["ok"],
+        false
+    );
+    assert_eq!(run(&["listening", "likes", "--all", "--all"])["ok"], false);
+    assert_eq!(run(&["listening", "tracks", "--all"])["ok"], false);
     assert_eq!(run(&["listening", "events", "--days", "0"])["ok"], false);
     assert_eq!(run(&["serve"])["ok"], false);
     assert_eq!(run(&["play", "missing.wav"])["ok"], false);

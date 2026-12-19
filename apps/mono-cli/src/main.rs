@@ -6,7 +6,8 @@ use std::process::ExitCode;
 const HELP: &str = "mono-cli [--json] serve | providers | search QUERY [--provider KEY] [--limit 1..50] | play PROVIDER:ID | play FILE... | status | watch | history | library search QUERY | queue [list|jump INDEX|clear] | mode all|one|shuffle | pause | resume | next | previous | seek MILLISECONDS | volume 0..100 | shutdown
 Offline: accounts list | likes list | playlists list | playlists tracks PROVIDER:ID | history list | stats artists | stats tracks
 Options: [--provider KEY] (except playlists tracks) [--limit 1..100] [--offset N]
-listening summary|events|tracks|artists|providers [--days N | --from-ms N] [--to-ms N] [--min-ms N] [--provider KEY] [--limit 1..100] [--offset N]";
+listening summary|events|tracks|artists|providers|likes [--days N | --from-ms N] [--to-ms N] [--min-ms N] [--provider KEY] [--all (likes only) | --limit 1..100 --offset N]
+For favorites analysis see listening likes --help";
 
 fn inspect(query: mono_runtime::insights::Query, options: &[&str]) -> Result<Value> {
     let mut provider = None;
@@ -30,6 +31,19 @@ fn run() -> Result<Value> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let cmd = match args.as_slice() {
         [] | ["--help" | "-h"] => return Ok(json!({"ok":true,"usage":HELP})),
+        ["listening", "--help" | "-h"] => {
+            return Ok(json!({"ok":true,
+            "usage":"mono-cli listening summary|events|tracks|artists|providers|likes [--days N | --from-ms N] [--to-ms N] [--min-ms N] [--provider KEY] [--all (likes only) | --limit 1..100 --offset N]",
+            "details":"See mono-cli listening likes --help for favorites analysis."}));
+        }
+        ["listening", "likes", "--help" | "-h"] => {
+            return Ok(json!({"ok":true,
+            "usage":"mono-cli listening likes [--provider KEY] [--days N | --from-ms N] [--to-ms N] [--min-ms N] [--all | --limit 1..100 --offset N]",
+            "example":"mono-cli listening likes --provider netease --days 7 --all",
+            "scope":"Current locally cached likes ranked by window listened_ms, then history_play_count. Default: 7 days, 20 rows. Summary covers all matching likes. Check partial and recording_since_ms.",
+            "history_play_count":"Local history including starts, independent of window and --min-ms. Null means no matching history.",
+            "window":"Only logged events matching time and minimum duration. Null means no matching event."}));
+        }
         ["listening", args @ ..] => {
             return Ok(json!({"ok":true,"data":mono_runtime::listening::report(args)?}));
         }
