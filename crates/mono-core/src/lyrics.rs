@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// A single word or syllable span inside a synced [`LyricLine`] (YRC / QRC).
+/// A single word or syllable span inside a synced [`LyricLine`] (YRC / QRC / TTML).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricWord {
     /// Absolute start time in milliseconds.
@@ -8,22 +8,92 @@ pub struct LyricWord {
     /// Duration of this syllable/word in milliseconds.
     pub duration_ms: u64,
     pub text: String,
+    /// True only when the lyric source (e.g. TTML) explicitly marked emphasis.
+    #[serde(default)]
+    pub is_explicit_emphasis: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
     pub time_ms: u64,
-    /// Line duration in milliseconds when provided by YRC/QRC (0 if unknown).
+    /// Line duration in milliseconds when provided by YRC/QRC/TTML (0 if unknown).
     #[serde(default)]
     pub duration_ms: u64,
     pub text: String,
-    /// Word-by-word (karaoke / syllable) spans when available (YRC / QRC).
+    /// Word-by-word (karaoke / syllable) spans when available (YRC / QRC / TTML).
     #[serde(default)]
     pub words: Vec<LyricWord>,
     pub translation: Option<String>,
     /// Optional romanization / transliteration (e.g. NetEase `romalrc` / QQ `roma`).
     #[serde(default)]
     pub romaji: Option<String>,
+    /// True for a secondary duet vocalist (e.g. TTML `ttm:agent="v2"`), right-aligned in the stage.
+    #[serde(default)]
+    pub is_duet_secondary: bool,
+    /// Optional attached background vocal text (e.g. TTML `<span ttm:role="x-bg">`).
+    #[serde(default)]
+    pub bg_text: Option<String>,
+    /// Word-by-word spans for `bg_text` when provided by TTML.
+    #[serde(default)]
+    pub bg_words: Vec<LyricWord>,
+}
+
+impl LyricLine {
+    /// Earliest active vocal start timestamp in seconds (including any lead-in `x-bg`).
+    pub fn vocal_start_sec(&self) -> f64 {
+        let main_s = self.time_ms as f64 / 1000.0;
+        if let Some((bs, _)) = self.bg_time_range() {
+            main_s.min(bs)
+        } else {
+            main_s
+        }
+    }
+
+    /// End timestamp in seconds of the main vocal (excluding any trailing `x-bg` tail).
+    pub fn main_end_sec(&self) -> f64 {
+        let by_dur = if self.duration_ms > 0 {
+            self.time_ms.saturating_add(self.duration_ms)
+        } else {
+            self.words
+                .last()
+                .map(|w| w.time_ms.saturating_add(w.duration_ms))
+                .unwrap_or(self.time_ms.saturating_add(2500))
+        };
+        let by_words = self
+            .words
+            .last()
+            .map(|w| w.time_ms.saturating_add(w.duration_ms))
+            .unwrap_or(by_dur);
+        by_dur.max(by_words) as f64 / 1000.0
+    }
+
+    /// Full active vocal end timestamp in seconds covering both main and attached `x-bg`.
+    pub fn vocal_end_sec(&self) -> f64 {
+        let main_e = self.main_end_sec();
+        if let Some((_, be)) = self.bg_time_range() {
+            main_e.max(be)
+        } else {
+            main_e
+        }
+    }
+
+    /// Returns `(start_sec, end_sec)` of attached timed background vocals (`x-bg`), if any.
+    pub fn bg_time_range(&self) -> Option<(f64, f64)> {
+        let first = self.bg_words.first()?;
+        let mut min_s = first.time_ms;
+        let mut max_e = first.time_ms.saturating_add(first.duration_ms);
+        for w in &self.bg_words[1..] {
+            min_s = min_s.min(w.time_ms);
+            max_e = max_e.max(w.time_ms.saturating_add(w.duration_ms));
+        }
+        Some((min_s as f64 / 1000.0, max_e as f64 / 1000.0))
+    }
+
+    /// Returns `true` while attached background vocals (`x-bg`) are actively singing at `t_sec`.
+    pub fn is_bg_active_at(&self, t_sec: f64) -> bool {
+        self.bg_time_range()
+            .is_some_and(|(s, e)| t_sec >= s && t_sec <= e + 0.12)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -43,6 +113,9 @@ impl Lyrics {
                 words: Vec::new(),
                 translation: None,
                 romaji: None,
+                is_duet_secondary: false,
+                bg_text: None,
+                bg_words: Vec::new(),
             })
             .collect();
 
@@ -90,6 +163,9 @@ impl Lyrics {
                 words,
                 translation: None,
                 romaji: None,
+                is_duet_secondary: false,
+                bg_text: None,
+                bg_words: Vec::new(),
             });
         }
         lines.sort_by_key(|l| l.time_ms);
@@ -141,6 +217,9 @@ impl Lyrics {
                 words,
                 translation: None,
                 romaji: None,
+                is_duet_secondary: false,
+                bg_text: None,
+                bg_words: Vec::new(),
             });
         }
         if lines.is_empty() {
@@ -471,6 +550,7 @@ fn parse_yrc_words(body: &str) -> Vec<LyricWord> {
                 time_ms,
                 duration_ms,
                 text: text.to_string(),
+                is_explicit_emphasis: false,
             });
         }
     }
@@ -509,6 +589,7 @@ fn parse_qrc_words(body: &str) -> Vec<LyricWord> {
                         time_ms,
                         duration_ms,
                         text: text.to_string(),
+                        is_explicit_emphasis: false,
                     });
                 }
                 i = i + 1 + rel_end + 1;
@@ -601,6 +682,7 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
     // Extract body section if present, else parse full document.
     let body = extract_tag_inner(xml, "body").unwrap_or(xml);
     let mut lines = Vec::new();
+    let mut primary_agent: Option<String> = None;
     let mut pos = 0usize;
 
     while let Some((_p_start, p_attrs, p_inner, p_end)) = next_element(body, pos, "p") {
@@ -609,12 +691,31 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
         let line_begin = xml_attr(p_attrs, "begin").and_then(parse_ttml_time_ms);
         let line_end = xml_attr(p_attrs, "end").and_then(parse_ttml_time_ms);
         let key = xml_attr(p_attrs, "itunes:key").or_else(|| xml_attr(p_attrs, "key"));
+        let agent = xml_attr(p_attrs, "ttm:agent").or_else(|| xml_attr(p_attrs, "agent"));
+        let p_emph = has_ttml_emphasis(p_attrs);
 
-        let parsed = parse_ttml_p_inner(p_inner, 0);
+        let parsed = parse_ttml_p_inner(p_inner, 0, p_emph);
         let text = parsed.text.trim().to_string();
         if text.is_empty() {
             continue;
         }
+
+        let is_duet_secondary = match agent {
+            Some(ag) if !ag.trim().is_empty() => {
+                let ag = ag.trim();
+                let is_explicit_v2 = matches!(ag, "v2" | "v1000" | "voice2" | "agent2")
+                    || ag.ends_with("2");
+                if primary_agent.is_none() && !is_explicit_v2 {
+                    primary_agent = Some(ag.to_string());
+                    false
+                } else if primary_agent.as_deref() == Some(ag) {
+                    false
+                } else {
+                    is_explicit_v2 || primary_agent.is_some()
+                }
+            }
+            _ => false,
+        };
 
         let time_ms = line_begin
             .or_else(|| parsed.words.first().map(|w| w.time_ms))
@@ -640,6 +741,12 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
             .romaji
             .or_else(|| key.and_then(|k| transliterations.get(k).cloned()))
             .filter(|s| !s.trim().is_empty());
+        let bg_text = parsed.bg_text.filter(|s| !s.trim().is_empty());
+        let bg_words = if bg_text.is_some() {
+            parsed.bg_words
+        } else {
+            Vec::new()
+        };
 
         lines.push(LyricLine {
             time_ms,
@@ -648,10 +755,30 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
             words: parsed.words,
             translation,
             romaji,
+            is_duet_secondary,
+            bg_text,
+            bg_words,
         });
     }
 
     lines
+}
+
+fn has_ttml_emphasis(attrs: &str) -> bool {
+    let fw = xml_attr(attrs, "tts:fontWeight")
+        .or_else(|| xml_attr(attrs, "fontWeight"))
+        .unwrap_or("");
+    let fs = xml_attr(attrs, "tts:fontStyle")
+        .or_else(|| xml_attr(attrs, "fontStyle"))
+        .unwrap_or("");
+    let role = xml_attr(attrs, "ttm:role")
+        .or_else(|| xml_attr(attrs, "itunes:role"))
+        .or_else(|| xml_attr(attrs, "role"))
+        .unwrap_or("");
+    fw.eq_ignore_ascii_case("bold")
+        || fs.eq_ignore_ascii_case("italic")
+        || role.eq_ignore_ascii_case("x-emphasis")
+        || role.eq_ignore_ascii_case("emphasis")
 }
 
 struct ParsedTtmlP {
@@ -659,21 +786,27 @@ struct ParsedTtmlP {
     words: Vec<LyricWord>,
     translation: Option<String>,
     romaji: Option<String>,
+    bg_text: Option<String>,
+    bg_words: Vec<LyricWord>,
 }
 
 const MAX_TTML_DEPTH: usize = 32;
 
-fn parse_ttml_p_inner(inner: &str, depth: usize) -> ParsedTtmlP {
+fn parse_ttml_p_inner(inner: &str, depth: usize, outer_emph: bool) -> ParsedTtmlP {
     let mut text = String::new();
     let mut words: Vec<LyricWord> = Vec::new();
     let mut translation: Option<String> = None;
     let mut romaji: Option<String> = None;
+    let mut bg_text: Option<String> = None;
+    let mut bg_words: Vec<LyricWord> = Vec::new();
     if depth >= MAX_TTML_DEPTH {
         return ParsedTtmlP {
             text,
             words,
             translation,
             romaji,
+            bg_text,
+            bg_words,
         };
     }
 
@@ -742,13 +875,31 @@ fn parse_ttml_p_inner(inner: &str, depth: usize) -> ParsedTtmlP {
                     continue;
                 }
                 "x-bg" | "background" => {
-                    // Background vocals overlap with the lead line; skip them from
-                    // the lead karaoke stream so timing stays monotonic.
+                    let bg_emph = outer_emph || has_ttml_emphasis(tag_attrs);
+                    let parsed_bg = parse_ttml_p_inner(elem_inner, depth + 1, bg_emph);
+                    let t = parsed_bg.text.trim().to_string();
+                    if !t.is_empty() {
+                        match bg_text.as_mut() {
+                            Some(existing) => {
+                                existing.push(' ');
+                                existing.push_str(&t);
+                            }
+                            None => bg_text = Some(t),
+                        }
+                        bg_words.extend(parsed_bg.words);
+                    }
+                    if translation.is_none() {
+                        translation = parsed_bg.translation;
+                    }
+                    if romaji.is_none() {
+                        romaji = parsed_bg.romaji;
+                    }
                     continue;
                 }
                 _ => {}
             }
 
+            let span_emph = outer_emph || has_ttml_emphasis(tag_attrs);
             if let Some(begin) = xml_attr(tag_attrs, "begin").and_then(parse_ttml_time_ms) {
                 let end = xml_attr(tag_attrs, "end")
                     .and_then(parse_ttml_time_ms)
@@ -760,10 +911,11 @@ fn parse_ttml_p_inner(inner: &str, depth: usize) -> ParsedTtmlP {
                         time_ms: begin,
                         duration_ms: end.saturating_sub(begin),
                         text: word_text,
+                        is_explicit_emphasis: span_emph,
                     });
                 }
             } else {
-                let nested = parse_ttml_p_inner(elem_inner, depth + 1);
+                let nested = parse_ttml_p_inner(elem_inner, depth + 1, span_emph);
                 if !nested.text.is_empty() {
                     text.push_str(&nested.text);
                 }
@@ -773,6 +925,16 @@ fn parse_ttml_p_inner(inner: &str, depth: usize) -> ParsedTtmlP {
                 }
                 if romaji.is_none() {
                     romaji = nested.romaji;
+                }
+                if bg_text.is_none() {
+                    bg_text = nested.bg_text;
+                    bg_words = nested.bg_words;
+                } else if let Some(more) = nested.bg_text {
+                    if let Some(existing) = bg_text.as_mut() {
+                        existing.push(' ');
+                        existing.push_str(&more);
+                    }
+                    bg_words.extend(nested.bg_words);
                 }
             }
         }
@@ -793,6 +955,8 @@ fn parse_ttml_p_inner(inner: &str, depth: usize) -> ParsedTtmlP {
         words,
         translation,
         romaji,
+        bg_text,
+        bg_words,
     }
 }
 
@@ -1237,6 +1401,9 @@ mod tests {
                 words: Vec::new(),
                 translation: Some("耳边只有呼吸声浅浅 (Live)".into()),
                 romaji: Some("i (22018,487)ki (22506,263)wo (22770,192)".into()),
+                is_duet_secondary: false,
+                bg_text: None,
+                bg_words: Vec::new(),
             }],
         };
         cached.drop_placeholder_translations();
@@ -1294,6 +1461,11 @@ mod tests {
         assert_eq!(l.lines[0].words[1].text, "lo, ");
         assert_eq!(l.lines[0].words[2].text, "world & sky");
         assert_eq!(l.lines[0].translation.as_deref(), Some("你好，世界"));
+        assert!(!l.lines[0].is_duet_secondary);
+        assert_eq!(l.lines[0].bg_text.as_deref(), Some("(ooh)"));
+        assert_eq!(l.lines[0].bg_words.len(), 1);
+        assert_eq!(l.lines[0].bg_words[0].time_ms, 12_000);
+        assert_eq!(l.lines[0].bg_words[0].duration_ms, 800);
 
         assert_eq!(l.lines[1].time_ms, 15_000);
         assert_eq!(l.lines[1].text, "風");

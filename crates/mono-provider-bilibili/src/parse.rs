@@ -414,6 +414,9 @@ pub fn subtitle(v: &Value) -> Lyrics {
                 words: Vec::new(),
                 translation: None,
                 romaji: None,
+                is_duet_secondary: false,
+                bg_text: None,
+                bg_words: Vec::new(),
             })
         })
         .collect();

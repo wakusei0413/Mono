@@ -2124,9 +2124,13 @@ mod tests {
                     time_ms: 1000,
                     duration_ms: 2000,
                     text: "hello".into(),
+                    is_explicit_emphasis: false,
                 }],
                 translation: Some("你好".into()),
                 romaji: Some("ni hao".into()),
+                is_duet_secondary: false,
+                bg_text: None,
+                bg_words: Vec::new(),
             }],
         };
         db.save_lyrics(ProviderId::Spotify, "sp1", &lyrics).unwrap();
