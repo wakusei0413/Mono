@@ -110,16 +110,40 @@ mod win {
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-        GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW,
-        KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
-        SM_CYSCREEN, SW_SHOW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow,
-        TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_SIZE, WM_TIMER, WNDCLASSW,
-        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
+        DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow, SetTimer,
+        SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_SIZE,
+        WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     };
     use windows::core::{Interface, PCWSTR, PWSTR};
 
     const TIMER_CHECK_COOKIES: usize = 1;
+    static LOGIN_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    fn cleanup_stale_login_dirs() {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+            return;
+        };
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(3600));
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("mono-web-login-") {
+                continue;
+            }
+            let is_stale = cutoff.is_some_and(|cut| {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|mtime| mtime < cut)
+            });
+            if is_stale {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
 
     struct WindowState {
         hwnd: HWND,
@@ -143,7 +167,14 @@ mod win {
         cookie_uri: &str,
         required: super::RequiredCookies,
     ) -> Result<String> {
-        let temp_dir = std::env::temp_dir().join(format!("mono-web-login-{}", mono_core::now_ms()));
+        cleanup_stale_login_dirs();
+        let seq = LOGIN_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "mono-web-login-{}-{}-{}",
+            std::process::id(),
+            mono_core::now_ms(),
+            seq
+        ));
         let _ = std::fs::create_dir_all(&temp_dir);
 
         let res = run_sta(
@@ -342,7 +373,8 @@ mod win {
         };
         if let Err(e) = create_hr {
             unsafe {
-                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
             }
             return Err(anyhow!(
                 t!("webview.start_edge_failed", error = e).into_owned()
@@ -352,7 +384,7 @@ mod win {
         // Standard Win32 message loop for this ephemeral login window.
         let mut msg = MSG::default();
         unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -383,33 +415,31 @@ mod win {
             st.hwnd
         };
         unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(hwnd),
+                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
+    }
+
+    fn url_matches_host(current_url: &str, target_host: &str) -> bool {
+        url::Url::parse(current_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(target_host)))
+            .unwrap_or(false)
     }
 
     fn poll_cookies(state: &Rc<RefCell<WindowState>>) {
         let (webview, target_host, cookie_uri, required) = {
-            let mut st = state.borrow_mut();
+            let st = state.borrow();
             if st.checking || st.result.is_some() {
                 return;
             }
             let Some(wv) = st.webview.clone() else {
                 return;
             };
-            // Only query cookies once the user has navigated onto the target host
-            // (e.g. `music.youtube.com`) so we don't interrupt Google's sign-in flow.
-            let mut src_ptr = PWSTR::null();
-            let current_url = unsafe {
-                if wv.Source(&mut src_ptr).is_ok() {
-                    take_pwstr(src_ptr)
-                } else {
-                    String::new()
-                }
-            };
-            if !current_url.contains(&st.target_host) {
-                return;
-            }
-            st.checking = true;
             (
                 wv,
                 st.target_host.clone(),
@@ -417,7 +447,27 @@ mod win {
                 st.required,
             )
         };
-        let _ = target_host;
+        // Only query cookies once the user has navigated onto the target host
+        // (e.g. `music.youtube.com`) so we don't interrupt Google's sign-in flow.
+        // Drop the RefCell borrow before calling COM methods on STA threads.
+        let mut src_ptr = PWSTR::null();
+        let current_url = unsafe {
+            if webview.Source(&mut src_ptr).is_ok() {
+                take_pwstr(src_ptr)
+            } else {
+                String::new()
+            }
+        };
+        if !url_matches_host(&current_url, &target_host) {
+            return;
+        }
+        {
+            let mut st = state.borrow_mut();
+            if st.checking || st.result.is_some() {
+                return;
+            }
+            st.checking = true;
+        }
 
         let Ok(wv2) = webview.cast::<ICoreWebView2_2>() else {
             state.borrow_mut().checking = false;
@@ -447,16 +497,17 @@ mod win {
                             if let Ok(cookie) = list.GetValueAtIndex(i) {
                                 let mut name_ptr = PWSTR::null();
                                 let mut val_ptr = PWSTR::null();
-                                if cookie.Name(&mut name_ptr).is_ok()
-                                    && cookie.Value(&mut val_ptr).is_ok()
-                                {
+                                if cookie.Name(&mut name_ptr).is_ok() {
+                                    // Immediately take ownership so CoTaskMemFree runs even if Value() fails.
                                     let name = take_pwstr(name_ptr);
-                                    let val = take_pwstr(val_ptr);
-                                    let valid = !name.is_empty()
-                                        && !val.is_empty()
-                                        && (name != "media-user-token" || val.len() >= 40);
-                                    if valid {
-                                        map.insert(name, val);
+                                    if cookie.Value(&mut val_ptr).is_ok() {
+                                        let val = take_pwstr(val_ptr);
+                                        let valid = !name.is_empty()
+                                            && !val.is_empty()
+                                            && (name != "media-user-token" || val.len() >= 40);
+                                        if valid {
+                                            map.insert(name, val);
+                                        }
                                     }
                                 }
                             }
@@ -482,7 +533,12 @@ mod win {
                         st.hwnd
                     };
                     unsafe {
-                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
                 }
                 Ok(())
@@ -509,8 +565,8 @@ mod win {
         match msg {
             WM_SIZE => {
                 if !ptr.is_null() {
-                    let st = unsafe { &*ptr }.borrow();
-                    if let Some(ctrl) = &st.controller {
+                    let ctrl = unsafe { &*ptr }.borrow().controller.clone();
+                    if let Some(ctrl) = ctrl {
                         let mut rect = RECT::default();
                         unsafe {
                             let _ = GetClientRect(hwnd, &mut rect);

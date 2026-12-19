@@ -122,12 +122,20 @@ pub(super) fn configure_floating_window(window: &Window) {
                 DWMWCP_DONOTROUND, DwmSetWindowAttribute,
             };
             use windows::Win32::UI::WindowsAndMessaging::{
-                GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_BORDER, WS_CAPTION,
-                WS_POPUP, WS_THICKFRAME,
+                GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
+                SetWindowPos, WS_BORDER, WS_CAPTION, WS_POPUP, WS_THICKFRAME,
             };
             let hwnd = HWND(hwnd as *mut _);
             unsafe {
+                if !IsWindow(Some(hwnd)).as_bool() {
+                    return;
+                }
+                let mut pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != std::process::id() {
+                    return;
+                }
                 let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
                 let next = (style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0)) | WS_POPUP.0;
                 SetWindowLongPtrW(hwnd, GWL_STYLE, next as isize);
@@ -382,7 +390,10 @@ impl MonoApp {
                     hidden_close.set(true);
                     return false;
                 }
-                state_close.update(cx, |s, _| s.prepare_for_quit());
+                state_close.update(cx, |s, _| {
+                    s.stage_pending_auto_update_on_exit();
+                    s.prepare_for_quit();
+                });
                 for slot in [&settings_close, &accounts_close, &mini_close, &lyrics_close] {
                     if let Some(handle) = slot.take() {
                         let _ = handle.update(cx, |_, w, _| w.remove_window());
@@ -1048,14 +1059,21 @@ impl MonoApp {
         let Some(handle) = self.desktop_lyrics_window.get() else {
             return;
         };
+        let mut updated = false;
         let view = self.desktop_lyrics_view.take();
         if let Some(weak) = view {
-            let _ = handle.update(cx, |_, window, cx| {
-                let _ = weak.update(cx, |v, cx| v.set_locked(locked, window, cx));
-            });
-            self.desktop_lyrics_view.set(Some(weak));
+            if let Ok(inner) = handle.update(cx, |_, window, cx| {
+                weak.update(cx, |v, cx| v.set_locked(locked, window, cx))
+            }) {
+                updated = inner.is_ok();
+            }
+            if updated {
+                self.desktop_lyrics_view.set(Some(weak));
+            }
         }
-        self.on_desktop_lyrics_lock_changed(locked, cx);
+        if updated {
+            self.on_desktop_lyrics_lock_changed(locked, cx);
+        }
     }
 
     pub(super) fn on_desktop_lyrics_bar_click(&self, cx: &mut Context<Self>) {
@@ -1079,7 +1097,10 @@ impl MonoApp {
     }
 
     fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.update(cx, |s, _| s.prepare_for_quit());
+        self.state.update(cx, |s, _| {
+            s.stage_pending_auto_update_on_exit();
+            s.prepare_for_quit();
+        });
         self.force_quit.set(true);
         self.close_settings_window(cx);
         self.close_accounts_window(cx);

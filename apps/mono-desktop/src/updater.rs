@@ -72,11 +72,17 @@ pub fn platform_prefix() -> &'static str {
 }
 
 pub fn infer_track_from_version(ver: &str) -> &'static str {
-    let lower = ver.to_ascii_lowercase();
-    if lower.contains("-nightly") || lower.contains("-beta") {
-        "nightly"
-    } else {
-        "stable"
+    let trimmed = ver.trim().trim_start_matches('v');
+    if let Ok(v) = Version::parse(trimmed) {
+        return if v.pre.is_empty() {
+            "stable"
+        } else {
+            "nightly"
+        };
+    }
+    match trimmed.split_once('-') {
+        Some((_, pre)) if !pre.is_empty() => "nightly",
+        _ => "stable",
     }
 }
 
@@ -163,9 +169,12 @@ pub struct UpdateState {
     pub installed_channel: Option<String>,
     pub status: UpdateStatus,
     pub last_checked_at: Option<Instant>,
-    /// True after auto-update staged a package with Velopack's updater helper
-    /// (which then waits for this process to exit before applying + relaunching).
+    /// True after silent auto-update finished downloading a package that should
+    /// be handed to Velopack's updater helper (`restart = false`) on normal exit.
     pub auto_staged: bool,
+    /// Ensures `stage_apply_and_restart` spawns at most one `Update.exe` helper
+    /// for the current process PID.
+    pub apply_helper_spawned: bool,
 }
 
 impl UpdateState {
@@ -185,6 +194,7 @@ impl UpdateState {
             status,
             last_checked_at: None,
             auto_staged: false,
+            apply_helper_spawned: false,
         }
     }
 
@@ -529,9 +539,10 @@ impl ReqwestGithubSource {
         let current = Version::parse(APP_VERSION.trim_start_matches('v'))
             .ok()
             .map(|mut v| {
-                // Local dev builds have bare `0.0.1` without `-nightly`, which
-                // sorts *above* `0.0.1-nightly.*` in SemVer2. Treat unversioned
-                // local builds as `0.0.1-0` so prerelease updates are detected.
+                // Local dev builds carry the bare workspace version (e.g. `0.0.3`)
+                // without a prerelease tag, which sorts *above* `0.0.3-nightly.*`
+                // in SemVer2. Treat unversioned local builds as `X.Y.Z-0` so
+                // prerelease updates are detected.
                 if is_unversioned_local_build() && v.pre.is_empty() {
                     v.pre = semver::Prerelease::new("0").unwrap_or_default();
                 }
@@ -686,16 +697,20 @@ where
 
 /// Spawn Velopack's updater helper (`Update.exe` / `UpdateMac` / `UpdateNix`)
 /// instructing it to wait for the current process to exit gracefully, swap in
-/// the downloaded package, and relaunch Mono.
-pub fn stage_apply_and_restart(asset: &VelopackAsset, silent: bool) -> Result<(), String> {
+/// the downloaded package, and optionally relaunch Mono.
+pub fn stage_apply_and_restart(
+    asset: &VelopackAsset,
+    silent: bool,
+    restart: bool,
+) -> Result<(), String> {
     let um = UpdateManager::new(NoneSource {}, None, None)
         .map_err(|e| format!("Updater init failed: {e}"))?;
     log::info!(
-        "updater: staging apply & restart for {} (silent={silent}, pid={})",
+        "updater: staging apply for {} (silent={silent}, restart={restart}, pid={})",
         asset.Version,
         std::process::id()
     );
-    um.wait_exit_then_apply_updates(asset, silent, true, Vec::<String>::new())
+    um.wait_exit_then_apply_updates(asset, silent, restart, Vec::<String>::new())
         .map_err(|e| e.to_string())
 }
 
@@ -710,7 +725,7 @@ mod tests {
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0; 4096];
-            socket.read(&mut buf).await.unwrap();
+            let _ = socket.read(&mut buf).await.unwrap();
             let reply = format!(
                 "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -760,12 +775,22 @@ mod tests {
 
     #[test]
     fn infer_track_matches_release_tags() {
-        assert_eq!(infer_track_from_version("0.0.1"), "stable");
-        assert_eq!(infer_track_from_version("0.0.1-beta.20261201.3"), "nightly");
+        assert_eq!(infer_track_from_version("0.0.3"), "stable");
+        assert_eq!(infer_track_from_version("v0.0.3"), "stable");
+        assert_eq!(infer_track_from_version("0.0.3-beta.20261201.3"), "nightly");
+        assert_eq!(infer_track_from_version("0.0.3-beta"), "nightly");
         assert_eq!(
-            infer_track_from_version("0.0.1-nightly.20261201.12"),
+            infer_track_from_version("0.0.3-nightly.20261201.12"),
             "nightly"
         );
+        assert_eq!(infer_track_from_version("0.0.3-rc.1"), "nightly");
+        assert_eq!(infer_track_from_version("0.0.3-alpha.1"), "nightly");
+        assert_eq!(track_from_channel("win-x64-stable"), "stable");
+        assert_eq!(track_from_channel("win-x64-beta"), "nightly");
+        assert_eq!(track_from_channel("win-x64-nightly"), "nightly");
+        assert!(!channel_includes_prerelease("win-x64-stable"));
+        assert!(channel_includes_prerelease("win-x64-beta"));
+        assert!(channel_includes_prerelease("win-x64-nightly"));
     }
 
     #[test]

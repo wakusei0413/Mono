@@ -189,16 +189,21 @@ impl AppState {
         let done_writer = done_flag.clone();
 
         let download_task = cx.background_executor().spawn(async move {
-            let res = crate::updater::download_blocking(
+            struct DoneGuard(Arc<AtomicBool>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _done_guard = DoneGuard(done_writer);
+            crate::updater::download_blocking(
                 pref,
                 installed_channel.as_deref(),
                 &info,
                 move |p| {
                     pct_writer.store(p, Ordering::Relaxed);
                 },
-            );
-            done_writer.store(true, Ordering::Release);
-            res
+            )
         });
 
         let pct_reader = pct_atomic;
@@ -233,19 +238,13 @@ impl AppState {
                             asset: asset.clone(),
                         };
                         if silent {
-                            match crate::updater::stage_apply_and_restart(&asset, true) {
-                                Ok(()) => {
-                                    this.update.auto_staged = true;
-                                    log::info!(
-                                        "updater: auto-staged v{ver_toast}; install will apply on next restart"
-                                    );
-                                }
-                                Err(err) => {
-                                    // Non-fatal: the package is downloaded, so the user can
-                                    // still apply it from the "Restart to Update" button.
-                                    log::warn!("updater: failed to auto-stage v{ver_toast}: {err}");
-                                }
-                            }
+                            // Do not spawn `Update.exe` yet: launching it early causes a
+                            // second helper race if the user later clicks "Restart to Update",
+                            // and Velopack helpers only wait 60s. Spawn exactly once on exit.
+                            this.update.auto_staged = true;
+                            log::info!(
+                                "updater: auto-downloaded v{ver_toast}; will apply silently on next exit"
+                            );
                         } else {
                             cx.emit(AppEvent::Notify(
                                 t!("updater.ready_toast", version = ver_toast).into_owned(),
@@ -268,39 +267,66 @@ impl AppState {
         .detach();
     }
 
+    /// Spawn Velopack's updater helper once on normal app exit if a silent
+    /// auto-update package is downloaded and no helper has been launched yet.
+    pub fn stage_pending_auto_update_on_exit(&mut self) {
+        use crate::updater::UpdateStatus;
+
+        if self.update.apply_helper_spawned || !self.update.auto_staged {
+            return;
+        }
+        let asset = match &self.update.status {
+            UpdateStatus::ReadyToRestart { asset, .. } => asset.clone(),
+            _ => return,
+        };
+        self.update.apply_helper_spawned = true;
+        self.update.auto_staged = false;
+        if let Err(err) = crate::updater::stage_apply_and_restart(&asset, true, false) {
+            log::warn!(
+                "updater: failed to launch exit-time silent apply for {}: {err}",
+                asset.Version
+            );
+        }
+    }
+
     pub fn apply_update_and_restart(&mut self, cx: &mut Context<Self>) {
         use crate::updater::UpdateStatus;
 
+        if self.update.apply_helper_spawned {
+            return;
+        }
         let (version, asset) = match &self.update.status {
             UpdateStatus::ReadyToRestart { version, asset, .. } => (version.clone(), asset.clone()),
             _ => return,
         };
 
+        self.update.apply_helper_spawned = true;
+        self.update.auto_staged = false;
         self.update.status = UpdateStatus::Applying {
             version: version.clone(),
         };
         cx.notify();
 
-        // Auto-update already staged the package; the updater helper is waiting
-        // for this process to exit, so just quit and let it install + relaunch.
-        if self.update.auto_staged {
-            log::info!("updater: update already auto-staged, quitting to apply");
-            cx.emit(AppEvent::QuitForUpdate);
-            return;
-        }
-
-        match crate::updater::stage_apply_and_restart(&asset, false) {
-            Ok(()) => {
-                cx.emit(AppEvent::QuitForUpdate);
-            }
-            Err(err) => {
-                log::error!("updater: failed to stage restart apply: {err}");
-                self.update.status = UpdateStatus::Error(err.clone());
-                cx.emit(AppEvent::Error(
-                    t!("updater.apply_failed", error = err).into_owned(),
-                ));
-                cx.notify();
-            }
-        }
+        let stage_task = cx.background_executor().spawn(async move {
+            crate::updater::stage_apply_and_restart(&asset, false, true)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = stage_task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(()) => {
+                    cx.emit(AppEvent::QuitForUpdate);
+                }
+                Err(err) => {
+                    log::error!("updater: failed to stage restart apply: {err}");
+                    this.update.apply_helper_spawned = false;
+                    this.update.status = UpdateStatus::Error(err.clone());
+                    cx.emit(AppEvent::Error(
+                        t!("updater.apply_failed", error = err).into_owned(),
+                    ));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 }

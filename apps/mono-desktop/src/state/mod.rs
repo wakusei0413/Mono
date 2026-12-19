@@ -160,15 +160,13 @@ use std::{path::PathBuf, sync::Arc};
 impl AppState {
     pub fn install_extension(&self, path: PathBuf, cx: &mut Context<Self>) {
         let mut events = Events::default();
-        let result = self.model.install_extension(path, &mut events);
+        self.model.install_extension(path, &mut events);
         Self::flush(events, cx);
-        result
     }
     pub fn mount_library(&self, path: PathBuf, cx: &mut Context<Self>) {
         let mut events = Events::default();
-        let result = self.model.mount_library(path, &mut events);
+        self.model.mount_library(path, &mut events);
         Self::flush(events, cx);
-        result
     }
 
     pub fn create_hybrid_playlist(
@@ -192,11 +190,9 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let mut events = Events::default();
-        let result = self
-            .model
+        self.model
             .add_track_to_hybrid_playlist(playlist_id, track, &mut events);
         Self::flush(events, cx);
-        result
     }
     pub fn remove_track_from_hybrid_playlist(
         &mut self,
@@ -205,11 +201,9 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let mut events = Events::default();
-        let result = self
-            .model
+        self.model
             .remove_track_from_hybrid_playlist(playlist_id, key, &mut events);
         Self::flush(events, cx);
-        result
     }
     pub fn create_playlist(
         &mut self,
@@ -233,11 +227,9 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let mut events = Events::default();
-        let result = self
-            .model
+        self.model
             .add_track_to_playlist(pid, playlist_id, track, &mut events);
         Self::flush(events, cx);
-        result
     }
     pub fn remove_track_from_playlist(
         &mut self,
@@ -247,11 +239,9 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let mut events = Events::default();
-        let result = self
-            .model
+        self.model
             .remove_track_from_playlist(pid, playlist_id, track_id, &mut events);
         Self::flush(events, cx);
-        result
     }
 
     pub fn load_search_from(
@@ -263,28 +253,23 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let mut events = Events::default();
-        let result = self
-            .model
+        self.model
             .load_search_from(pid, keyword, kind, force, &mut events);
         Self::flush(events, cx);
-        result
     }
 
     pub fn set_language(&mut self, language: crate::i18n::Language, cx: &mut Context<Self>) {
         let mut events = Events::default();
-        let result = self.model.set_language(language, &mut events);
+        self.model.set_language(language, &mut events);
         gpui_kit::component::set_locale(self.settings.language.tag());
         Self::flush(events, cx);
-        result
     }
 
     pub fn adjust_desktop_lyrics_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
         let mut events = Events::default();
-        let result = self
-            .model
+        self.model
             .adjust_desktop_lyrics_font_size(delta, &mut events);
         Self::flush(events, cx);
-        result
     }
 }
 

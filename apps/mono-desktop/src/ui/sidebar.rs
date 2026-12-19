@@ -68,12 +68,14 @@ impl SidebarItem for NavigationMenu {
     }
 }
 
+type SidebarClick = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
 #[derive(Clone)]
 struct NavigationItem {
     label: SharedString,
     icon: Icon,
     active: bool,
-    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    on_click: SidebarClick,
 }
 
 impl NavigationItem {

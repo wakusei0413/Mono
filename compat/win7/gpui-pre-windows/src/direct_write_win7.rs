@@ -52,8 +52,16 @@ impl IDWriteFontFileStream_Impl for MemoryFontStream_Impl {
         fragmentsize: u64,
         fragmentcontext: *mut *mut c_void,
     ) -> windows::core::Result<()> {
-        let start = fileoffset as usize;
-        let end = start.saturating_add(fragmentsize as usize);
+        if fragmentstart.is_null() || fragmentcontext.is_null() {
+            return Err(Error::new(E_POINTER, "null output pointer"));
+        }
+        let start = usize::try_from(fileoffset)
+            .map_err(|_| Error::new(E_INVALIDARG, "font offset out of range"))?;
+        let size = usize::try_from(fragmentsize)
+            .map_err(|_| Error::new(E_INVALIDARG, "font fragment size out of range"))?;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| Error::new(E_INVALIDARG, "font fragment overflow"))?;
         if end > self.data.len() {
             return Err(Error::new(E_INVALIDARG, "font fragment out of range"));
         }
@@ -429,7 +437,7 @@ impl PlatformTextSystem for DirectWriteWin7TextSystem {
         params: &RenderGlyphParams,
         glyph_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
-        if glyph_bounds.size.width.0 == 0 || glyph_bounds.size.height.0 == 0 {
+        if glyph_bounds.size.width.0 <= 0 || glyph_bounds.size.height.0 <= 0 {
             anyhow::bail!("glyph bounds are empty");
         }
         let state = self.state.read();
@@ -437,12 +445,20 @@ impl PlatformTextSystem for DirectWriteWin7TextSystem {
         let rect = RECT {
             left: glyph_bounds.origin.x.0,
             top: glyph_bounds.origin.y.0,
-            right: glyph_bounds.size.width.0 + glyph_bounds.origin.x.0,
-            bottom: glyph_bounds.size.height.0 + glyph_bounds.origin.y.0,
+            right: glyph_bounds.size.width.0.saturating_add(glyph_bounds.origin.x.0),
+            bottom: glyph_bounds.size.height.0.saturating_add(glyph_bounds.origin.y.0),
         };
         let width = glyph_bounds.size.width.0 as usize;
         let height = glyph_bounds.size.height.0 as usize;
-        let pixel_count = width * height;
+        let pixel_count = width
+            .checked_mul(height)
+            .context("glyph pixel count overflow")?;
+        let rgba_len = pixel_count
+            .checked_mul(4)
+            .context("glyph RGBA buffer overflow")?;
+        let rgb_len = pixel_count
+            .checked_mul(3)
+            .context("glyph RGB buffer overflow")?;
 
         let ct_rect = unsafe {
             analysis
@@ -452,13 +468,13 @@ impl PlatformTextSystem for DirectWriteWin7TextSystem {
         let has_cleartype = ct_rect.right > ct_rect.left && ct_rect.bottom > ct_rect.top;
 
         let bitmap_data = if params.subpixel_rendering && !params.is_emoji {
-            let mut buf = vec![0u8; pixel_count * 4];
+            let mut buf = vec![0u8; rgba_len];
             if has_cleartype {
                 unsafe {
                     analysis.CreateAlphaTexture(
                         DWRITE_TEXTURE_CLEARTYPE_3x1,
                         &rect,
-                        &mut buf[..pixel_count * 3],
+                        &mut buf[..rgb_len],
                     )?;
                 }
                 for pixel_ix in (0..pixel_count).rev() {
@@ -480,7 +496,7 @@ impl PlatformTextSystem for DirectWriteWin7TextSystem {
             buf
         } else {
             let mono = if has_cleartype {
-                let mut rgb = vec![0u8; pixel_count * 3];
+                let mut rgb = vec![0u8; rgb_len];
                 unsafe {
                     analysis.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &rect, &mut rgb)?;
                 }
@@ -556,7 +572,7 @@ impl Win7State {
             })?;
 
         let font_id = FontId(self.fonts.len());
-        let face_key = info.font_face.cast::<IUnknown>().unwrap().as_raw().addr();
+        let face_key = info.font_face.cast::<IUnknown>().ok()?.as_raw().addr();
         self.fonts.push(info);
         self.font_face_cache.insert(face_key, font_id);
         self.font_to_font_id.insert(font.clone(), font_id);
@@ -622,7 +638,7 @@ impl Win7State {
         };
         let origin_x = params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32;
         let origin_y = params.subpixel_variant.y as f32 / gpui::SUBPIXEL_VARIANTS_Y as f32;
-        let analysis = unsafe {
+        let result = unsafe {
             components.factory.CreateGlyphRunAnalysis(
                 &glyph_run,
                 1.0,
@@ -631,14 +647,14 @@ impl Win7State {
                 DWRITE_MEASURING_MODE_NATURAL,
                 origin_x,
                 origin_y,
-            )?
+            )
         };
-        // Drop the cloned COM ref held inside ManuallyDrop.
+        // Always drop the cloned COM ref held inside ManuallyDrop, including on error.
         unsafe {
             let mut face_slot = glyph_run.fontFace;
             ManuallyDrop::drop(&mut face_slot);
         }
-        Ok(analysis)
+        Ok(result?)
     }
 
     fn layout_line(
@@ -746,8 +762,13 @@ impl Win7State {
                     f32::INFINITY,
                     f32::INFINITY,
                 )?;
-                let current_text = &text[utf8_offset..(utf8_offset + first_run.len)];
-                utf8_offset += first_run.len;
+                let first_end = utf8_offset
+                    .checked_add(first_run.len)
+                    .context("first font run offset overflow")?;
+                let current_text = text
+                    .get(utf8_offset..first_end)
+                    .context("first font run outside UTF-8 text bounds")?;
+                utf8_offset = first_end;
                 let current_utf16_len = current_text.encode_utf16().count() as u32;
                 let range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
@@ -771,8 +792,13 @@ impl Win7State {
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
                 let font_info = &self.fonts[run.font_id.0];
-                let current_text = &text[utf8_offset..(utf8_offset + run.len)];
-                utf8_offset += run.len;
+                let run_end = utf8_offset
+                    .checked_add(run.len)
+                    .context("font run offset overflow")?;
+                let current_text = text
+                    .get(utf8_offset..run_end)
+                    .context("font run outside UTF-8 text bounds")?;
+                utf8_offset = run_end;
                 let current_utf16_len = current_text.encode_utf16().count() as u32;
                 let range = DWRITE_TEXT_RANGE {
                     startPosition: utf16_offset,
@@ -939,6 +965,9 @@ impl IDWritePixelSnapping_Impl for Win7TextRenderer_Impl {
         _: *const c_void,
         transform: *mut DWRITE_MATRIX,
     ) -> windows::core::Result<()> {
+        if transform.is_null() {
+            return Err(Error::new(E_POINTER, "null transform pointer"));
+        }
         unsafe {
             *transform = DWRITE_MATRIX {
                 m11: 1.0,
@@ -969,10 +998,14 @@ impl IDWriteTextRenderer_Impl for Win7TextRenderer_Impl {
         glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION,
         _clientdrawingeffect: Ref<IUnknown>,
     ) -> windows::core::Result<()> {
+        if glyphrun.is_null() || glyphrundescription.is_null() || clientdrawingcontext.is_null() {
+            return Err(Error::new(E_POINTER, "null DrawGlyphRun pointer"));
+        }
         let glyphrun = unsafe { &*glyphrun };
         let glyph_count = glyphrun.glyphCount as usize;
         let desc = unsafe { &*glyphrundescription };
-        let context = unsafe { &mut *(clientdrawingcontext.cast::<Win7RendererContext>().cast_mut()) };
+        let context =
+            unsafe { &mut *(clientdrawingcontext.cast::<Win7RendererContext>().cast_mut()) };
         let Some(font_face) = glyphrun.fontFace.as_ref() else {
             return Ok(());
         };
@@ -982,8 +1015,9 @@ impl IDWriteTextRenderer_Impl for Win7TextRenderer_Impl {
 
         if glyph_count == 0 {
             if !desc.string.is_null() && desc.stringLength > 0 {
-                let text =
-                    unsafe { std::slice::from_raw_parts(desc.string.as_ptr(), desc.stringLength as usize) };
+                let text = unsafe {
+                    std::slice::from_raw_parts(desc.string.as_ptr(), desc.stringLength as usize)
+                };
                 let mut glyphs = Vec::new();
                 for (offset, &ch) in text.iter().enumerate() {
                     if ch != u16::from(b'\t') {
@@ -999,7 +1033,9 @@ impl IDWriteTextRenderer_Impl for Win7TextRenderer_Impl {
                             .HitTestTextPosition(position, false, &mut x, &mut y, &mut metrics)?;
                         font_face.GetGlyphIndices(&u32::from(b' '), 1, &mut space)?;
                     }
-                    context.index_converter.advance_to_utf16_ix(position as usize);
+                    context
+                        .index_converter
+                        .advance_to_utf16_ix(position as usize);
                     glyphs.push(ShapedGlyph {
                         id: GlyphId(u32::from(space)),
                         position: point(px(context.width), px(0.0)),
@@ -1015,54 +1051,77 @@ impl IDWriteTextRenderer_Impl for Win7TextRenderer_Impl {
             return Ok(());
         }
 
+        if glyphrun.glyphIndices.is_null() {
+            return Err(Error::new(E_INVALIDARG, "null glyphIndices with non-zero glyphCount"));
+        }
         let glyph_ids = unsafe { std::slice::from_raw_parts(glyphrun.glyphIndices, glyph_count) };
-        let glyph_advances =
-            unsafe { std::slice::from_raw_parts(glyphrun.glyphAdvances, glyph_count) };
-        let glyph_offsets =
-            unsafe { std::slice::from_raw_parts(glyphrun.glyphOffsets, glyph_count) };
-        let cluster_map = if desc.clusterMap.is_null() {
+        let glyph_advances = (!glyphrun.glyphAdvances.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts(glyphrun.glyphAdvances, glyph_count) });
+        let glyph_offsets = (!glyphrun.glyphOffsets.is_null())
+            .then(|| unsafe { std::slice::from_raw_parts(glyphrun.glyphOffsets, glyph_count) });
+        let cluster_map = if desc.clusterMap.is_null() || desc.stringLength == 0 {
             &[]
         } else {
             unsafe { std::slice::from_raw_parts(desc.clusterMap, desc.stringLength as usize) }
         };
 
         let mut utf16_idx = desc.textPosition as usize;
-        let mut glyph_idx = 0usize;
         let mut glyphs = Vec::with_capacity(glyph_count);
-        let mut cm_idx = 0usize;
-        while cm_idx < cluster_map.len() {
-            let cur_glyph = cluster_map[cm_idx] as usize;
-            let start_cm = cm_idx;
-            cm_idx += 1;
-            while cm_idx < cluster_map.len() && cluster_map[cm_idx] as usize == cur_glyph {
-                cm_idx += 1;
-            }
-            let cluster_utf16_len = cm_idx - start_cm;
-            let next_glyph = if cm_idx < cluster_map.len() {
-                cluster_map[cm_idx] as usize
-            } else {
-                glyph_count
-            };
-            let cluster_glyph_count = next_glyph.saturating_sub(cur_glyph);
+        if cluster_map.is_empty() {
             context.index_converter.advance_to_utf16_ix(utf16_idx);
-            utf16_idx += cluster_utf16_len;
-            for offset_in_cluster in 0..cluster_glyph_count {
-                let gi = glyph_idx + offset_in_cluster;
-                if gi >= glyph_count {
-                    break;
-                }
+            for (gi, &gid) in glyph_ids.iter().enumerate() {
+                let offset = glyph_offsets.map_or(DWRITE_GLYPH_OFFSET::default(), |o| o[gi]);
+                let advance = glyph_advances.map_or(0.0, |a| a[gi]);
                 glyphs.push(ShapedGlyph {
-                    id: GlyphId(glyph_ids[gi] as u32),
+                    id: GlyphId(gid as u32),
                     position: point(
-                        px(context.width + glyph_offsets[gi].advanceOffset),
-                        px(-glyph_offsets[gi].ascenderOffset),
+                        px(context.width + offset.advanceOffset),
+                        px(-offset.ascenderOffset),
                     ),
                     index: context.index_converter.utf8_ix,
                     is_emoji: false,
                 });
-                context.width += glyph_advances[gi];
+                context.width += advance;
             }
-            glyph_idx += cluster_glyph_count;
+        } else {
+            let mut cm_idx = 0usize;
+            while cm_idx < cluster_map.len() {
+                let cur_glyph = cluster_map[cm_idx] as usize;
+                let start_cm = cm_idx;
+                cm_idx += 1;
+                while cm_idx < cluster_map.len() && cluster_map[cm_idx] as usize == cur_glyph {
+                    cm_idx += 1;
+                }
+                let cluster_utf16_len = cm_idx - start_cm;
+                let next_glyph = if cm_idx < cluster_map.len() {
+                    cluster_map[cm_idx] as usize
+                } else {
+                    glyph_count
+                };
+                let cluster_glyph_count = next_glyph.saturating_sub(cur_glyph);
+                context.index_converter.advance_to_utf16_ix(utf16_idx);
+                utf16_idx += cluster_utf16_len;
+                for offset_in_cluster in 0..cluster_glyph_count {
+                    let Some(gi) = cur_glyph.checked_add(offset_in_cluster) else {
+                        break;
+                    };
+                    if gi >= glyph_count {
+                        break;
+                    }
+                    let offset = glyph_offsets.map_or(DWRITE_GLYPH_OFFSET::default(), |o| o[gi]);
+                    let advance = glyph_advances.map_or(0.0, |a| a[gi]);
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(glyph_ids[gi] as u32),
+                        position: point(
+                            px(context.width + offset.advanceOffset),
+                            px(-offset.ascenderOffset),
+                        ),
+                        index: context.index_converter.utf8_ix,
+                        is_emoji: false,
+                    });
+                    context.width += advance;
+                }
+            }
         }
         context.runs.push(ShapedRun { font_id, glyphs });
         Ok(())

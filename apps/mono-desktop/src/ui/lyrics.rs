@@ -203,7 +203,13 @@ impl LyricsScroll {
     /// smoothing. `stiffness` is the user-facing 0.04..=0.40 feel knob; it is
     /// converted once into a rate (1/s) that reproduces the old 60 Hz response
     /// exactly, then integrated against the real delta time.
-    fn follow(&mut self, active: Option<usize>, stiffness: f32, window: &mut Window) {
+    fn follow(
+        &mut self,
+        active: Option<usize>,
+        stiffness: f32,
+        playing: bool,
+        window: &mut Window,
+    ) {
         let dt = self.clock.tick();
         let current = self.handle.offset().y;
         // Keep the smoother anchored to the real scroll offset: a user drag or
@@ -221,18 +227,22 @@ impl LyricsScroll {
             .is_some_and(|t| t.elapsed() < MANUAL_SCROLL_HOLD)
         {
             self.last_set = Some(current);
-            window.request_animation_frame();
+            if playing {
+                window.request_animation_frame();
+            }
             return;
         }
         let viewport = self.handle.bounds();
         // Children: [top spacer, lines..., bottom spacer].
         let Some(line) = self.handle.bounds_for_item(active.map_or(0, |i| i + 1)) else {
             self.last_set = None;
-            window.request_animation_frame();
+            if playing {
+                window.request_animation_frame();
+            }
             return;
         };
         let anchor = viewport.top() + viewport.size.height * 0.38;
-        let max = self.handle.max_offset().y;
+        let max = self.handle.max_offset().y.max(sz(0.));
         let target = (anchor - (line.top() + line.size.height / 2.)).clamp(-max, sz(0.));
         let delta = target - current;
         let next = if delta.abs() < sz(0.5) || super::motion::reduced_motion() {
@@ -328,7 +338,11 @@ impl MonoApp {
         } else {
             0.
         };
-        let stage = px(size * sz(crystal_stage(to_cover) as f32).as_f32() / to.size.width.as_f32());
+        let to_w = to.size.width.as_f32();
+        if to_w <= 0.0 {
+            return None;
+        }
+        let stage = px(size * sz(crystal_stage(to_cover) as f32).as_f32() / to_w);
         let inset = (stage - px(size)) * 0.5;
 
         Some(
@@ -432,7 +446,7 @@ impl MonoApp {
         let active = lyrics.ready().and_then(|l| l.line_at(position_ms));
         if active_tab == NowTab::Lyrics && has_lyrics {
             self.lyrics
-                .follow(active, mono.lyric_scroll_stiffness, window);
+                .follow(active, mono.lyric_scroll_stiffness, playing, window);
             if has_words && playing {
                 window.request_animation_frame();
             }

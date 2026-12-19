@@ -12,7 +12,9 @@ fn main() {
         // (especially in opt-level=0 debug builds) never hit Windows' 1 MiB limit.
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             println!("cargo:rustc-link-arg=/STACK:8388608");
-            link_win7_yy_thunks();
+            if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+                link_win7_yy_thunks();
+            }
         }
         println!("cargo:rerun-if-changed=assets/mono.ico");
         let mut res = winresource::WindowsResource::new();

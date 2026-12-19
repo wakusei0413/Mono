@@ -972,7 +972,7 @@ mod tests {
         clock.reset(1_000);
         // Simulated stall: the estimate must stay close to the status clock.
         let first = clock.smooth_position_ms(1_100, true, 1.0);
-        assert!(first >= 1_100 && first < 1_600, "unexpected {first}");
+        assert!((1_100..1_600).contains(&first), "unexpected {first}");
         // A small backward jitter from the polled clock must not move back.
         let second = clock.smooth_position_ms(1_090, true, 1.0);
         assert!(second >= first, "clock went backwards: {first} -> {second}");

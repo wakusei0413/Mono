@@ -68,14 +68,11 @@ pub fn acquire() -> Option<SingleInstanceGuard> {
     use windows::core::HSTRING;
 
     let name = mutex_name();
-    let allow_multiple = name != GLOBAL_MUTEX;
     let mutex = unsafe { CreateMutexW(None, false, &HSTRING::from(&name)) }.ok()?;
     let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    if already_exists || (!allow_multiple && focus_existing_window()) {
+    if already_exists {
         log::info!("another Mono instance is already running ({name}); focusing it and exiting");
-        if already_exists {
-            focus_existing_window();
-        }
+        focus_existing_window();
         if let Ok(ev) =
             unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(ACTIVATE_EVENT)) }
         {
@@ -213,10 +210,9 @@ fn focus_existing_window() -> bool {
                 return BOOL(1);
             }
             let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
-            let is_mono_exe = std::path::Path::new(&path).file_stem().is_some_and(|stem| {
-                let s = stem.to_string_lossy();
-                s == "mono" || s.starts_with("mono.") || s.starts_with("mono-")
-            });
+            let is_mono_exe = std::path::Path::new(&path)
+                .file_stem()
+                .is_some_and(|stem| stem.to_string_lossy() == "mono");
             if is_mono_exe {
                 search.fallback = Some((hwnd, pid));
             }

@@ -116,6 +116,23 @@ impl BackdropFrame {
         Self::render_at(palette, frost, 0.0, 0.0)
     }
 
+    /// Lightweight CPU-only frame so startup never blocks the UI thread on `wgpu` init.
+    fn new_cpu(palette: &BackdropPalette, frost: bool) -> Self {
+        let raw = render_mesh_bgra_cpu(palette, TEX_W, TEX_H);
+        let image = RgbaImage::from_raw(TEX_W, TEX_H, raw).expect("exact BGRA buffer size");
+        let glass = frost.then(|| {
+            Arc::new(RenderImage::new(vec![Frame::new(image::imageops::blur(
+                &image,
+                GLASS_BLUR_SIGMA,
+            ))]))
+        });
+        Self {
+            palette: *palette,
+            mesh: Arc::new(RenderImage::new(vec![Frame::new(image)])),
+            glass,
+        }
+    }
+
     fn render_at(
         palette: &BackdropPalette,
         frost: bool,
@@ -201,7 +218,7 @@ impl BackdropController {
     }
 
     pub fn with_frost(frost: bool) -> Self {
-        let default_image = BackdropFrame::new(&BackdropPalette::default_neutral(), frost);
+        let default_image = BackdropFrame::new_cpu(&BackdropPalette::default_neutral(), frost);
         Self {
             current: default_image.clone(),
             default_image,

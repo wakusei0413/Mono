@@ -76,7 +76,9 @@ impl LruImageCache {
                     if let Some(ck) = canonical_key {
                         cache.by_canonical.insert(ck, key);
                     }
-                    let entry = cache.entries.get_mut(&key).unwrap();
+                    let Some(entry) = cache.entries.get_mut(&key) else {
+                        return Some(Ok((image, 1.)));
+                    };
                     if had_existing || cache.resizing {
                         entry.first_shown = Some(Instant::now() - Duration::from_millis(200));
                         return Some(Ok((image, 1.)));

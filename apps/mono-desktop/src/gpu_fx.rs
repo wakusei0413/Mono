@@ -516,7 +516,14 @@ impl WgpuFxEngine {
     fn ensure_crystal_cover(&mut self, cover: Option<(u64, u32, u32, &[u8])>) {
         const FALLBACK_KEY: u64 = 0;
         let (key, width, height, bytes): (u64, u32, u32, &[u8]) = match cover {
-            Some((k, w, h, b)) if w > 0 && h > 0 && b.len() >= (w as usize) * (h as usize) * 4 => {
+            Some((k, w, h, b))
+                if w > 0
+                    && h > 0
+                    && (w as usize)
+                        .checked_mul(h as usize)
+                        .and_then(|px| px.checked_mul(4))
+                        .is_some_and(|need| b.len() >= need) =>
+            {
                 (k.max(1), w, h, b)
             }
             _ => (FALLBACK_KEY, 1, 1, &[24u8, 20, 18, 255]),
@@ -544,6 +551,15 @@ impl WgpuFxEngine {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        let Some(byte_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        let Some(bytes_per_row) = width.checked_mul(4) else {
+            return;
+        };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -551,10 +567,10 @@ impl WgpuFxEngine {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &bytes[..(width as usize) * (height as usize) * 4],
+            &bytes[..byte_len],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 4),
+                bytes_per_row: Some(bytes_per_row),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d {
@@ -661,8 +677,17 @@ impl WgpuFxEngine {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        let ok = rx.recv().ok()?.is_ok();
+        if let Err(err) = self.device.poll(wgpu::PollType::wait_indefinitely()) {
+            log::warn!("wgpu poll failed during readback: {err:?}");
+            return None;
+        }
+        let ok = match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(res) => res.is_ok(),
+            Err(err) => {
+                log::warn!("wgpu readback timed out or disconnected: {err}");
+                return None;
+            }
+        };
         if !ok {
             return None;
         }
@@ -670,14 +695,21 @@ impl WgpuFxEngine {
             buf.unmap();
             return None;
         };
-        let row_bytes = (width as usize) * 4;
+        let row_bytes = (width as usize).checked_mul(4)?;
+        let out_len = row_bytes.checked_mul(height as usize)?;
         let stride = padded_bytes_per_row as usize;
-        let mut out = vec![0u8; row_bytes * (height as usize)];
+        let mut out = vec![0u8; out_len];
         for y in 0..(height as usize) {
-            let src_start = y * stride;
-            let dst_start = y * row_bytes;
-            out[dst_start..dst_start + row_bytes]
-                .copy_from_slice(&mapped[src_start..src_start + row_bytes]);
+            let src_start = y.checked_mul(stride)?;
+            let src_end = src_start.checked_add(row_bytes)?;
+            let dst_start = y.checked_mul(row_bytes)?;
+            let dst_end = dst_start.checked_add(row_bytes)?;
+            if src_end > mapped.len() || dst_end > out.len() {
+                drop(mapped);
+                buf.unmap();
+                return None;
+            }
+            out[dst_start..dst_end].copy_from_slice(&mapped[src_start..src_end]);
         }
         drop(mapped);
         buf.unmap();

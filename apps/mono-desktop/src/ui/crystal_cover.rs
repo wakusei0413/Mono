@@ -879,7 +879,9 @@ impl Render for CrystalCoverView {
             let task = cx.background_executor().spawn(async move {
                 let cover_slice = cover_img.as_ref().and_then(|img| {
                     let dims = img.size(0);
-                    Some((cover_key, dims.width.0 as u32, dims.height.0 as u32, img.as_bytes(0)?))
+                    let w = u32::try_from(dims.width.0).ok()?;
+                    let h = u32::try_from(dims.height.0).ok()?;
+                    Some((cover_key, w, h, img.as_bytes(0)?))
                 });
                 let bgra = gpu_fx::render_crystal_cover(
                     render_px, render_px, &render_params, cover_slice,

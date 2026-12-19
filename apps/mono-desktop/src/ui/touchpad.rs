@@ -62,11 +62,11 @@ impl PlaybackSwipe {
             } else {
                 point.Position()?
             };
-            if let Ok(mut gesture) = tracking.lock() {
-                if let Some(open) = gesture.sample(id, pos.X, pos.Y) {
-                    log::debug!("Three-finger playback swipe: open={open}");
-                    let _ = tx.send(open);
-                }
+            if let Ok(mut gesture) = tracking.lock()
+                && let Some(open) = gesture.sample(id, pos.X, pos.Y)
+            {
+                log::debug!("Three-finger playback swipe: open={open}");
+                let _ = tx.send(open);
             }
             Ok(())
         });

@@ -108,29 +108,36 @@ mod imp {
     // `__imp_*` thunks here in the main binary object eliminates `combase.dll` from
     // the PE import table completely so `mono.exe` loads cleanly on Windows 7 SP1.
 
-    unsafe fn ole32_proc(symbol: &std::ffi::CStr) -> *const c_void {
+    unsafe fn ole32_proc(symbol: &std::ffi::CStr) -> Option<*const c_void> {
         use windows::Win32::System::LibraryLoader::LoadLibraryW;
         let hmod = unsafe {
             GetModuleHandleW(w!("ole32.dll"))
                 .or_else(|_| LoadLibraryW(w!("ole32.dll")))
-                .expect("ole32.dll must be available on Windows")
+                .ok()?
         };
-        let proc = unsafe { GetProcAddress(hmod, PCSTR(symbol.as_ptr().cast())) }
-            .expect("ole32.dll export missing");
-        proc as *const c_void
+        let proc = unsafe { GetProcAddress(hmod, PCSTR(symbol.as_ptr().cast())) }?;
+        Some(proc as *const c_void)
     }
 
     unsafe extern "system" fn thunk_co_task_mem_alloc(cb: usize) -> *mut c_void {
         type FnType = unsafe extern "system" fn(usize) -> *mut c_void;
-        static PROC: OnceLock<FnType> = OnceLock::new();
-        let f = *PROC.get_or_init(|| unsafe { std::mem::transmute(ole32_proc(c"CoTaskMemAlloc")) });
+        static PROC: OnceLock<Option<FnType>> = OnceLock::new();
+        let Some(f) = *PROC.get_or_init(|| unsafe {
+            ole32_proc(c"CoTaskMemAlloc").map(|p| std::mem::transmute::<*const c_void, FnType>(p))
+        }) else {
+            return std::ptr::null_mut();
+        };
         unsafe { f(cb) }
     }
 
     unsafe extern "system" fn thunk_co_task_mem_free(pv: *const c_void) {
         type FnType = unsafe extern "system" fn(*const c_void);
-        static PROC: OnceLock<FnType> = OnceLock::new();
-        let f = *PROC.get_or_init(|| unsafe { std::mem::transmute(ole32_proc(c"CoTaskMemFree")) });
+        static PROC: OnceLock<Option<FnType>> = OnceLock::new();
+        let Some(f) = *PROC.get_or_init(|| unsafe {
+            ole32_proc(c"CoTaskMemFree").map(|p| std::mem::transmute::<*const c_void, FnType>(p))
+        }) else {
+            return;
+        };
         unsafe { f(pv) }
     }
 
@@ -138,11 +145,15 @@ mod imp {
         punk_outer: *mut c_void,
         ppunk_marshal: *mut *mut c_void,
     ) -> i32 {
+        const E_FAIL: i32 = 0x8000_4005_u32 as i32;
         type FnType = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
-        static PROC: OnceLock<FnType> = OnceLock::new();
-        let f = *PROC.get_or_init(|| unsafe {
-            std::mem::transmute(ole32_proc(c"CoCreateFreeThreadedMarshaler"))
-        });
+        static PROC: OnceLock<Option<FnType>> = OnceLock::new();
+        let Some(f) = *PROC.get_or_init(|| unsafe {
+            ole32_proc(c"CoCreateFreeThreadedMarshaler")
+                .map(|p| std::mem::transmute::<*const c_void, FnType>(p))
+        }) else {
+            return E_FAIL;
+        };
         unsafe { f(punk_outer, ppunk_marshal) }
     }
 
