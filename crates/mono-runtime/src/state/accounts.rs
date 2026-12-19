@@ -208,8 +208,10 @@ impl AppState {
             return;
         };
         let uid = user.id.clone();
-        if id != ProviderId::Local {
-            let _ = self.db.save_account_profile(id, &user);
+        if id != ProviderId::Local
+            && let Err(e) = self.db.save_account_profile(id, &user)
+        {
+            log::warn!("save account profile failed for {}: {e}", id.key());
         }
         account.user = Some(user);
         let p = account.provider.clone();
@@ -244,8 +246,10 @@ impl AppState {
             async move { p2.user_playlists(&user_id).await },
             move |this, res, cx| match res {
                 Ok(list) => {
-                    if id != ProviderId::Local {
-                        let _ = this.db.save_collection(id, "playlists", &list);
+                    if id != ProviderId::Local
+                        && let Err(e) = this.db.save_collection(id, "playlists", &list)
+                    {
+                        log::warn!("save playlists collection failed for {}: {e}", id.key());
                     }
                     if let Some(a) = this.accounts.get_mut(&id) {
                         a.playlists = list;
@@ -264,8 +268,10 @@ impl AppState {
             async move { p2.liked_track_ids(&uid).await },
             move |this, res, _| {
                 if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&id)) {
-                    if id != ProviderId::Local {
-                        let _ = this.db.save_collection(id, "liked", &ids);
+                    if id != ProviderId::Local
+                        && let Err(e) = this.db.save_collection(id, "liked", &ids)
+                    {
+                        log::warn!("save liked collection failed for {}: {e}", id.key());
                     }
                     a.liked = ids.into_iter().collect();
                 }
@@ -297,7 +303,9 @@ impl AppState {
         if id == self.primary() {
             self.home = Load::Idle;
         }
-        let _ = self.db.clear_provider_cache(id);
+        if let Err(e) = self.db.clear_provider_cache(id) {
+            log::warn!("clear provider cache failed for {}: {e}", id.key());
+        }
         self.pages.clear();
         // Leave pages that belong to the signed-out account.
         let stale = |r: &Route| {
@@ -306,7 +314,10 @@ impl AppState {
                 Route::Daily(p) | Route::Radio(p) | Route::Playlist(p, _) if *p == id
             )
         };
+        self.search_epoch = self.search_epoch.wrapping_add(1);
         self.searches.clear();
+        self.search_loading_more.clear();
+        self.search_exhausted.clear();
         self.suggestions.clear();
         if self.library_source == Some(id) {
             self.library_source = None;

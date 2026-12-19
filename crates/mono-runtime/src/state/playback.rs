@@ -36,7 +36,9 @@ impl AppState {
     }
 
     fn remember_track_position(&mut self, key: TrackKey, position: SavedPosition) {
-        let _ = self.db.save_track_position(key.provider, &key.id, position);
+        if let Err(e) = self.db.save_track_position(key.provider, &key.id, position) {
+            log::warn!("save track position failed: {e}");
+        }
         self.track_positions.insert(key, position);
     }
 
@@ -69,8 +71,10 @@ impl AppState {
             return;
         };
         let key = track.key.clone();
-        if self.track_positions.remove(&key).is_some() {
-            let _ = self.db.clear_track_position(key.provider, &key.id);
+        if self.track_positions.remove(&key).is_some()
+            && let Err(e) = self.db.clear_track_position(key.provider, &key.id)
+        {
+            log::warn!("clear track position failed: {e}");
         }
     }
 
@@ -112,6 +116,7 @@ impl AppState {
             }
         }
         self.current_substitute = None;
+        self.current_substitute_track = None;
         self.play_token += 1;
         self.clear_prefetch();
         if self.loaded_generation.take().is_some() {
@@ -153,12 +158,17 @@ impl AppState {
         self.last_playback_save = Instant::now();
         self.queue_dirty = false;
         if self.queue.is_empty() {
-            let _ = self.db.clear_playback();
+            if let Err(e) = self.db.clear_playback() {
+                log::warn!("clear playback queue failed: {e}");
+            }
             return;
         }
-        let _ = self
+        if let Err(e) = self
             .db
-            .save_playback_full(&self.queue, self.playback_position());
+            .save_playback_full(&self.queue, self.playback_position())
+        {
+            log::warn!("save playback queue failed: {e}");
+        }
     }
 
     /// Persist the playhead and its activity time. Queue edits and shutdown
@@ -167,7 +177,9 @@ impl AppState {
         self.last_playback_save = Instant::now();
         if self.queue.is_empty() {
             self.queue_dirty = false;
-            let _ = self.db.clear_playback();
+            if let Err(e) = self.db.clear_playback() {
+                log::warn!("clear playback failed: {e}");
+            }
             return;
         }
         self.record_playing_position();
@@ -481,6 +493,7 @@ impl AppState {
         self.current_takeover = None;
         self.bypass_local_takeover = None;
         self.current_substitute = None;
+        self.current_substitute_track = None;
         self.play_token += 1;
         self.loaded_generation = None;
         self.position_updated_at_ms = 0;
@@ -581,13 +594,13 @@ impl AppState {
         }
         let cur = self.status.position.as_millis() as i64;
         let max = self.status.duration.as_millis() as i64;
-        let next = (cur + delta_secs * 1000).max(0);
+        let next = cur.saturating_add(delta_secs.saturating_mul(1000)).max(0);
         let clamped = if max > 0 { next.min(max) } else { next };
         self.seek(Duration::from_millis(clamped as u64), cx);
     }
 
     pub fn set_volume(&mut self, v: f32, cx: &mut Events) {
-        self.settings.volume = v.clamp(0.0, 1.0);
+        self.settings.volume = super::sanitize_volume(v);
         for b in &self.backends {
             b.set_volume(self.settings.volume);
         }
@@ -832,10 +845,11 @@ impl AppState {
         };
         if kind == LoadKind::Fresh {
             self.listening.finish(&self.db, "skipped");
+            self.current_substitute = None;
+            self.current_substitute_track = None;
         } else {
             self.listening.reset_sample();
         }
-        self.current_substitute = None;
         self.play_token += 1;
         let token = self.play_token;
         self.loaded_generation = None;
@@ -883,8 +897,10 @@ impl AppState {
             return;
         }
 
+        let use_substitute = kind != LoadKind::Fresh && self.current_substitute_track.is_some();
         // Fast path 0: transparent local lossless auto-takeover for online tracks.
-        if kind != LoadKind::QualitySwitch
+        if !use_substitute
+            && kind != LoadKind::QualitySwitch
             && self.bypass_local_takeover.as_ref() != Some(&track.key)
             && let Some((local_source, takeover)) = self.try_local_takeover(&track)
         {
@@ -903,7 +919,8 @@ impl AppState {
         self.current_takeover = None;
 
         // Fast path 1: completed audio file already on disk (instant replay).
-        if kind != LoadKind::Refresh
+        if !use_substitute
+            && kind != LoadKind::Refresh
             && let Some(key) = &cache_key
             && let Some(hit) = self.audio_cache.lookup(key)
         {
@@ -933,7 +950,7 @@ impl AppState {
         }
 
         // Fast path 2: next-track prefetch already resolved URL & buffered opening bytes.
-        let matching_prefetch = (kind != LoadKind::Refresh)
+        let matching_prefetch = (!use_substitute && kind != LoadKind::Refresh)
             .then(|| {
                 if self.prefetched.as_ref().is_some_and(|p| {
                     p.key == (track.key.clone(), quality) && !p.source.expires_within(30_000)
@@ -957,18 +974,24 @@ impl AppState {
         // Any other prefetch is now stale.
         self.clear_prefetch();
 
-        let Some(p) = self.provider(track.key.provider) else {
+        let stream_track = if use_substitute {
+            self.current_substitute_track.as_ref().unwrap_or(&track)
+        } else {
+            &track
+        };
+        let Some(p) = self.provider(stream_track.key.provider) else {
             self.status.state = PlaybackState::Error(t!("state.source_unavailable").into_owned());
             cx.emit(AppEvent::Error(
                 t!(
                     "state.play_unsupported",
-                    provider = track.key.provider.name()
+                    provider = stream_track.key.provider.name()
                 )
                 .into_owned(),
             ));
             return;
         };
-        let id = track.id().to_string();
+        let id = stream_track.id().to_string();
+        let cache_key = if use_substitute { None } else { cache_key };
         let track_meta = track.clone();
         let p2 = p.clone();
         self.io(
@@ -1074,6 +1097,7 @@ impl AppState {
                     track.key.provider.name()
                 );
                 this.current_substitute = Some((alt.key.provider, fallback.is_ok()));
+                this.current_substitute_track = Some(alt);
                 match route {
                     // No disk cache: the cache key names the original platform.
                     PlaybackRoute::Stream(info) => this.load_into_engine(
@@ -1391,6 +1415,7 @@ impl AppState {
                 .filter(|saved| !resume_is_fresh(saved.updated_at_ms, now_ms()))
                 .map(|saved| saved.position_ms);
             self.current_substitute = None;
+            self.current_substitute_track = None;
             self.play_token += 1;
             let token = self.play_token;
             self.loaded_generation = Some(next_gen);

@@ -103,6 +103,8 @@ pub struct AppState {
     pub current_takeover: Option<LocalTakeoverInfo>,
     /// Actual online source and whether the original only offered a preview.
     pub current_substitute: Option<(ProviderId, bool)>,
+    /// Substitute track metadata/id kept for stream refresh and quality switching.
+    current_substitute_track: Option<Track>,
     /// If set to the current track key, skip local lossless auto-takeover for this play.
     bypass_local_takeover: Option<TrackKey>,
     /// Last output device name seen by per-device EQ auto-switching.
@@ -133,6 +135,8 @@ pub struct AppState {
     search_slots: Arc<tokio::sync::Semaphore>,
     search_loading_more: HashSet<(ProviderId, String, SearchKind)>,
     search_exhausted: HashSet<(ProviderId, String, SearchKind)>,
+    /// Bumped on logout/login/account reset so stale search and suggestion replies are ignored.
+    search_epoch: u64,
     /// Active tab on the search page.
     pub search_kind: SearchKind,
     /// Active source on the search page (independent of `settings.primary`).
@@ -180,7 +184,7 @@ pub struct AppState {
     pub chapters: Vec<Chapter>,
     track_positions: HashMap<TrackKey, SavedPosition>,
     pub settings: Settings,
-    pending: std::cell::RefCell<Vec<(Completion, Box<dyn Fn() -> bool>)>>,
+    pending: std::cell::RefCell<Vec<PendingTask>>,
     last_watch: Instant,
     last_check: Instant,
     last_keep: SystemTime,
@@ -221,6 +225,7 @@ pub struct AppState {
 }
 
 type Completion = Box<dyn FnOnce(&mut AppState, &mut Events)>;
+type PendingTask = (Completion, Box<dyn Fn() -> bool>);
 #[derive(Default)]
 pub struct Events {
     pub changed: bool,
@@ -309,8 +314,13 @@ impl AppState {
             let list = match profiles::Profiles::load(*id, &db, &session_file(*id)) {
                 Ok(list) => list,
                 Err(e) => {
-                    log::error!("{}: {e}", id.key());
-                    continue;
+                    let backup = profiles::Profiles::backup_corrupt(*id);
+                    log::warn!(
+                        "{}: unreadable account store ({e}); backed up to {:?} and reset to empty",
+                        id.key(),
+                        backup
+                    );
+                    profiles::Profiles::default()
                 }
             };
             if let Some((user, session)) = list.current() {
@@ -370,10 +380,9 @@ impl AppState {
         let local_playlists = local.custom_playlists();
         let audio_cache = Arc::new(AudioCache::new(settings.audio_cache_mb));
         let engine: Arc<dyn PlaybackBackend> = Arc::new(Player::with_cache(audio_cache.clone()));
+        settings.volume = sanitize_volume(settings.volume);
         engine.set_volume(settings.volume);
-        settings.speed = settings
-            .speed
-            .clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED);
+        settings.speed = sanitize_speed(settings.speed);
         engine.set_speed(settings.speed);
         if settings.output_mode == mono_audio::OutputMode::Shared && settings.wasapi_exclusive {
             settings.output_mode = mono_audio::OutputMode::WasapiExclusive;
@@ -473,6 +482,7 @@ impl AppState {
             queued_next: None,
             current_takeover: None,
             current_substitute: None,
+            current_substitute_track: None,
             bypass_local_takeover: None,
             last_eq_device: initial_device,
             last_playback_save: Instant::now(),
@@ -492,6 +502,7 @@ impl AppState {
             search_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             search_loading_more: HashSet::new(),
             search_exhausted: HashSet::new(),
+            search_epoch: 0,
             search_kind: SearchKind::Tracks,
             search_provider,
             search_all: true,
@@ -755,6 +766,22 @@ impl AppState {
     }
 }
 
+pub(super) fn sanitize_volume(volume: f32) -> f32 {
+    if volume.is_finite() {
+        volume.clamp(0.0, 1.0)
+    } else {
+        Settings::default().volume
+    }
+}
+
+pub(super) fn sanitize_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED)
+    } else {
+        1.0
+    }
+}
+
 /// Preserve playback order and report whether the old position still applies.
 fn retain_enabled_sources(queue: &mut PlayQueue) -> bool {
     if queue.tracks().iter().all(|t| t.key.provider.enabled()) {
@@ -771,7 +798,7 @@ fn retain_enabled_sources(queue: &mut PlayQueue) -> bool {
     let cursor = queue.cursor().unwrap_or(0);
     let before = queue.order()[..cursor].iter().filter(|&&i| indices[i].is_some()).count();
     let order: Vec<_> = queue.order().iter().filter_map(|&i| indices[i]).collect();
-    let next = (!order.is_empty()).then(|| if before < order.len() { before } else { 0 });
+    let next = (!order.is_empty()).then_some(if before < order.len() { before } else { 0 });
     *queue = PlayQueue::from_parts(tracks, order, next, queue.mode());
     keep_current
 }

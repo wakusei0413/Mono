@@ -4,9 +4,26 @@ use roxmltree::{Document, Node};
 use std::{
     collections::{HashSet, VecDeque},
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
+
+struct PartGuard(Option<PathBuf>);
+impl PartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 fn field<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
     node.children()
@@ -138,16 +155,29 @@ pub(super) async fn import(address: &str, dir: &Path) -> Result<usize> {
             let path = dir.join(format!("{:04} {title}.{ext}", files.len()));
             let mut res = client.get(url).send().await?.error_for_status()?;
             let tmp = path.with_extension("part");
-            let mut file = std::fs::File::create_new(&tmp)?;
+            let mut guard = PartGuard::new(tmp.clone());
+            let mut file = tokio::task::spawn_blocking({
+                let tmp = tmp.clone();
+                move || std::fs::File::create_new(tmp)
+            })
+            .await??;
             while let Some(chunk) = res.chunk().await? {
                 remaining = remaining
                     .checked_sub(chunk.len() as u64)
                     .context("8 GiB limit reached")?;
-                file.write_all(&chunk)?;
+                file = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+                    file.write_all(&chunk)?;
+                    Ok(file)
+                })
+                .await??;
             }
-            ensure!(file.metadata()?.len() > 0, "Empty audio file");
-            drop(file);
-            std::fs::rename(tmp, path)?;
+            let len = tokio::task::spawn_blocking(move || -> Result<u64> {
+                Ok(file.metadata()?.len())
+            })
+            .await??;
+            ensure!(len > 0, "Empty audio file");
+            tokio::task::spawn_blocking(move || std::fs::rename(tmp, path)).await??;
+            guard.disarm();
         }
     }
     Ok(files.len())

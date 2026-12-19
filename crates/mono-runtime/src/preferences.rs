@@ -132,7 +132,7 @@ impl Language {
     /// they are readable even when the current UI language is the other one.
     pub fn label(self) -> String {
         match self {
-            Language::Auto => rust_i18n::t!("language.auto").to_string().into(),
+            Language::Auto => rust_i18n::t!("language.auto").to_string(),
             Language::ZhCn => "简体中文".into(),
             Language::En => "English".into(),
         }
@@ -216,8 +216,15 @@ impl UpdateChannel {
 }
 
 pub fn infer_track_from_version(ver: &str) -> &'static str {
-    let lower = ver.to_ascii_lowercase();
-    if lower.contains("-nightly") || lower.contains("-beta") {
+    let core = ver
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split('+')
+        .next()
+        .unwrap_or("");
+    if let Some((_, pre)) = core.split_once('-')
+        && !pre.trim().is_empty()
+    {
         "nightly"
     } else {
         "stable"
@@ -228,4 +235,19 @@ pub fn infer_track_from_version(ver: &str) -> &'static str {
 /// from a full Velopack channel like `"win-x64-nightly"`.
 fn is_unversioned_local_build() -> bool {
     option_env!("MONO_VERSION").is_none_or(|v| v.trim().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_track_from_version;
+
+    #[test]
+    fn infers_two_tracks_from_semver_prerelease() {
+        assert_eq!(infer_track_from_version("0.0.3"), "stable");
+        assert_eq!(infer_track_from_version("v0.0.3+build.1"), "stable");
+        assert_eq!(infer_track_from_version("0.0.3-nightly.1"), "nightly");
+        assert_eq!(infer_track_from_version("0.0.3-beta.1"), "nightly");
+        assert_eq!(infer_track_from_version("0.0.3-rc.1"), "nightly");
+        assert_eq!(infer_track_from_version("0.0.3-alpha.1"), "nightly");
+    }
 }

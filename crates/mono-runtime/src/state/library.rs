@@ -261,7 +261,9 @@ impl AppState {
             return false;
         }
         if let Some(track) = initial_track {
-            let _ = self.db.hybrid_add_track(&id, &track);
+            if let Err(e) = self.db.hybrid_add_track(&id, &track) {
+                log::warn!("hybrid playlist initial track save failed: {e}");
+            }
             cx.emit(AppEvent::Notify(
                 t!("state.added_to_playlist", name = name).into_owned(),
             ));

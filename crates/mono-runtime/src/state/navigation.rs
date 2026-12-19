@@ -230,7 +230,9 @@ impl AppState {
         self.recent.retain(|t| t.key != track.key);
         self.recent.insert(0, track.clone());
         self.recent.truncate(RECENT_DISPLAY_LIMIT);
-        let _ = self.db.record_play(track);
+        if let Err(e) = self.db.record_play(track) {
+            log::warn!("record play history failed: {e}");
+        }
     }
 
     // ----------------------------------------------------------- artist tabs

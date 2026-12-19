@@ -11,7 +11,9 @@ use super::{AppEvent, AppState, Load, LoadKind, Route, SETTINGS_KV_KEY, SLEEP_FA
 
 impl AppState {
     pub fn save_settings(&self) {
-        let _ = self.db.kv_set(SETTINGS_KV_KEY, &self.settings);
+        if let Err(e) = self.db.kv_set(SETTINGS_KV_KEY, &self.settings) {
+            log::warn!("save settings failed: {e}");
+        }
     }
 
     pub fn set_close_to_tray(&mut self, enabled: bool, cx: &mut Events) {
@@ -99,7 +101,7 @@ impl AppState {
     }
 
     pub fn set_speed(&mut self, speed: f32, cx: &mut Events) {
-        let clamped = speed.clamp(mono_audio::MIN_SPEED, mono_audio::MAX_SPEED);
+        let clamped = super::sanitize_speed(speed);
         if (clamped - self.settings.speed).abs() < 0.005 {
             return;
         }
@@ -276,11 +278,27 @@ impl AppState {
     }
 
     pub fn set_eq(&mut self, mut cfg: EqConfig, cx: &mut Events) {
-        cfg.preamp_db = cfg.preamp_db.clamp(-12.0, 12.0);
+        cfg.preamp_db = if cfg.preamp_db.is_finite() {
+            cfg.preamp_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
         for b in &mut cfg.bands {
-            b.gain_db = b.gain_db.clamp(-12.0, 12.0);
-            b.freq_hz = b.freq_hz.clamp(20.0, 20_000.0);
-            b.q = b.q.clamp(0.1, 18.0);
+            b.gain_db = if b.gain_db.is_finite() {
+                b.gain_db.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
+            b.freq_hz = if b.freq_hz.is_finite() {
+                b.freq_hz.clamp(20.0, 20_000.0)
+            } else {
+                1000.0
+            };
+            b.q = if b.q.is_finite() {
+                b.q.clamp(0.1, 18.0)
+            } else {
+                1.0
+            };
         }
         self.settings.eq = cfg.clone();
         for b in &self.backends {
@@ -304,14 +322,22 @@ impl AppState {
 
     pub fn set_eq_preamp(&mut self, preamp_db: f32, cx: &mut Events) {
         let mut cfg = self.settings.eq.clone();
-        cfg.preamp_db = preamp_db.clamp(-12.0, 12.0);
+        cfg.preamp_db = if preamp_db.is_finite() {
+            preamp_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
         self.set_eq(cfg, cx);
     }
 
     pub fn set_eq_band_gain(&mut self, idx: usize, gain_db: f32, cx: &mut Events) {
         let mut cfg = self.settings.eq.clone();
         if let Some(band) = cfg.bands.get_mut(idx) {
-            band.gain_db = gain_db.clamp(-12.0, 12.0);
+            band.gain_db = if gain_db.is_finite() {
+                gain_db.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            };
             cfg.preset = None;
             cfg.enabled = true;
             self.set_eq(cfg, cx);

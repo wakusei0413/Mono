@@ -72,6 +72,7 @@ impl AppState {
         }
         self.suggestions.insert(keyword.clone(), Load::Loading);
         let kw = keyword.clone();
+        let epoch = self.search_epoch;
         self.io(
             cx,
             async move {
@@ -82,6 +83,9 @@ impl AppState {
                 }
             },
             move |this, res, _| {
+                if this.search_epoch != epoch {
+                    return;
+                }
                 let value = match res {
                     Ok(list) => Load::Ready(list),
                     // A platform without the endpoint just shows nothing.
@@ -183,6 +187,7 @@ impl AppState {
             60
         };
         let slots = self.search_slots.clone();
+        let epoch = self.search_epoch;
         self.io(
             cx,
             async move {
@@ -193,18 +198,23 @@ impl AppState {
                 ).await?
             },
             move |this, res, cx| {
-                let autoplay = kind == SearchKind::Tracks
+                if this.search_epoch != epoch {
+                    return;
+                }
+                let is_autoplay_target = kind == SearchKind::Tracks
                     && pid == this.search_provider
                     && this.autoplay_route == Some(Route::Search(key.1.clone()));
+                if is_autoplay_target {
+                    this.autoplay_route = None;
+                }
                 if let (
                     true,
                     Ok(SearchPage {
                         results: SearchResults::Tracks(tracks),
                         ..
                     }),
-                ) = (autoplay, &res)
+                ) = (is_autoplay_target, &res)
                 {
-                    this.autoplay_route = None;
                     let tracks = tracks.clone();
                     this.play_list(&tracks, 0, cx);
                 }
@@ -273,11 +283,23 @@ impl AppState {
         } else {
             60
         };
+        let slots = self.search_slots.clone();
+        let epoch = self.search_epoch;
         cx.notify();
         self.io(
             cx,
-            async move { p.search(&keyword, kind, offset, limit).await },
+            async move {
+                let _slot = slots.acquire().await?;
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    p.search(&keyword, kind, offset, limit),
+                )
+                .await?
+            },
             move |this, res, cx| {
+                if this.search_epoch != epoch {
+                    return;
+                }
                 this.search_loading_more.remove(&key);
                 match res {
                     Ok(next) => {

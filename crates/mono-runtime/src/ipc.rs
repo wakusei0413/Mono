@@ -26,6 +26,22 @@ pub struct Host {
 }
 
 #[cfg(windows)]
+fn write_control_id(id: u128) -> Result<()> {
+    let dir = data_dir();
+    let final_path = dir.join("control.id");
+    let tmp_path = dir.join(format!("control.id.tmp.{}", std::process::id()));
+    if let Err(e) = fs::write(&tmp_path, id.to_string()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn endpoint(id: u128) -> String {
     format!(r"\\.\pipe\mono-{id:032x}")
 }
@@ -58,7 +74,8 @@ impl Host {
             "another desktop instance owns this profile"
         );
         let state: crate::Handoff = serde_json::from_value(response["data"].take())?;
-        for _ in 0..100 {
+        // Wait longer than SQLite's 5s busy_timeout so headless prepare_for_quit() finishes cleanly.
+        for _ in 0..200 {
             std::thread::sleep(Duration::from_millis(40));
             if let Ok(host) = Self::start_mode(false) {
                 host.handoff.replace(Some(state));
@@ -104,13 +121,29 @@ impl Host {
             loop {
                 #[cfg(windows)]
                 let stream = {
-                    if listener.connect().await.is_err() {
-                        break;
+                    if let Err(e) = listener.connect().await {
+                        log::warn!("ipc pipe connect error: {e}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     }
-                    let Ok(next) = ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&path)
-                    else {
+                    let mut failures = 0u32;
+                    let next = loop {
+                        match ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(&path)
+                        {
+                            Ok(pipe) => break Some(pipe),
+                            Err(e) => {
+                                failures += 1;
+                                log::warn!("ipc pipe recreate failed ({failures}): {e}");
+                                if failures >= 50 {
+                                    break None;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        }
+                    };
+                    let Some(next) = next else {
                         break;
                     };
                     std::mem::replace(&mut listener, next)
@@ -132,7 +165,7 @@ impl Host {
         });
         drop(enter);
         #[cfg(windows)]
-        fs::write(data_dir().join("control.id"), id.to_string())?;
+        write_control_id(id)?;
         Ok(Self {
             ack,
             handoff: Default::default(),
@@ -211,7 +244,20 @@ pub async fn send(cmd: Command) -> Result<Value> {
     timeout(Duration::from_secs(26), async {
         #[cfg(windows)]
         let mut stream = loop {
-            let id = fs::read_to_string(data_dir().join("control.id"))?.parse()?;
+            let id: u128 = match fs::read_to_string(data_dir().join("control.id")) {
+                Ok(raw) => match raw.trim().parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             match ClientOptions::new().open(endpoint(id)) {
                 Ok(s) => break s,
                 Err(e) if e.raw_os_error() == Some(231) => {

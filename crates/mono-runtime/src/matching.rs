@@ -79,12 +79,7 @@ pub fn pick_lyric_fallback<'a>(target: &Track, candidates: &'a [Track]) -> Optio
 }
 
 /// Platforms tried, in order, for a track its own platform can't play.
-pub const SUBSTITUTE_ORDER: [ProviderId; 4] = [
-    ProviderId::NetEase,
-    ProviderId::QqMusic,
-    ProviderId::YouTubeMusic,
-    ProviderId::Spotify,
-];
+pub const SUBSTITUTE_ORDER: [ProviderId; 2] = [ProviderId::NetEase, ProviderId::Bilibili];
 
 /// The same recording of `target` on one of `providers`, with a full-length
 /// stream: same title, artist, version and duration (within 5 s).
@@ -93,15 +88,29 @@ pub async fn find_substitute(
     providers: Vec<(ProviderId, Arc<dyn MusicProvider>)>,
     quality: Quality,
 ) -> Option<(Track, PlaybackRoute)> {
+    const TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
     if target.duration_ms == 0 {
         return None;
     }
+    let deadline = tokio::time::Instant::now() + TOTAL_TIMEOUT;
     let query = match target.artists.first() {
         Some(a) => format!("{} {}", target.name, a.name),
         None => target.name.clone(),
     };
     for (pid, provider) in providers {
-        let Ok(page) = provider.search(&query, SearchKind::Tracks, 0, 10).await else {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            log::debug!("substitute lookup timed out before {}", pid.name());
+            break;
+        }
+        let step_budget = CALL_TIMEOUT.min(deadline - now);
+        let Ok(Ok(page)) = tokio::time::timeout(
+            step_budget,
+            provider.search(&query, SearchKind::Tracks, 0, 10),
+        )
+        .await
+        else {
             continue;
         };
         let SearchResults::Tracks(found) = page.results else {
@@ -115,7 +124,17 @@ pub async fn find_substitute(
         // Tracks that don't need a VIP account first.
         matches.sort_by_key(|c| c.vip);
         for cand in matches.into_iter().take(3) {
-            match provider.stream(cand.id(), quality).await {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let step_budget = CALL_TIMEOUT.min(deadline - now);
+            let Ok(result) = tokio::time::timeout(step_budget, provider.stream(cand.id(), quality)).await
+            else {
+                log::debug!("substitute on {}: stream timed out", pid.name());
+                continue;
+            };
+            match result {
                 Ok(PlaybackRoute::Stream(info)) if !info.trial => {
                     return Some((cand.clone(), PlaybackRoute::Stream(info)));
                 }

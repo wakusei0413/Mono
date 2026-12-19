@@ -99,14 +99,30 @@ impl AppState {
             async move {
                 let kind = if address.is_some() { "UPnP" } else { "CD" };
                 let dir = root.join(format!("Mono-{kind}-{}", mono_core::now_ms()));
-                std::fs::create_dir(&dir)?;
-                let count = if let Some(url) = address {
-                    upnp::import(&url, &dir).await?
-                } else {
-                    let dest = dir.clone();
-                    tokio::task::spawn_blocking(move || rip(dest)).await??
+                let dir_create = dir.clone();
+                tokio::task::spawn_blocking(move || std::fs::create_dir(&dir_create)).await??;
+                let result: Result<usize> = async {
+                    let count = if let Some(url) = address {
+                        upnp::import(&url, &dir).await?
+                    } else {
+                        let dest = dir.clone();
+                        tokio::task::spawn_blocking(move || rip(dest)).await??
+                    };
+                    ensure!(count > 0, "No supported audio tracks found");
+                    Ok(count)
+                }
+                .await;
+                let count = match result {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let empty_dir = dir.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = std::fs::remove_dir(&empty_dir);
+                        })
+                        .await;
+                        return Err(e);
+                    }
                 };
-                ensure!(count > 0, "No supported audio tracks found");
                 Ok((dir, count))
             },
             |s, res, cx| {
