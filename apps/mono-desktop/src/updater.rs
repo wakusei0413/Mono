@@ -27,10 +27,9 @@ use crate::APP_VERSION;
 /// Override with `MONO_UPDATE_REPO=owner/repo` for fork testing.
 const DEFAULT_GITHUB_REPO: &str = "wakusei0413/Mono";
 
-/// Default AtomGit / GitCode mirror `owner/repo` hosting China CDN copies of
-/// Mono's Velopack Releases and `feed-<channel>` feed releases.
+/// Default writable AtomGit / GitCode project hosting mirrored release assets.
 /// Override with `MONO_MIRROR_REPO=owner/repo` (empty string disables mirror).
-const DEFAULT_GITCODE_MIRROR_REPO: &str = "wakusei0413/Mono";
+const DEFAULT_GITCODE_MIRROR_REPO: &str = "wakusei0413/Mono-Releases";
 
 /// Explicit Windows AppUserModelID shared with `app_identity.rs` and `vpk pack --aumid`.
 pub const AUMID: &str = "Mono.Desktop";
@@ -974,7 +973,7 @@ mod tests {
         let urls = source.package_urls("1.2.3", "Mono-1.2.3.nupkg");
         assert_eq!(urls.len(), 3);
         assert!(urls[0].starts_with("https://github.com/wakusei0413/Mono/"));
-        assert!(urls[1].starts_with("https://gitcode.com/wakusei0413/Mono/"));
+        assert!(urls[1].starts_with("https://gitcode.com/wakusei0413/Mono-Releases/"));
         assert!(urls[2].starts_with("https://gh-proxy.com/"));
     }
 

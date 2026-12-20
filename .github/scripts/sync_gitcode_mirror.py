@@ -301,12 +301,7 @@ class GitCodeClient:
         if release_status == "latest":
             body_dict["release_status"] = "latest"
         payload = json.dumps(body_dict).encode("utf-8")
-        # On a GitCode Pull Mirror ("image repository"), creating a Release for a tag
-        # that GitCode hasn't pulled from GitHub yet returns HTTP 400 with "image repository".
-        # Wait briefly and retry so workflow_run triggered right after Release succeeds cleanly.
-        max_wait_attempts = max(1, int(os.environ.get("GITCODE_TAG_WAIT_ATTEMPTS", "20")))
-        wait_seconds = max(5, int(os.environ.get("GITCODE_TAG_WAIT_SECONDS", "45")))
-        for attempt in range(1, max_wait_attempts + 1):
+        for attempt in range(2):
             status, resp_body, _ = http_request(
                 "POST",
                 self._url("/releases"),
@@ -317,21 +312,16 @@ class GitCodeClient:
             if 200 <= status < 300:
                 return json.loads(resp_body.decode("utf-8"))
             text = resp_body.decode("utf-8", errors="replace")
-            if "pre-release" in text.lower() and "release_status" in body_dict:
+            if attempt == 0 and "pre-release" in text.lower() and "release_status" in body_dict:
                 log(f"GitCode pre-release cap hit for '{tag}'; retrying without release_status...")
                 body_dict.pop("release_status", None)
                 payload = json.dumps(body_dict).encode("utf-8")
                 continue
-            if "image repository" in text.lower() and attempt < max_wait_attempts:
-                log(
-                    f"Tag '{tag}' not yet synced to GitCode Pull Mirror (attempt {attempt}/{max_wait_attempts}); "
-                    f"waiting {wait_seconds}s..."
+            if "image repository" in text.lower():
+                raise RuntimeError(
+                    f"GitCode release repository '{self.owner}/{self.name}' is a read-only image repository. "
+                    "Configure a separate writable GITCODE_RELEASE_REPO project for release assets."
                 )
-                time.sleep(wait_seconds)
-                existing_after = self.get_release_by_tag(tag)
-                if existing_after is not None:
-                    return existing_after
-                continue
             raise RuntimeError(f"HTTP {status} creating release '{tag}': {text[:500]}")
         raise AssertionError("unreachable")
 
@@ -535,7 +525,10 @@ def select_target_releases(gh: GitHubClient, target: str) -> list[dict[str, Any]
 def main() -> int:
     parser = argparse.ArgumentParser(description="Mirror Mono GitHub Releases to AtomGit / GitCode.")
     parser.add_argument("--github-repo", default=os.environ.get("GITHUB_REPO", "wakusei0413/Mono"))
-    parser.add_argument("--gitcode-repo", default=os.environ.get("GITCODE_REPO", "wakusei0413/Mono"))
+    parser.add_argument(
+        "--gitcode-repo",
+        default=os.environ.get("GITCODE_RELEASE_REPO", "wakusei0413/Mono-Releases"),
+    )
     parser.add_argument("--tag", default=os.environ.get("RELEASE_TAG", "latest-both"))
     parser.add_argument("--keep-nightly", type=int, default=int(os.environ.get("KEEP_NIGHTLY_RELEASES", "30")))
     parser.add_argument("--keep-stable", type=int, default=int(os.environ.get("KEEP_STABLE_RELEASES", "-1")))

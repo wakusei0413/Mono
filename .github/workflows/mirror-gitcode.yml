@@ -59,11 +59,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
-          GITCODE_REPO: ${{ vars.GITCODE_MIRROR_REPO || github.repository }}
+          GITCODE_RELEASE_REPO: ${{ vars.GITCODE_RELEASE_REPO || format('{0}-Releases', github.repository) }}
           RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name || 'latest-both' }}
           UPDATE_EXISTING: ${{ github.event_name == 'release' && github.event.action == 'edited' && 'true' || 'false' }}
-          GITCODE_TAG_WAIT_ATTEMPTS: ${{ vars.GITCODE_TAG_WAIT_ATTEMPTS || '20' }}
-          GITCODE_TAG_WAIT_SECONDS: ${{ vars.GITCODE_TAG_WAIT_SECONDS || '45' }}
           KEEP_NIGHTLY_RELEASES: ${{ vars.KEEP_NIGHTLY_RELEASES || '30' }}
           KEEP_STABLE_RELEASES: ${{ vars.KEEP_STABLE_RELEASES || '-1' }}
           SKIP_PRUNE: ${{ inputs.skip_prune || false }}
