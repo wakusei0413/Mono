@@ -662,8 +662,14 @@ jobs:
             }
           }
 
-          vpk --version
-          if ($LASTEXITCODE -ne 0) { throw "vpk --version failed with exit code $LASTEXITCODE" }
+          # Verify vpk is installed at the pinned version and resolvable on PATH
+          # (Velopack CLI `1.3.39-g8d2844f` rejects top-level `--version`).
+          $vpkCmd = Get-Command vpk -ErrorAction Stop
+          $verifiedList = @(dotnet tool list --global)
+          if ($LASTEXITCODE -ne 0 -or -not ($verifiedList | Where-Object { $_ -match "^vpk\s+$([regex]::Escape($vpkVersion))\b" })) {
+            throw "Expected global tool vpk $vpkVersion was not found after install"
+          }
+          Write-Host "Verified vpk $vpkVersion at $($vpkCmd.Source)"
 
       - name: Pack Velopack release (Setup + Portable + Delta)
         shell: pwsh
