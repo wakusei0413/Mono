@@ -27,6 +27,15 @@ const BLUR_SCALE: f32 = 0.50;
 /// Small DIP margin around each cached HiDPI word/line texture so GPU bilinear scaling never clips edges.
 const SHARP_PAD_DIP: f32 = 4.0;
 
+#[derive(Clone, Copy)]
+pub struct SharpLineOptions {
+    pub vocal_max_w: f32,
+    pub base_font_sz: f32,
+    pub dpi_scale: f32,
+    pub show_tr: bool,
+    pub show_rm: bool,
+}
+
 #[derive(Clone)]
 pub struct SharpLineTex {
     pub img: Arc<RenderImage>,
@@ -704,13 +713,16 @@ impl LyricsStage {
         &mut self,
         idx: usize,
         line: &PreparedLine,
-        vocal_max_w: f32,
-        base_font_sz: f32,
-        dpi_scale: f32,
-        show_tr: bool,
-        show_rm: bool,
+        opts: SharpLineOptions,
         retired: &mut Vec<Arc<RenderImage>>,
     ) -> Option<SharpLineTex> {
+        let SharpLineOptions {
+            vocal_max_w,
+            base_font_sz,
+            dpi_scale,
+            show_tr,
+            show_rm,
+        } = opts;
         let lk = self.layout_key?;
         let crisp_scale = (dpi_scale.clamp(1.0, 3.0) * 1.15).clamp(1.5, 3.0);
         let dpi_q = (crisp_scale * 100.0).round() as u16;

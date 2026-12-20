@@ -23,7 +23,7 @@ use super::lyrics_engine::{
     LyricsAnimator, PreparedLyrics, SWEEP_HEADSTART_SEC, apply_reveal_extra_blur, eval_edge_fade,
     eval_lyric_line_render_blur, eval_lyrics_reveal_params,
 };
-use super::lyrics_stage::{LINE_PAD_DIP, LyricsStage, SharpWordTex};
+use super::lyrics_stage::{LINE_PAD_DIP, LyricsStage, SharpLineOptions, SharpWordTex};
 use super::player_bar::player_bar_height;
 use super::title_bar::title_bar_height;
 use super::widgets::{
@@ -850,11 +850,13 @@ impl MonoApp {
                                 stage.get_or_bake_sharp_line(
                                     i,
                                     line,
-                                    vocal_max_w,
-                                    base_font_sz,
-                                    dpi_scale,
-                                    show_translation,
-                                    show_romaji,
+                                    SharpLineOptions {
+                                        vocal_max_w,
+                                        base_font_sz,
+                                        dpi_scale,
+                                        show_tr: show_translation,
+                                        show_rm: show_romaji,
+                                    },
                                     &mut retired,
                                 )
                             });
@@ -1746,18 +1748,29 @@ fn paint_subpixel_image(
         .into_any_element()
 }
 
+struct SweepMaskParams {
+    progress: f32,
+    rtl: bool,
+    motion: bool,
+    sung: f32,
+    upcoming: f32,
+}
+
 /// A single traveling lens in device pixels. Its extent depends on glyph
 /// height, so a long Latin word does not swell across its entire width.
 fn sweep_mask(
     src: &RenderImage,
     w: usize,
     h: usize,
-    progress: f32,
-    rtl: bool,
-    motion: bool,
-    sung: f32,
-    upcoming: f32,
+    params: SweepMaskParams,
 ) -> (Arc<RenderImage>, usize) {
+    let SweepMaskParams {
+        progress,
+        rtl,
+        motion,
+        sung,
+        upcoming,
+    } = params;
     let size = src.size(0);
     let sw = size.width.0 as usize;
     let sh = size.height.0 as usize;
@@ -1883,11 +1896,13 @@ fn push_gpu_karaoke_words(
             &word.img,
             (w * dpi).round() as usize,
             (h * dpi).round() as usize,
-            prog,
-            is_rtl,
-            allow_emphasis && !reduce_motion,
-            sung_a,
-            up_a,
+            SweepMaskParams {
+                progress: prog,
+                rtl: is_rtl,
+                motion: allow_emphasis && !reduce_motion,
+                sung: sung_a,
+                upcoming: up_a,
+            },
         );
         retired.push(img.clone());
         let pad = pad as f32 / dpi;
@@ -1904,7 +1919,7 @@ fn push_gpu_karaoke_words(
 
 #[cfg(test)]
 mod tests {
-    use super::{LyricsLayout, RenderImage, has_lyric_content, sweep_mask};
+    use super::{LyricsLayout, RenderImage, SweepMaskParams, has_lyric_content, sweep_mask};
 
     #[test]
     fn sweep_grows_only_local_strokes_and_returns_to_rest() {
@@ -1917,7 +1932,18 @@ mod tests {
         let src = RenderImage::new(vec![image::Frame::new(mask)]);
         for width in [47, 59, 71, 94] {
             let sample = |p, rtl, motion| {
-                let (img, pad) = sweep_mask(&src, width * 3, width, p, rtl, motion, 1.0, 1.0);
+                let (img, pad) = sweep_mask(
+                    &src,
+                    width * 3,
+                    width,
+                    SweepMaskParams {
+                        progress: p,
+                        rtl,
+                        motion,
+                        sung: 1.0,
+                        upcoming: 1.0,
+                    },
+                );
                 let col = |x: usize| {
                     let mut mass = 0.0;
                     let mut moment = 0.0;
@@ -1964,7 +1990,18 @@ mod tests {
         }
         let src = RenderImage::new(vec![image::Frame::new(mask)]);
         for p in [0.0, 0.5, 1.0] {
-            let (img, pad) = sweep_mask(&src, 120, 40, p, false, true, 1.0, 0.4);
+            let (img, pad) = sweep_mask(
+                &src,
+                120,
+                40,
+                SweepMaskParams {
+                    progress: p,
+                    rtl: false,
+                    motion: true,
+                    sung: 1.0,
+                    upcoming: 0.4,
+                },
+            );
             let alpha = |x: usize| {
                 img.as_bytes(0).unwrap()[((pad + 2) * (120 + 2 * pad) + pad + x) * 4 + 3]
             };

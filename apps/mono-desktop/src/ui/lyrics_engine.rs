@@ -718,8 +718,7 @@ pub fn build_word_cjk_units(words: &[LyricWord], full_text: &str) -> Vec<LyricCh
                 if !ch.is_whitespace() {
                     let u_dur = (e_t - s_t).max(0.025);
                     let is_sustained = sp.is_explicit_emphasis
-                        || (u_dur >= AUTO_EMPH_CJK_MIN_DUR_SEC
-                            && u_dur <= AUTO_EMPH_CJK_MAX_DUR_SEC);
+                        || (AUTO_EMPH_CJK_MIN_DUR_SEC..=AUTO_EMPH_CJK_MAX_DUR_SEC).contains(&u_dur);
                     units.push(LyricCharUnit {
                         ch_str: ch.to_string(),
                         start_sec: s_t,
@@ -791,8 +790,8 @@ pub fn build_word_cjk_units(words: &[LyricWord], full_text: &str) -> Vec<LyricCh
         }
         let alnum_count = combined.chars().filter(|c| c.is_alphanumeric()).count();
         let is_melisma = group_end > i && word_dur >= TTML_MELISMA_MIN_DUR_SEC;
-        let is_auto_emph = alnum_count >= AUTO_EMPH_LATIN_MIN_ALPHA_LEN
-            && alnum_count <= AUTO_EMPH_LATIN_MAX_ALPHA_LEN
+        let is_auto_emph = (AUTO_EMPH_LATIN_MIN_ALPHA_LEN..=AUTO_EMPH_LATIN_MAX_ALPHA_LEN)
+            .contains(&alnum_count)
             && word_dur >= AUTO_EMPH_LATIN_MIN_DUR_SEC
             && (word_dur / alnum_count.max(1) as f64) >= AUTO_EMPH_LATIN_MIN_AVG_CHAR_SEC;
         if !combined.is_empty() && total_u16 > 0 {

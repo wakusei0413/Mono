@@ -10,7 +10,7 @@ on:
       - "!v*-preview.*"
   # Automatic nightly builds primarily trigger on `push` to `main` (instant and
   # reliable). The off-minute schedule stays as a harmless backup. The `check`
-  # job only runs the Windows build when shippable code changed since the last
+  # job only runs the release build when shippable code changed since the last
   # published `v*` release. Set repo variable `DISABLE_NIGHTLY=true` to pause
   # automatic nightlies.
   schedule:
@@ -31,7 +31,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 # Coalesce rapid pushes to `main` into one nightly build while keeping manual
 # dispatches and stable tag releases serialized without cancellation.
@@ -190,39 +190,140 @@ jobs:
               core.setOutput('should_build', 'false');
             }
 
-  build-windows:
-    name: Windows (x86_64 Velopack)
+  # Cross-compile static Windows FFmpeg helpers targeting msvcrt.dll (Windows 7 SP1 compatible)
+  # in parallel with the Rust build. Cached on compat/ffmpeg/** so unchanged builds finish in seconds.
+  build-ffmpeg:
+    name: Build FFmpeg helpers (win-x64 msvcrt)
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout FFmpeg build script
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: compat/ffmpeg
+          fetch-depth: 1
+
+      - name: Cache FFmpeg distribution
+        id: ffmpeg-cache
+        uses: actions/cache@v6
+        with:
+          path: target/ffmpeg-dist
+          key: ffmpeg-win-x64-msvcrt-v1-${{ hashFiles('compat/ffmpeg/**') }}
+
+      - name: Install MinGW-w64 cross toolchain (msvcrt)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+              curl make nasm gcc-mingw-w64-x86-64-win32 binutils-mingw-w64-x86-64; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "apt-get failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+          x86_64-w64-mingw32-gcc --version
+          if ! x86_64-w64-mingw32-gcc -dM -E - < /dev/null | grep -q '^#define __MSVCRT__ 1$'; then
+            echo "Expected msvcrt target (__MSVCRT__ == 1) for Windows 7 SP1 compatibility" >&2
+            exit 1
+          fi
+          if x86_64-w64-mingw32-gcc -dM -E - < /dev/null | grep -qi '^#define _UCRT 1$'; then
+            echo "Refusing UCRT target: Windows 7 SP1 does not ship ucrtbase.dll out of the box" >&2
+            exit 1
+          fi
+
+      - name: Cross-compile static FFmpeg audio helpers
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          MONO_FFMPEG_CROSS_WIN64: "1"
+        run: |
+          set -euo pipefail
+          export FFMPEG_BUILD_JOBS="$(nproc)"
+          bash compat/ffmpeg/build.sh
+          for tool in ffmpeg.exe ffprobe.exe; do
+            bin="target/ffmpeg-dist/ffmpeg/$tool"
+            test -s "$bin"
+            imports="$(x86_64-w64-mingw32-objdump -p "$bin" | grep -i 'DLL Name:' || true)"
+            echo "=== $tool DLL imports ==="
+            echo "$imports"
+            if echo "$imports" | grep -Eqi 'ucrtbase\.dll|api-ms-win-crt-'; then
+              echo "ERROR: $tool unexpectedly imports UCRT (breaks vanilla Windows 7 SP1)" >&2
+              exit 1
+            fi
+          done
+
+      - name: Upload FFmpeg distribution artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ffmpeg-dist
+          path: target/ffmpeg-dist
+          retention-days: 1
+          if-no-files-found: error
+
+  build-windows:
+    name: Build & test (Windows x86_64)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      vpk_channel: ${{ steps.meta.outputs.vpk_channel }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      release_name: ${{ steps.meta.outputs.release_name }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
+          filter: blob:none
 
       - name: Resolve release metadata
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          $cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $cargoMatch = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $cargoMatch) { throw "Could not find package version in Cargo.toml" }
+          $cargoVersion = $cargoMatch.Matches.Groups[1].Value
           $baseVersion = ($cargoVersion -split "-")[0]
-          $fullSha = "${{ github.sha }}"
+          $fullSha = $env:GITHUB_SHA
           $shortSha = $fullSha.Substring(0, 12)
           $nowCn = (Get-Date).ToUniversalTime().AddHours(8)
           $dateCompact = $nowCn.ToString("yyyyMMdd")
-          $runNumber = [int]"${{ github.run_number }}"
+          $runNumber = [int]$env:GITHUB_RUN_NUMBER
 
           # If the current Cargo.toml version already has a published stable tag (vX.Y.Z),
-          # advance the nightly/beta target to the next patch so pre-releases never sort below a released stable version.
+          # advance the nightly target to the next patch so pre-releases never sort below a released stable version.
           $nightlyBase = $baseVersion
-          $stableTagExists = [bool](git tag --list "v$baseVersion")
+          $stableTagList = @(git tag --list "v$baseVersion")
+          if ($LASTEXITCODE -ne 0) { throw "git tag --list failed with exit code $LASTEXITCODE" }
+          $stableTagExists = [bool]($stableTagList | Where-Object { $_ })
           if ($stableTagExists -and ($baseVersion -match '^(\d+)\.(\d+)\.(\d+)$')) {
             $nightlyBase = "$($Matches[1]).$($Matches[2]).$([int]$Matches[3] + 1)"
           }
 
-          $isAutoNightly = ("${{ github.event_name }}" -eq "schedule") -or ("${{ github.event_name }}" -eq "push" -and "${{ github.ref }}" -eq "refs/heads/main")
+          $isAutoNightly = ($env:EVENT_NAME -eq "schedule") -or ($env:EVENT_NAME -eq "push" -and $env:GITHUB_REF -eq "refs/heads/main")
           $syncTag = $false
           if ($isAutoNightly) {
             if ($nightlyBase -ne $baseVersion) {
@@ -230,9 +331,9 @@ jobs:
             }
             $tag = "v$nightlyBase-nightly.$dateCompact.$runNumber"
             $syncTag = $true
-          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $customTag = "${{ inputs.tag }}".Trim()
-            $channel = "${{ inputs.channel }}".Trim()
+          } elseif ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $customTag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { "" }
+            $channel = if ($env:INPUT_CHANNEL) { $env:INPUT_CHANNEL.Trim() } else { "nightly" }
             if (-not $channel) { $channel = "nightly" }
             if ($customTag) {
               $tag = $customTag
@@ -246,7 +347,7 @@ jobs:
             }
             $syncTag = $true
           } else {
-            $tag = "${{ github.ref_name }}"
+            $tag = $env:GITHUB_REF_NAME
           }
 
           if ($tag -notmatch '^v?(\d+\.\d+\.\d+)(.*)$') {
@@ -279,14 +380,18 @@ jobs:
 
           # Stable releases diff against the previous stable tag (full changelog between stable versions);
           # Nightly/Beta releases diff against the most recent v* tag (incremental changes since last build).
-          $allMergedTags = @(git tag --list 'v*' --merged HEAD --sort=-creatordate | Where-Object { $_ -and $_ -ne $tag })
+          $rawTags = @(git tag --list 'v*' --merged HEAD --sort=-creatordate)
+          if ($LASTEXITCODE -ne 0) { throw "git tag --list failed with exit code $LASTEXITCODE" }
+          $allMergedTags = @($rawTags | Where-Object { $_ -and $_ -ne $tag })
           if ($isPrerelease -eq "false") {
             $prevTag = ($allMergedTags | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' } | Select-Object -First 1)
           } else {
             $prevTag = ($allMergedTags | Select-Object -First 1)
           }
           $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
-          $commits = @(git log $range --no-merges --pretty=format:"%h|%s" 2>$null | Where-Object { $_ })
+          $rawCommits = @(git log $range --no-merges --pretty=format:"%h|%s")
+          if ($LASTEXITCODE -ne 0) { throw "git log failed with exit code $LASTEXITCODE" }
+          $commits = @($rawCommits | Where-Object { $_ })
           $commitCount = $commits.Count
 
           $bodyLines = [System.Collections.Generic.List[string]]::new()
@@ -319,76 +424,140 @@ jobs:
           }
           if ($prevTag) {
             $bodyLines.Add("")
-            $bodyLines.Add("**Compare**: https://github.com/${{ github.repository }}/compare/$prevTag...$tag")
+            $bodyLines.Add("**Compare**: https://github.com/$($env:GITHUB_REPOSITORY)/compare/$prevTag...$tag")
           }
           $body = $bodyLines -join "`n"
           Set-Content -Path release-notes.md -Value $body -Encoding utf8NoBOM
 
+          # Pass release notes via release-notes.md artifact (body_path) instead of GITHUB_OUTPUT
+          # to avoid multiline delimiter collisions from arbitrary commit messages.
           "sync_tag=$(if ($syncTag) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "app_version=$appVersion" >> $env:GITHUB_OUTPUT
           "vpk_channel=$vpkChannel" >> $env:GITHUB_OUTPUT
           "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
           "release_name=$releaseName" >> $env:GITHUB_OUTPUT
-          "body<<EOF" >> $env:GITHUB_OUTPUT
-          $body >> $env:GITHUB_OUTPUT
-          "EOF" >> $env:GITHUB_OUTPUT
+
+      - name: Configure Windows Defender exclusions
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $cargoHome,
+            (Join-Path $env:GITHUB_WORKSPACE 'target')
+          ) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Added Defender exclusion: $p"
+            } catch {
+              Write-Warning "Could not add Defender exclusion for '$p': $($_.Exception.Message)"
+            }
+          }
 
       - name: Ensure Rust toolchain from rust-toolchain.toml
         shell: pwsh
         run: |
-          # Activate the pinned toolchain from rust-toolchain.toml, then remove
-          # unused preinstalled runner toolchains (e.g. GitHub's rolling default
-          # stable) so VM image updates never change Swatinem/rust-cache's
-          # restore-key hash and trigger a full 40-minute cold rebuild.
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          # Install the pinned toolchain explicitly to avoid rustup's implicit auto-install
+          # deprecation warning, make it default, then remove unused preinstalled runner
+          # toolchains so VM image updates never churn Swatinem/rust-cache's restore key.
+          $channelMatch = Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $channelMatch) { throw "Could not find channel in rust-toolchain.toml" }
+          $channel = $channelMatch.Matches.Groups[1].Value
+
+          $profileMatch = Select-String -Path rust-toolchain.toml -Pattern '^profile\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $profile = if ($profileMatch) { $profileMatch.Matches.Groups[1].Value } else { "minimal" }
+
+          $installArgs = @("toolchain", "install", $channel, "--profile", $profile, "--no-self-update")
+          $componentsLine = Select-String -Path rust-toolchain.toml -Pattern '^components\s*=\s*\[(.*)\]' | Select-Object -First 1
+          if ($componentsLine) {
+            $components = [regex]::Matches($componentsLine.Matches.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+            foreach ($comp in $components) {
+              $installArgs += @("--component", $comp)
+            }
+          }
+
+          rustup @installArgs
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed with exit code $LASTEXITCODE" }
+
+          rustup default $channel
+          if ($LASTEXITCODE -ne 0) { throw "rustup default failed with exit code $LASTEXITCODE" }
+
           $active = ((rustup show active-toolchain) -split '\s+')[0]
+          if ($LASTEXITCODE -ne 0) { throw "rustup show active-toolchain failed with exit code $LASTEXITCODE" }
           Write-Host "Active toolchain: $active"
-          rustup toolchain list | ForEach-Object {
-            $tc = ($_ -split '\s+')[0]
+
+          $installed = @(rustup toolchain list)
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain list failed with exit code $LASTEXITCODE" }
+          foreach ($line in $installed) {
+            $tc = ($line -split '\s+')[0]
             if ($tc -and $tc -ne $active) {
               Write-Host "Removing unused preinstalled toolchain: $tc"
               rustup toolchain uninstall $tc
+              if ($LASTEXITCODE -ne 0) { throw "rustup toolchain uninstall $tc failed with exit code $LASTEXITCODE" }
             }
           }
+
           rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "rustc --version failed with exit code $LASTEXITCODE" }
           cargo --version
+          if ($LASTEXITCODE -ne 0) { throw "cargo --version failed with exit code $LASTEXITCODE" }
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "mono-release-win-x64-crt-static"
+          shared-key: "mono-release-win-x64-rel-v1"
           cache-on-failure: true
 
       - name: Cache YY-Thunks (Windows 7 SP1 compat)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: compat/win7/cache
           key: yy-thunks-win7-v1.2.3-x64
 
       - name: Ensure YY-Thunks Win7 thunk object
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File compat/win7/fetch_yy_thunks.ps1
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File compat/win7/fetch_yy_thunks.ps1
+          if ($LASTEXITCODE -ne 0) { throw "fetch_yy_thunks.ps1 failed with exit code $LASTEXITCODE" }
 
-      - name: Run clippy (strict)
+      - name: Run clippy (strict, release)
+        shell: pwsh
         env:
-          CARGO_BUILD_JOBS: 4
+          CARGO_BUILD_JOBS: "4"
           MONO_VERSION: ${{ steps.meta.outputs.app_version }}
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          # Run clippy in --release so it shares target/release (build.rs outputs,
+          # HLSL shaders, native C/C++ libs, proc macros) and avoids caching target/debug.
+          cargo clippy --workspace --all-targets --release -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
 
       - name: Run workspace tests (release)
+        shell: pwsh
         env:
-          CARGO_BUILD_JOBS: 4
+          CARGO_BUILD_JOBS: "4"
           MONO_VERSION: ${{ steps.meta.outputs.app_version }}
           WGPU_BACKEND: vulkan
-        shell: pwsh
         run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
           # Use Chrome's bundled Vulkan loader and SwiftShader on headless runners.
           # Register the ICD in HKLM because GitHub Actions runs elevated as
           # Administrator, and the Khronos Vulkan Loader ignores VK_DRIVER_FILES /
           # VK_ICD_FILENAMES for elevated processes.
           $icd = Get-ChildItem "$env:ProgramFiles\Google\Chrome\Application\*\vk_swiftshader_icd.json" |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (!$icd) { throw 'Chrome SwiftShader Vulkan driver not found' }
+          if (-not $icd) { throw 'Chrome SwiftShader Vulkan driver not found' }
           $driversKey = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
           New-Item -Path $driversKey -Force | Out-Null
           New-ItemProperty -Path $driversKey -Name $icd.FullName -Value 0 -PropertyType DWord -Force | Out-Null
@@ -397,71 +566,196 @@ jobs:
           $env:PATH = "$($icd.DirectoryName);$env:PATH"
           Write-Host "Registered SwiftShader Vulkan ICD: $($icd.FullName) (vulkan-1.dll present: $(Test-Path (Join-Path $icd.DirectoryName 'vulkan-1.dll')))"
           cargo test --workspace --lib --bins --tests --release -- --show-output
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
           cargo test --workspace --doc --release
+          if ($LASTEXITCODE -ne 0) { throw "cargo doc-test failed with exit code $LASTEXITCODE" }
 
-      - name: Build release binary
+      - name: Build release binaries
+        shell: pwsh
         env:
-          CARGO_BUILD_JOBS: 4
+          CARGO_BUILD_JOBS: "4"
           MONO_VERSION: ${{ steps.meta.outputs.app_version }}
-        run: cargo build --release -p mono-desktop -p mono-cli
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          cargo build --release -p mono-desktop -p mono-cli
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+
+          New-Item -ItemType Directory -Force -Path bundle | Out-Null
+          Copy-Item "target/release/mono.exe" "bundle/mono.exe"
+          Copy-Item "target/release/mono-cli.exe" "bundle/mono-cli.exe"
+          Copy-Item "release-notes.md" "bundle/release-notes.md"
+
+      - name: Upload Windows release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release-bundle
+          path: bundle
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Pack & publish (Velopack)
+    needs: [check, build-windows, build-ffmpeg]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Download Windows release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-release-bundle
+          path: bundle
+
+      - name: Download FFmpeg distribution
+        uses: actions/download-artifact@v8
+        with:
+          name: ffmpeg-dist
+          path: target/ffmpeg-dist
 
       - name: Setup .NET 8 for Velopack CLI
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "8.0.x"
 
-      - name: Set up MinGW for the local audio decoder
-        uses: msys2/setup-msys2@v2
+      - name: Cache Velopack CLI (vpk)
+        id: vpk-cache
+        uses: actions/cache@v6
         with:
-          msystem: MINGW64
-          install: curl make mingw-w64-x86_64-gcc mingw-w64-x86_64-nasm
-
-      - name: Build FFmpeg audio helpers
-        shell: msys2 {0}
-        run: bash compat/ffmpeg/build.sh
+          path: ~/.dotnet/tools
+          key: vpk-${{ runner.os }}-1.3.39-g8d2844f
 
       - name: Install Velopack CLI (vpk)
         shell: pwsh
         run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
           # Includes the Windows 7 fixes for Setup.exe, Update.exe, and launcher stubs.
           # https://github.com/velopack/velopack/issues/964
-          dotnet tool install --global vpk --version 1.3.39-g8d2844f
-          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $vpkVersion = "1.3.39-g8d2844f"
+          $toolsDir = Join-Path $env:USERPROFILE ".dotnet\tools"
+          $toolsDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $env:PATH = "$toolsDir;$env:PATH"
+
+          $toolList = @(dotnet tool list --global 2>$null)
+          $alreadyInstalled = ($LASTEXITCODE -eq 0) -and ($toolList | Where-Object { $_ -match "^vpk\s+$([regex]::Escape($vpkVersion))\b" })
+          if ($alreadyInstalled) {
+            Write-Host "Using cached vpk $vpkVersion from $toolsDir"
+          } else {
+            $maxAttempts = 3
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+              dotnet tool install --global vpk --version $vpkVersion
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($attempt -eq $maxAttempts) {
+                throw "Failed to install vpk $vpkVersion after $maxAttempts attempts (exit code $LASTEXITCODE)"
+              }
+              $delaySec = [int][math]::Pow(2, $attempt) * 2
+              Write-Warning "dotnet tool install attempt $attempt failed (exit code $LASTEXITCODE); retrying in ${delaySec}s..."
+              Start-Sleep -Seconds $delaySec
+            }
+          }
+
+          vpk --version
+          if ($LASTEXITCODE -ne 0) { throw "vpk --version failed with exit code $LASTEXITCODE" }
 
       - name: Pack Velopack release (Setup + Portable + Delta)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          APP_VERSION: ${{ needs.build-windows.outputs.app_version }}
+          VPK_CHANNEL: ${{ needs.build-windows.outputs.vpk_channel }}
+          IS_PRERELEASE: ${{ needs.build-windows.outputs.prerelease }}
         run: |
-          $appVersion = "${{ steps.meta.outputs.app_version }}"
-          $vpkChannel = "${{ steps.meta.outputs.vpk_channel }}"
-          $isPrerelease = "${{ steps.meta.outputs.prerelease }}"
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $appVersion = $env:APP_VERSION
+          $vpkChannel = $env:VPK_CHANNEL
+          $isPrerelease = $env:IS_PRERELEASE
+          $repo = $env:GITHUB_REPOSITORY
+          $commitSha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git rev-parse HEAD failed with exit code $LASTEXITCODE" }
 
           New-Item -ItemType Directory -Force -Path stage, dist, upload | Out-Null
-          Copy-Item "target/release/mono.exe" "stage/mono.exe"
-          Copy-Item "target/release/mono-cli.exe" "stage/mono-cli.exe"
+          Copy-Item "bundle/mono.exe" "stage/mono.exe"
+          Copy-Item "bundle/mono-cli.exe" "stage/mono-cli.exe"
+          Copy-Item "bundle/release-notes.md" "release-notes.md"
           Copy-Item -Path LICENSE, COPYRIGHT.md, THIRD_PARTY_NOTICES.md -Destination stage/
           Copy-Item "apps/mono-desktop/assets/brands/README.md" "stage/BRAND_ICONS.md"
           Copy-Item "compat/win7/gpui-pre-windows/LICENSE-APACHE" "stage/LICENSE-APACHE"
           Copy-Item "compat/win7/LICENSE-YY-THUNKS" "stage/LICENSE-YY-THUNKS"
-          "Mono source code: https://github.com/$env:GITHUB_REPOSITORY/tree/$(git rev-parse HEAD)" |
+          "Mono source code: https://github.com/$repo/tree/$commitSha" |
             Set-Content -Encoding utf8 "stage/SOURCE.txt"
           Copy-Item "target/ffmpeg-dist/ffmpeg" "stage/ffmpeg" -Recurse
 
-          # Pull the previous release for this channel so Velopack generates a small delta patch.
-          $dlArgs = @(
-            "download", "github",
-            "--repoUrl", "https://github.com/${{ github.repository }}",
-            "--token", $env:GH_TOKEN,
-            "--channel", $vpkChannel,
-            "--outputDir", "dist"
-          )
-          if ($isPrerelease -eq "true") {
-            $dlArgs += "--pre"
+          # Smoke-test the cross-compiled FFmpeg helpers on Windows before packaging.
+          foreach ($tool in "ffmpeg.exe", "ffprobe.exe") {
+            & (Join-Path "stage/ffmpeg" $tool) -version | Select-Object -First 1
+            if ($LASTEXITCODE -ne 0) { throw "Smoke test failed for $tool (exit code $LASTEXITCODE)" }
           }
-          & vpk @dlArgs
-          if ($LASTEXITCODE -ne 0) {
+
+          # Check via GitHub API whether a prior release actually exists for this channel so
+          # transient network/API errors are retried and surfaced instead of silently falling back
+          # to a full package.
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept        = "application/vnd.github+json"
+            "User-Agent"  = "mono-release-workflow"
+          }
+          $feedAssetName = "releases.$vpkChannel.json"
+          $hasPreviousRelease = $false
+          $maxAttempts = 3
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+              $wantPre = ($isPrerelease -eq "true")
+              $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases?per_page=100" -Headers $headers -TimeoutSec 30
+              $matching = $releases | Where-Object {
+                (-not $_.draft) -and
+                ($_.prerelease -eq $wantPre) -and
+                ($_.assets | Where-Object { $_.name -eq $feedAssetName })
+              } | Select-Object -First 1
+              $hasPreviousRelease = [bool]$matching
+              break
+            } catch {
+              if ($attempt -eq $maxAttempts) {
+                throw "Failed to query GitHub releases API after $maxAttempts attempts: $($_.Exception.Message)"
+              }
+              $delaySec = [int][math]::Pow(2, $attempt) * 2
+              Write-Warning "GitHub releases API check attempt $attempt failed ($($_.Exception.Message)); retrying in ${delaySec}s..."
+              Start-Sleep -Seconds $delaySec
+            }
+          }
+
+          if ($hasPreviousRelease) {
+            $dlArgs = @(
+              "download", "github",
+              "--repoUrl", "https://github.com/$repo",
+              "--token", $env:GH_TOKEN,
+              "--channel", $vpkChannel,
+              "--outputDir", "dist"
+            )
+            if ($isPrerelease -eq "true") {
+              $dlArgs += "--pre"
+            }
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+              & vpk @dlArgs
+              if ($LASTEXITCODE -eq 0) { break }
+              if ($attempt -eq $maxAttempts) {
+                throw "vpk download github failed for existing channel '$vpkChannel' after $maxAttempts attempts (exit code $LASTEXITCODE)"
+              }
+              $delaySec = [int][math]::Pow(2, $attempt) * 2
+              Write-Warning "vpk download attempt $attempt failed (exit code $LASTEXITCODE); retrying in ${delaySec}s..."
+              Start-Sleep -Seconds $delaySec
+            }
+          } else {
             Write-Host "No previous Velopack release found for channel '$vpkChannel' (expected on first release); building full package."
           }
 
@@ -487,7 +781,6 @@ jobs:
             --releaseNotes "release-notes.md" `
             --delta BestSpeed `
             --outputDir "dist"
-
           if ($LASTEXITCODE -ne 0) {
             throw "vpk pack failed with exit code $LASTEXITCODE"
           }
@@ -512,31 +805,40 @@ jobs:
           Get-ChildItem -Path upload | Format-Table Name, Length -AutoSize
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.build-windows.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: ${{ steps.meta.outputs.release_name }}
-          body: ${{ steps.meta.outputs.body }}
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          make_latest: ${{ steps.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
+          name: ${{ needs.build-windows.outputs.release_name }}
+          body_path: release-notes.md
+          prerelease: ${{ needs.build-windows.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.build-windows.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: false
           files: upload/*
 
       - name: Publish static channel feed after uploading packages
         shell: bash
         env:
-          CHANNEL: ${{ steps.meta.outputs.vpk_channel }}
+          CHANNEL: ${{ needs.build-windows.outputs.vpk_channel }}
         run: |
           set -euo pipefail
           branch="updates-$CHANNEL"
           file="releases.$CHANNEL.json"
           blob=$(git hash-object -w "upload/$file")
           tree=$(printf '100644 blob %s\t%s\n' "$blob" "$file" | git mktree)
-          parent=()
-          if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
-            git fetch --no-tags origin "refs/heads/$branch"
-            parent=(-p FETCH_HEAD)
-          fi
-          commit=$(git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit-tree "$tree" "${parent[@]}" -m "Publish $CHANNEL feed")
-          git push origin "$commit:refs/heads/$branch"
+          for attempt in 1 2 3; do
+            parent=()
+            if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+              git fetch --no-tags origin "refs/heads/$branch"
+              parent=(-p FETCH_HEAD)
+            fi
+            commit=$(git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit-tree "$tree" "${parent[@]}" -m "Publish $CHANNEL feed")
+            if git push origin "$commit:refs/heads/$branch"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "Failed to push $branch after 3 attempts" >&2
+              exit 1
+            fi
+            sleep $((attempt * 2))
+          done

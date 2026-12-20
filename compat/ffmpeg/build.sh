@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run in MSYS2 MINGW64 for Windows, or on Linux to test the decoder build.
+# Run in MSYS2 MINGW64 for Windows, on Linux with MONO_FFMPEG_CROSS_WIN64=1 to cross-compile
+# for Windows (msvcrt), or on Linux without it to test the decoder build.
 set -euo pipefail
 
 script="$(realpath "${BASH_SOURCE[0]}")"
@@ -26,12 +27,29 @@ cd "$work"
 platform_flags=()
 extension=
 shared_mode="${MONO_FFMPEG_SHARED:-0}"
+is_cross_win=0
 if [[ "${MSYSTEM:-}" == MINGW64 ]]; then
     if [[ "$shared_mode" == "1" ]]; then
         # Build shared avformat/avcodec/avutil/swresample DLLs for Mono's in-process C bridge.
         platform_flags+=(--enable-shared --disable-static)
     else
         # Keep the helpers self-contained and use MINGW64's msvcrt target.
+        platform_flags+=(--extra-ldflags=-static)
+    fi
+    extension=.exe
+elif [[ "${MONO_FFMPEG_CROSS_WIN64:-0}" == "1" ]]; then
+    is_cross_win=1
+    platform_flags+=(
+        --target-os=mingw32
+        --arch=x86_64
+        --cross-prefix=x86_64-w64-mingw32-
+        --enable-cross-compile
+        --x86asmexe=nasm
+    )
+    if [[ "$shared_mode" == "1" ]]; then
+        platform_flags+=(--enable-shared --disable-static)
+    else
+        # Keep the helpers self-contained and use MinGW-w64's msvcrt target (Windows 7 SP1 compat).
         platform_flags+=(--extra-ldflags=-static)
     fi
     extension=.exe
@@ -53,7 +71,9 @@ if grep -E '^WARNING: Option .* did not match' configure.log; then
 fi
 make -j "${FFMPEG_BUILD_JOBS:-4}"
 for tool in ffmpeg ffprobe; do
-    "./$tool$extension" -version
+    if [[ "$is_cross_win" != "1" ]]; then
+        "./$tool$extension" -version
+    fi
     cp "$tool$extension" "$dist/ffmpeg/"
 done
 if [[ "$shared_mode" == "1" ]]; then

@@ -11,6 +11,7 @@ param(
     [string]$ExpectedSha256 = "964684F398E84777E0430A0EC6806FFBEDE7760024380311F483AF527406CEAE"
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $cacheDir = Join-Path $PSScriptRoot "cache"
@@ -29,8 +30,22 @@ New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
 $tmpZip = Join-Path $cacheDir "YY-Thunks-Objs-$Version.zip"
 $url = "https://github.com/Chuyu-Team/YY-Thunks/releases/download/$Version/YY-Thunks-Objs.zip"
 
-Write-Host "Downloading $url ..."
-Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing
+$maxAttempts = 3
+for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    try {
+        Write-Host "Downloading $url (attempt $attempt/$maxAttempts) ..."
+        Invoke-WebRequest -Uri $url -OutFile $tmpZip -UseBasicParsing -TimeoutSec 60
+        break
+    } catch {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpZip
+        if ($attempt -eq $maxAttempts) {
+            throw "Failed to download YY-Thunks after $maxAttempts attempts: $($_.Exception.Message)"
+        }
+        $delaySec = [int][math]::Pow(2, $attempt) * 2
+        Write-Warning "Download attempt $attempt failed ($($_.Exception.Message)); retrying in ${delaySec}s..."
+        Start-Sleep -Seconds $delaySec
+    }
+}
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
