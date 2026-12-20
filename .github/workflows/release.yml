@@ -268,11 +268,11 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build & test (Windows x86_64)
+    name: Build release (Windows x86_64)
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 30
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       app_version: ${{ steps.meta.outputs.app_version }}
@@ -529,7 +529,7 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File compat/win7/fetch_yy_thunks.ps1
           if ($LASTEXITCODE -ne 0) { throw "fetch_yy_thunks.ps1 failed with exit code $LASTEXITCODE" }
 
-      - name: Run clippy (strict, release)
+      - name: Build release binaries
         shell: pwsh
         env:
           CARGO_BUILD_JOBS: "4"
@@ -537,16 +537,170 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
-          # Run clippy in --release so it shares target/release (build.rs outputs,
-          # HLSL shaders, native C/C++ libs, proc macros) and avoids caching target/debug.
-          cargo clippy --workspace --all-targets --release -- -D warnings
-          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
+          # Build only the 2 shipped binaries with MSVC link.exe (preserving exact
+          # /FORCE:MULTIPLE + YY_Thunks_for_Win7.obj semantics); clippy and tests run
+          # in parallel in `test-windows` using the fast `dev` profile.
+          cargo build --release -p mono-desktop -p mono-cli --timings
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
-      - name: Run workspace tests (release)
+          New-Item -ItemType Directory -Force -Path bundle | Out-Null
+          Copy-Item "target/release/mono.exe" "bundle/mono.exe"
+          Copy-Item "target/release/mono-cli.exe" "bundle/mono-cli.exe"
+          Copy-Item "release-notes.md" "bundle/release-notes.md"
+
+      - name: Upload Cargo timings report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cargo-timings-windows-release
+          path: target/cargo-timings/cargo-timing.html
+          retention-days: 1
+          if-no-files-found: ignore
+
+      - name: Upload Windows release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-release-bundle
+          path: bundle
+          retention-days: 1
+          if-no-files-found: error
+
+  # Run strict clippy + workspace tests + doc tests in `dev` profile (zero ThinLTO)
+  # in parallel with `build-windows` and `build-ffmpeg`.
+  test-windows:
+    name: Clippy & test (Windows x86_64 dev)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Configure Windows Defender exclusions
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $cargoHome,
+            (Join-Path $env:GITHUB_WORKSPACE 'target')
+          ) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($p in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+              Write-Host "Added Defender exclusion: $p"
+            } catch {
+              Write-Warning "Could not add Defender exclusion for '$p': $($_.Exception.Message)"
+            }
+          }
+
+      - name: Ensure Rust toolchain from rust-toolchain.toml
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $channelMatch = Select-String -Path rust-toolchain.toml -Pattern '^channel\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $channelMatch) { throw "Could not find channel in rust-toolchain.toml" }
+          $channel = $channelMatch.Matches.Groups[1].Value
+
+          $profileMatch = Select-String -Path rust-toolchain.toml -Pattern '^profile\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $profile = if ($profileMatch) { $profileMatch.Matches.Groups[1].Value } else { "minimal" }
+
+          $installArgs = @("toolchain", "install", $channel, "--profile", $profile, "--no-self-update")
+          $componentsLine = Select-String -Path rust-toolchain.toml -Pattern '^components\s*=\s*\[(.*)\]' | Select-Object -First 1
+          if ($componentsLine) {
+            $components = [regex]::Matches($componentsLine.Matches.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+            foreach ($comp in $components) {
+              $installArgs += @("--component", $comp)
+            }
+          }
+
+          rustup @installArgs
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed with exit code $LASTEXITCODE" }
+
+          rustup default $channel
+          if ($LASTEXITCODE -ne 0) { throw "rustup default failed with exit code $LASTEXITCODE" }
+
+          $active = ((rustup show active-toolchain) -split '\s+')[0]
+          if ($LASTEXITCODE -ne 0) { throw "rustup show active-toolchain failed with exit code $LASTEXITCODE" }
+          Write-Host "Active toolchain: $active"
+
+          $installed = @(rustup toolchain list)
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain list failed with exit code $LASTEXITCODE" }
+          foreach ($line in $installed) {
+            $tc = ($line -split '\s+')[0]
+            if ($tc -and $tc -ne $active) {
+              Write-Host "Removing unused preinstalled toolchain: $tc"
+              rustup toolchain uninstall $tc
+              if ($LASTEXITCODE -ne 0) { throw "rustup toolchain uninstall $tc failed with exit code $LASTEXITCODE" }
+            }
+          }
+
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "rustc --version failed with exit code $LASTEXITCODE" }
+          cargo --version
+          if ($LASTEXITCODE -ne 0) { throw "cargo --version failed with exit code $LASTEXITCODE" }
+
+      - name: Cache Cargo dependencies (dev/test)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "mono-test-win-x64-dev-v1"
+          cache-on-failure: true
+
+      - name: Cache YY-Thunks (Windows 7 SP1 compat)
+        uses: actions/cache@v6
+        with:
+          path: compat/win7/cache
+          key: yy-thunks-win7-v1.2.3-x64
+
+      - name: Ensure YY-Thunks Win7 thunk object
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File compat/win7/fetch_yy_thunks.ps1
+          if ($LASTEXITCODE -ne 0) { throw "fetch_yy_thunks.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Enable lld-link.exe (if preinstalled)
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $lldPath = @(
+            (Get-Command lld-link.exe -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }),
+            "C:\Program Files\LLVM\bin\lld-link.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if ($lldPath) {
+            $lldDir = Split-Path -Parent $lldPath
+            $lldDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Enabled lld-link.exe from $lldPath"
+          } else {
+            Write-Host "lld-link.exe not preinstalled; falling back to MSVC link.exe"
+          }
+
+      - name: Run clippy (strict)
         shell: pwsh
         env:
+          CARGO_INCREMENTAL: "0"
           CARGO_BUILD_JOBS: "4"
-          MONO_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
+
+      - name: Run workspace tests (dev)
+        shell: pwsh
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_BUILD_JOBS: "4"
           WGPU_BACKEND: vulkan
         run: |
           Set-StrictMode -Version Latest
@@ -565,38 +719,14 @@ jobs:
           $env:VK_ICD_FILENAMES = $icd.FullName
           $env:PATH = "$($icd.DirectoryName);$env:PATH"
           Write-Host "Registered SwiftShader Vulkan ICD: $($icd.FullName) (vulkan-1.dll present: $(Test-Path (Join-Path $icd.DirectoryName 'vulkan-1.dll')))"
-          cargo test --workspace --lib --bins --tests --release -- --show-output
+          cargo test --workspace --lib --bins --tests -- --show-output
           if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
-          cargo test --workspace --doc --release
+          cargo test --workspace --doc
           if ($LASTEXITCODE -ne 0) { throw "cargo doc-test failed with exit code $LASTEXITCODE" }
-
-      - name: Build release binaries
-        shell: pwsh
-        env:
-          CARGO_BUILD_JOBS: "4"
-          MONO_VERSION: ${{ steps.meta.outputs.app_version }}
-        run: |
-          Set-StrictMode -Version Latest
-          $ErrorActionPreference = 'Stop'
-          cargo build --release -p mono-desktop -p mono-cli
-          if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-
-          New-Item -ItemType Directory -Force -Path bundle | Out-Null
-          Copy-Item "target/release/mono.exe" "bundle/mono.exe"
-          Copy-Item "target/release/mono-cli.exe" "bundle/mono-cli.exe"
-          Copy-Item "release-notes.md" "bundle/release-notes.md"
-
-      - name: Upload Windows release bundle
-        uses: actions/upload-artifact@v7
-        with:
-          name: windows-release-bundle
-          path: bundle
-          retention-days: 1
-          if-no-files-found: error
 
   publish:
     name: Pack & publish (Velopack)
-    needs: [check, build-windows, build-ffmpeg]
+    needs: [check, build-ffmpeg, build-windows, test-windows]
     if: needs.check.outputs.should_build == 'true'
     runs-on: windows-2025
     timeout-minutes: 15
@@ -624,13 +754,6 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "8.0.x"
-
-      - name: Cache Velopack CLI (vpk)
-        id: vpk-cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.dotnet/tools
-          key: vpk-${{ runner.os }}-1.3.39-g8d2844f
 
       - name: Install Velopack CLI (vpk)
         shell: pwsh
