@@ -289,13 +289,18 @@ class GitCodeClient:
             return existing
 
         self._pace()
-        payload = json.dumps({
+        body_dict: dict[str, Any] = {
             "tag_name": tag,
             "name": name,
             "body": body_text,
             "target_commitish": target_commitish or "main",
-            "release_status": release_status,
-        }).encode("utf-8")
+        }
+        # GitCode enforces a hard cap of 20 "pre"-marked releases per repo.
+        # Omit release_status for pre-releases so mirroring/backfilling >20 nightlies
+        # never fails (Mono's updater fetches direct tag URLs and ignores release_status).
+        if release_status == "latest":
+            body_dict["release_status"] = "latest"
+        payload = json.dumps(body_dict).encode("utf-8")
         # On a GitCode Pull Mirror ("image repository"), creating a Release for a tag
         # that GitCode hasn't pulled from GitHub yet returns HTTP 400 with "image repository".
         # Wait briefly and retry so workflow_run triggered right after Release succeeds cleanly.
@@ -312,6 +317,11 @@ class GitCodeClient:
             if 200 <= status < 300:
                 return json.loads(resp_body.decode("utf-8"))
             text = resp_body.decode("utf-8", errors="replace")
+            if "pre-release" in text.lower() and "release_status" in body_dict:
+                log(f"GitCode pre-release cap hit for '{tag}'; retrying without release_status...")
+                body_dict.pop("release_status", None)
+                payload = json.dumps(body_dict).encode("utf-8")
+                continue
             if "image repository" in text.lower() and attempt < max_wait_attempts:
                 log(
                     f"Tag '{tag}' not yet synced to GitCode Pull Mirror (attempt {attempt}/{max_wait_attempts}); "
