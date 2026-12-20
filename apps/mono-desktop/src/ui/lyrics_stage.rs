@@ -11,17 +11,14 @@ use cosmic_text::{
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 
-use crate::gpu_fx::{self, LyricsGpuParams};
-
 use super::lyrics_engine::{
-    BG_VOCALS_TOP_SPACING, LyricCharUnit, PreparedLine, PreparedLyrics, 
-     is_cjk_char,
+    BG_VOCALS_TOP_SPACING, LyricCharUnit, PreparedLine, PreparedLyrics, is_cjk_char,
 };
 
 pub const LINE_PAD_DIP: f32 = 48.0;
 const BLUR_CACHE_CAP: usize = 96;
 const SHARP_LINE_CACHE_CAP: usize = 48;
-const SHARP_WORDS_CACHE_CAP: usize = 10;
+const SHARP_WORDS_CACHE_CAP: usize = 24;
 /// Downsampled scale for inactive Gaussian bokeh (indistinguishable at sigma >= 2.0, 9× cheaper).
 const BLUR_SCALE: f32 = 0.50;
 /// Small DIP margin around each cached HiDPI word/line texture so GPU bilinear scaling never clips edges.
@@ -178,6 +175,7 @@ pub struct LyricsStage {
     sharp_words_cache: HashMap<SharpCacheKey, Arc<SharpWordsLine>>,
     sharp_words_order: Vec<SharpCacheKey>,
     scratch_src: Vec<u8>,
+    scratch_tmp: Vec<f32>,
 }
 
 impl Default for LyricsStage {
@@ -251,6 +249,7 @@ impl LyricsStage {
             sharp_words_cache: HashMap::new(),
             sharp_words_order: Vec::new(),
             scratch_src: Vec::new(),
+            scratch_tmp: Vec::new(),
         }
     }
 
@@ -525,7 +524,7 @@ impl LyricsStage {
                 let physical = g.physical((0.0, line_y), 1.0);
                 let Some(img) = self
                     .swash
-                    .get_image_uncached(&mut self.font_system, physical.cache_key)
+                    .get_image(&mut self.font_system, physical.cache_key)
                 else {
                     continue;
                 };
@@ -540,7 +539,7 @@ impl LyricsStage {
                     continue;
                 }
                 let alpha = match img.content {
-                    SwashContent::Mask => img.data,
+                    SwashContent::Mask => img.data.clone(),
                     SwashContent::SubpixelMask => img
                         .data
                         .chunks_exact(4)
@@ -665,32 +664,36 @@ impl LyricsStage {
         let h = snap_dim((cl.total_h_dip + LINE_PAD_DIP * 2.0) * s, 16, 48, 512);
         let sigma_px = tier_to_sigma_dip(tier) * s;
 
+        let px_count = (w as usize) * (h as usize);
         self.scratch_src.clear();
-        self.scratch_src.resize((w as usize) * (h as usize) * 4, 0);
+        self.scratch_src.resize(px_count, 0);
 
         // Bake at full white alpha (1.0) so GPUI controls opacity dynamically via `.opacity(...)`
         // without EVER needing to rebake when distance/hover/edge-fade opacity changes!
+        // Run exact separable Gaussian blur on the tiny 0.5× alpha mask's dirty rect so we
+        // never lock `gpu_fx::ENGINE` or block the UI thread on GPU readback while crystal_cover
+        // or backdrop flow frames are rendering on background threads.
+        let mut bounds: Option<(usize, usize, usize, usize)> = None;
         let buf = &mut self.scratch_src;
-        blit_section_solid(buf, w, h, &cl.main, pad_px, pad_px, 1.0, 2);
+        blit_section_alpha(buf, w, h, &cl.main, pad_px, pad_px, 1.0, &mut bounds);
         if let Some(ref bg) = cl.bg {
-            blit_section_solid(buf, w, h, bg, pad_px, pad_px, 0.78, 2);
+            blit_section_alpha(buf, w, h, bg, pad_px, pad_px, 0.78, &mut bounds);
         }
         if let Some(ref rm) = cl.romaji {
-            blit_section_solid(buf, w, h, rm, pad_px, pad_px, 0.62, 2);
+            blit_section_alpha(buf, w, h, rm, pad_px, pad_px, 0.62, &mut bounds);
         }
         if let Some(ref tr) = cl.trans {
-            blit_section_solid(buf, w, h, tr, pad_px, pad_px, 0.76, 2);
+            blit_section_alpha(buf, w, h, tr, pad_px, pad_px, 0.76, &mut bounds);
         }
 
-        let params = LyricsGpuParams {
-            sigma_a: sigma_px,
-            sigma_b: 0.0,
-            outer_alpha: 0.0,
-            inner_alpha: 0.0,
-            is_blurred_line: true,
-            fade: None,
-        };
-        let bgra = gpu_fx::render_lyrics_line(w, h, &self.scratch_src, &params)?;
+        let bgra = separable_gaussian_white_bgra(
+            &self.scratch_src,
+            &mut self.scratch_tmp,
+            w,
+            h,
+            sigma_px,
+            bounds,
+        );
         let image = RgbaImage::from_raw(w, h, bgra)?;
         let arc = Arc::new(RenderImage::new(vec![Frame::new(image)]));
         let dip_w = w as f32 / s;
@@ -1162,7 +1165,7 @@ fn lookup_byte(map: &[usize], u16_idx: usize) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn blit_section_solid(
+fn blit_section_alpha(
     dst: &mut [u8],
     dst_w: u32,
     dst_h: u32,
@@ -1170,7 +1173,7 @@ fn blit_section_solid(
     pad_x: f32,
     pad_y: f32,
     alpha: f32,
-    ch: usize,
+    bounds: &mut Option<(usize, usize, usize, usize)>,
 ) {
     let a = alpha.clamp(0.0, 1.0);
     if a <= 0.004 {
@@ -1178,7 +1181,7 @@ fn blit_section_solid(
     }
     let dw = dst_w as i32;
     let dh = dst_h as i32;
-    let row_bytes = (dw as usize) * 4;
+    let uw = dst_w as usize;
     for g in &sec.glyphs {
         let ox = (pad_x + g.x + g.mask.left as f32).round() as i32;
         let oy = (pad_y + sec.dy + g.y - g.mask.top as f32).round() as i32;
@@ -1188,7 +1191,7 @@ fn blit_section_solid(
                 continue;
             }
             let srow = (my as usize) * g.mask.w;
-            let drow = (dy as usize) * row_bytes;
+            let drow = (dy as usize) * uw;
             for mx in 0..g.mask.w as i32 {
                 let dx = ox + mx;
                 if dx < 0 || dx >= dw {
@@ -1199,10 +1202,149 @@ fn blit_section_solid(
                     continue;
                 }
                 let src = (cov as f32 / 255.0) * a;
-                let idx = drow + (dx as usize) * 4 + ch;
+                let idx = drow + dx as usize;
                 let prev = dst[idx] as f32 / 255.0;
                 dst[idx] = ((src + prev * (1.0 - src)).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let ux = dx as usize;
+                let uy = dy as usize;
+                *bounds = Some(match *bounds {
+                    Some((x0, y0, x1, y1)) => (x0.min(ux), y0.min(uy), x1.max(ux + 1), y1.max(uy + 1)),
+                    None => (ux, uy, ux + 1, uy + 1),
+                });
             }
         }
+    }
+}
+
+/// Exact separable 1D Gaussian blur over a single-channel `0.5×` alpha mask's
+/// tight active bounding box, producing straight-alpha white BGRA8 matching
+/// `shaders/lyrics.wgsl` without locking `gpu_fx::ENGINE` or reading back from GPU.
+fn separable_gaussian_white_bgra(
+    src: &[u8],
+    tmp: &mut Vec<f32>,
+    width: u32,
+    height: u32,
+    sigma_px: f32,
+    bounds: Option<(usize, usize, usize, usize)>,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut out = vec![0u8; w * h * 4];
+    let Some((bx0, by0, bx1, by1)) = bounds else {
+        return out;
+    };
+    let sigma = sigma_px.max(0.05);
+    let radius = (sigma * 2.5).ceil().clamp(1.0, 8.0) as usize;
+    let mut kernel = [0.0f32; 17];
+    let klen = radius * 2 + 1;
+    let inv_2s2 = 0.5 / (sigma * sigma);
+    let mut norm = 0.0f32;
+    for (ki, slot) in kernel[..klen].iter_mut().enumerate() {
+        let d = ki as isize - radius as isize;
+        let wt = (-((d * d) as f32) * inv_2s2).exp();
+        *slot = wt;
+        norm += wt;
+    }
+    let inv_norm = if norm > 0.0 { 1.0 / norm } else { 1.0 };
+    for slot in &mut kernel[..klen] {
+        *slot *= inv_norm;
+    }
+
+    let x0 = bx0.saturating_sub(radius + 1);
+    let y0 = by0.saturating_sub(radius + 1);
+    let x1 = (bx1 + radius + 1).min(w);
+    let y1 = (by1 + radius + 1).min(h);
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    tmp.clear();
+    tmp.resize(rw * rh, 0.0);
+
+    // Horizontal pass: scatter non-zero glyph pixels across source rows only so
+    // empty space costs a single byte check instead of 17 float multiplies.
+    let hy0 = by0.max(y0);
+    let hy1 = by1.min(y1);
+    for y in hy0..hy1 {
+        let srow = &src[y * w + bx0..y * w + bx1];
+        let trow = &mut tmp[(y - y0) * rw..(y - y0 + 1) * rw];
+        for (rel_x, &cov) in srow.iter().enumerate() {
+            if cov == 0 {
+                continue;
+            }
+            let cx = bx0 + rel_x;
+            let v = cov as f32;
+            let dx_start = cx.saturating_sub(radius).max(x0);
+            let dx_end = (cx + radius + 1).min(x1);
+            for dx in dx_start..dx_end {
+                let ki = (dx as isize - cx as isize + radius as isize) as usize;
+                trow[dx - x0] += v * kernel[ki];
+            }
+        }
+    }
+
+    // Vertical pass: scatter non-zero horizontal samples into straight-alpha white BGRA8.
+    let mut acc = vec![0.0f32; rw * rh];
+    for sy in hy0..hy1 {
+        let lsy = sy - y0;
+        let trow = &tmp[lsy * rw..(lsy + 1) * rw];
+        let dy_start = lsy.saturating_sub(radius);
+        let dy_end = (lsy + radius + 1).min(rh);
+        for (lx, &v) in trow.iter().enumerate() {
+            if v == 0.0 {
+                continue;
+            }
+            for dy in dy_start..dy_end {
+                let ki = (dy as isize - lsy as isize + radius as isize) as usize;
+                acc[dy * rw + lx] += v * kernel[ki];
+            }
+        }
+    }
+    for ly in 0..rh {
+        let y = y0 + ly;
+        let arow = &acc[ly * rw..(ly + 1) * rw];
+        let drow = &mut out[y * w * 4..(y + 1) * w * 4];
+        for (lx, &sum) in arow.iter().enumerate() {
+            let a = sum.round().clamp(0.0, 255.0) as u8;
+            if a > 0 {
+                let base = (x0 + lx) * 4;
+                drow[base] = 255;
+                drow[base + 1] = 255;
+                drow[base + 2] = 255;
+                drow[base + 3] = a;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::separable_gaussian_white_bgra;
+
+    #[test]
+    fn separable_gaussian_blurs_outward_as_straight_alpha_white() {
+        let w = 48u32;
+        let h = 32u32;
+        let mut src = vec![0u8; (w * h) as usize];
+        for y in 12..20 {
+            for x in 18..30 {
+                src[(y * w + x) as usize] = 255;
+            }
+        }
+        let mut tmp = Vec::new();
+        let out = separable_gaussian_white_bgra(&src, &mut tmp, w, h, 1.7, Some((18, 12, 30, 20)));
+        assert_eq!(out.len(), (w * h * 4) as usize);
+        // Center stays bright white opaque.
+        let center = ((16 * w + 24) * 4) as usize;
+        assert_eq!(&out[center..center + 3], &[255, 255, 255]);
+        assert!(out[center + 3] > 240);
+        // Blurred halo spills smoothly outside the original glyph box.
+        let halo = ((10 * w + 24) * 4) as usize;
+        assert!(out[halo + 3] > 10 && out[halo + 3] < 240);
+        assert_eq!(&out[halo..halo + 3], &[255, 255, 255]);
+        // Far corner stays untouched transparent.
+        assert_eq!(out[3], 0);
+        // Empty bounds produces fully transparent output.
+        let empty = separable_gaussian_white_bgra(&src, &mut tmp, w, h, 1.7, None);
+        assert!(empty.chunks_exact(4).all(|px| px[3] == 0));
     }
 }

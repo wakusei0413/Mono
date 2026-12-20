@@ -398,7 +398,7 @@ impl MonoApp {
                 let total_local_tracks = page.tracks.len();
                 let advanced_fx = s.settings.theme.advanced_visual_effects;
                 let page = Arc::new(page);
-                let crystal_cover = (!is_local_all && advanced_fx && crate::gpu_fx::is_available())
+                let crystal_cover = (!is_local_all && advanced_fx && crate::gpu_fx::is_ready())
                     .then(|| {
                         use std::hash::{Hash as _, Hasher as _};
                         let mut h = std::collections::hash_map::DefaultHasher::new();

@@ -45,30 +45,54 @@ pub fn reduced_motion() -> bool {
     REDUCED_MOTION.load(Ordering::Relaxed)
 }
 
+/// Maximum elapsed time a single rendered frame may advance a [`SpringValue`].
+/// Prevents a cold-start hitch or OS stall from teleporting a transition straight
+/// to its settled state (matching [`FrameClock::tick`]).
+const MAX_SPRING_FRAME_DT: Duration = Duration::from_millis(50);
+
 /// A scalar spring driven by GPUI's frame clock. The calculation core of
 /// gpui-motion works with Mono's existing GPUI backend.
 pub struct SpringValue {
     state: MotionState,
     transition: Transition,
+    sim_now: Instant,
+    last_sample: Option<Instant>,
 }
 
 impl SpringValue {
     /// `response` is the natural angular frequency in radians per second.
     pub fn critically_damped(response: f32) -> Self {
+        let now = Instant::now();
         Self {
             state: MotionState::new(&[0.], &[0.]),
             transition: gpui_motion::Spring::new(response * response, 2. * response)
                 .rest(0.004, 0.045)
                 .into(),
+            sim_now: now,
+            last_sample: Some(now),
         }
     }
 
     pub fn sample(&mut self, target: f32, window: &Window) -> f32 {
-        let value = self.sample_at(target, Instant::now(), reduced_motion());
+        let now = Instant::now();
+        let sim_now = self.advance_sim_now(now);
+        let value = self.sample_at(target, sim_now, reduced_motion());
         if self.is_moving() {
             window.request_animation_frame();
         }
         value
+    }
+
+    fn advance_sim_now(&mut self, now: Instant) -> Instant {
+        let sim_now = match self.last_sample.replace(now) {
+            Some(prev) if self.is_moving() => {
+                let dt = now.saturating_duration_since(prev).min(MAX_SPRING_FRAME_DT);
+                self.sim_now + dt
+            }
+            _ => now,
+        };
+        self.sim_now = sim_now;
+        sim_now
     }
 
     fn sample_at(&mut self, target: f32, now: Instant, reduced: bool) -> f32 {
@@ -82,7 +106,10 @@ impl SpringValue {
 
     /// Immediately jump the spring to `value` with zero velocity.
     pub fn snap_to(&mut self, value: f32) {
+        let now = Instant::now();
         self.state = MotionState::new(&[value], &[0.]);
+        self.sim_now = now;
+        self.last_sample = Some(now);
     }
 }
 
@@ -913,6 +940,23 @@ mod tests {
             1.
         );
         assert!(!spring.is_moving());
+    }
+
+    #[test]
+    fn spring_value_clamps_single_frame_hitch() {
+        let mut spring = SpringValue::critically_damped(23.);
+        let start = Instant::now();
+        let t0 = spring.advance_sim_now(start);
+        assert_eq!(spring.sample_at(1., t0, false), 0.);
+        assert!(spring.is_moving());
+
+        // Simulate a 2-second cold-start stall on the first frame after retarget:
+        // the spring must step forward smoothly by at most MAX_SPRING_FRAME_DT
+        // rather than teleporting straight to 1.0 (hard cut).
+        let t1 = spring.advance_sim_now(start + Duration::from_secs(2));
+        let v1 = spring.sample_at(1., t1, false);
+        assert!(v1 > 0.05 && v1 < 0.6, "expected smooth start after stall, got {v1}");
+        assert!(spring.is_moving());
     }
 
     #[test]

@@ -96,6 +96,10 @@ fn main() {
                     ..gpui_kit::component::TitleBar::title_bar_options()
                 }),
                 app_owns_titlebar_drag: true,
+                // Keep visible lyrics scrolling at full display refresh rate even
+                // when another window is focused (hidden/minimized windows still
+                // stop requesting frames in `MonoApp::render` / `render_lyrics`).
+                inactive_frame_interval: None,
                 ..Default::default()
             };
             let launched_at_boot = autostart::launched_at_boot();

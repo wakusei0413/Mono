@@ -154,6 +154,7 @@ pub struct LyricsScroll {
     /// Unified cross-platform `cosmic-text` + `wgpu` (`shaders/lyrics.wgsl`) optical stage
     /// (cached low-res DoF bokeh + throttled low-res dual-sigma bloom).
     stage: Option<LyricsStage>,
+    stage_loading: bool,
     retired_imgs: Vec<Arc<RenderImage>>,
     hovered_line: Option<usize>,
     reveal_progress: f32,
@@ -175,6 +176,7 @@ impl Default for LyricsScroll {
             prepared: None,
             animator: LyricsAnimator::default(),
             stage: None,
+            stage_loading: false,
             retired_imgs: Vec::new(),
             hovered_line: None,
             reveal_progress: 1.0,
@@ -208,8 +210,25 @@ impl LyricsScroll {
         }
     }
 
-    fn ensure_stage(&mut self) -> &mut LyricsStage {
-        self.stage.get_or_insert_with(LyricsStage::new)
+    /// Warm up `cosmic-text`'s `FontSystem` on a background thread so opening
+    /// the now-playing page on a fresh launch never stalls the UI thread.
+    pub(super) fn prewarm_stage(&mut self, window: &mut Window, cx: &mut Context<MonoApp>) {
+        if self.stage.is_some() || self.stage_loading {
+            return;
+        }
+        self.stage_loading = true;
+        let task = cx.background_executor().spawn(async { LyricsStage::new() });
+        cx.spawn_in(window, async move |this, cx| {
+            let stage = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.lyrics.stage_loading = false;
+                if app.lyrics.stage.is_none() {
+                    app.lyrics.stage = Some(stage);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn flush_retired(&mut self, cx: &mut Context<MonoApp>) {
@@ -422,7 +441,17 @@ impl MonoApp {
         }
         self.lyrics.last_seek_ms = Some(status_pos_ms);
 
-        let dt = self.lyrics.clock.tick().clamp(0.0, 0.12);
+        // Only park the animation clock when the window is actually hidden or
+        // minimized. A non-active window behind another window can still be
+        // visible and must keep scrolling lyrics smoothly; `FrameClock::tick`
+        // clamps dt so compositor stalls never teleport springs.
+        let window_visible = !super::is_window_hidden(window, self.window_hidden.get());
+        let dt = if window_visible {
+            self.lyrics.clock.tick().clamp(0.0, 0.05)
+        } else {
+            self.lyrics.clock.reset();
+            0.0
+        };
         let reduce_motion = super::motion::reduced_motion();
         if playing && !reduce_motion {
             self.lyrics.phase = (self.lyrics.phase + dt) % (std::f32::consts::TAU * 100.0);
@@ -462,7 +491,7 @@ impl MonoApp {
         let column_gap = layout.column_gap;
         let right_col_w_f = layout.right_col_w.as_f32();
         let advanced_fx = self.state.read(cx).settings.theme.advanced_visual_effects;
-        let lyrics_crystal = (advanced_fx && crate::gpu_fx::is_available()).then(|| {
+        let lyrics_crystal = (advanced_fx && crate::gpu_fx::is_ready()).then(|| {
             let stage_px = crystal_stage(cover_size);
             let spec = CrystalSpec {
                 route_key: crystal_track_key(&track.key),
@@ -479,7 +508,7 @@ impl MonoApp {
                 face_front: true,
                 interactive: true,
                 animate_on_init: false,
-                music_reactive: playing && progress >= 1. && !reduce_motion,
+                music_reactive: window_visible && playing && progress >= 1. && !reduce_motion,
             };
             (stage_px as f32, self.lyrics.ensure_crystal_cover(spec, cx))
         });
@@ -509,6 +538,16 @@ impl MonoApp {
 
         let lines: AnyElement = match &lyrics {
             Load::Ready(l) if has_lyrics => {
+                // Keep the opening slide animation smooth on a fresh launch by
+                // waiting for the background `FontSystem` warmup instead of
+                // blocking the UI thread synchronously on frame 1.
+                if self.lyrics.stage.is_none() {
+                    self.lyrics.prewarm_stage(window, cx);
+                    div()
+                        .text_color(ink.opacity(0.5))
+                        .child(t!("lyrics.loading"))
+                        .into_any_element()
+                } else {
                 // Rebuild pre-subdivided `PreparedLyrics` whenever track/content/upgrade changes
                 // (including LRC -> YRC/QRC/TTML word-sync upgrades with the same line count).
                 let content_hash = PreparedLyrics::core_content_hash(l);
@@ -535,7 +574,7 @@ impl MonoApp {
                 // Ensure low-res `cosmic-text` layouts exist & backfill exact logical DIP heights.
                 let mut retired = std::mem::take(&mut self.lyrics.retired_imgs);
                 let heights: Vec<f32> = {
-                    let stage = self.lyrics.ensure_stage();
+                    let stage = self.lyrics.stage.as_mut().expect("checked stage.is_some()");
                     stage.ensure_layouts(
                         &prep,
                         theme_font.as_ref(),
@@ -731,7 +770,7 @@ impl MonoApp {
                     let mut drew_blur = false;
                     if !use_vector_layer && render_sigma >= 0.70 {
                         let mut retired = std::mem::take(&mut self.lyrics.retired_imgs);
-                        let allow_bake = blur_bakes_this_frame < 1;
+                        let allow_bake = blur_bakes_this_frame < 3;
                         let hit = self.lyrics.stage.as_mut().and_then(|stage| {
                             stage.get_or_bake_blurred_line(
                                 i,
@@ -931,7 +970,8 @@ impl MonoApp {
 
                 self.lyrics.flush_retired(cx);
 
-                if active_tab == NowTab::Lyrics
+                if window_visible
+                    && active_tab == NowTab::Lyrics
                     && (playing
                         || self.lyrics.reveal_progress < 1.0
                         || self.lyrics.animator.has_animating_springs()
@@ -946,12 +986,12 @@ impl MonoApp {
                     .relative()
                     .size_full()
                     .overflow_hidden()
-                    .on_scroll(move |event, _, cx| {
+                    .on_scroll(move |event, _window, cx| {
                         let dy = event.delta.pixel_delta(px(22.)).y.as_f32();
                         if dy.abs() > 0.01 {
                             cx.stop_propagation();
                             view_wheel.update(cx, |this, cx| {
-                                this.lyrics.animator.on_user_wheel(dy);
+                                this.lyrics.animator.on_user_wheel(dy, true);
                                 cx.notify();
                             });
                         }
@@ -959,6 +999,7 @@ impl MonoApp {
                     .child(div().absolute().inset_0().children(visual_layers))
                     .children(hit_targets)
                     .into_any_element()
+                }
             }
             Load::Loading | Load::Idle => div()
                 .text_color(ink.opacity(0.5))
@@ -1783,33 +1824,62 @@ fn sweep_mask(
     let dw = w + 2 * pad;
     let dh = h + 2 * pad;
     let mut out = vec![255; dw * dh * 4];
-    let mut light = vec![0.0f32; dw * dh];
+    let mut light = if motion {
+        vec![0.0f32; dw * dh]
+    } else {
+        Vec::new()
+    };
     let axis = |v: f32, n: usize| {
         let pos = (v * n as f32 - 0.5).clamp(0.0, (n - 1) as f32);
         let lo = pos as usize;
         (lo, (lo + 1).min(n - 1), pos - lo as f32)
     };
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+    let inv_radius = 1.0 / radius;
+    let glow_scale = (sung - upcoming).max(0.0) * 0.46;
+    let mut cols = Vec::with_capacity(dw);
     for x in 0..dw {
         let dx = x as f32 + 0.5 - pad as f32 - center;
-        let u = (dx / radius).abs().min(1.0);
-        let weight = if motion { (1.0 - u * u).powi(2) } else { 0.0 };
+        let u = (dx * inv_radius).abs().min(1.0);
+        let weight = if motion {
+            let s = 1.0 - u * u;
+            s * s
+        } else {
+            0.0
+        };
         let inv = 1.0 / (1.0 + 0.08 * weight);
-        let (x0, x1, fx) = axis((center + dx * inv) / w as f32, sw);
-        let t = (0.5 - dir * dx / radius).clamp(0.0, 1.0);
+        let (x0, x1, fx) = axis((center + dx * inv) * inv_w, sw);
+        let t = (0.5 - dir * dx * inv_radius).clamp(0.0, 1.0);
         let a = upcoming + (sung - upcoming) * t * t * (3.0 - 2.0 * t);
-        for y in 0..dh {
-            let dy = y as f32 + 0.5 - dh as f32 * 0.5;
-            let (y0, y1, fy) = axis(0.5 + dy * inv / h as f32, sh);
-            let sample = |row: usize| {
-                let l = pixels[(row * sw + x0) * 4 + 3] as f32;
-                let r = pixels[(row * sw + x1) * 4 + 3] as f32;
-                l + (r - l) * fx
+        cols.push((x0 * 4 + 3, x1 * 4 + 3, fx, inv, a, weight));
+    }
+    let half_dh = dh as f32 * 0.5;
+    let sw_bytes = sw * 4;
+    // Row-major traversal avoids column-stride cache misses across out/light/src.
+    for y in 0..dh {
+        let dy = y as f32 + 0.5 - half_dh;
+        let (ry0, ry1, rfy) = axis(0.5 + dy * inv_h, sh);
+        let r_top = &pixels[ry0 * sw_bytes..(ry0 + 1) * sw_bytes];
+        let r_bot = &pixels[ry1 * sw_bytes..(ry1 + 1) * sw_bytes];
+        let out_row = &mut out[y * dw * 4..(y + 1) * dw * 4];
+        for (x, &(x0_i, x1_i, fx, inv, a, weight)) in cols.iter().enumerate() {
+            let cov = if weight == 0.0 {
+                let top = r_top[x0_i] as f32 + (r_top[x1_i] as f32 - r_top[x0_i] as f32) * fx;
+                let bot = r_bot[x0_i] as f32 + (r_bot[x1_i] as f32 - r_bot[x0_i] as f32) * fx;
+                top + (bot - top) * rfy
+            } else {
+                let (y0, y1, fy) = axis(0.5 + dy * inv * inv_h, sh);
+                let top_row = &pixels[y0 * sw_bytes..(y0 + 1) * sw_bytes];
+                let bot_row = &pixels[y1 * sw_bytes..(y1 + 1) * sw_bytes];
+                let top = top_row[x0_i] as f32 + (top_row[x1_i] as f32 - top_row[x0_i] as f32) * fx;
+                let bot = bot_row[x0_i] as f32 + (bot_row[x1_i] as f32 - bot_row[x0_i] as f32) * fx;
+                top + (bot - top) * fy
             };
-            let top = sample(y0);
-            let cov = top + (sample(y1) - top) * fy;
-            let i = y * dw + x;
-            out[i * 4 + 3] = (cov * a).round() as u8;
-            light[i] = cov * weight * (sung - upcoming).max(0.0) * 0.46;
+            out_row[x * 4 + 3] = (cov * a).round() as u8;
+            if motion && weight > 0.0 && cov > 0.0 {
+                light[y * dw + x] = cov * weight * glow_scale;
+            }
         }
     }
     // Two separable box passes form a soft tent kernel. Use this frame's

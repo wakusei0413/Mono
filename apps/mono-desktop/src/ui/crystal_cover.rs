@@ -278,6 +278,7 @@ pub struct CrystalCoverView {
     last_theme_sig: u64,
     dirty: bool,
     last_tick: Instant,
+    last_submit: Option<Instant>,
     render_pending: bool,
     last_drag_sample: Instant,
     started_at: Instant,
@@ -337,6 +338,7 @@ impl CrystalCoverView {
             last_theme_sig: 0,
             dirty: true,
             last_tick: now,
+            last_submit: None,
             render_pending: false,
             last_drag_sample: now,
             started_at: now,
@@ -790,7 +792,17 @@ impl Render for CrystalCoverView {
         }
 
         // Keep one readback in flight. Input arriving meanwhile updates the next pose.
-        if self.dirty && !self.render_pending {
+        // When the window is unfocused, gently throttle ambient GPU raymarching so
+        // visible background lyrics stay silky smooth with low GPU contention.
+        let unfocused_ambient = !window.is_window_active()
+            && self.drag_mode.is_none()
+            && self.spring_target_yaw.is_none()
+            && self.rendered.is_some();
+        let throttled = unfocused_ambient
+            && self
+                .last_submit
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(45));
+        if self.dirty && !self.render_pending && !throttled {
             // Compose rotations in camera/world space via unit quaternions:
             //   Q_final = Q_screen_tilt * Q_nutation * Q_orbit
             // Screen-space mouse tilt is left-multiplied so moving the cursor up/down/left/right
@@ -875,6 +887,7 @@ impl Render for CrystalCoverView {
             };
 
             self.dirty = cover_img.is_some() && cover_fade < 1.0;
+            self.last_submit = Some(Instant::now());
             self.render_pending = true;
             let spec = self.spec.clone();
             let task = cx.background_executor().spawn(async move {

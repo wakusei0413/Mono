@@ -24,6 +24,7 @@ pub const CRYSTAL_WGSL_SOURCE: &str = include_str!("../shaders/crystal.wgsl");
 pub const LYRICS_WGSL_SOURCE: &str = include_str!("../shaders/lyrics.wgsl");
 
 /// Parameters for rendering a single lyric line through the cross-platform WGSL shader.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct LyricsGpuParams {
     /// Outer bloom sigma (active mode) or line depth-of-field blur sigma (inactive mode).
@@ -47,6 +48,7 @@ struct LyricsUniforms {
     u_pass: [f32; 4],
 }
 
+#[allow(dead_code)]
 struct LyricsTargetSet {
     alloc_w: u32,
     alloc_h: u32,
@@ -169,12 +171,19 @@ struct WgpuFxEngine {
     pipeline_crystal: wgpu::RenderPipeline,
     crystal_target: Option<CrystalTarget>,
     crystal_cover: Option<CrystalCoverTex>,
+    #[allow(dead_code)]
     lyrics_bgl: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
     lyrics_ub_h: wgpu::Buffer,
+    #[allow(dead_code)]
     lyrics_ub_v: wgpu::Buffer,
+    #[allow(dead_code)]
     lyrics_ub_comp: wgpu::Buffer,
+    #[allow(dead_code)]
     pipeline_lyrics_blur: wgpu::RenderPipeline,
+    #[allow(dead_code)]
     pipeline_lyrics_comp: wgpu::RenderPipeline,
+    #[allow(dead_code)]
     lyrics_target_pool: Vec<LyricsTargetSet>,
 }
 
@@ -890,7 +899,16 @@ fn build_params(
     }
 }
 
+/// Returns true if the cross-platform `wgpu` WGSL shader backend is initialized and ready,
+/// without ever blocking the caller. Use this on the UI thread so cold-start GPU init
+/// never stalls animations or window transitions.
+pub fn is_ready() -> bool {
+    ENGINE.get().is_some_and(Option::is_some)
+}
+
 /// Returns true if the cross-platform `wgpu` WGSL shader backend is ready.
+/// Initializes the engine on first call (prefer background threads or tests;
+/// use [`is_ready`] on the UI thread).
 pub fn is_available() -> bool {
     engine().is_some()
 }
@@ -1122,6 +1140,7 @@ pub fn render_crystal_cover(
 }
 
 impl WgpuFxEngine {
+    #[allow(dead_code)]
     fn acquire_lyrics_target(&mut self, width: u32, height: u32) -> usize {
         if let Some(pos) = self
             .lyrics_target_pool
@@ -1224,6 +1243,7 @@ impl WgpuFxEngine {
 /// Render a single lyric line through the unified cross-platform WGSL pipeline
 /// (dual-sigma optical bloom, depth-of-field Gaussian blur, and cubic smoothstep
 /// vertical edge fade). `src_bgra` packs `[0, emission_alpha, fg_alpha, 255]`.
+#[allow(dead_code)]
 pub fn render_lyrics_line(
     width: u32,
     height: u32,

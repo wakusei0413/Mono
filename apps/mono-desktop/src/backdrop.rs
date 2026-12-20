@@ -139,15 +139,17 @@ impl BackdropFrame {
         time_secs: f32,
         motion_amount: f32,
     ) -> Self {
-        if let Some(gpu) = crate::gpu_fx::render_backdrop(
-            palette,
-            TEX_W,
-            TEX_H,
-            time_secs,
-            motion_amount,
-            frost,
-            GLASS_BLUR_SIGMA,
-        ) {
+        if crate::gpu_fx::is_ready()
+            && let Some(gpu) = crate::gpu_fx::render_backdrop(
+                palette,
+                TEX_W,
+                TEX_H,
+                time_secs,
+                motion_amount,
+                frost,
+                GLASS_BLUR_SIGMA,
+            )
+        {
             let mesh_img =
                 RgbaImage::from_raw(TEX_W, TEX_H, gpu.mesh_bgra).expect("exact BGRA buffer size");
             let glass = gpu.glass_bgra.map(|raw| {
@@ -370,7 +372,7 @@ impl BackdropController {
         apply: fn(&mut V) -> &mut BackdropController,
     ) {
         self.drain_retired(Some(window), cx);
-        if !crate::gpu_fx::is_available() {
+        if !crate::gpu_fx::is_ready() {
             return;
         }
         window.request_animation_frame();

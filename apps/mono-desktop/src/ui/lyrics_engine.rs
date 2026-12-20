@@ -1082,8 +1082,12 @@ impl LyricsAnimator {
         !self.heights_backfilled
     }
 
-    pub fn on_user_wheel(&mut self, delta_px: f32) {
+    pub fn on_user_wheel(&mut self, delta_px: f32, animate: bool) {
         self.user_scroll_target = (self.user_scroll_target - delta_px).clamp(-12_000.0, 12_000.0);
+        if !animate {
+            self.user_scroll_offset = self.user_scroll_target;
+            self.user_scroll_vel = 0.0;
+        }
         self.user_scroll_until = Some(Instant::now() + Duration::from_millis(3200));
     }
 
@@ -1614,6 +1618,18 @@ mod tests {
         h.velocity = 1500.0;
         h.step(0.5);
         assert!(h.value >= 0.0 && h.value <= 200.1, "overshot: {}", h.value);
+    }
+
+    #[test]
+    fn inactive_window_wheel_scroll_applies_without_animation_frames() {
+        let mut animator = LyricsAnimator::default();
+
+        animator.on_user_wheel(-84.0, false);
+
+        assert_eq!(animator.user_scroll_offset, 84.0);
+        assert_eq!(animator.user_scroll_target, 84.0);
+        assert_eq!(animator.user_scroll_vel, 0.0);
+        assert!(animator.is_user_scrolling());
     }
 
     #[test]

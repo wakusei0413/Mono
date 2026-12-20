@@ -623,6 +623,20 @@ impl MonoApp {
                 this.window_hidden.set(true);
             }
             this.sync_progress(window, cx);
+            // Prewarm wgpu shaders and cosmic-text's FontSystem in the background
+            // so the very first click into the now-playing page animates smoothly
+            // instead of blocking the UI thread.
+            this.lyrics.prewarm_stage(window, cx);
+            let gpu_task = cx
+                .background_executor()
+                .spawn(async { crate::gpu_fx::is_available() });
+            cx.spawn_in(window, async move |this, cx| {
+                let ready = gpu_task.await;
+                if ready {
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
             if let Some(warning) = this.state.read(cx).take_db_startup_warning() {
                 match warning {
                     mono_core::DatabaseStartupWarning::RecoveredFromCorruption { backup_path } => {
@@ -923,6 +937,7 @@ impl MonoApp {
             is_resizable: false,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let state = self.state.clone();
@@ -1002,6 +1017,7 @@ impl MonoApp {
             is_resizable: false,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
+            inactive_frame_interval: None,
             ..Default::default()
         };
         let state = self.state.clone();
@@ -1512,7 +1528,8 @@ impl Render for MonoApp {
         let lyrics_moving = self.lyrics_reveal.is_moving();
         let lyrics_mounted = show_lyrics || lyrics_moving;
         let is_playing = self.state.read(cx).status.state == mono_audio::PlaybackState::Playing;
-        if lyrics_mounted && is_playing && !motion::reduced_motion() {
+        let window_visible = !is_window_hidden(window, self.window_hidden.get());
+        if lyrics_mounted && window_visible && is_playing && !motion::reduced_motion() {
             self.backdrop
                 .tick_flow(window, cx, |this| &mut this.backdrop);
         } else {
