@@ -299,8 +299,8 @@ class GitCodeClient:
         # On a GitCode Pull Mirror ("image repository"), creating a Release for a tag
         # that GitCode hasn't pulled from GitHub yet returns HTTP 400 with "image repository".
         # Wait briefly and retry so workflow_run triggered right after Release succeeds cleanly.
-        max_wait_attempts = max(1, int(os.environ.get("GITCODE_TAG_WAIT_ATTEMPTS", "10")))
-        wait_seconds = max(5, int(os.environ.get("GITCODE_TAG_WAIT_SECONDS", "30")))
+        max_wait_attempts = max(1, int(os.environ.get("GITCODE_TAG_WAIT_ATTEMPTS", "20")))
+        wait_seconds = max(5, int(os.environ.get("GITCODE_TAG_WAIT_SECONDS", "45")))
         for attempt in range(1, max_wait_attempts + 1):
             status, resp_body, _ = http_request(
                 "POST",
@@ -369,7 +369,14 @@ def existing_attachments(release: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return out
 
 
-def sync_release(gh: GitHubClient, gc: GitCodeClient, gh_release: dict[str, Any], dry_run: bool) -> None:
+def sync_release(
+    gh: GitHubClient,
+    gc: GitCodeClient,
+    gh_release: dict[str, Any],
+    dry_run: bool,
+    *,
+    update_existing: bool = False,
+) -> None:
     tag = gh_release["tag_name"]
     name = gh_release.get("name") or tag
     body = gh_release.get("body") or f"Mirror of {tag}"
@@ -386,7 +393,7 @@ def sync_release(gh: GitHubClient, gc: GitCodeClient, gh_release: dict[str, Any]
         body_text=body,
         target_commitish="main",
         is_prerelease=prerelease,
-        update_existing=False,
+        update_existing=update_existing,
     )
     existing = existing_attachments(gc_rel)
 
@@ -522,9 +529,12 @@ def main() -> int:
     parser.add_argument("--tag", default=os.environ.get("RELEASE_TAG", "latest-both"))
     parser.add_argument("--keep-nightly", type=int, default=int(os.environ.get("KEEP_NIGHTLY_RELEASES", "30")))
     parser.add_argument("--keep-stable", type=int, default=int(os.environ.get("KEEP_STABLE_RELEASES", "-1")))
+    parser.add_argument("--update-existing", action="store_true")
     parser.add_argument("--skip-prune", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
+
+    update_existing = args.update_existing or os.environ.get("UPDATE_EXISTING", "").lower() == "true"
 
     gitcode_token = os.environ.get("GITCODE_TOKEN", "").strip()
     if not gitcode_token and not args.dry_run:
@@ -540,7 +550,7 @@ def main() -> int:
         return 0
 
     for rel in targets:
-        sync_release(gh, gc, rel, args.dry_run)
+        sync_release(gh, gc, rel, args.dry_run, update_existing=update_existing)
 
     # Also ensure every active feed version is present before publishing feeds.
     feeds: dict[str, bytes] = {}
