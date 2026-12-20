@@ -32,6 +32,9 @@ GITCODE_API = "https://api.gitcode.com/api/v5"
 CHANNELS = ("win-x64-stable", "win-x64-nightly")
 USER_AGENT = "mono-gitcode-mirror-sync/1.0"
 PRUNABLE_SUFFIXES = (".nupkg", ".exe", ".zip", ".tar.gz")
+# The updater needs Velopack packages and the feed. GitHub remains the complete
+# release archive for installers, portable archives, and source distributions.
+MIRROR_ASSET_SUFFIXES = (".nupkg", "SHA256SUMS.txt")
 
 
 def log(msg: str) -> None:
@@ -408,6 +411,9 @@ def sync_release(
 
         for asset in assets:
             fname = asset["name"]
+            if not fname.endswith(MIRROR_ASSET_SUFFIXES):
+                log(f"Skipping {fname} from domestic mirror (not required by updater)")
+                continue
             expected_size = int(asset["size"])
             current = existing.get(fname)
             if current and int(current.get("size") or -1) == expected_size:
