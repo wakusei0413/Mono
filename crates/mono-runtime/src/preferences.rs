@@ -59,16 +59,17 @@ pub struct MonoTheme {
 
 impl Default for MonoTheme {
     fn default() -> Self {
+        let tokens = mono_contract::tokens::shared();
         Self {
             mode: AppearanceMode::Light,
-            accent: DEFAULT_ACCENT.into(),
-            radius: 8.0,
-            cover_radius: 10.0,
-            font_size: 16.0,
-            lyric_font_size: 26.0,
-            lyric_scroll_stiffness: 0.14,
-            scroll_smoothness: 0.045,
-            scroll_wheel_distance: 2.0,
+            accent: tokens.brand.accent.clone(),
+            radius: tokens.radius.control_px,
+            cover_radius: tokens.radius.cover_px,
+            font_size: tokens.typography.base_font_size_px,
+            lyric_font_size: tokens.typography.lyric_font_size_px,
+            lyric_scroll_stiffness: tokens.motion.lyric_scroll_stiffness,
+            scroll_smoothness: tokens.motion.scroll_smoothness_secs,
+            scroll_wheel_distance: tokens.motion.scroll_wheel_distance,
             reduce_motion: false,
             advanced_visual_effects: true,
         }

@@ -50,6 +50,8 @@ pub fn load_request(
     }
 }
 
+pub use mono_contract;
+pub use mono_contract::CONTRACT_VERSION;
 pub mod ipc;
 pub mod preferences;
 mod runtime;

@@ -12,6 +12,7 @@ name = "mono"
 path = "src/main.rs"
 
 [dependencies]
+mono-contract.workspace = true
 mono-fx.workspace = true
 mono-runtime.workspace = true
 mono-core.workspace = true

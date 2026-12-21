@@ -6,6 +6,7 @@ mod app_identity;
 mod assets;
 mod autostart;
 mod backdrop;
+mod contract;
 mod gpu_fx;
 mod hotkeys;
 mod i18n;
@@ -41,6 +42,9 @@ thread_local! {
 
 fn main() {
     logging::init();
+    if let Err(errors) = mono_contract::verify_release_parity(&contract::DesktopPlatform) {
+        log::error!("contract parity check failed:\n{}", errors.join("\n"));
+    }
     win7_compat::init();
 
     // Must run before single-instance locking or window creation: Velopack

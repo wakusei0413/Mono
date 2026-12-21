@@ -56,6 +56,29 @@ pub enum Route {
     Recent,
 }
 
+impl Route {
+    /// Exhaustive mapping to the cross-platform [`mono_contract::ScreenId`].
+    /// Adding a new route forces updating the shared contract and all frontends.
+    pub fn screen_id(&self) -> mono_contract::ScreenId {
+        use mono_contract::ScreenId;
+        match self {
+            Route::Home => ScreenId::Home,
+            Route::Daily(_) => ScreenId::Daily,
+            Route::Radio(_) => ScreenId::Radio,
+            Route::Playlist(_, _) => ScreenId::Playlist,
+            Route::Charts => ScreenId::Charts,
+            Route::Search(_) => ScreenId::Search,
+            Route::Album(_, _) => ScreenId::Album,
+            Route::Artist(_, _) => ScreenId::Artist,
+            Route::Playlists => ScreenId::Playlists,
+            Route::SavedAlbums => ScreenId::SavedAlbums,
+            Route::FollowedArtists => ScreenId::FollowedArtists,
+            Route::HybridPlaylist(_) => ScreenId::HybridPlaylist,
+            Route::Recent => ScreenId::Recent,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum Load<T> {
     #[default]
@@ -469,6 +492,27 @@ pub enum AppEvent {
     SessionExpired(ProviderId),
     /// Velopack staged an update; exit cleanly so `Update.exe` can apply and relaunch.
     QuitForUpdate,
+}
+
+impl AppEvent {
+    /// Exhaustive conversion into the serializable cross-platform [`mono_contract::CoreEffect`].
+    pub fn to_effect(&self) -> mono_contract::CoreEffect {
+        use mono_contract::CoreEffect;
+        match self {
+            AppEvent::Notify(message) => CoreEffect::Notify {
+                message: message.clone(),
+            },
+            AppEvent::Error(message) => CoreEffect::Error {
+                message: message.clone(),
+            },
+            AppEvent::Navigated => CoreEffect::Navigated,
+            AppEvent::LanguageChanged => CoreEffect::LanguageChanged,
+            AppEvent::SessionExpired(id) => CoreEffect::SessionExpired {
+                provider_key: id.key().to_string(),
+            },
+            AppEvent::QuitForUpdate => CoreEffect::QuitForUpdate,
+        }
+    }
 }
 
 /// One connected music platform and the user's data on it.

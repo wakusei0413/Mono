@@ -47,18 +47,24 @@ pub fn apply(t: &MonoTheme, window: Option<&mut Window>, cx: &mut App) {
     Theme::change(mode, window, cx);
     Theme::update(cx, |theme| {
         if mode == ThemeMode::Dark {
-            // Soften gpui-kit's pitch-black (#0a0a0a) dark surfaces into a
-            // layered graphite palette that pairs naturally with Windows blur.
-            let canvas: Hsla = rgb(0x1c1d21).into();
-            let chrome: Hsla = rgb(0x16171b).into();
-            let elevated: Hsla = rgb(0x23252a).into();
-            let surface: Hsla = rgb(0x2b2d33).into();
-            let surface_hover: Hsla = rgb(0x34373e).into();
-            let surface_active: Hsla = rgb(0x25272c).into();
-            let border: Hsla = rgb(0x31343b).into();
-            let input_border: Hsla = rgb(0x3a3d46).into();
-            let fg: Hsla = rgb(0xf2f3f5).into();
-            let muted_fg: Hsla = rgb(0x9ca0aa).into();
+            // Soften gpui-kit's pitch-black (#0a0a0a) dark surfaces into the
+            // shared graphite palette defined in `design/tokens.json`.
+            let dark = &mono_contract::tokens::shared().dark_surface;
+            let hex = |s: &str| -> Hsla {
+                rgb(mono_contract::tokens::parse_hex_rgb(s)
+                    .expect("validated dark_surface token hex"))
+                .into()
+            };
+            let canvas = hex(&dark.canvas);
+            let chrome = hex(&dark.chrome);
+            let elevated = hex(&dark.elevated);
+            let surface = hex(&dark.surface);
+            let surface_hover = hex(&dark.surface_hover);
+            let surface_active = hex(&dark.surface_active);
+            let border = hex(&dark.border);
+            let input_border = hex(&dark.input_border);
+            let fg = hex(&dark.foreground);
+            let muted_fg = hex(&dark.muted_foreground);
 
             theme.background = canvas;
             theme.foreground = fg;
@@ -113,8 +119,9 @@ pub fn apply(t: &MonoTheme, window: Option<&mut Window>, cx: &mut App) {
             theme.button_secondary_active = surface_active;
             theme.button_secondary_foreground = fg;
         }
+        let radius_mul = mono_contract::tokens::shared().radius.large_multiplier;
         theme.radius = px(t.radius * scale);
-        theme.radius_lg = px(t.radius * 1.5 * scale);
+        theme.radius_lg = px(t.radius * radius_mul * scale);
         theme.font_size = px(t.font_size * scale);
         theme.primary = accent;
         theme.primary_hover = accent.lighten(0.08);
