@@ -12,6 +12,7 @@ name = "mono"
 path = "src/main.rs"
 
 [dependencies]
+mono-fx.workspace = true
 mono-runtime.workspace = true
 mono-core.workspace = true
 mono-audio.workspace = true
@@ -50,9 +51,6 @@ souvlaki = "0.9"
 tray-icon = "0.26"
 global-hotkey = "0.10"
 raw-window-handle = "0.6"
-wgpu = "30.0.1"
-bytemuck = { version = "1.25", features = ["derive"] }
-pollster = "0.4"
 cosmic-text = "0.19"
 
 [target.'cfg(windows)'.dependencies]

@@ -5303,7 +5303,6 @@ name = "mono-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytemuck",
  "cosmic-text",
  "env_logger",
  "global-hotkey",
@@ -5314,6 +5313,7 @@ dependencies = [
  "log",
  "mono-audio",
  "mono-core",
+ "mono-fx",
  "mono-provider-applemusic",
  "mono-provider-bilibili",
  "mono-provider-local",
@@ -5324,7 +5324,6 @@ dependencies = [
  "mono-runtime",
  "parking_lot",
  "pinyin",
- "pollster",
  "qrcode",
  "raw-window-handle",
  "reqwest",
@@ -5342,9 +5341,19 @@ dependencies = [
  "url",
  "velopack",
  "webview2-com",
- "wgpu",
  "windows 0.62.2",
  "winresource",
+]
+
+[[package]]
+name = "mono-fx"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "log",
+ "parking_lot",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "apps/mono-cli",
     "crates/mono-contract",
+    "crates/mono-fx",
     "crates/mono-runtime",
     "crates/mono-core",
     "crates/mono-audio",
@@ -25,6 +26,7 @@ publish = false
 
 [workspace.dependencies]
 mono-contract = { path = "crates/mono-contract" }
+mono-fx = { path = "crates/mono-fx" }
 mono-runtime = { path = "crates/mono-runtime" }
 mono-core = { path = "crates/mono-core" }
 mono-audio = { path = "crates/mono-audio" }
