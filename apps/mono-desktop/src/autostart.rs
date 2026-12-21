@@ -25,6 +25,15 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     };
     use windows::core::HSTRING;
 
+    // Debug builds on Windows use the console subsystem so `cargo run` prints
+    // logs to the terminal. Never let them write (or overwrite/delete) the
+    // per-user `Run` key, or Windows will spawn a black console window on
+    // sign-in instead of launching the installed GUI build silently.
+    if cfg!(debug_assertions) {
+        log::debug!("autostart: skipping Run registry update in debug build (enabled={enabled})");
+        return Ok(());
+    }
+
     const ERROR_FILE_NOT_FOUND: u32 = 2;
 
     unsafe {

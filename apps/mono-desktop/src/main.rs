@@ -88,6 +88,7 @@ fn main() {
             })
             .detach();
 
+            let launched_at_boot = autostart::launched_at_boot();
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1240.), px(820.)), cx)),
                 window_min_size: Some(size(px(960.), px(640.))),
@@ -100,9 +101,10 @@ fn main() {
                 // when another window is focused (hidden/minimized windows still
                 // stop requesting frames in `MonoApp::render` / `render_lyrics`).
                 inactive_frame_interval: None,
+                show: !launched_at_boot,
+                focus: !launched_at_boot,
                 ..Default::default()
             };
-            let launched_at_boot = autostart::launched_at_boot();
             let opened = cx.open_window(options, |window, cx| {
                 let view = cx.new(|cx| ui::MonoApp::new(window, cx));
                 if !launched_at_boot {

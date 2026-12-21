@@ -302,6 +302,10 @@ pub struct MonoApp {
     window_hidden: Rc<Cell<bool>>,
     /// Tracks minimize/hide transitions for one-shot background memory trimming.
     was_hidden: bool,
+    /// True when the window was created with `show: false` (e.g. `--autostart`)
+    /// so its first reveal applies GPUI's deferred `initial_placement` instead
+    /// of flashing at `CW_USEDEFAULT` via `SW_SHOW`.
+    initial_show_pending: bool,
     /// Last `(current_cover, next_cover, ui_scale_bits, device_scale_bits)` prefetched.
     last_prefetched_covers: (Option<String>, Option<String>, u32, u32),
     _system_poll: Task<()>,
@@ -357,8 +361,13 @@ impl MonoApp {
                 .default_value(volume_value)
         });
 
+        let launched_at_boot = crate::autostart::launched_at_boot();
+        let tray = crate::tray::TrayController::new();
+        let has_tray = tray.is_some();
+        let start_hidden = launched_at_boot && has_tray;
+
         let force_quit = Rc::new(Cell::new(false));
-        let window_hidden = Rc::new(Cell::new(false));
+        let window_hidden = Rc::new(Cell::new(start_hidden));
         let settings_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
         let accounts_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
         let main_window = window.window_handle();
@@ -369,8 +378,6 @@ impl MonoApp {
         ));
         let desktop_lyrics_open = Rc::new(Cell::new(false));
         let desktop_lyrics_locked = Rc::new(Cell::new(false));
-        let tray = crate::tray::TrayController::new();
-        let has_tray = tray.is_some();
 
         // Intercept window close (X button / Alt+F4): persist playback state and
         // hide to the system tray when `close_to_tray` is enabled.
@@ -589,7 +596,8 @@ impl MonoApp {
             hotkeys: crate::hotkeys::GlobalHotkeys::new(global_hotkeys_enabled),
             force_quit,
             window_hidden,
-            was_hidden: false,
+            was_hidden: start_hidden,
+            initial_show_pending: launched_at_boot,
             last_prefetched_covers: (None, None, 0, 0),
             _system_poll: system_poll,
             image_cache: crate::image_cache::LruImageCache::new(cx),
@@ -615,12 +623,12 @@ impl MonoApp {
 
         // Sync restored playback progress into the slider right away, and
         // surface any one-shot SQLite corruption recovery / fallback warning.
-        cx.defer_in(window, |this, window, cx| {
-            // Launched at sign-in: start quietly in the tray instead of opening
-            // a window on the user's desktop.
-            if crate::autostart::launched_at_boot() && this.tray.is_some() {
-                hide_window_to_tray(window, cx);
-                this.window_hidden.set(true);
+        cx.defer_in(window, move |this, window, cx| {
+            // Launched at sign-in with `show: false`: stay silently in the tray.
+            // If tray creation failed, reveal the window so the user isn't left
+            // without any way to reach Mono.
+            if launched_at_boot && this.tray.is_none() {
+                this.show_window(window, cx);
             }
             this.sync_progress(window, cx);
             // Prewarm wgpu shaders and cosmic-text's FontSystem in the background
@@ -715,7 +723,16 @@ impl MonoApp {
     }
 
     pub(super) fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        show_window_from_tray(window, cx);
+        if self.initial_show_pending {
+            self.initial_show_pending = false;
+            // First reveal of a window opened with `show: false`: let GPUI's
+            // `activate_window()` apply the deferred `initial_placement` before
+            // the window becomes visible (avoids a `CW_USEDEFAULT` flash).
+            cx.activate(true);
+            window.activate_window();
+        } else {
+            show_window_from_tray(window, cx);
+        }
         self.window_hidden.set(false);
         self.was_hidden = false;
         self.sync_progress(window, cx);
