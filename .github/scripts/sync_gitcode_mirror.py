@@ -269,19 +269,25 @@ class GitCodeClient:
         body_text: str,
         target_commitish: str,
         is_prerelease: bool,
+        mark_latest: bool = False,
         update_existing: bool = False,
     ) -> dict[str, Any]:
         existing = self.get_release_by_tag(tag)
-        release_status = "pre" if is_prerelease else "latest"
+        desired_status: str | None = "latest" if mark_latest else None
         if existing is not None:
-            if update_existing:
+            needs_latest = mark_latest and existing.get("release_status") != "latest"
+            if update_existing or needs_latest:
                 self._pace()
                 enc = urllib.parse.quote(tag, safe="")
-                payload = json.dumps({
+                patch_dict: dict[str, Any] = {
                     "name": name,
                     "body": body_text,
-                    "release_status": release_status,
-                }).encode("utf-8")
+                }
+                if desired_status is not None:
+                    patch_dict["release_status"] = desired_status
+                elif is_prerelease:
+                    patch_dict["release_status"] = "pre"
+                payload = json.dumps(patch_dict).encode("utf-8")
                 _, resp_body, _ = http_request(
                     "PATCH",
                     self._url(f"/releases/{enc}"),
@@ -298,10 +304,9 @@ class GitCodeClient:
             "body": body_text,
             "target_commitish": target_commitish or "main",
         }
-        # GitCode enforces a hard cap of 20 "pre"-marked releases per repo.
-        # Omit release_status for pre-releases so mirroring/backfilling >20 nightlies
-        # never fails (Mono's updater fetches direct tag URLs and ignores release_status).
-        if release_status == "latest":
+        # Only mark real stable releases as "latest" (never feed-* releases).
+        # Omit release_status for pre-releases to avoid GitCode's 20-prerelease cap.
+        if desired_status == "latest":
             body_dict["release_status"] = "latest"
         payload = json.dumps(body_dict).encode("utf-8")
         for attempt in range(2):
@@ -322,8 +327,9 @@ class GitCodeClient:
                 continue
             if "image repository" in text.lower():
                 raise RuntimeError(
-                    f"GitCode release repository '{self.owner}/{self.name}' is a read-only image repository. "
-                    "Configure a separate writable GITCODE_RELEASE_REPO project for release assets."
+                    f"GitCode repository '{self.owner}/{self.name}' is still a read-only Pull Mirror "
+                    "(image repository). Disable Pull Mirror in GitCode project settings so GitHub Actions "
+                    "can push code, tags, and releases to this single repository."
                 )
             raise RuntimeError(f"HTTP {status} creating release '{tag}': {text[:500]}")
         raise AssertionError("unreachable")
@@ -378,6 +384,7 @@ def sync_release(
     gh_release: dict[str, Any],
     dry_run: bool,
     *,
+    mark_latest: bool = False,
     update_existing: bool = False,
 ) -> None:
     tag = gh_release["tag_name"]
@@ -396,6 +403,7 @@ def sync_release(
         body_text=body,
         target_commitish="main",
         is_prerelease=prerelease,
+        mark_latest=mark_latest,
         update_existing=update_existing,
     )
     existing = existing_attachments(gc_rel)
@@ -455,6 +463,7 @@ def sync_feed_release(gc: GitCodeClient, channel: str, feed_bytes: bytes, dry_ru
         ),
         target_commitish="main",
         is_prerelease=channel.endswith("-nightly"),
+        mark_latest=False,
         update_existing=False,
     )
     existing = existing_attachments(gc_rel)
@@ -533,7 +542,7 @@ def main() -> int:
     parser.add_argument("--github-repo", default=os.environ.get("GITHUB_REPO", "wakusei0413/Mono"))
     parser.add_argument(
         "--gitcode-repo",
-        default=os.environ.get("GITCODE_RELEASE_REPO", "wakusei0413/Mono-Releases"),
+        default=os.environ.get("GITCODE_REPO", "wakusei0413/Mono"),
     )
     parser.add_argument("--tag", default=os.environ.get("RELEASE_TAG", "latest-both"))
     parser.add_argument("--keep-nightly", type=int, default=int(os.environ.get("KEEP_NIGHTLY_RELEASES", "30")))
@@ -558,8 +567,28 @@ def main() -> int:
         log("No matching GitHub releases found.")
         return 0
 
+    latest_stable_tag: str | None = None
+    if args.tag.strip() in ("", "latest-both", "all"):
+        latest_stable_tag = next(
+            (r["tag_name"] for r in reversed(targets) if not is_nightly_release(r)),
+            None,
+        )
+    else:
+        all_releases = gh.list_releases(per_page=30)
+        latest_stable_tag = next(
+            (r["tag_name"] for r in all_releases if not is_nightly_release(r)),
+            None,
+        )
+
     for rel in targets:
-        sync_release(gh, gc, rel, args.dry_run, update_existing=update_existing)
+        sync_release(
+            gh,
+            gc,
+            rel,
+            args.dry_run,
+            mark_latest=(rel.get("tag_name") == latest_stable_tag),
+            update_existing=update_existing,
+        )
 
     # Also ensure every active feed version is present before publishing feeds.
     feeds: dict[str, bytes] = {}

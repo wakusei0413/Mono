@@ -45,12 +45,44 @@ jobs:
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout mirror script
+      - name: Checkout repository for one-way mirror
         if: steps.check.outputs.configured == 'true'
         uses: actions/checkout@v7
         with:
-          sparse-checkout: .github/scripts
-          fetch-depth: 1
+          ref: main
+          fetch-depth: 0
+
+      - name: Push main branch and tags to GitCode
+        if: steps.check.outputs.configured == 'true'
+        shell: bash
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          GITCODE_REPO: ${{ vars.GITCODE_REPO || github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          askpass="$(mktemp)"
+          trap 'rm -f "${askpass}"' EXIT
+          cat > "${askpass}" <<'EOF'
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) echo "oauth2" ;;
+            *Password*) echo "${GITCODE_TOKEN}" ;;
+          esac
+          EOF
+          chmod 700 "${askpass}"
+          remote_url="https://gitcode.com/${GITCODE_REPO}.git"
+          # One-way mirror from GitHub -> GitCode: GitHub is the single source of truth,
+          # so pushing main + tags first guarantees tags exist immediately before Release creation
+          # and avoids Pull Mirror delays/conflicts.
+          if ! GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${askpass}" git push --force "${remote_url}" HEAD:refs/heads/main; then
+            echo "::error::Failed to push main to GitCode ${GITCODE_REPO}. If it is still configured as a read-only Pull Mirror (image repository), disable Pull Mirror in GitCode project settings first."
+            exit 1
+          fi
+          if ! GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${askpass}" git push --force --tags "${remote_url}"; then
+            echo "::error::Failed to push tags to GitCode ${GITCODE_REPO}. If it is still configured as a read-only Pull Mirror (image repository), disable Pull Mirror in GitCode project settings first."
+            exit 1
+          fi
 
       - name: Run AtomGit / GitCode mirror sync
         if: steps.check.outputs.configured == 'true'
@@ -59,7 +91,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
-          GITCODE_RELEASE_REPO: ${{ vars.GITCODE_RELEASE_REPO || format('{0}-Releases', github.repository) }}
+          GITCODE_REPO: ${{ vars.GITCODE_REPO || github.repository }}
           RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name || 'latest-both' }}
           UPDATE_EXISTING: ${{ github.event_name == 'release' && github.event.action == 'edited' && 'true' || 'false' }}
           KEEP_NIGHTLY_RELEASES: ${{ vars.KEEP_NIGHTLY_RELEASES || '30' }}
