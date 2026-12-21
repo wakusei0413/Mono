@@ -297,14 +297,10 @@ pub struct Settings {
     pub auto_start: bool,
     /// Silently download background-detected updates and stage them for install.
     pub auto_update: bool,
-    /// Show the translation / secondary line in desktop lyrics.
-    pub desktop_lyrics_translation: bool,
     /// Show lyric translations on the full now-playing page.
     pub show_lyric_translation: bool,
     /// Show romanization / transliteration (romaji) on the now-playing page.
     pub show_lyric_romaji: bool,
-    /// Font size (logical px) of the active line in desktop lyrics.
-    pub desktop_lyrics_font_size: f32,
     /// Playback speed multiplier (1.0 = normal, pitch-preserving).
     pub speed: f32,
     /// Preferred WASAPI/Shared audio output device name (`None` = follow system default).
@@ -352,10 +348,8 @@ impl Default for Settings {
             auto_check_updates: true,
             auto_start: true,
             auto_update: true,
-            desktop_lyrics_translation: true,
             show_lyric_translation: true,
             show_lyric_romaji: true,
-            desktop_lyrics_font_size: 24.0,
             speed: 1.0,
             output_device: None,
             asio_device: None,

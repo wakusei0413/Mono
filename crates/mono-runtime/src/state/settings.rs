@@ -438,21 +438,6 @@ impl AppState {
         }
     }
 
-    pub fn toggle_desktop_lyrics_translation(&mut self, cx: &mut Events) {
-        self.settings.desktop_lyrics_translation = !self.settings.desktop_lyrics_translation;
-        self.save_settings();
-        cx.notify();
-    }
-
-    pub fn adjust_desktop_lyrics_font_size(&mut self, delta: f32, cx: &mut Events) {
-        let next = (self.settings.desktop_lyrics_font_size + delta).clamp(16.0, 36.0);
-        if (next - self.settings.desktop_lyrics_font_size).abs() > 0.01 {
-            self.settings.desktop_lyrics_font_size = next;
-            self.save_settings();
-            cx.notify();
-        }
-    }
-
     /// Stop playback after `minutes`, or at the end of the current track
     /// (`None` minutes with `after_track`), or cancel (`SleepTimer::Off`).
     pub fn set_sleep_timer(&mut self, timer: SleepTimer, cx: &mut Events) {

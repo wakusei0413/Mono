@@ -160,8 +160,7 @@ pub struct LyricsScroll {
     reveal_progress: f32,
     phase: f32,
     last_seek_ms: Option<u64>,
-    /// Smooth 60/120 fps playback clock shared with the floating desktop
-    /// lyrics, so both windows land on the same syllable.
+    /// Smooth 60/120 fps playback clock.
     playback_clock: PlaybackClock,
     clock: FrameClock,
     cover_slide: super::motion::SpringValue,

@@ -4,7 +4,6 @@ mod charts;
 mod collection;
 mod comments;
 mod crystal_cover;
-mod desktop_lyrics;
 pub(crate) mod dynamic;
 mod home;
 mod local_tools;
@@ -12,7 +11,6 @@ mod login;
 mod lyrics;
 mod lyrics_engine;
 mod lyrics_stage;
-mod mini;
 pub(crate) mod motion;
 mod player_bar;
 #[cfg(windows)]
@@ -53,8 +51,6 @@ actions!(
         NextTrack,
         PrevTrack,
         ToggleLyrics,
-        ToggleDesktopLyrics,
-        ToggleMiniPlayer,
         GoBack,
         FocusSearch,
         OpenSettings,
@@ -72,8 +68,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-right", NextTrack, Some("MonoApp")),
         KeyBinding::new("ctrl-left", PrevTrack, Some("MonoApp")),
         KeyBinding::new("ctrl-l", ToggleLyrics, Some("MonoApp")),
-        KeyBinding::new("ctrl-d", ToggleDesktopLyrics, Some("MonoApp")),
-        KeyBinding::new("ctrl-m", ToggleMiniPlayer, Some("MonoApp")),
         KeyBinding::new("alt-left", GoBack, Some("MonoApp")),
         KeyBinding::new("ctrl-f", FocusSearch, Some("MonoApp")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("MonoApp")),
@@ -101,75 +95,6 @@ fn win32_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
         _ => None,
     }
 }
-
-/// Remove the 1px top border and DWM frame/shadow Windows draws on
-/// `WS_OVERLAPPED` popup windows.
-#[cfg(target_os = "windows")]
-pub(super) fn configure_floating_window(window: &Window) {
-    let Some(hwnd) = win32_hwnd(window) else {
-        return;
-    };
-    // Applied from another thread: these calls send WM_NCCALCSIZE / WM_SIZE /
-    // WM_MOVE to the window, and sending them while GPUI is inside
-    // `open_window` re-enters its window procedure with the app borrowed
-    // ("RefCell already borrowed"). Cross-thread, they are handled when the
-    // UI thread next pumps messages.
-    let hwnd = hwnd.0 as isize;
-    let _ = std::thread::Builder::new()
-        .name("mono-float-style".into())
-        .spawn(move || {
-            use windows::Win32::Foundation::HWND;
-            use windows::Win32::Graphics::Dwm::{
-                DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-                DWMWCP_DONOTROUND, DwmSetWindowAttribute,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::{
-                GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
-                SetWindowPos, WS_BORDER, WS_CAPTION, WS_POPUP, WS_THICKFRAME,
-            };
-            let hwnd = HWND(hwnd as *mut _);
-            unsafe {
-                if !IsWindow(Some(hwnd)).as_bool() {
-                    return;
-                }
-                let mut pid: u32 = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid != std::process::id() {
-                    return;
-                }
-                let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-                let next = (style & !(WS_CAPTION.0 | WS_THICKFRAME.0 | WS_BORDER.0)) | WS_POPUP.0;
-                SetWindowLongPtrW(hwnd, GWL_STYLE, next as isize);
-                let policy = DWMNCRP_DISABLED;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_NCRENDERING_POLICY,
-                    &policy as *const _ as *const _,
-                    std::mem::size_of_val(&policy) as u32,
-                );
-                let corner = DWMWCP_DONOTROUND;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    &corner as *const _ as *const _,
-                    std::mem::size_of_val(&corner) as u32,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-        });
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(super) fn configure_floating_window(_window: &Window) {}
 
 fn hide_window_to_tray(window: &mut Window, cx: &mut App) {
     #[cfg(target_os = "windows")]
@@ -323,14 +248,6 @@ pub struct MonoApp {
     settings_window: Rc<Cell<Option<AnyWindowHandle>>>,
     /// Open standalone Accounts window, if any (single-instance).
     accounts_window: Rc<Cell<Option<AnyWindowHandle>>>,
-    main_window: AnyWindowHandle,
-    /// Open floating Mini Player window, if any.
-    mini_window: Rc<Cell<Option<AnyWindowHandle>>>,
-    /// Open floating Desktop Lyrics window, if any.
-    desktop_lyrics_window: Rc<Cell<Option<AnyWindowHandle>>>,
-    desktop_lyrics_view: Rc<Cell<Option<WeakEntity<desktop_lyrics::DesktopLyricsWindow>>>>,
-    desktop_lyrics_open: Rc<Cell<bool>>,
-    desktop_lyrics_locked: Rc<Cell<bool>>,
     _touch: Option<crate::touch::WindowsTouch>,
     #[cfg(windows)]
     touchpad: Option<touchpad::PlaybackSwipe>,
@@ -370,14 +287,6 @@ impl MonoApp {
         let window_hidden = Rc::new(Cell::new(start_hidden));
         let settings_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
         let accounts_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
-        let main_window = window.window_handle();
-        let mini_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
-        let desktop_lyrics_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
-        let desktop_lyrics_view = Rc::new(Cell::new(
-            None::<WeakEntity<desktop_lyrics::DesktopLyricsWindow>>,
-        ));
-        let desktop_lyrics_open = Rc::new(Cell::new(false));
-        let desktop_lyrics_locked = Rc::new(Cell::new(false));
 
         // Intercept window close (X button / Alt+F4): persist playback state and
         // hide to the system tray when `close_to_tray` is enabled.
@@ -387,8 +296,6 @@ impl MonoApp {
             let hidden_close = window_hidden.clone();
             let settings_close = settings_window.clone();
             let accounts_close = accounts_window.clone();
-            let mini_close = mini_window.clone();
-            let lyrics_close = desktop_lyrics_window.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 let close_to_tray = state_close.update(cx, |s, _| {
                     s.save_playback();
@@ -403,7 +310,7 @@ impl MonoApp {
                     s.stage_pending_auto_update_on_exit();
                     s.prepare_for_quit();
                 });
-                for slot in [&settings_close, &accounts_close, &mini_close, &lyrics_close] {
+                for slot in [&settings_close, &accounts_close] {
                     if let Some(handle) = slot.take() {
                         let _ = handle.update(cx, |_, w, _| w.remove_window());
                     }
@@ -609,12 +516,6 @@ impl MonoApp {
             perf_hud: std::env::var_os("MONO_DEV_PERF").is_some(),
             settings_window,
             accounts_window,
-            main_window,
-            mini_window,
-            desktop_lyrics_window,
-            desktop_lyrics_view,
-            desktop_lyrics_open,
-            desktop_lyrics_locked,
             _touch: crate::touch::WindowsTouch::install(window, cx),
             #[cfg(windows)]
             touchpad: touchpad::PlaybackSwipe::install(window, cx),
@@ -699,14 +600,6 @@ impl MonoApp {
                 this.open_login(primary, window, cx)
             });
         }
-
-        if std::env::var("MONO_DEV_MINI").is_ok_and(|v| v == "1") {
-            cx.defer_in(window, |this, _, cx| this.toggle_mini_player(cx));
-        }
-
-        if std::env::var("MONO_DEV_DESKTOP_LYRICS").is_ok_and(|v| v == "1") {
-            cx.defer_in(window, |this, _, cx| this.toggle_desktop_lyrics(cx));
-        }
         this
     }
 
@@ -759,19 +652,8 @@ impl MonoApp {
     }
 
     fn trim_memory_for_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut keep = Vec::new();
-        if self.is_mini_open()
-            && let Some(url) = self
-                .state
-                .read(cx)
-                .current_track()
-                .and_then(|t| t.album.cover_url.clone())
-        {
-            let k = widgets::scale();
-            keep.push(widgets::img_resource(&url, 76. * k));
-        }
         self.image_cache
-            .update(cx, |cache, cx| cache.trim_background(&keep, Some(window), cx));
+            .update(cx, |cache, cx| cache.trim_background(&[], Some(window), cx));
         self.backdrop.trim_background(Some(window), cx);
         self.home_backdrop.trim_background(Some(window), cx);
         self.last_prefetched_covers = (None, None, 0, 0);
@@ -908,229 +790,6 @@ impl MonoApp {
         }
     }
 
-    pub(super) fn is_mini_open(&self) -> bool {
-        self.mini_window.get().is_some()
-    }
-
-    pub(super) fn is_desktop_lyrics_open(&self) -> bool {
-        self.desktop_lyrics_open.get()
-    }
-
-    pub(super) fn is_desktop_lyrics_locked(&self) -> bool {
-        self.desktop_lyrics_locked.get()
-    }
-
-    pub(super) fn toggle_mini_player(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let _ = this.update(cx, |this, cx| this.toggle_mini_player_now(cx));
-        })
-        .detach();
-    }
-
-    fn toggle_mini_player_now(&self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.mini_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-            cx.notify();
-            return;
-        }
-        let width = px(mini::MINI_WIDTH);
-        let height = px(mini::MINI_HEIGHT);
-        let bounds = if let Some(display) = cx.primary_display() {
-            let db = display.bounds();
-            WindowBounds::Windowed(Bounds::new(
-                point(db.right() - width - px(24.), db.bottom() - height - px(72.)),
-                size(width, height),
-            ))
-        } else {
-            WindowBounds::centered(None, size(width, height), cx)
-        };
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            inactive_frame_interval: None,
-            ..Default::default()
-        };
-        let state = self.state.clone();
-        let image_cache = self.image_cache.clone();
-        let main = cx.entity().downgrade();
-        let main_window = self.main_window;
-        let lyrics_open = self.desktop_lyrics_open.clone();
-        let mut built = None;
-        match cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| {
-                mini::MiniWindow::new(
-                    state,
-                    image_cache,
-                    main,
-                    main_window,
-                    lyrics_open,
-                    window,
-                    cx,
-                )
-            });
-            built = Some(view.clone());
-            view
-        }) {
-            Ok(handle) => {
-                let any_handle: AnyWindowHandle = handle.into();
-                self.mini_window.set(Some(any_handle));
-                if let Some(view) = built {
-                    cx.observe_release(&view, |this, _, cx| {
-                        this.mini_window.set(None);
-                        cx.notify();
-                    })
-                    .detach();
-                }
-                cx.notify();
-            }
-            Err(e) => log::error!("failed to open mini player window: {e}"),
-        }
-    }
-
-    pub(super) fn toggle_desktop_lyrics(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let _ = this.update(cx, |this, cx| this.toggle_desktop_lyrics_now(cx));
-        })
-        .detach();
-    }
-
-    fn toggle_desktop_lyrics_now(&self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.desktop_lyrics_window.take() {
-            self.desktop_lyrics_view.set(None);
-            self.desktop_lyrics_open.set(false);
-            self.desktop_lyrics_locked.set(false);
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-            cx.notify();
-            return;
-        }
-        let width = px(desktop_lyrics::LYRICS_BAR_WIDTH);
-        let height = px(desktop_lyrics::LYRICS_BAR_HEIGHT);
-        let bounds = if let Some(display) = cx.primary_display() {
-            let db = display.bounds();
-            WindowBounds::Windowed(Bounds::new(
-                point(
-                    db.left() + (db.size.width - width) / 2.0,
-                    db.bottom() - height - px(72.),
-                ),
-                size(width, height),
-            ))
-        } else {
-            WindowBounds::centered(None, size(width, height), cx)
-        };
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            inactive_frame_interval: None,
-            ..Default::default()
-        };
-        let state = self.state.clone();
-        let main = cx.entity().downgrade();
-        let main_window = self.main_window;
-        let locked = self.desktop_lyrics_locked.clone();
-        locked.set(false);
-        let mut built = None;
-        match cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| {
-                desktop_lyrics::DesktopLyricsWindow::new(
-                    state,
-                    main,
-                    main_window,
-                    locked,
-                    window,
-                    cx,
-                )
-            });
-            built = Some(view.clone());
-            view
-        }) {
-            Ok(handle) => {
-                let any_handle: AnyWindowHandle = handle.into();
-                self.desktop_lyrics_window.set(Some(any_handle));
-                self.desktop_lyrics_open.set(true);
-                if let Some(view) = built {
-                    self.desktop_lyrics_view.set(Some(view.downgrade()));
-                    cx.observe_release(&view, |this, _, cx| {
-                        this.desktop_lyrics_window.set(None);
-                        this.desktop_lyrics_view.set(None);
-                        this.desktop_lyrics_open.set(false);
-                        this.desktop_lyrics_locked.set(false);
-                        cx.notify();
-                    })
-                    .detach();
-                }
-                cx.notify();
-            }
-            Err(e) => log::error!("failed to open desktop lyrics window: {e}"),
-        }
-    }
-
-    pub(super) fn on_desktop_lyrics_lock_changed(&self, locked: bool, cx: &mut Context<Self>) {
-        self.desktop_lyrics_locked.set(locked);
-        let msg = if locked {
-            t!("desktop_lyrics.locked")
-        } else {
-            t!("desktop_lyrics.unlocked")
-        };
-        self.state
-            .update(cx, |_, cx| cx.emit(AppEvent::Notify(msg.into_owned())));
-        cx.notify();
-    }
-
-    pub(super) fn set_desktop_lyrics_locked(&self, locked: bool, cx: &mut Context<Self>) {
-        let Some(handle) = self.desktop_lyrics_window.get() else {
-            return;
-        };
-        let mut updated = false;
-        let view = self.desktop_lyrics_view.take();
-        if let Some(weak) = view {
-            if let Ok(inner) = handle.update(cx, |_, window, cx| {
-                weak.update(cx, |v, cx| v.set_locked(locked, window, cx))
-            }) {
-                updated = inner.is_ok();
-            }
-            if updated {
-                self.desktop_lyrics_view.set(Some(weak));
-            }
-        }
-        if updated {
-            self.on_desktop_lyrics_lock_changed(locked, cx);
-        }
-    }
-
-    pub(super) fn on_desktop_lyrics_bar_click(&self, cx: &mut Context<Self>) {
-        if self.is_desktop_lyrics_open() && self.is_desktop_lyrics_locked() {
-            self.set_desktop_lyrics_locked(false, cx);
-        } else {
-            self.toggle_desktop_lyrics(cx);
-        }
-    }
-
-    fn close_floating_windows(&self, cx: &mut App) {
-        if let Some(handle) = self.mini_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
-        if let Some(handle) = self.desktop_lyrics_window.take() {
-            self.desktop_lyrics_view.set(None);
-            self.desktop_lyrics_open.set(false);
-            self.desktop_lyrics_locked.set(false);
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
-    }
-
     fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, _| {
             s.stage_pending_auto_update_on_exit();
@@ -1139,7 +798,6 @@ impl MonoApp {
         self.force_quit.set(true);
         self.close_settings_window(cx);
         self.close_accounts_window(cx);
-        self.close_floating_windows(cx);
         // Drop tray & hotkeys cleanly before quitting.
         self.hotkeys = None;
         self.tray = None;
@@ -1251,12 +909,6 @@ impl MonoApp {
         for action in tray_actions {
             match action {
                 T::ShowWindow => self.show_window(window, cx),
-                T::ToggleMiniPlayer => self.toggle_mini_player(cx),
-                T::ToggleDesktopLyrics => self.toggle_desktop_lyrics(cx),
-                T::ToggleDesktopLyricsLock => {
-                    let next = !self.is_desktop_lyrics_locked();
-                    self.set_desktop_lyrics_locked(next, cx);
-                }
                 T::TogglePlay => self.state.update(cx, |s, cx| s.toggle_play(cx)),
                 T::Prev => self.state.update(cx, |s, cx| s.previous(cx)),
                 T::Next => self.state.update(cx, |s, cx| s.next(cx)),
@@ -1288,11 +940,8 @@ impl MonoApp {
         if let Some(media) = self.media.as_mut() {
             media.sync(track.as_ref(), &status);
         }
-        let lyrics_open = self.is_desktop_lyrics_open();
-        let lyrics_locked = self.is_desktop_lyrics_locked();
         if let Some(tray) = self.tray.as_mut() {
             tray.sync(track.as_ref(), playing);
-            tray.sync_desktop_lyrics(lyrics_open, lyrics_locked);
         }
     }
 
@@ -1591,12 +1240,6 @@ impl Render for MonoApp {
                     s.show_lyrics = !s.show_lyrics;
                     cx.notify();
                 })
-            }))
-            .on_action(cx.listener(|this, _: &ToggleDesktopLyrics, _, cx| {
-                this.on_desktop_lyrics_bar_click(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleMiniPlayer, _, cx| {
-                this.toggle_mini_player(cx);
             }))
             .on_action(
                 cx.listener(|this, _: &GoBack, _, cx| this.state.update(cx, |s, cx| s.go_back(cx))),

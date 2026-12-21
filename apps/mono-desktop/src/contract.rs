@@ -50,8 +50,12 @@ impl PlatformContract for DesktopPlatform {
         match capability {
             PlatformCapability::SystemTray => CapabilitySupport::Supported,
             PlatformCapability::GlobalHotkeys => CapabilitySupport::Supported,
-            PlatformCapability::DesktopLyricsOverlay => CapabilitySupport::Supported,
-            PlatformCapability::MiniPlayerWindow => CapabilitySupport::Supported,
+            PlatformCapability::DesktopLyricsOverlay => CapabilitySupport::NotApplicable {
+                reason: "desktop lyrics overlay has been removed".into(),
+            },
+            PlatformCapability::MiniPlayerWindow => CapabilitySupport::NotApplicable {
+                reason: "mini player window has been removed".into(),
+            },
             PlatformCapability::WebViewLogin => CapabilitySupport::Supported,
             PlatformCapability::AutoUpdate => CapabilitySupport::Supported,
             PlatformCapability::ExclusiveAudioOutput => CapabilitySupport::Supported,

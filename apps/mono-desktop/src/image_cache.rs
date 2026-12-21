@@ -142,8 +142,8 @@ impl LruImageCache {
     }
 
     /// Aggressively drop decoded images and GPU atlas tiles when the main
-    /// window is hidden to the tray or minimized. Pass any resources still
-    /// shown in floating windows (e.g. Mini Player) in `keep`.
+    /// window is hidden to the tray or minimized. Pass any resources to keep
+    /// decoded in `keep`.
     pub fn trim_background(
         &mut self,
         keep: &[Resource],

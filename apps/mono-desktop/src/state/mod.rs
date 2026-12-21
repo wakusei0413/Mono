@@ -264,13 +264,6 @@ impl AppState {
         gpui_kit::component::set_locale(self.settings.language.tag());
         Self::flush(events, cx);
     }
-
-    pub fn adjust_desktop_lyrics_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let mut events = Events::default();
-        self.model
-            .adjust_desktop_lyrics_font_size(delta, &mut events);
-        Self::flush(events, cx);
-    }
 }
 
 // Adapt synchronous runtime calls to GPUI notifications without duplicating business rules.
@@ -383,6 +376,5 @@ forward! {
     import_autoeq(text: &str) -> Result<(), String>;
     set_auto_switch_device_eq(on: bool);
     delete_device_eq_profile(device: &str);
-    toggle_desktop_lyrics_translation();
     set_sleep_timer(timer: SleepTimer);
 }
