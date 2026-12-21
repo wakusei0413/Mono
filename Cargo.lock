@@ -5244,7 +5244,7 @@ dependencies = [
 
 [[package]]
 name = "mono-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -5266,7 +5266,7 @@ dependencies = [
 
 [[package]]
 name = "mono-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "mono-runtime",
@@ -5276,7 +5276,7 @@ dependencies = [
 
 [[package]]
 name = "mono-contract"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5284,7 +5284,7 @@ dependencies = [
 
 [[package]]
 name = "mono-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5300,7 +5300,7 @@ dependencies = [
 
 [[package]]
 name = "mono-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "cosmic-text",
@@ -5348,7 +5348,7 @@ dependencies = [
 
 [[package]]
 name = "mono-fx"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "log",
@@ -5359,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-applemusic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5378,7 +5378,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-bilibili"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5397,7 +5397,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-local"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5419,7 +5419,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-netease"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "anyhow",
@@ -5444,7 +5444,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-qqmusic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5467,7 +5467,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-spotify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5491,7 +5491,7 @@ dependencies = [
 
 [[package]]
 name = "mono-provider-ytmusic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5511,7 +5511,7 @@ dependencies = [
 
 [[package]]
 name = "mono-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "log",
