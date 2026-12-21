@@ -1,0 +1,11 @@
+[package]
+name = "mono-contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Versioned, UI-agnostic cross-platform contract and shared design tokens for Mono frontends."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
