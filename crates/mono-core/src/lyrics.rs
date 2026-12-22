@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// A single word or syllable span inside a synced [`LyricLine`] (YRC / QRC / TTML).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LyricWord {
     /// Absolute start time in milliseconds.
     pub time_ms: u64,

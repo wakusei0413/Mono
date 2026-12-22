@@ -53,6 +53,8 @@ back = "Back (Alt+←)"
 restoring = "Restoring sign-in…"
 login = "Sign in to %{provider}"
 settings = "Settings & Sources"
+fullscreen = "Fullscreen (F11)"
+exit_fullscreen = "Exit Fullscreen (F11)"
 preview = "Preview"
 preview_tooltip = "Still in preview — undiscovered issues may occur"
 

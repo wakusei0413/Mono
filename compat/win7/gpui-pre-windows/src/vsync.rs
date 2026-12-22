@@ -22,6 +22,8 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
+const TARGET_FRAME_INTERVAL: Duration = Duration::from_millis(10); // Up to 100Hz.
+const MAX_FRAME_INTERVAL: Duration = Duration::from_nanos(16_666_667); // ~60Hz.
 
 pub(crate) struct VSyncProvider {
     interval: Duration,
@@ -57,6 +59,23 @@ impl VSyncProvider {
             FrameRequestSource::NativeCallback
         }
     }
+
+    /// Limit full-window animation frames while retaining at least 60Hz on
+    /// displays with a 60Hz or higher refresh rate.
+    pub(crate) fn frame_divisor(&self) -> u32 {
+        frame_divisor(self.interval)
+    }
+}
+
+fn frame_divisor(refresh_interval: Duration) -> u32 {
+    if refresh_interval.is_zero() {
+        return 1;
+    }
+
+    let target_nanos = TARGET_FRAME_INTERVAL.as_nanos();
+    let refresh_nanos = refresh_interval.as_nanos();
+    let max_divisor = (MAX_FRAME_INTERVAL.as_nanos() / refresh_nanos).max(1);
+    target_nanos.div_ceil(refresh_nanos).min(max_divisor) as u32
 }
 
 fn get_dwm_interval() -> Result<Duration> {
@@ -115,5 +134,19 @@ mod tests {
         };
 
         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+    }
+
+    #[test]
+    fn frame_divisor_keeps_common_display_rates_at_or_above_60hz() {
+        for (refresh_rate, expected_divisor) in
+            [(60, 1), (90, 1), (110, 1), (120, 2), (144, 2), (165, 2), (240, 3)]
+        {
+            let refresh_interval = Duration::from_secs_f64(1.0 / refresh_rate as f64);
+            let divisor = frame_divisor(refresh_interval);
+            assert_eq!(divisor, expected_divisor, "{refresh_rate}Hz display");
+            assert!(refresh_rate / divisor >= 60, "{refresh_rate}Hz display");
+        }
+
+        assert_eq!(frame_divisor(Duration::ZERO), 1);
     }
 }

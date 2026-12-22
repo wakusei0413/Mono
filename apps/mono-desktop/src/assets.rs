@@ -53,6 +53,7 @@ gpui_kit::assets::icon_assets!(
         Moon,
         Timer,
         Maximize2,
+        Minimize2,
         Minus,
         Plus,
         X,

@@ -6,7 +6,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -454,9 +454,10 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                let frame_divisor = vsync_provider.frame_divisor();
+                let mut frames_until_redraw = 0;
                 loop {
                     let signal_source = vsync_provider.wait_for_vsync();
-                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
@@ -472,6 +473,17 @@ impl WindowsPlatform {
                             panic!("Device lost: {err}");
                         }
                     }
+                    // The compatibility backend gets one DWM signal per
+                    // display refresh. Pacing here preserves full-resolution
+                    // rendering while avoiding redundant whole-window draws
+                    // above the animation budget. Input invalidations still
+                    // reach WM_PAINT through the normal Windows message path.
+                    if frames_until_redraw + 1 < frame_divisor {
+                        frames_until_redraw += 1;
+                        continue;
+                    }
+                    frames_until_redraw = 0;
+                    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
@@ -1768,6 +1780,13 @@ fn is_window_station_visible() -> bool {
     result.is_ok() && flags.dwFlags & WSF_VISIBLE as u32 != 0
 }
 
+static GPU_DEVICE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes when the platform recreates its Direct3D device.
+pub fn gpu_device_generation() -> u64 {
+    GPU_DEVICE_GENERATION.load(Ordering::Acquire)
+}
+
 fn handle_gpu_device_lost(
     directx_devices: &mut DirectXDevices,
     platform_window: HWND,
@@ -1782,6 +1801,7 @@ fn handle_gpu_device_lost(
         DirectXDevices::new().context("Failed to recreate new DirectX devices after device lost")
     })?;
     log::info!("DirectX devices successfully recreated.");
+    GPU_DEVICE_GENERATION.fetch_add(1, Ordering::Release);
 
     let lparam = LPARAM(directx_devices as *const _ as _);
     unsafe {

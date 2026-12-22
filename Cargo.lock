@@ -5309,6 +5309,7 @@ dependencies = [
  "gpui-kit",
  "gpui-motion",
  "gpui-pre-reqwest-client",
+ "gpui-pre-windows",
  "image",
  "log",
  "mono-audio",
