@@ -195,11 +195,22 @@ impl WindowsWindowInner {
                 )?);
             }
         }
+        // Every `moved` callback redraws the whole window. The contents don't change
+        // while it is dragged, and Windows 7 era GPUs can't keep up with the mouse,
+        // so report the final position once when the drag ends.
+        if self.state.defer_moved.get() {
+            self.state.moved_pending.set(true);
+        } else {
+            self.report_moved();
+        }
+        Some(0)
+    }
+
+    fn report_moved(&self) {
         if let Some(mut callback) = self.state.callbacks.moved.take() {
             callback();
             self.state.callbacks.moved.set(Some(callback));
         }
-        Some(0)
     }
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
@@ -278,6 +289,9 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+        self.state
+            .defer_moved
+            .set(!crate::win7_compat::is_direct_composition_available());
         unsafe {
             let ret = SetTimer(
                 Some(handle),
@@ -296,6 +310,10 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop_exit(&self, handle: HWND) -> Option<isize> {
+        self.state.defer_moved.set(false);
+        if self.state.moved_pending.take() {
+            self.report_moved();
+        }
         unsafe {
             KillTimer(Some(handle), SIZE_MOVE_LOOP_TIMER_ID).log_err();
         }
