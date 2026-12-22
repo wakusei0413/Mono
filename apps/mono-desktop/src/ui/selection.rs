@@ -81,6 +81,7 @@ pub(super) enum Marker {
     Underline,
     #[allow(dead_code)]
     Pill,
+    Rounded(Pixels),
 }
 
 impl Selection {
@@ -139,7 +140,7 @@ impl RenderOnce for Indicator {
                             point(item.center().x - sz(10.), item.bottom() - sz(3.)),
                             size(sz(20.), sz(3.)),
                         ),
-                        Marker::Pill => item,
+                        Marker::Pill | Marker::Rounded(_) => item,
                     };
                     [
                         (bounds.origin.x - group.origin.x).as_f32(),
@@ -187,7 +188,11 @@ impl RenderOnce for Indicator {
                     size(px(w.max(0.)), px(h.max(0.))),
                 );
                 let mut shape = fill(bounds, self.color.opacity(opacity.clamp(0., 1.)));
-                shape.corner_radii = Corners::all(px(w.min(*h).max(0.) * 0.5));
+                let corner = match self.marker {
+                    Marker::Rounded(r) => r,
+                    Marker::Underline | Marker::Pill => px(w.min(*h).max(0.) * 0.5),
+                };
+                shape.corner_radii = Corners::all(corner);
                 window.paint_quad(shape);
             },
         )
