@@ -188,8 +188,8 @@ impl MonoApp {
         // Keep the virtual list's item count in step with the queue. Only the
         // rows inside the viewport are built each frame, so the drawer's slide
         // animation never has to rebuild a long queue from scratch.
-        if self.queue_list.item_count() != count {
-            self.queue_list.reset_with_uniform_height(count, sz(64.));
+        if self.queue_drawer.list.item_count() != count {
+            self.queue_drawer.list.reset_with_uniform_height(count, sz(64.));
         }
 
         let p = if dark {
@@ -332,7 +332,7 @@ impl MonoApp {
                                 )
                             })
                             .child(
-                                list(self.queue_list.clone(), {
+                                list(self.queue_drawer.list.clone(), {
                                     let state = state.clone();
                                     move |ix, _, cx| {
                                         let Some(track) = state.read(cx).queue.tracks().get(ix)

@@ -13,8 +13,6 @@ mod lyrics_engine;
 mod lyrics_stage;
 pub(crate) mod motion;
 mod player_bar;
-#[cfg(windows)]
-mod touchpad;
 mod playlist_picker;
 mod queue;
 mod search;
@@ -22,7 +20,10 @@ mod search_box;
 mod selection;
 mod settings;
 mod sidebar;
+mod system;
 mod title_bar;
+#[cfg(windows)]
+mod touchpad;
 mod track_properties;
 mod tracks;
 pub mod widgets;
@@ -41,6 +42,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
+use self::system::{
+    SystemIntegration, glass_enabled, hide_window_to_tray, is_window_hidden, set_glass,
+    show_window_from_tray, sync_dwm_dark_mode, trim_process_working_set,
+};
+#[cfg(target_os = "windows")]
+use self::system::win32_hwnd;
 use crate::state::{AppEvent, AppState, Route};
 
 actions!(
@@ -52,6 +59,7 @@ actions!(
         PrevTrack,
         ToggleLyrics,
         GoBack,
+        ToggleFullscreen,
         FocusSearch,
         OpenSettings,
         CloseSettings,
@@ -69,6 +77,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-left", PrevTrack, Some("MonoApp")),
         KeyBinding::new("ctrl-l", ToggleLyrics, Some("MonoApp")),
         KeyBinding::new("alt-left", GoBack, Some("MonoApp")),
+        KeyBinding::new("f11", ToggleFullscreen, Some("MonoApp")),
         KeyBinding::new("ctrl-f", FocusSearch, Some("MonoApp")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("MonoApp")),
         KeyBinding::new("ctrl-q", QuitApp, Some("MonoApp")),
@@ -87,92 +96,88 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-#[cfg(target_os = "windows")]
-fn win32_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _)),
-        _ => None,
-    }
+/// Lyrics overlay animation, scroll stage, and shared-element cover flight state.
+pub(super) struct LyricsOverlayState {
+    pub(super) scroll: lyrics::LyricsScroll,
+    pub(super) reveal: motion::SpringValue,
+    pub(super) bar_cover_bounds: lyrics::BarCoverCell,
+    /// Visible fraction of the lyrics page this frame (drives the player bar's
+    /// immersive styling).
+    pub(super) progress: f32,
+    pub(super) cover_bounds: lyrics::BoundsCell,
+    pub(super) flight_active: bool,
 }
 
-fn hide_window_to_tray(window: &mut Window, cx: &mut App) {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = cx;
-        if let Some(hwnd) = win32_hwnd(window) {
-            unsafe {
-                // Async so Win32 doesn't synchronously re-enter `wnd_proc` while GPUI borrows `App`.
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
-                    hwnd,
-                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-                );
-            }
+impl LyricsOverlayState {
+    fn new() -> Self {
+        Self {
+            scroll: lyrics::LyricsScroll::default(),
+            reveal: motion::SpringValue::critically_damped(23.),
+            bar_cover_bounds: Default::default(),
+            progress: 0.,
+            cover_bounds: Default::default(),
+            flight_active: false,
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = window;
-        cx.hide();
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = cx;
-        window.minimize_window();
-    }
 }
 
-fn show_window_from_tray(window: &mut Window, cx: &mut App) {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(hwnd) = win32_hwnd(window) {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                IsIconic, SW_RESTORE, SW_SHOW, ShowWindowAsync,
-            };
-            unsafe {
-                let cmd = if IsIconic(hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                };
-                // Async so Win32 doesn't synchronously re-enter `wnd_proc` while GPUI borrows `App`.
-                let _ = ShowWindowAsync(hwnd, cmd);
-            }
+/// Queue slide-over drawer list virtualization and reveal spring state.
+pub(super) struct QueueDrawerState {
+    /// Virtualized queue rows. The drawer slides every frame, which changes
+    /// the scroll container's bounds and invalidates GPUI's cached scroll
+    /// layer; without virtualization every queued track would be rebuilt and
+    /// repainted on each frame of the open/close animation.
+    pub(super) list: ListState,
+    pub(super) reveal: motion::SpringValue,
+    pub(super) shown: bool,
+}
+
+impl QueueDrawerState {
+    fn new() -> Self {
+        Self {
+            list: ListState::new(0, ListAlignment::Top, sz(80.)),
+            reveal: motion::SpringValue::critically_damped(30.),
+            shown: false,
         }
     }
-    cx.activate(true);
-    window.activate_window();
 }
 
-fn is_window_hidden(window: &Window, hidden_flag: bool) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(hwnd) = win32_hwnd(window) {
-            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
-            unsafe {
-                return !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool();
-            }
+/// Viewport resize tracking, cover prefetch cache key, GPU recovery, and frame telemetry.
+pub(super) struct PerfViewportState {
+    pub(super) cover_viewport: Option<(Size<Pixels>, f32)>,
+    pub(super) resize_idle: Option<Task<()>>,
+    /// Last `(current_cover, next_cover, ui_scale_bits, device_scale_bits)` prefetched.
+    pub(super) last_prefetched_covers: (Option<String>, Option<String>, u32, u32),
+    /// Per-frame pacing telemetry (dev only, gated by `MONO_DEV_PERF=1`).
+    pub(super) frame_stats: motion::FrameStats,
+    #[cfg(windows)]
+    pub(super) fx_device_generation: u64,
+    pub(super) perf_hud: bool,
+}
+
+impl PerfViewportState {
+    fn new() -> Self {
+        Self {
+            cover_viewport: None,
+            resize_idle: None,
+            last_prefetched_covers: (None, None, 0, 0),
+            frame_stats: motion::FrameStats::new(),
+            #[cfg(windows)]
+            fx_device_generation: 0,
+            perf_hud: std::env::var_os("MONO_DEV_PERF").is_some(),
         }
     }
-    let _ = window;
-    hidden_flag
 }
 
-/// Ask the OS to reclaim unused working-set pages after caches have been trimmed.
-fn trim_process_working_set() {
-    #[cfg(target_os = "windows")]
-    unsafe {
-        use windows::Win32::System::Memory::{
-            SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
-        };
-        use windows::Win32::System::Threading::GetCurrentProcess;
-        let _ = SetProcessWorkingSetSizeEx(
-            GetCurrentProcess(),
-            usize::MAX,
-            usize::MAX,
-            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
-        );
-    }
+struct FrameRenderState {
+    show_lyrics: bool,
+    lyrics_progress: f32,
+    lyrics_moving: bool,
+    lyrics_mounted: bool,
+    queue_progress: f32,
+    queue_mounted: bool,
+    flight: Option<AnyElement>,
+    perf_hud: Option<String>,
 }
 
 pub struct MonoApp {
@@ -196,61 +201,18 @@ pub struct MonoApp {
     library_grid: Option<collection::LibraryGrid>,
     search_list: search::SearchListState,
     search_box: search_box::SearchBox,
-    lyrics: lyrics::LyricsScroll,
-    lyrics_reveal: motion::SpringValue,
-    bar_cover_bounds: lyrics::BarCoverCell,
-    /// Visible fraction of the lyrics page this frame (drives the player bar's
-    /// immersive styling).
-    lyrics_progress: f32,
-    lyrics_cover_bounds: lyrics::BoundsCell,
-    flight_active: bool,
-    /// Virtualized queue rows. The drawer slides every frame, which changes
-    /// the scroll container's bounds and invalidates GPUI's cached scroll
-    /// layer; without virtualization every queued track would be rebuilt and
-    /// repainted on each frame of the open/close animation.
-    queue_list: ListState,
+    lyrics_overlay: LyricsOverlayState,
+    queue_drawer: QueueDrawerState,
     comments_scroll: ScrollHandle,
-    queue_reveal: motion::SpringValue,
-    queue_shown: bool,
     play_button_spring: motion::SpringValue,
     play_glyph_spring: motion::SpringValue,
-    /// System media controls (SMTC on Windows); `None` if unavailable.
-    media: Option<crate::media::MediaKeys>,
-    /// System tray icon + context menu; `None` if unavailable.
-    tray: Option<crate::tray::TrayController>,
-    /// System-wide global hotkeys; `None` if unavailable.
-    hotkeys: Option<crate::hotkeys::GlobalHotkeys>,
-    /// Set to `true` when explicitly quitting (tray Exit / Ctrl+Q) so
-    /// `on_window_should_close` allows the window to close.
-    force_quit: Rc<Cell<bool>>,
-    /// Tracks whether the window was hidden to the tray.
-    window_hidden: Rc<Cell<bool>>,
-    /// Tracks minimize/hide transitions for one-shot background memory trimming.
-    was_hidden: bool,
-    /// True when the window was created with `show: false` (e.g. `--autostart`)
-    /// so its first reveal applies GPUI's deferred `initial_placement` instead
-    /// of flashing at `CW_USEDEFAULT` via `SW_SHOW`.
-    initial_show_pending: bool,
-    /// Last `(current_cover, next_cover, ui_scale_bits, device_scale_bits)` prefetched.
-    last_prefetched_covers: (Option<String>, Option<String>, u32, u32),
-    _system_poll: Task<()>,
+    system: SystemIntegration,
     /// Bounded cover-art cache shared by every `img()` in the window.
     image_cache: Entity<crate::image_cache::LruImageCache>,
-    cover_viewport: Option<(Size<Pixels>, f32)>,
-    resize_idle: Option<Task<()>>,
+    perf: PerfViewportState,
     /// Cover-derived color-blended ambient backdrop for the now-playing page.
     backdrop: crate::backdrop::BackdropController,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
-    /// Per-frame pacing telemetry (dev only, gated by `MONO_DEV_PERF=1`).
-    frame_stats: motion::FrameStats,
-    perf_hud: bool,
-    /// Open standalone Settings window, if any (single-instance).
-    settings_window: Rc<Cell<Option<AnyWindowHandle>>>,
-    /// Open standalone Accounts window, if any (single-instance).
-    accounts_window: Rc<Cell<Option<AnyWindowHandle>>>,
-    _touch: Option<crate::touch::WindowsTouch>,
-    #[cfg(windows)]
-    touchpad: Option<touchpad::PlaybackSwipe>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -261,7 +223,66 @@ impl MonoApp {
             crate::app_identity::set_window_icons(hwnd);
         }
         crate::instance::register_main_window(window);
+
         let state = cx.new(AppState::new);
+        let (search, comment_input, progress, volume, global_hotkeys_enabled) =
+            Self::init_sliders_and_inputs(&state, window, cx);
+        let (system, launched_at_boot) =
+            Self::init_system_integrations(&state, global_hotkeys_enabled, window, cx);
+        let subscriptions =
+            Self::init_subscriptions(&state, &search, &comment_input, &progress, &volume, window, cx);
+
+        let glass = glass_enabled();
+        if glass {
+            set_glass(window, true);
+        }
+
+        let this = Self {
+            glass,
+            dwm_dark: None,
+            state,
+            focus: cx.focus_handle(),
+            search,
+            comment_input,
+            progress,
+            volume,
+            seeking: false,
+            home_scroll: ScrollHandle::new(),
+            charts_list: charts::ChartsListState::default(),
+            home_hover: None,
+            home_backdrop: crate::backdrop::BackdropController::new(),
+            track_list: tracks::TrackListState::default(),
+            library_grid: None,
+            search_list: search::SearchListState::default(),
+            search_box: Default::default(),
+            lyrics_overlay: LyricsOverlayState::new(),
+            queue_drawer: QueueDrawerState::new(),
+            comments_scroll: ScrollHandle::new(),
+            play_button_spring: motion::SpringValue::critically_damped(39.),
+            play_glyph_spring: motion::SpringValue::critically_damped(62.),
+            system,
+            image_cache: crate::image_cache::LruImageCache::new(cx),
+            perf: PerfViewportState::new(),
+            backdrop: crate::backdrop::BackdropController::with_frost(true),
+            smooth_scroll: Default::default(),
+            _subscriptions: subscriptions,
+        };
+
+        Self::schedule_startup_tasks(launched_at_boot, window, cx);
+        this
+    }
+
+    fn init_sliders_and_inputs(
+        state: &Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Entity<InputState>,
+        Entity<InputState>,
+        Entity<SliderState>,
+        Entity<SliderState>,
+        bool,
+    ) {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search.placeholder")));
         let comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("comments.input_placeholder")));
@@ -277,7 +298,15 @@ impl MonoApp {
                 .step(0.01)
                 .default_value(volume_value)
         });
+        (search, comment_input, progress, volume, global_hotkeys_enabled)
+    }
 
+    fn init_system_integrations(
+        state: &Entity<AppState>,
+        global_hotkeys_enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (SystemIntegration, bool) {
         let launched_at_boot = crate::autostart::launched_at_boot();
         let tray = crate::tray::TrayController::new();
         let has_tray = tray.is_some();
@@ -322,12 +351,54 @@ impl MonoApp {
             });
         }
 
-        let subscriptions = vec![
+        // Poll SMTC media keys, system tray events, and global hotkeys.
+        let system_poll = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(90))
+                    .await;
+                if this
+                    .update_in(cx, |this, window, cx| this.pump_system(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let system = SystemIntegration {
+            media: crate::media::MediaKeys::new(window),
+            tray,
+            hotkeys: crate::hotkeys::GlobalHotkeys::new(global_hotkeys_enabled),
+            _touch: crate::touch::WindowsTouch::install(window, cx),
+            #[cfg(windows)]
+            touchpad: touchpad::PlaybackSwipe::install(window, cx),
+            force_quit,
+            window_hidden,
+            was_hidden: start_hidden,
+            initial_show_pending: launched_at_boot,
+            settings_window,
+            accounts_window,
+            _system_poll: system_poll,
+        };
+        (system, launched_at_boot)
+    }
+
+    fn init_subscriptions(
+        state: &Entity<AppState>,
+        search: &Entity<InputState>,
+        comment_input: &Entity<InputState>,
+        progress: &Entity<SliderState>,
+        volume: &Entity<SliderState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
             // Back in the foreground: pick up library changes made in other
             // clients (likes, collected playlists / albums …).
             cx.observe_window_activation(window, |this, window, cx| {
                 #[cfg(windows)]
-                if let Some(pad) = &this.touchpad {
+                if let Some(pad) = &this.system.touchpad {
                     pad.activate(window.is_window_active());
                 }
                 if window.is_window_active() {
@@ -340,66 +411,19 @@ impl MonoApp {
                     this.state.update(cx, |s, cx| s.on_window_activated(cx));
                 }
             }),
-            cx.observe_in(&state, window, |this, _, window, cx| {
+            cx.observe_in(state, window, |this, _, window, cx| {
                 this.sync_volume_and_hotkeys(window, cx);
-                if is_window_hidden(window, this.window_hidden.get()) {
+                if is_window_hidden(window, this.system.window_hidden.get()) {
                     return;
                 }
                 this.sync_progress(window, cx);
                 cx.notify();
             }),
+            cx.subscribe_in(state, window, |this, _, event: &AppEvent, window, cx| {
+                this.handle_app_event(event, window, cx);
+            }),
             cx.subscribe_in(
-                &state,
-                window,
-                |this, _, event: &AppEvent, window, cx| match event {
-                    AppEvent::Notify(msg) => {
-                        if !this.is_settings_active(cx) {
-                            window.push_notification(Notification::new().message(msg.clone()), cx);
-                        }
-                    }
-                    AppEvent::Error(msg) => {
-                        if !this.is_settings_active(cx) {
-                            window.push_notification(Notification::error(msg.clone()), cx);
-                        }
-                    }
-                    AppEvent::Navigated => {
-                        this.home_scroll.set_offset(point(sz(0.), sz(0.)));
-                        this.track_list.invalidate();
-                    }
-                    AppEvent::LanguageChanged => {
-                        this.refresh_placeholders(window, cx);
-                        this.retranslate_tray();
-                        cx.notify();
-                    }
-                    AppEvent::QuitForUpdate => {
-                        this.quit_app(window, cx);
-                    }
-                    AppEvent::SessionExpired(id) => {
-                        let id = *id;
-                        let state = this.state.clone();
-                        window.push_notification(
-                            Notification::warning(
-                                t!("state.session_expired", provider = id.name()).into_owned(),
-                            )
-                            .action(move |_, _, cx| {
-                                use gpui_kit::component::button::{Button, ButtonVariants as _};
-                                let state = state.clone();
-                                let note = cx.entity();
-                                Button::new("relogin")
-                                    .primary()
-                                    .label(t!("state.relogin"))
-                                    .on_click(move |_, window, cx| {
-                                        note.update(cx, |n, cx| n.dismiss(window, cx));
-                                        login::open_login_dialog(state.clone(), id, window, cx);
-                                    })
-                            }),
-                            cx,
-                        );
-                    }
-                },
-            ),
-            cx.subscribe_in(
-                &search,
+                search,
                 window,
                 |this, input, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { .. } => {
@@ -419,7 +443,7 @@ impl MonoApp {
                 },
             ),
             cx.subscribe_in(
-                &comment_input,
+                comment_input,
                 window,
                 |this, input, event: &InputEvent, window, cx| match event {
                     InputEvent::PressEnter { .. } => {
@@ -429,7 +453,7 @@ impl MonoApp {
                     _ => {}
                 },
             ),
-            cx.subscribe(&progress, |this, _, event: &SliderEvent, cx| match event {
+            cx.subscribe(progress, |this, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(_) => this.seeking = true,
                 SliderEvent::Release(v) => {
                     this.seeking = false;
@@ -440,102 +464,78 @@ impl MonoApp {
                     });
                 }
             }),
-            cx.subscribe(&volume, |this, _, event: &SliderEvent, cx| {
+            cx.subscribe(volume, |this, _, event: &SliderEvent, cx| {
                 let (SliderEvent::Change(v) | SliderEvent::Release(v)) = event;
                 let v = v.end();
                 this.state.update(cx, |s, cx| s.set_volume(v, cx));
             }),
-        ];
+        ]
+    }
 
-        // Poll SMTC media keys, system tray events, and global hotkeys.
-        let system_poll = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(90))
-                    .await;
-                if this
-                    .update_in(cx, |this, window, cx| this.pump_system(window, cx))
-                    .is_err()
-                {
-                    break;
+    fn handle_app_event(&mut self, event: &AppEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            AppEvent::Notify(msg) => {
+                if !self.is_settings_active(cx) {
+                    window.push_notification(Notification::new().message(msg.clone()), cx);
                 }
             }
-        });
-
-        let this = Self {
-            glass: {
-                let enabled = glass_enabled();
-                if enabled {
-                    set_glass(window, true);
+            AppEvent::Error(msg) => {
+                if !self.is_settings_active(cx) {
+                    window.push_notification(Notification::error(msg.clone()), cx);
                 }
-                enabled
-            },
-            dwm_dark: None,
-            state,
-            focus: cx.focus_handle(),
-            search,
-            comment_input,
-            progress,
-            volume,
-            seeking: false,
-            home_scroll: ScrollHandle::new(),
-            charts_list: charts::ChartsListState::default(),
-            home_hover: None,
-            home_backdrop: crate::backdrop::BackdropController::new(),
-            track_list: tracks::TrackListState::default(),
-            library_grid: None,
-            search_list: search::SearchListState::default(),
-            search_box: Default::default(),
-            lyrics: lyrics::LyricsScroll::default(),
-            lyrics_reveal: motion::SpringValue::critically_damped(23.),
-            bar_cover_bounds: Default::default(),
-            lyrics_progress: 0.,
-            lyrics_cover_bounds: Default::default(),
-            flight_active: false,
-            queue_list: ListState::new(0, ListAlignment::Top, sz(80.)),
-            comments_scroll: ScrollHandle::new(),
-            queue_reveal: motion::SpringValue::critically_damped(30.),
-            queue_shown: false,
-            play_button_spring: motion::SpringValue::critically_damped(39.),
-            play_glyph_spring: motion::SpringValue::critically_damped(62.),
-            media: crate::media::MediaKeys::new(window),
-            tray,
-            hotkeys: crate::hotkeys::GlobalHotkeys::new(global_hotkeys_enabled),
-            force_quit,
-            window_hidden,
-            was_hidden: start_hidden,
-            initial_show_pending: launched_at_boot,
-            last_prefetched_covers: (None, None, 0, 0),
-            _system_poll: system_poll,
-            image_cache: crate::image_cache::LruImageCache::new(cx),
-            cover_viewport: None,
-            resize_idle: None,
-            backdrop: crate::backdrop::BackdropController::with_frost(true),
-            smooth_scroll: Default::default(),
-            frame_stats: motion::FrameStats::new(),
-            perf_hud: std::env::var_os("MONO_DEV_PERF").is_some(),
-            settings_window,
-            accounts_window,
-            _touch: crate::touch::WindowsTouch::install(window, cx),
-            #[cfg(windows)]
-            touchpad: touchpad::PlaybackSwipe::install(window, cx),
-            _subscriptions: subscriptions,
-        };
+            }
+            AppEvent::Navigated => {
+                self.home_scroll.set_offset(point(sz(0.), sz(0.)));
+                self.track_list.invalidate();
+            }
+            AppEvent::LanguageChanged => {
+                self.refresh_placeholders(window, cx);
+                self.retranslate_tray();
+                cx.notify();
+            }
+            AppEvent::QuitForUpdate => {
+                self.quit_app(window, cx);
+            }
+            AppEvent::SessionExpired(id) => {
+                let id = *id;
+                let state = self.state.clone();
+                window.push_notification(
+                    Notification::warning(
+                        t!("state.session_expired", provider = id.name()).into_owned(),
+                    )
+                    .action(move |_, _, cx| {
+                        use gpui_kit::component::button::{Button, ButtonVariants as _};
+                        let state = state.clone();
+                        let note = cx.entity();
+                        Button::new("relogin")
+                            .primary()
+                            .label(t!("state.relogin"))
+                            .on_click(move |_, window, cx| {
+                                note.update(cx, |n, cx| n.dismiss(window, cx));
+                                login::open_login_dialog(state.clone(), id, window, cx);
+                            })
+                    }),
+                    cx,
+                );
+            }
+        }
+    }
 
+    fn schedule_startup_tasks(launched_at_boot: bool, window: &mut Window, cx: &mut Context<Self>) {
         // Sync restored playback progress into the slider right away, and
         // surface any one-shot SQLite corruption recovery / fallback warning.
         cx.defer_in(window, move |this, window, cx| {
             // Launched at sign-in with `show: false`: stay silently in the tray.
             // If tray creation failed, reveal the window so the user isn't left
             // without any way to reach Mono.
-            if launched_at_boot && this.tray.is_none() {
+            if launched_at_boot && this.system.tray.is_none() {
                 this.show_window(window, cx);
             }
             this.sync_progress(window, cx);
             // Prewarm wgpu shaders and cosmic-text's FontSystem in the background
             // so the very first click into the now-playing page animates smoothly
             // instead of blocking the UI thread.
-            this.lyrics.prewarm_stage(window, cx);
+            this.lyrics_overlay.scroll.prewarm_stage(window, cx);
             let gpu_task = cx
                 .background_executor()
                 .spawn(async { crate::gpu_fx::is_available() });
@@ -593,14 +593,12 @@ impl MonoApp {
         }
 
         // Dev shortcut: `MONO_DEV_LOGIN=1` opens the QR login dialog on start.
-
         if std::env::var("MONO_DEV_LOGIN").is_ok_and(|v| v == "1") {
             cx.defer_in(window, |this, window, cx| {
                 let primary = this.state.read(cx).primary();
                 this.open_login(primary, window, cx)
             });
         }
-        this
     }
 
     pub(super) fn reclaim_root_focus_if_unfocused(
@@ -616,8 +614,8 @@ impl MonoApp {
     }
 
     pub(super) fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.initial_show_pending {
-            self.initial_show_pending = false;
+        if self.system.initial_show_pending {
+            self.system.initial_show_pending = false;
             // First reveal of a window opened with `show: false`: let GPUI's
             // `activate_window()` apply the deferred `initial_placement` before
             // the window becomes visible (avoids a `CW_USEDEFAULT` flash).
@@ -626,8 +624,8 @@ impl MonoApp {
         } else {
             show_window_from_tray(window, cx);
         }
-        self.window_hidden.set(false);
-        self.was_hidden = false;
+        self.system.window_hidden.set(false);
+        self.system.was_hidden = false;
         self.sync_progress(window, cx);
         self.sync_volume_and_hotkeys(window, cx);
         cx.notify();
@@ -636,15 +634,15 @@ impl MonoApp {
     fn hide_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, _| s.save_playback());
         hide_window_to_tray(window, cx);
-        self.window_hidden.set(true);
-        if !self.was_hidden {
-            self.was_hidden = true;
+        self.system.window_hidden.set(true);
+        if !self.system.was_hidden {
+            self.system.was_hidden = true;
             self.trim_memory_for_background(window, cx);
         }
     }
 
     fn toggle_window_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if is_window_hidden(window, self.window_hidden.get()) {
+        if is_window_hidden(window, self.system.window_hidden.get()) {
             self.show_window(window, cx);
         } else {
             self.hide_window(window, cx);
@@ -656,17 +654,18 @@ impl MonoApp {
             .update(cx, |cache, cx| cache.trim_background(&[], Some(window), cx));
         self.backdrop.trim_background(Some(window), cx);
         self.home_backdrop.trim_background(Some(window), cx);
-        self.last_prefetched_covers = (None, None, 0, 0);
+        self.perf.last_prefetched_covers = (None, None, 0, 0);
         self.state.update(cx, |s, _| s.trim_memory());
         trim_process_working_set();
     }
 
     pub(super) fn is_settings_open(&self) -> bool {
-        self.settings_window.get().is_some()
+        self.system.settings_window.get().is_some()
     }
 
     fn is_settings_active(&self, cx: &App) -> bool {
-        self.settings_window
+        self.system
+            .settings_window
             .get()
             .is_some_and(|handle| cx.active_window() == Some(handle))
     }
@@ -682,14 +681,14 @@ impl MonoApp {
     }
 
     fn open_settings_window_now(&self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.settings_window.get() {
+        if let Some(handle) = self.system.settings_window.get() {
             let brought = handle.update(cx, |_, window, cx| {
                 show_window_from_tray(window, cx);
             });
             if brought.is_ok() {
                 return;
             }
-            self.settings_window.set(None);
+            self.system.settings_window.set(None);
         }
 
         let state = self.state.clone();
@@ -715,9 +714,9 @@ impl MonoApp {
             })
         }) {
             Ok((handle, view)) => {
-                self.settings_window.set(Some(handle));
+                self.system.settings_window.set(Some(handle));
                 cx.observe_release(&view, |this, _, cx| {
-                    this.settings_window.set(None);
+                    this.system.settings_window.set(None);
                     cx.notify();
                 })
                 .detach();
@@ -728,13 +727,13 @@ impl MonoApp {
     }
 
     fn close_settings_window(&self, cx: &mut App) {
-        if let Some(handle) = self.settings_window.take() {
+        if let Some(handle) = self.system.settings_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
 
     pub(super) fn is_accounts_open(&self) -> bool {
-        self.accounts_window.get().is_some()
+        self.system.accounts_window.get().is_some()
     }
 
     pub(super) fn open_accounts_window(&self, cx: &mut Context<Self>) {
@@ -745,14 +744,14 @@ impl MonoApp {
     }
 
     fn open_accounts_window_now(&self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.accounts_window.get() {
+        if let Some(handle) = self.system.accounts_window.get() {
             let brought = handle.update(cx, |_, window, cx| {
                 show_window_from_tray(window, cx);
             });
             if brought.is_ok() {
                 return;
             }
-            self.accounts_window.set(None);
+            self.system.accounts_window.set(None);
         }
 
         let state = self.state.clone();
@@ -772,9 +771,9 @@ impl MonoApp {
             cx.new(|cx| accounts::AccountsWindow::new(state, image_cache, window, cx))
         }) {
             Ok((handle, view)) => {
-                self.accounts_window.set(Some(handle));
+                self.system.accounts_window.set(Some(handle));
                 cx.observe_release(&view, |this, _, cx| {
-                    this.accounts_window.set(None);
+                    this.system.accounts_window.set(None);
                     cx.notify();
                 })
                 .detach();
@@ -785,7 +784,7 @@ impl MonoApp {
     }
 
     fn close_accounts_window(&self, cx: &mut App) {
-        if let Some(handle) = self.accounts_window.take() {
+        if let Some(handle) = self.system.accounts_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
@@ -795,12 +794,12 @@ impl MonoApp {
             s.stage_pending_auto_update_on_exit();
             s.prepare_for_quit();
         });
-        self.force_quit.set(true);
+        self.system.force_quit.set(true);
         self.close_settings_window(cx);
         self.close_accounts_window(cx);
         // Drop tray & hotkeys cleanly before quitting.
-        self.hotkeys = None;
-        self.tray = None;
+        self.system.hotkeys = None;
+        self.system.tray = None;
         window.remove_window();
         cx.quit();
     }
@@ -828,7 +827,7 @@ impl MonoApp {
         if (cur_slider - vol).abs() > 0.005 {
             self.volume.update(cx, |v, cx| v.set_value(vol, window, cx));
         }
-        if let Some(hk) = self.hotkeys.as_mut() {
+        if let Some(hk) = self.system.hotkeys.as_mut() {
             hk.set_enabled(hotkeys_on);
         }
     }
@@ -843,7 +842,7 @@ impl MonoApp {
     }
 
     fn retranslate_tray(&mut self) {
-        if let Some(tray) = self.tray.as_mut() {
+        if let Some(tray) = self.system.tray.as_mut() {
             tray.retranslate();
         }
     }
@@ -861,20 +860,20 @@ impl MonoApp {
 
         // 0b. Detect minimize / close-to-tray transitions to trim background memory once,
         // and immediately re-sync UI state upon restore.
-        let hidden_now = is_window_hidden(window, self.window_hidden.get());
-        if hidden_now && !self.was_hidden {
-            self.was_hidden = true;
+        let hidden_now = is_window_hidden(window, self.system.window_hidden.get());
+        if hidden_now && !self.system.was_hidden {
+            self.system.was_hidden = true;
             self.trim_memory_for_background(window, cx);
-        } else if !hidden_now && self.was_hidden {
-            self.was_hidden = false;
-            self.window_hidden.set(false);
+        } else if !hidden_now && self.system.was_hidden {
+            self.system.was_hidden = false;
+            self.system.window_hidden.set(false);
             self.sync_progress(window, cx);
             self.sync_volume_and_hotkeys(window, cx);
             cx.notify();
         }
 
         // 1. SMTC / OS media controls
-        if let Some(media) = self.media.as_mut() {
+        if let Some(media) = self.system.media.as_mut() {
             for event in media.drain() {
                 if matches!(event, E::Raise) {
                     self.show_window(window, cx);
@@ -905,7 +904,12 @@ impl MonoApp {
         }
 
         // 2. System tray icon & menu events
-        let tray_actions = self.tray.as_ref().map(|t| t.drain()).unwrap_or_default();
+        let tray_actions = self
+            .system
+            .tray
+            .as_ref()
+            .map(|t| t.drain())
+            .unwrap_or_default();
         for action in tray_actions {
             match action {
                 T::ShowWindow => self.show_window(window, cx),
@@ -920,7 +924,12 @@ impl MonoApp {
         }
 
         // 3. System-wide global hotkeys
-        let hk_actions = self.hotkeys.as_ref().map(|h| h.drain()).unwrap_or_default();
+        let hk_actions = self
+            .system
+            .hotkeys
+            .as_ref()
+            .map(|h| h.drain())
+            .unwrap_or_default();
         for action in hk_actions {
             match action {
                 H::TogglePlay => self.state.update(cx, |s, cx| s.toggle_play(cx)),
@@ -937,10 +946,10 @@ impl MonoApp {
             let s = self.state.read(cx);
             (s.current_track().cloned(), s.status.clone(), s.is_playing())
         };
-        if let Some(media) = self.media.as_mut() {
+        if let Some(media) = self.system.media.as_mut() {
             media.sync(track.as_ref(), &status);
         }
-        if let Some(tray) = self.tray.as_mut() {
+        if let Some(tray) = self.system.tray.as_mut() {
             tray.sync(track.as_ref(), playing);
         }
     }
@@ -981,77 +990,7 @@ impl MonoApp {
             )
             .into_any_element()
     }
-}
 
-impl Focusable for MonoApp {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-#[cfg(windows)]
-fn glass_enabled() -> bool {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows::core::w;
-
-    if crate::win7_compat::os_version().2 < 22621
-        || std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").is_ok_and(|v| v == "true" || v == "1")
-    {
-        return false;
-    }
-    let mut enabled = 0u32;
-    let mut size = std::mem::size_of_val(&enabled) as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("EnableTransparency"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut enabled).cast()),
-            Some(&mut size),
-        )
-    };
-    status.is_ok() && enabled == 1
-}
-
-#[cfg(not(windows))]
-fn glass_enabled() -> bool {
-    false
-}
-
-fn set_glass(window: &Window, enabled: bool) {
-    window.set_background_appearance(if enabled {
-        WindowBackgroundAppearance::MicaBackdrop
-    } else {
-        WindowBackgroundAppearance::Opaque
-    });
-}
-
-/// Keep Windows DWM's light/dark backdrop tint (`DWMWA_USE_IMMERSIVE_DARK_MODE`)
-/// in sync with Mono's active theme so Light Mode gets native Light Acrylic
-/// instead of inheriting Dark Acrylic when Windows itself is in Dark Mode.
-#[cfg(target_os = "windows")]
-fn sync_dwm_dark_mode(window: &Window, dark: bool) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    let Some(hwnd) = win32_hwnd(window) else {
-        return;
-    };
-    let enabled: i32 = i32::from(dark);
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const enabled).cast(),
-            std::mem::size_of_val(&enabled) as u32,
-        );
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn sync_dwm_dark_mode(_window: &Window, _dark: bool) {}
-
-impl MonoApp {
     fn surface(&self, color: Hsla) -> Hsla {
         if self.glass {
             transparent_black()
@@ -1059,22 +998,36 @@ impl MonoApp {
             color
         }
     }
-}
 
-impl Render for MonoApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sync_frame_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FrameRenderState {
+        #[cfg(windows)]
+        {
+            let generation = gpui_windows::gpu_device_generation();
+            if self.perf.fx_device_generation != generation {
+                self.perf.fx_device_generation = generation;
+                crate::gpu_fx::set_device_generation(generation);
+                let gpu_task = cx
+                    .background_executor()
+                    .spawn(async { crate::gpu_fx::is_available() });
+                cx.spawn_in(window, async move |this, cx| {
+                    gpu_task.await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        }
         let is_dark = cx.theme().background.l <= 0.5;
         if self.dwm_dark != Some(is_dark) {
             self.dwm_dark = Some(is_dark);
             sync_dwm_dark_mode(window, is_dark);
         }
         let viewport = (window.viewport_size(), window.scale_factor());
-        if let Some(previous) = self.cover_viewport.replace(viewport)
+        if let Some(previous) = self.perf.cover_viewport.replace(viewport)
             && previous != viewport
         {
             self.image_cache
                 .update(cx, |cache, _| cache.resizing = true);
-            self.resize_idle = Some(cx.spawn(async move |this, cx| {
+            self.perf.resize_idle = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(140))
                     .await;
@@ -1087,7 +1040,7 @@ impl Render for MonoApp {
         }
         // Dev-only frame pacing. `record()` only reads a monotonic clock, so
         // this never adds a frame or a timer of its own.
-        if let Some(s) = self.frame_stats.record() {
+        if let Some(s) = self.perf.frame_stats.record() {
             log::info!(
                 "frame pacing: n={} avg={:.2}ms p50={:.2} p95={:.2} p99={:.2} max={:.2} >16.7ms={} >8.3ms={} >4.2ms={}",
                 s.count,
@@ -1101,8 +1054,8 @@ impl Render for MonoApp {
                 s.over_4_2
             );
         }
-        let perf_hud = if self.perf_hud {
-            let s = self.frame_stats.summary();
+        let perf_hud = if self.perf.perf_hud {
+            let s = self.perf.frame_stats.summary();
             if s.count > 0 {
                 Some(format!(
                     "avg {:.1} · p95 {:.1} · p99 {:.1} · max {:.1} ms  (n={}, slow={})",
@@ -1125,17 +1078,18 @@ impl Render for MonoApp {
         };
 
         if show_queue
-            && !self.queue_shown
+            && !self.queue_drawer.shown
             && let Some(ix) = current_ix
         {
-            self.queue_list.scroll_to_reveal_item(ix);
+            self.queue_drawer.list.scroll_to_reveal_item(ix);
         }
-        self.queue_shown = show_queue;
+        self.queue_drawer.shown = show_queue;
         let queue_progress = self
-            .queue_reveal
+            .queue_drawer
+            .reveal
             .sample(f32::from(show_queue), window)
             .clamp(0., 1.);
-        let queue_mounted = show_queue || self.queue_reveal.is_moving();
+        let queue_mounted = show_queue || self.queue_drawer.reveal.is_moving();
 
         // UI scale + base font size: rem-based sizes (text, components) follow theme.font_size.
         window.set_rem_size(cx.theme().font_size);
@@ -1165,8 +1119,8 @@ impl Render for MonoApp {
                 k.to_bits(),
                 widgets::device_scale().to_bits(),
             );
-            if self.last_prefetched_covers != prefetch_key {
-                self.last_prefetched_covers = prefetch_key;
+            if self.perf.last_prefetched_covers != prefetch_key {
+                self.perf.last_prefetched_covers = prefetch_key;
                 let mut resources = Vec::with_capacity(4);
                 for url in current_cover.iter().chain(next_cover.iter()) {
                     resources.push(widgets::img_resource(url, widgets::BAR_COVER * k));
@@ -1188,13 +1142,14 @@ impl Render for MonoApp {
             |this| &mut this.backdrop,
         );
         let lyrics_progress = self
-            .lyrics_reveal
+            .lyrics_overlay
+            .reveal
             .sample(f32::from(show_lyrics), window)
             .clamp(0., 1.);
-        let lyrics_moving = self.lyrics_reveal.is_moving();
+        let lyrics_moving = self.lyrics_overlay.reveal.is_moving();
         let lyrics_mounted = show_lyrics || lyrics_moving;
         let is_playing = self.state.read(cx).status.state == mono_audio::PlaybackState::Playing;
-        let window_visible = !is_window_hidden(window, self.window_hidden.get());
+        let window_visible = !is_window_hidden(window, self.system.window_hidden.get());
         if lyrics_mounted && window_visible && is_playing && !motion::reduced_motion() {
             self.backdrop
                 .tick_flow(window, cx, |this| &mut this.backdrop);
@@ -1206,10 +1161,110 @@ impl Render for MonoApp {
         } else {
             None
         };
-        self.flight_active = flight.is_some();
-        self.lyrics_progress = lyrics_progress;
+        self.lyrics_overlay.flight_active = flight.is_some();
+        self.lyrics_overlay.progress = lyrics_progress;
+
+        FrameRenderState {
+            show_lyrics,
+            lyrics_progress,
+            lyrics_moving,
+            lyrics_mounted,
+            queue_progress,
+            queue_mounted,
+            flight,
+            perf_hud,
+        }
+    }
+
+    fn render_main_shell(
+        &mut self,
+        lyrics_progress: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sidebar_right = self.state.read(cx).settings.sidebar_right;
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .opacity(1. - lyrics_progress)
+            .child(self.render_title_bar(window, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .when(sidebar_right, |row| row.flex_row_reverse())
+                    .child(self.render_sidebar(window, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .bg(cx.theme().background)
+                            .when(self.glass, |d| {
+                                let edge = cx.theme().border.opacity(0.65);
+                                d.overflow_hidden()
+                                    .border_t_1()
+                                    .border_color(edge)
+                                    .when(sidebar_right, |d| {
+                                        d.rounded_tr(widgets::sz(12.)).border_r_1()
+                                    })
+                                    .when(!sidebar_right, |d| {
+                                        d.rounded_tl(widgets::sz(12.)).border_l_1()
+                                    })
+                            })
+                            .child(self.render_content(window, cx)),
+                    ),
+            )
+    }
+
+    fn render_overlays(
+        &mut self,
+        root: Stateful<Div>,
+        frame: FrameRenderState,
+        search_dropdown: Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        root.when(frame.lyrics_mounted, |this| {
+            this.child(self.render_lyrics(frame.lyrics_progress, window, cx))
+        })
+        .child(self.render_player_bar(window, cx))
+        .when(frame.queue_mounted, |this| {
+            this.child(self.render_queue(frame.queue_progress, frame.show_lyrics, cx))
+        })
+        .children(frame.flight)
+        .children(search_dropdown)
+        .when_some(frame.perf_hud, |this, text| {
+            this.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .p_2()
+                    .bg(cx.theme().background.opacity(0.85))
+                    .rounded(cx.theme().radius)
+                    .text_xs()
+                    .child(text),
+            )
+        })
+    }
+}
+
+impl Focusable for MonoApp {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for MonoApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame = self.sync_frame_state(window, cx);
         let search_dropdown = self.render_search_dropdown(window, cx);
-        v_flex_full()
+        let root = v_flex_full()
             .image_cache(self.image_cache.clone())
             .id("mono-app")
             .key_context("MonoApp")
@@ -1244,6 +1299,9 @@ impl Render for MonoApp {
             .on_action(
                 cx.listener(|this, _: &GoBack, _, cx| this.state.update(cx, |s, cx| s.go_back(cx))),
             )
+            .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| {
+                window.toggle_fullscreen();
+            }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.search.update(cx, |s, cx| s.focus(window, cx));
             }))
@@ -1264,68 +1322,15 @@ impl Render for MonoApp {
             })
             .text_color(cx.theme().foreground)
             .child(self.smooth_scroll.interceptor())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .opacity(1. - lyrics_progress)
-                    .child(self.render_title_bar(window, cx))
-                    .child({
-                        let sidebar_right = self.state.read(cx).settings.sidebar_right;
-                        h_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .when(sidebar_right, |row| row.flex_row_reverse())
-                            .child(self.render_sidebar(window, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .bg(cx.theme().background)
-                                    .when(self.glass, |d| {
-                                        let edge = cx.theme().border.opacity(0.65);
-                                        d.overflow_hidden()
-                                            .border_t_1()
-                                            .border_color(edge)
-                                            .when(sidebar_right, |d| {
-                                                d.rounded_tr(widgets::sz(12.)).border_r_1()
-                                            })
-                                            .when(!sidebar_right, |d| {
-                                                d.rounded_tl(widgets::sz(12.)).border_l_1()
-                                            })
-                                    })
-                                    .child(self.render_content(window, cx)),
-                            )
-                    }), // The lyrics page sits *under* the player bar, which turns
-            )
-            // transparent and blends into it.
-            .when(lyrics_mounted, |this| {
-                this.child(self.render_lyrics(lyrics_progress, window, cx))
+            // Once the opaque lyrics page covers the shell, skip its entire subtree.
+            .when(!frame.show_lyrics || frame.lyrics_moving, |root| {
+                root.child(self.render_main_shell(frame.lyrics_progress, window, cx))
             })
-            .child(self.render_player_bar(window, cx))
-            .when(queue_mounted, |this| {
-                this.child(self.render_queue(queue_progress, show_lyrics, cx))
-            })
-            .children(flight)
-            .children(search_dropdown)
-            .when_some(perf_hud, |this, text| {
-                this.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .p_2()
-                        .bg(cx.theme().background.opacity(0.85))
-                        .rounded(cx.theme().radius)
-                        .text_xs()
-                        .child(text),
-                )
-            })
+            .when(frame.show_lyrics && !frame.lyrics_moving, |root| {
+                root.child(div().flex_1().min_h_0())
+            });
+
+        self.render_overlays(root, frame, search_dropdown, window, cx)
     }
 }
 
