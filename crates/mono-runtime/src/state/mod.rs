@@ -16,29 +16,32 @@ mod playback;
 mod profiles;
 mod search;
 mod settings;
+mod stores;
+#[cfg(test)]
+mod tests;
 mod types;
 
 pub use types::*;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow};
 
 use mono_audio::{AudioCache, PlaybackBackend, PlaybackState, Player, Status};
-use mono_core::db::SavedPosition;
 use mono_core::{
-    AlbumSummary, ArtistSummary, BackendKind, Capability, Chapter, Chart, ChartSummary,
-    CommentPage, Database, HomeSection, HybridPlaylistRecord, Lyrics, MusicProvider, PlayQueue,
-    PlaylistSummary, ProviderId, Quality, SearchKind, SearchPage, StreamSource, Track, TrackKey,
-    UserProfile, storage,
+    AlbumSummary, ArtistSummary, Capability, Chapter, CommentPage, Database, HomeSection,
+    HybridPlaylistRecord, Lyrics, MusicProvider, PlayQueue, PlaylistSummary, ProviderId, Quality,
+    SearchKind, Track, TrackKey, UserProfile, storage,
 };
 use mono_provider_local::{LocalPlaylist, LocalProvider};
 
 use crate::runtime;
+use stores::{ChartStore, PageStore, PlaybackRuntime, SearchStore, SessionHousekeeping};
 
 pub const SETTINGS_KV_KEY: &str = "settings";
 /// Number of recent plays loaded into memory for the Recent page (SQLite keeps full history).
@@ -86,57 +89,21 @@ pub struct AppState {
     local: Arc<LocalProvider>,
     /// Disk LRU cache shared with the rodio engine.
     audio_cache: Arc<AudioCache>,
-    /// Playback engines; the player bar and SMTC only see `backend()`.
-    backends: Vec<Arc<dyn PlaybackBackend>>,
-    active_backend: BackendKind,
-    /// Stream behind the current generation (for expiry checks).
-    current_stream: Option<StreamSource>,
-    /// Whether the current track already got one fresh URL after expiring.
-    stream_refreshed: bool,
-    /// Pre-resolved stream URL & pre-buffered audio for the upcoming track.
-    prefetched: Option<PrefetchedStream>,
-    /// Upcoming `(track, quality)` whose `stream()` call is currently in flight.
-    prefetching: Option<(TrackKey, Quality)>,
-    /// Next track already pre-loaded into the audio engine for gapless/crossfade handoff.
-    queued_next: Option<QueuedNextTrack>,
+
+    playback: PlaybackRuntime,
+    charts: ChartStore,
+    search: SearchStore,
+    pages: PageStore,
+    housekeeping: SessionHousekeeping,
+
     /// Active local lossless file transparently substituted for the current online track.
     pub current_takeover: Option<LocalTakeoverInfo>,
     /// Actual online source and whether the original only offered a preview.
     pub current_substitute: Option<(ProviderId, bool)>,
-    /// Substitute track metadata/id kept for stream refresh and quality switching.
-    current_substitute_track: Option<Track>,
-    /// If set to the current track key, skip local lossless auto-takeover for this play.
-    bypass_local_takeover: Option<TrackKey>,
-    /// Last output device name seen by per-device EQ auto-switching.
-    last_eq_device: Option<String>,
-    /// Last time playback position was written to SQLite (throttles periodic saves).
-    last_playback_save: Instant,
-    listening: crate::listening::Recorder,
-    /// Time of the last playback activity at the current position.
-    position_updated_at_ms: u64,
-    /// Previous listening position shown on the current track's timeline.
-    expired_position_ms: Option<u64>,
-    /// Queue structure/cursor/mode changed since last full `playback_queue` write.
-    queue_dirty: bool,
 
     pub home: Load<Vec<HomeSection>>,
     /// Active platform shown in the Discover charts sidebar.
     pub chart_provider: ProviderId,
-    /// Available charts per platform.
-    chart_lists: HashMap<ProviderId, Load<Vec<ChartSummary>>>,
-    chart_lists_loaded_at: HashMap<ProviderId, Instant>,
-    /// Selected chart id per platform.
-    chart_selected: HashMap<ProviderId, String>,
-    /// Loaded chart entries per `(platform, chart_id)`.
-    chart_details: HashMap<(ProviderId, String), Load<Arc<Chart>>>,
-    chart_loaded_at: HashMap<(ProviderId, String), Instant>,
-    pages: HashMap<Route, Load<TrackPage>>,
-    searches: HashMap<(ProviderId, String, SearchKind), Load<SearchPage>>,
-    search_slots: Arc<tokio::sync::Semaphore>,
-    search_loading_more: HashSet<(ProviderId, String, SearchKind)>,
-    search_exhausted: HashSet<(ProviderId, String, SearchKind)>,
-    /// Bumped on logout/login/account reset so stale search and suggestion replies are ignored.
-    search_epoch: u64,
     /// Active tab on the search page.
     pub search_kind: SearchKind,
     /// Active source on the search page (independent of `settings.primary`).
@@ -145,22 +112,11 @@ pub struct AppState {
     /// The search page shows every searchable platform in its own section
     /// (see `search_platforms`) instead of a single source.
     pub search_all: bool,
-    /// Search-box dropdown: suggestions per keyword ("" = hot searches) from
-    /// the primary platform.
-    suggestions: HashMap<String, Load<Vec<String>>>,
 
     /// Active sub-page of the merged 歌单 page.
     pub playlist_tab: PlaylistTab,
     /// Platform filter on the merged library pages (`None` = all).
     pub library_source: Option<ProviderId>,
-    /// Platform last shown for each per-platform entry (我喜欢的音乐 / 每日推荐).
-    feed_pick: HashMap<Feed, ProviderId>,
-    /// When each page in `pages` last finished loading.
-    page_loaded_at: HashMap<Route, Instant>,
-    /// Last access instant for LRU eviction of in-memory `pages`.
-    page_accessed_at: HashMap<Route, Instant>,
-    /// Last background sync of the signed-in accounts' libraries.
-    library_synced_at: Option<Instant>,
 
     pub local_folders: Vec<PathBuf>,
     pub local_track_count: usize,
@@ -172,22 +128,18 @@ pub struct AppState {
     pub hybrid_playlists: Vec<HybridPlaylistRecord>,
 
     pub route: Route,
-    back_stack: Vec<Route>,
 
     pub queue: PlayQueue,
     pub status: Status,
-    pub lyrics: Load<Lyrics>,
+    pub lyrics: Load<Arc<Lyrics>>,
     pub chorus_ms: Vec<u64>,
     /// Per-track lyric timing offset in milliseconds (`+` shifts lyrics earlier).
     pub lyric_offset_ms: i64,
     /// Titled sections of the current track (e.g. Bilibili 分段章节).
     pub chapters: Vec<Chapter>,
-    track_positions: HashMap<TrackKey, SavedPosition>,
     pub settings: Settings,
     pending: std::cell::RefCell<Vec<PendingTask>>,
-    last_watch: Instant,
-    last_check: Instant,
-    last_keep: SystemTime,
+    io_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Quality actually delivered for the current track.
     pub stream_quality: Option<Quality>,
     /// Qualities the account can play for the current track (`None` = unknown).
@@ -201,27 +153,12 @@ pub struct AppState {
     /// Play history, most recent first.
     pub recent: Vec<Track>,
     pub artist_tab: ArtistTab,
-    artist_albums: HashMap<(ProviderId, String), Load<Vec<AlbumSummary>>>,
-    artist_loading_more: HashSet<(ProviderId, String)>,
-    artist_exhausted: HashSet<(ProviderId, String)>,
     pub show_lyrics: bool,
     pub show_queue: bool,
 
-    /// Bumped on every new track so stale async results are dropped.
-    play_token: u64,
-    /// Player generation belonging to `play_token`.
-    loaded_generation: Option<u64>,
-    /// Consecutive tracks that failed to resolve; stops auto-skip loops.
-    failures: u32,
-    /// Start playing this route as soon as its tracks are loaded.
-    autoplay_route: Option<Route>,
     /// The station feeding the queue, if any.
     pub radio: Option<RadioSession>,
-    radio_fetching: bool,
-    radio_retry_at: Option<Instant>,
     pub sleep: SleepTimer,
-    sleep_fading: bool,
-    sleep_shown_sec: u64,
 }
 
 type Completion = Box<dyn FnOnce(&mut AppState, &mut Events)>;
@@ -240,6 +177,11 @@ impl Events {
     }
 }
 impl AppState {
+    /// Register a callback invoked immediately whenever an async `io()` task completes.
+    pub fn set_io_waker(&mut self, waker: impl Fn() + Send + Sync + 'static) {
+        self.io_waker = Some(Arc::new(waker));
+    }
+
     pub fn pump(&mut self, request: Option<crate::ipc::Request>, cx: &mut Events) {
         let ready: Vec<_> = self
             .pending
@@ -250,17 +192,17 @@ impl AppState {
         for done in ready {
             done(self, cx);
         }
-        if self.last_watch.elapsed() >= Duration::from_millis(800) {
-            self.last_watch = Instant::now();
+        if self.housekeeping.last_watch.elapsed() >= Duration::from_millis(800) {
+            self.housekeeping.last_watch = Instant::now();
             if self.local.take_watch_dirty() && !self.local_scanning {
                 self.rescan_local(cx);
             }
         }
-        if self.last_check.elapsed() >= SESSION_CHECK_INTERVAL {
-            self.last_check = Instant::now();
+        if self.housekeeping.last_check.elapsed() >= SESSION_CHECK_INTERVAL {
+            self.housekeeping.last_check = Instant::now();
             self.check_sessions(cx);
-            if self.last_keep.elapsed().unwrap_or_default() >= KEEP_ALIVE_INTERVAL {
-                self.last_keep = SystemTime::now();
+            if self.housekeeping.last_keep.elapsed().unwrap_or_default() >= KEEP_ALIVE_INTERVAL {
+                self.housekeeping.last_keep = SystemTime::now();
                 self.keep_sessions_alive(cx);
             }
         }
@@ -473,46 +415,26 @@ impl AppState {
             profiles,
             local,
             audio_cache,
-            backends: vec![engine],
-            active_backend: BackendKind::Engine,
-            current_stream: None,
-            stream_refreshed: false,
-            prefetched: None,
-            prefetching: None,
-            queued_next: None,
+            playback: PlaybackRuntime::new(
+                engine,
+                initial_device,
+                position_updated_at_ms,
+                queue_dirty,
+                track_positions,
+            ),
+            charts: ChartStore::default(),
+            search: SearchStore::default(),
+            pages: PageStore::default(),
+            housekeeping: SessionHousekeeping::default(),
             current_takeover: None,
             current_substitute: None,
-            current_substitute_track: None,
-            bypass_local_takeover: None,
-            last_eq_device: initial_device,
-            last_playback_save: Instant::now(),
-            listening: Default::default(),
-            position_updated_at_ms,
-            expired_position_ms: None,
-            queue_dirty,
             home: cached_home,
             chart_provider,
-            chart_lists: HashMap::new(),
-            chart_lists_loaded_at: HashMap::new(),
-            chart_selected: HashMap::new(),
-            chart_details: HashMap::new(),
-            chart_loaded_at: HashMap::new(),
-            pages: HashMap::new(),
-            searches: HashMap::new(),
-            search_slots: Arc::new(tokio::sync::Semaphore::new(4)),
-            search_loading_more: HashSet::new(),
-            search_exhausted: HashSet::new(),
-            search_epoch: 0,
             search_kind: SearchKind::Tracks,
             search_provider,
             search_all: true,
-            suggestions: HashMap::new(),
             playlist_tab: PlaylistTab::Created,
             library_source: None,
-            feed_pick: HashMap::new(),
-            page_loaded_at: HashMap::new(),
-            page_accessed_at: HashMap::new(),
-            library_synced_at: None,
             local_folders,
             local_track_count,
             local_playlists,
@@ -521,19 +443,15 @@ impl AppState {
             local_enriching: false,
             hybrid_playlists,
             route: Route::Home,
-            back_stack: Vec::new(),
             queue,
             status,
             lyrics: Load::Idle,
             chorus_ms: Vec::new(),
             lyric_offset_ms: initial_lyric_offset,
             chapters: Vec::new(),
-            track_positions,
             settings,
             pending: Default::default(),
-            last_watch: Instant::now(),
-            last_check: Instant::now(),
-            last_keep: SystemTime::now(),
+            io_waker: None,
             stream_quality: None,
             track_qualities: None,
             like_count: None,
@@ -543,21 +461,10 @@ impl AppState {
             comment_view: CommentView::Hot,
             recent,
             artist_tab: ArtistTab::Songs,
-            artist_albums: HashMap::new(),
-            artist_loading_more: HashSet::new(),
-            artist_exhausted: HashSet::new(),
             show_lyrics: false,
             show_queue: false,
-            play_token: 0,
-            loaded_generation: None,
-            failures: 0,
-            autoplay_route: None,
             radio: None,
-            radio_fetching: false,
-            radio_retry_at: None,
             sleep: SleepTimer::Off,
-            sleep_fading: false,
-            sleep_shown_sec: 0,
         };
         if !headless {
             this.bootstrap(cx);
@@ -658,17 +565,46 @@ impl AppState {
         T: Send + 'static,
         F: Future<Output = Result<T>> + Send + 'static,
     {
-        let task = runtime::handle().spawn(fut);
-        let observer = task.abort_handle();
+        struct WakeOnDrop {
+            ready: Arc<AtomicBool>,
+            waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        }
+        impl Drop for WakeOnDrop {
+            fn drop(&mut self) {
+                self.ready.store(true, Ordering::Release);
+                if let Some(wake) = self.waker.take() {
+                    wake();
+                }
+            }
+        }
+
+        let slot: Arc<Mutex<Option<Result<T>>>> = Arc::new(Mutex::new(None));
+        let ready = Arc::new(AtomicBool::new(false));
+        let slot_tx = slot.clone();
+        let ready_tx = ready.clone();
+        let waker = self.io_waker.clone();
+        runtime::handle().spawn(async move {
+            let guard = WakeOnDrop {
+                ready: ready_tx,
+                waker,
+            };
+            let res = fut.await;
+            if let Ok(mut guard) = slot_tx.lock() {
+                *guard = Some(res);
+            }
+            drop(guard);
+        });
         self.pending.borrow_mut().push((
             Box::new(move |this, cx| {
-                let res = runtime::handle()
-                    .block_on(task)
-                    .unwrap_or_else(|e| Err(anyhow!(e)));
+                let res = slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                    .unwrap_or_else(|| Err(anyhow!("I/O task panicked")));
                 done(this, res, cx);
                 cx.notify();
             }),
-            Box::new(move || observer.is_finished()),
+            Box::new(move || ready.load(Ordering::Acquire)),
         ));
     }
 
@@ -703,10 +639,10 @@ impl AppState {
 
     /// Save playback state and cleanly stop playback backends right before the process exits.
     pub fn prepare_for_quit(&mut self) {
-        self.listening.finish(&self.db, "shutdown");
+        self.playback.listening.finish(&self.db, "shutdown");
         self.flush_updated_sessions();
         self.save_playback();
-        for backend in &self.backends {
+        for backend in &self.playback.backends {
             backend.shutdown();
         }
     }
@@ -718,49 +654,57 @@ impl AppState {
         let keep_daily = (self.route == Route::Home).then(|| Route::Daily(self.primary()));
         let active_route = self.route.clone();
         self.pages
+            .entries
             .retain(|r, _| *r == active_route || keep_daily.as_ref().is_some_and(|d| d == r));
-        self.pages.shrink_to_fit();
-        self.page_loaded_at
-            .retain(|r, _| self.pages.contains_key(r));
-        self.page_loaded_at.shrink_to_fit();
-        self.page_accessed_at
-            .retain(|r, _| self.pages.contains_key(r));
-        self.page_accessed_at.shrink_to_fit();
+        self.pages.entries.shrink_to_fit();
+        self.pages
+            .loaded_at
+            .retain(|r, _| self.pages.entries.contains_key(r));
+        self.pages.loaded_at.shrink_to_fit();
+        self.pages
+            .accessed_at
+            .retain(|r, _| self.pages.entries.contains_key(r));
+        self.pages.accessed_at.shrink_to_fit();
 
         let active_search = match &self.route {
             Route::Search(kw) => Some(kw.clone()),
             _ => None,
         };
-        self.searches
+        self.search
+            .results
             .retain(|(_, kw, _), _| active_search.as_deref() == Some(kw.as_str()));
-        self.searches.shrink_to_fit();
-        self.search_exhausted
-            .retain(|k| self.searches.contains_key(k));
-        self.search_exhausted.shrink_to_fit();
+        self.search.results.shrink_to_fit();
+        self.search
+            .exhausted
+            .retain(|k| self.search.results.contains_key(k));
+        self.search.exhausted.shrink_to_fit();
 
         if self.route == Route::Charts {
             let pid = self.chart_provider;
             let sel = self.selected_chart_id(pid);
-            self.chart_details
+            self.charts
+                .details
                 .retain(|(p, id), _| *p == pid && sel.as_deref() == Some(id.as_str()));
         } else {
-            self.chart_details.clear();
+            self.charts.details.clear();
         }
-        self.chart_details.shrink_to_fit();
-        self.chart_loaded_at
-            .retain(|k, _| self.chart_details.contains_key(k));
-        self.chart_loaded_at.shrink_to_fit();
+        self.charts.details.shrink_to_fit();
+        self.charts
+            .loaded_at
+            .retain(|k, _| self.charts.details.contains_key(k));
+        self.charts.loaded_at.shrink_to_fit();
 
         let active_artist = match &self.route {
             Route::Artist(pid, id) => Some((*pid, id.clone())),
             _ => None,
         };
-        self.artist_albums
+        self.pages
+            .artist_albums
             .retain(|k, _| active_artist.as_ref() == Some(k));
-        self.artist_albums.shrink_to_fit();
+        self.pages.artist_albums.shrink_to_fit();
 
-        self.suggestions.retain(|k, _| k.is_empty());
-        self.suggestions.shrink_to_fit();
+        self.search.suggestions.retain(|k, _| k.is_empty());
+        self.search.suggestions.shrink_to_fit();
 
         self.db.shrink_memory();
     }

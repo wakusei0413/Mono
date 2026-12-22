@@ -83,7 +83,7 @@ impl AppState {
         self.settings.quality = q;
         self.save_settings();
         self.clear_prefetch();
-        let resume = self.loaded_generation.is_some()
+        let resume = self.playback.loaded_generation.is_some()
             && !matches!(
                 self.status.state,
                 PlaybackState::Idle | PlaybackState::Error(_)
@@ -106,7 +106,7 @@ impl AppState {
             return;
         }
         self.settings.speed = clamped;
-        for b in &self.backends {
+        for b in &self.playback.backends {
             b.set_speed(clamped);
         }
         self.save_settings();
@@ -120,7 +120,7 @@ impl AppState {
         }
         self.settings.output_device = normalized.clone();
         if self.settings.output_mode != OutputMode::Asio {
-            for b in &self.backends {
+            for b in &self.playback.backends {
                 b.set_output_device(normalized.clone());
             }
             if let Some(dev) = normalized {
@@ -138,7 +138,7 @@ impl AppState {
         }
         self.settings.asio_device = normalized.clone();
         if self.settings.output_mode == OutputMode::Asio {
-            for b in &self.backends {
+            for b in &self.playback.backends {
                 b.set_output_device(normalized.clone());
             }
             if let Some(dev) = normalized {
@@ -150,7 +150,7 @@ impl AppState {
     }
 
     pub fn open_asio_control_panel(&self) {
-        for b in &self.backends {
+        for b in &self.playback.backends {
             b.open_asio_control_panel();
         }
     }
@@ -176,7 +176,7 @@ impl AppState {
         } else {
             self.settings.output_device.clone()
         };
-        for b in &self.backends {
+        for b in &self.playback.backends {
             b.set_output_mode_and_device(mode, target_dev.clone());
         }
         self.save_settings();
@@ -215,7 +215,7 @@ impl AppState {
         } else {
             self.settings.output_device.clone()
         };
-        for b in &self.backends {
+        for b in &self.playback.backends {
             b.set_output_mode_and_device(self.settings.output_mode, target_dev.clone());
             b.set_gain_with_db(1.0, None);
             b.set_eq(self.settings.eq.clone());
@@ -235,7 +235,7 @@ impl AppState {
             return;
         }
         self.settings.crossfade_ms = clamped;
-        for b in &self.backends {
+        for b in &self.playback.backends {
             b.set_crossfade_ms(clamped);
         }
         self.save_settings();
@@ -272,7 +272,7 @@ impl AppState {
         self.settings.replay_gain_mode = mode;
         self.settings.normalize = mode != ReplayGainMode::Off;
         self.save_settings();
-        let (gain, db) = self.track_gain_pair(self.current_stream.as_ref());
+        let (gain, db) = self.track_gain_pair(self.playback.current_stream.as_ref());
         self.backend().set_gain_with_db(gain, db);
         cx.notify();
     }
@@ -301,14 +301,14 @@ impl AppState {
             };
         }
         self.settings.eq = cfg.clone();
-        for b in &self.backends {
+        for b in &self.playback.backends {
             b.set_eq(cfg.clone());
         }
         if self.settings.auto_switch_device_eq
             && let Some(dev) = self.active_output_device()
         {
             self.settings.device_eq_profiles.insert(dev.clone(), cfg);
-            self.last_eq_device = Some(dev);
+            self.playback.last_eq_device = Some(dev);
         }
         self.save_settings();
         cx.notify();
@@ -374,10 +374,10 @@ impl AppState {
         }
         self.settings.auto_switch_device_eq = on;
         if on && let Some(dev) = self.active_output_device() {
-            self.last_eq_device = Some(dev.clone());
+            self.playback.last_eq_device = Some(dev.clone());
             if let Some(saved) = self.settings.device_eq_profiles.get(&dev).cloned() {
                 self.settings.eq = saved.clone();
-                for b in &self.backends {
+                for b in &self.playback.backends {
                     b.set_eq(saved.clone());
                 }
             } else {
@@ -404,10 +404,10 @@ impl AppState {
         new_device: Option<String>,
         cx: &mut Events,
     ) {
-        if new_device == self.last_eq_device {
+        if new_device == self.playback.last_eq_device {
             return;
         }
-        self.last_eq_device = new_device.clone();
+        self.playback.last_eq_device = new_device.clone();
         if !self.settings.auto_switch_device_eq {
             return;
         }
@@ -417,7 +417,7 @@ impl AppState {
         if let Some(profile) = self.settings.device_eq_profiles.get(&dev).cloned() {
             if self.settings.eq != profile {
                 self.settings.eq = profile.clone();
-                for b in &self.backends {
+                for b in &self.playback.backends {
                     b.set_eq(profile.clone());
                 }
                 self.save_settings();
@@ -428,7 +428,7 @@ impl AppState {
         } else if self.settings.eq.is_active() {
             let flat = EqConfig::flat();
             self.settings.eq = flat.clone();
-            for b in &self.backends {
+            for b in &self.playback.backends {
                 b.set_eq(flat.clone());
             }
             self.save_settings();
@@ -485,20 +485,20 @@ impl AppState {
             if left < SLEEP_FADE && self.is_playing() {
                 let f = left.as_secs_f32() / SLEEP_FADE.as_secs_f32();
                 self.backend().set_volume(self.settings.volume * f);
-                self.sleep_fading = true;
+                self.housekeeping.sleep_fading = true;
             }
             let sec = left.as_secs();
-            if sec != self.sleep_shown_sec {
-                self.sleep_shown_sec = sec;
+            if sec != self.housekeeping.sleep_shown_sec {
+                self.housekeeping.sleep_shown_sec = sec;
                 cx.notify();
             }
         }
     }
 
     fn restore_sleep_fade(&mut self) {
-        if self.sleep_fading {
-            self.sleep_fading = false;
-            for b in &self.backends {
+        if self.housekeeping.sleep_fading {
+            self.housekeeping.sleep_fading = false;
+            for b in &self.playback.backends {
                 b.set_volume(self.settings.volume);
             }
         }

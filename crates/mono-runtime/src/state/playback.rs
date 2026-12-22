@@ -31,7 +31,7 @@ impl AppState {
         SavedPosition {
             position_ms: self.status.position.as_millis() as u64,
             duration_ms: self.status.duration.as_millis() as u64,
-            updated_at_ms: self.position_updated_at_ms,
+            updated_at_ms: self.playback.position_updated_at_ms,
         }
     }
 
@@ -39,7 +39,7 @@ impl AppState {
         if let Err(e) = self.db.save_track_position(key.provider, &key.id, position) {
             log::warn!("save track position failed: {e}");
         }
-        self.track_positions.insert(key, position);
+        self.playback.track_positions.insert(key, position);
     }
 
     /// Record a play or seek, keeping an expired marker through a restart.
@@ -47,11 +47,11 @@ impl AppState {
         let Some(track) = self.queue.current() else {
             return;
         };
-        self.position_updated_at_ms = now_ms();
+        self.playback.position_updated_at_ms = now_ms();
         let mut position = self.playback_position();
         position.duration_ms = position.duration_ms.max(track.duration_ms);
         if reached_end(position)
-            || (position.position_ms < RESUME_MIN_MS && self.expired_position_ms.is_none())
+            || (position.position_ms < RESUME_MIN_MS && self.playback.expired_position_ms.is_none())
         {
             self.clear_current_position();
         } else if position.position_ms >= RESUME_MIN_MS {
@@ -66,12 +66,12 @@ impl AppState {
     }
 
     fn clear_current_position(&mut self) {
-        self.expired_position_ms = None;
+        self.playback.expired_position_ms = None;
         let Some(track) = self.queue.current() else {
             return;
         };
         let key = track.key.clone();
-        if self.track_positions.remove(&key).is_some()
+        if self.playback.track_positions.remove(&key).is_some()
             && let Err(e) = self.db.clear_track_position(key.provider, &key.id)
         {
             log::warn!("clear track position failed: {e}");
@@ -80,13 +80,13 @@ impl AppState {
 
     fn saved_track_position(&self) -> Option<SavedPosition> {
         let track = self.queue.current()?;
-        let mut saved = *self.track_positions.get(&track.key)?;
+        let mut saved = *self.playback.track_positions.get(&track.key)?;
         saved.duration_ms = saved.duration_ms.max(track.duration_ms);
         (saved.position_ms >= RESUME_MIN_MS && !reached_end(saved)).then_some(saved)
     }
 
     pub(super) fn restore_playback_position(&mut self) {
-        self.expired_position_ms = self
+        self.playback.expired_position_ms = self
             .saved_track_position()
             .filter(|saved| !resume_is_fresh(saved.updated_at_ms, now_ms()))
             .map(|saved| saved.position_ms);
@@ -96,7 +96,7 @@ impl AppState {
     fn expire_paused_position(&mut self) -> bool {
         if self.status.state != PlaybackState::Paused
             || self.status.position.is_zero()
-            || resume_is_fresh(self.position_updated_at_ms, now_ms())
+            || resume_is_fresh(self.playback.position_updated_at_ms, now_ms())
         {
             return false;
         }
@@ -105,9 +105,10 @@ impl AppState {
             && !reached_end(position)
             && let Some(track) = self.queue.current()
         {
-            self.expired_position_ms = Some(position.position_ms);
+            self.playback.expired_position_ms = Some(position.position_ms);
             // Older queue snapshots can exist without a per-track position.
             if self
+                .playback
                 .track_positions
                 .get(&track.key)
                 .is_none_or(|saved| saved.updated_at_ms < position.updated_at_ms)
@@ -116,21 +117,21 @@ impl AppState {
             }
         }
         self.current_substitute = None;
-        self.current_substitute_track = None;
-        self.play_token += 1;
+        self.playback.current_substitute_track = None;
+        self.playback.play_token += 1;
         self.clear_prefetch();
-        if self.loaded_generation.take().is_some() {
+        if self.playback.loaded_generation.take().is_some() {
             self.backend().stop();
         }
-        self.current_stream = None;
+        self.playback.current_stream = None;
         self.status.position = Duration::ZERO;
         self.status.buffered = 0.0;
-        self.position_updated_at_ms = 0;
+        self.playback.position_updated_at_ms = 0;
         true
     }
 
     pub fn expired_progress_fraction(&self) -> Option<f32> {
-        let position_ms = self.expired_position_ms?;
+        let position_ms = self.playback.expired_position_ms?;
         let duration_ms = self.status.duration.as_millis() as u64;
         (position_ms > self.status.position.as_millis() as u64 && position_ms < duration_ms)
             .then(|| position_ms as f32 / duration_ms as f32)
@@ -139,7 +140,7 @@ impl AppState {
     /// Saved listening progress for `key` as an integer percentage `1..=94`,
     /// when the track has an unfinished resume point.
     pub fn track_progress_pct(&self, key: &TrackKey) -> Option<u8> {
-        let saved = self.track_positions.get(key)?;
+        let saved = self.playback.track_positions.get(key)?;
         let (pos_ms, dur_ms) = (saved.position_ms, saved.duration_ms);
         if pos_ms < RESUME_MIN_MS || dur_ms == 0 {
             return None;
@@ -155,8 +156,8 @@ impl AppState {
     /// Persist both the full playback queue and progress (call when queue
     /// contents, order, cursor, or mode change).
     fn save_playback_queue(&mut self) {
-        self.last_playback_save = Instant::now();
-        self.queue_dirty = false;
+        self.playback.last_playback_save = Instant::now();
+        self.playback.queue_dirty = false;
         if self.queue.is_empty() {
             if let Err(e) = self.db.clear_playback() {
                 log::warn!("clear playback queue failed: {e}");
@@ -174,16 +175,16 @@ impl AppState {
     /// Persist the playhead and its activity time. Queue edits and shutdown
     /// while paused keep that time intact.
     pub fn save_playback(&mut self) {
-        self.last_playback_save = Instant::now();
+        self.playback.last_playback_save = Instant::now();
         if self.queue.is_empty() {
-            self.queue_dirty = false;
+            self.playback.queue_dirty = false;
             if let Err(e) = self.db.clear_playback() {
                 log::warn!("clear playback failed: {e}");
             }
             return;
         }
         self.record_playing_position();
-        if self.queue_dirty {
+        if self.playback.queue_dirty {
             self.save_playback_queue();
             return;
         }
@@ -207,7 +208,7 @@ impl AppState {
     }
 
     pub fn current_stream_telemetry(&self) -> Option<&StreamSource> {
-        self.current_stream.as_ref()
+        self.playback.current_stream.as_ref()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -227,14 +228,14 @@ impl AppState {
             {
                 self.play_list(&tracks, 0, cx);
             } else {
-                self.autoplay_route = Some(route.clone());
+                self.playback.autoplay_route = Some(route.clone());
             }
             return;
         }
-        if let Some(Load::Ready(page)) = self.pages.get(&route).cloned() {
+        if let Some(Load::Ready(page)) = self.pages.entries.get(&route).cloned() {
             self.play_list(&page.tracks, 0, cx);
         } else {
-            self.autoplay_route = Some(route.clone());
+            self.playback.autoplay_route = Some(route.clone());
             self.ensure_loaded(&route, false, cx);
         }
     }
@@ -257,7 +258,7 @@ impl AppState {
         self.queue
             .replace(tracks.to_vec(), start.min(tracks.len() - 1));
         self.radio = self.radio_for_list(tracks);
-        self.failures = 0;
+        self.playback.failures = 0;
         self.start_current(cx);
     }
 
@@ -266,7 +267,7 @@ impl AppState {
         let Route::Radio(pid) = self.route else {
             return None;
         };
-        let page = self.pages.get(&self.route)?.ready()?;
+        let page = self.pages.entries.get(&self.route)?.ready()?;
         (page.tracks.first().map(|t| &t.key) == tracks.first().map(|t| &t.key)).then_some(
             RadioSession {
                 provider: pid,
@@ -313,8 +314,11 @@ impl AppState {
     /// Keep a station going, or continue a finished queue with similar songs
     /// (when autoplay is on): fetch the next batch shortly before the end.
     fn maybe_extend_queue(&mut self, cx: &mut Events) {
-        if self.radio_fetching
-            || self.radio_retry_at.is_some_and(|t| t > Instant::now())
+        if self.housekeeping.radio_fetching
+            || self
+                .housekeeping
+                .radio_retry_at
+                .is_some_and(|t| t > Instant::now())
             || self.queue.mode() == PlayMode::RepeatOne
         {
             return;
@@ -352,13 +356,13 @@ impl AppState {
         let Some(p) = self.provider(pid) else {
             return;
         };
-        self.radio_fetching = true;
+        self.housekeeping.radio_fetching = true;
         let continuing = self.radio.is_none();
         self.io(
             cx,
             async move { p.radio(seed.as_deref()).await.map(|t| (t, seed)) },
             move |this, res, cx| {
-                this.radio_fetching = false;
+                this.housekeeping.radio_fetching = false;
                 let added = match res {
                     Ok((tracks, seed)) => {
                         let added = this.queue.append(tracks);
@@ -376,9 +380,9 @@ impl AppState {
                     }
                 };
                 if added == 0 {
-                    this.radio_retry_at = Some(Instant::now() + RADIO_RETRY);
+                    this.housekeeping.radio_retry_at = Some(Instant::now() + RADIO_RETRY);
                 } else {
-                    this.radio_retry_at = None;
+                    this.housekeeping.radio_retry_at = None;
                     this.clear_prefetch();
                     this.save_playback_queue();
                     cx.notify();
@@ -400,14 +404,14 @@ impl AppState {
         self.record_playing_position();
         self.queue.replace(tracks.to_vec(), start);
         self.radio = self.radio_for_list(tracks);
-        self.failures = 0;
+        self.playback.failures = 0;
         self.start_current(cx);
     }
 
     pub fn play_queue_index(&mut self, index: usize, cx: &mut Events) {
         self.record_playing_position();
         if self.queue.jump_to(index).is_some() {
-            self.failures = 0;
+            self.playback.failures = 0;
             self.start_current(cx);
         }
     }
@@ -469,35 +473,40 @@ impl AppState {
 
     /// The engine playing the current track.
     pub(super) fn backend(&self) -> &dyn PlaybackBackend {
-        self.backends
+        self.playback
+            .backends
             .iter()
-            .find(|b| b.kind() == self.active_backend)
-            .unwrap_or(&self.backends[0])
+            .find(|b| b.kind() == self.playback.active_backend)
+            .unwrap_or(&self.playback.backends[0])
             .as_ref()
     }
 
     /// The current track plays in an external official player, not Mono's engine.
     pub fn on_official_player(&self) -> bool {
-        self.active_backend != BackendKind::Engine
+        self.playback.active_backend != BackendKind::Engine
     }
 
     fn backend_for(&self, kind: BackendKind) -> Option<Arc<dyn PlaybackBackend>> {
-        self.backends.iter().find(|b| b.kind() == kind).cloned()
+        self.playback
+            .backends
+            .iter()
+            .find(|b| b.kind() == kind)
+            .cloned()
     }
 
     fn stop_playback(&mut self) {
-        self.listening.finish(&self.db, "stopped");
+        self.playback.listening.finish(&self.db, "stopped");
         self.clear_prefetch();
         self.backend().stop();
-        self.current_stream = None;
+        self.playback.current_stream = None;
         self.current_takeover = None;
-        self.bypass_local_takeover = None;
+        self.playback.bypass_local_takeover = None;
         self.current_substitute = None;
-        self.current_substitute_track = None;
-        self.play_token += 1;
-        self.loaded_generation = None;
-        self.position_updated_at_ms = 0;
-        self.expired_position_ms = None;
+        self.playback.current_substitute_track = None;
+        self.playback.play_token += 1;
+        self.playback.loaded_generation = None;
+        self.playback.position_updated_at_ms = 0;
+        self.playback.expired_position_ms = None;
         self.status = Status::default();
         self.lyrics = Load::Idle;
         self.chapters.clear();
@@ -539,18 +548,19 @@ impl AppState {
             PlaybackState::Playing | PlaybackState::Loading => {
                 self.record_playing_position();
                 self.backend().pause();
-                self.listening.pause(&self.db);
+                self.playback.listening.pause(&self.db);
                 self.status.state = PlaybackState::Paused;
                 self.save_playback();
             }
             PlaybackState::Paused => {
                 self.expire_paused_position();
                 // Restored or expired sessions need a new engine load.
-                if self.loaded_generation.is_none() && self.queue.current().is_some() {
+                if self.playback.loaded_generation.is_none() && self.queue.current().is_some() {
                     let at = self.status.position;
                     self.load_current(at, true, LoadKind::Resume, cx);
                 } else if self.status.buffered < 0.999
                     && self
+                        .playback
                         .current_stream
                         .as_ref()
                         .is_some_and(|st| st.expires_within(60_000))
@@ -567,7 +577,8 @@ impl AppState {
             PlaybackState::Idle | PlaybackState::Ended | PlaybackState::Error(_) => {
                 if self.queue.current().is_some() {
                     self.start_current(cx);
-                } else if let Some(Load::Ready(page)) = self.pages.get(&self.route).cloned() {
+                } else if let Some(Load::Ready(page)) = self.pages.entries.get(&self.route).cloned()
+                {
                     self.play_list(&page.tracks, 0, cx);
                 }
             }
@@ -576,9 +587,9 @@ impl AppState {
     }
 
     pub fn seek(&mut self, to: Duration, cx: &mut Events) {
-        if self.loaded_generation.is_some() {
+        if self.playback.loaded_generation.is_some() {
             self.backend().seek(to);
-            self.listening.seek(&self.db);
+            self.playback.listening.seek(&self.db);
         }
         self.status.position = to;
         if self.status.state != PlaybackState::Playing {
@@ -601,7 +612,7 @@ impl AppState {
 
     pub fn set_volume(&mut self, v: f32, cx: &mut Events) {
         self.settings.volume = super::sanitize_volume(v);
-        for b in &self.backends {
+        for b in &self.playback.backends {
             b.set_volume(self.settings.volume);
         }
         self.save_settings();
@@ -624,10 +635,10 @@ impl AppState {
     }
 
     pub(super) fn clear_prefetch(&mut self) {
-        self.prefetched = None;
-        self.prefetching = None;
-        self.queued_next = None;
-        for b in &self.backends {
+        self.playback.prefetched = None;
+        self.playback.prefetching = None;
+        self.playback.queued_next = None;
+        for b in &self.playback.backends {
             b.cancel_prefetch();
             b.clear_next();
         }
@@ -642,7 +653,7 @@ impl AppState {
         if self.current_takeover.is_none() {
             return;
         }
-        self.bypass_local_takeover = Some(track.key.clone());
+        self.playback.bypass_local_takeover = Some(track.key.clone());
         self.current_takeover = None;
         let at = self.status.position;
         let autoplay = self.is_playing();
@@ -683,7 +694,9 @@ impl AppState {
         takeover: Option<LocalTakeoverInfo>,
         cache_key: Option<String>,
     ) {
-        if self.active_backend != BackendKind::Engine || self.sleep == SleepTimer::AfterTrack {
+        if self.playback.active_backend != BackendKind::Engine
+            || self.sleep == SleepTimer::AfterTrack
+        {
             return;
         }
         let Some(backend) = self.backend_for(BackendKind::Engine) else {
@@ -695,7 +708,7 @@ impl AppState {
                 "pre-queued next track into engine (gen {generation}): {}",
                 next.name
             );
-            self.queued_next = Some(QueuedNextTrack {
+            self.playback.queued_next = Some(QueuedNextTrack {
                 track: next,
                 generation,
                 source: info,
@@ -723,15 +736,15 @@ impl AppState {
     }
 
     fn start_current(&mut self, cx: &mut Events) {
-        self.position_updated_at_ms = 0;
-        self.expired_position_ms = None;
+        self.playback.position_updated_at_ms = 0;
+        self.playback.expired_position_ms = None;
         let mut start_at = Duration::ZERO;
         if let Some(saved) = self.saved_track_position() {
             if resume_is_fresh(saved.updated_at_ms, now_ms()) {
-                self.position_updated_at_ms = saved.updated_at_ms;
+                self.playback.position_updated_at_ms = saved.updated_at_ms;
                 start_at = Duration::from_millis(saved.position_ms);
             } else {
-                self.expired_position_ms = Some(saved.position_ms);
+                self.playback.expired_position_ms = Some(saved.position_ms);
             }
         }
         self.load_current(start_at, true, LoadKind::Fresh, cx);
@@ -771,18 +784,18 @@ impl AppState {
         let Some(backend) = self.backend_for(BackendKind::Engine) else {
             return;
         };
-        if self.active_backend != BackendKind::Engine {
+        if self.playback.active_backend != BackendKind::Engine {
             self.backend().stop();
-            self.active_backend = BackendKind::Engine;
+            self.playback.active_backend = BackendKind::Engine;
         }
         let req = self.build_load_request(track, &info, start_at, autoplay, cache_key);
         if self.status.duration.is_zero() && !req.duration.is_zero() {
             self.status.duration = req.duration;
         }
         let generation = backend.load(req);
-        self.current_stream = Some(info);
-        self.loaded_generation = Some(generation);
-        self.failures = 0;
+        self.playback.current_stream = Some(info);
+        self.playback.loaded_generation = Some(generation);
+        self.playback.failures = 0;
     }
 
     /// Hand the track to an official player (Spotify's embed player).
@@ -802,9 +815,9 @@ impl AppState {
             ));
             return;
         };
-        if self.active_backend != d.backend {
+        if self.playback.active_backend != d.backend {
             self.backend().stop();
-            self.active_backend = d.backend;
+            self.playback.active_backend = d.backend;
         }
         self.stream_quality = None;
         let generation = backend.load(LoadRequest {
@@ -826,9 +839,9 @@ impl AppState {
             decrypt: None,
             body_offset: 0,
         });
-        self.current_stream = None;
-        self.loaded_generation = Some(generation);
-        self.failures = 0;
+        self.playback.current_stream = None;
+        self.playback.loaded_generation = Some(generation);
+        self.playback.failures = 0;
     }
 
     /// Resolve and load the current track. `QualitySwitch`, `Refresh`, and
@@ -844,18 +857,18 @@ impl AppState {
             return;
         };
         if kind == LoadKind::Fresh {
-            self.listening.finish(&self.db, "skipped");
+            self.playback.listening.finish(&self.db, "skipped");
             self.current_substitute = None;
-            self.current_substitute_track = None;
+            self.playback.current_substitute_track = None;
         } else {
-            self.listening.reset_sample();
+            self.playback.listening.reset_sample();
         }
-        self.play_token += 1;
-        let token = self.play_token;
-        self.loaded_generation = None;
-        self.prefetching = None;
-        self.queued_next = None;
-        for b in &self.backends {
+        self.playback.play_token += 1;
+        let token = self.playback.play_token;
+        self.playback.loaded_generation = None;
+        self.playback.prefetching = None;
+        self.playback.queued_next = None;
+        for b in &self.playback.backends {
             b.clear_next();
         }
         // Optimistic: show the new track immediately.
@@ -868,9 +881,9 @@ impl AppState {
             ..Default::default()
         };
         if kind == LoadKind::Fresh {
-            self.stream_refreshed = false;
+            self.playback.stream_refreshed = false;
             self.current_takeover = None;
-            self.bypass_local_takeover = None;
+            self.playback.bypass_local_takeover = None;
             self.lyrics = Load::Loading;
             self.chapters.clear();
             if self.now_tab == NowTab::Chapters {
@@ -897,11 +910,12 @@ impl AppState {
             return;
         }
 
-        let use_substitute = kind != LoadKind::Fresh && self.current_substitute_track.is_some();
+        let use_substitute =
+            kind != LoadKind::Fresh && self.playback.current_substitute_track.is_some();
         // Fast path 0: transparent local lossless auto-takeover for online tracks.
         if !use_substitute
             && kind != LoadKind::QualitySwitch
-            && self.bypass_local_takeover.as_ref() != Some(&track.key)
+            && self.playback.bypass_local_takeover.as_ref() != Some(&track.key)
             && let Some((local_source, takeover)) = self.try_local_takeover(&track)
         {
             log::info!(
@@ -952,10 +966,10 @@ impl AppState {
         // Fast path 2: next-track prefetch already resolved URL & buffered opening bytes.
         let matching_prefetch = (!use_substitute && kind != LoadKind::Refresh)
             .then(|| {
-                if self.prefetched.as_ref().is_some_and(|p| {
+                if self.playback.prefetched.as_ref().is_some_and(|p| {
                     p.key == (track.key.clone(), quality) && !p.source.expires_within(30_000)
                 }) {
-                    self.prefetched.take()
+                    self.playback.prefetched.take()
                 } else {
                     None
                 }
@@ -975,7 +989,10 @@ impl AppState {
         self.clear_prefetch();
 
         let stream_track = if use_substitute {
-            self.current_substitute_track.as_ref().unwrap_or(&track)
+            self.playback
+                .current_substitute_track
+                .as_ref()
+                .unwrap_or(&track)
         } else {
             &track
         };
@@ -999,7 +1016,7 @@ impl AppState {
             async move { p2.stream(&id, quality).await },
             move |this, res, cx| {
                 let track = track_meta;
-                if this.play_token != token {
+                if this.playback.play_token != token {
                     return;
                 }
                 let info = match res {
@@ -1041,13 +1058,13 @@ impl AppState {
     }
 
     fn on_stream_failed(&mut self, track: &Track, error: String, kind: LoadKind, cx: &mut Events) {
-        self.listening.finish(&self.db, "error");
+        self.playback.listening.finish(&self.db, "error");
         self.status.state = PlaybackState::Error(error.clone());
         cx.emit(AppEvent::Error(
             t!("state.track_play_failed", name = track.name, error = error).into_owned(),
         ));
-        self.failures += 1;
-        if kind == LoadKind::Fresh && self.failures < 3 && self.queue.len() > 1 {
+        self.playback.failures += 1;
+        if kind == LoadKind::Fresh && self.playback.failures < 3 && self.queue.len() > 1 {
             self.next(cx);
         }
     }
@@ -1083,7 +1100,7 @@ impl AppState {
             cx,
             async move { anyhow::Ok(find_substitute(&target, candidates, quality).await) },
             move |this, found, cx| {
-                if this.play_token != token {
+                if this.playback.play_token != token {
                     return;
                 }
                 let Some((alt, route)) = found.ok().flatten() else {
@@ -1097,7 +1114,7 @@ impl AppState {
                     track.key.provider.name()
                 );
                 this.current_substitute = Some((alt.key.provider, fallback.is_ok()));
-                this.current_substitute_track = Some(alt);
+                this.playback.current_substitute_track = Some(alt);
                 match route {
                     // No disk cache: the cache key names the original platform.
                     PlaybackRoute::Stream(info) => this.load_into_engine(
@@ -1141,7 +1158,7 @@ impl AppState {
 
     fn maybe_prefetch_next(&mut self, cx: &mut Events) {
         if self.status.state != PlaybackState::Playing
-            || self.active_backend != BackendKind::Engine
+            || self.playback.active_backend != BackendKind::Engine
             || self.sleep == SleepTimer::AfterTrack
         {
             return;
@@ -1162,6 +1179,7 @@ impl AppState {
             return;
         };
         if self
+            .playback
             .queued_next
             .as_ref()
             .is_some_and(|q| q.track.key == next.key)
@@ -1179,23 +1197,23 @@ impl AppState {
 
         // Fast path B: local track (resolve and hand straight to engine for true gapless/crossfade).
         if next.key.provider == ProviderId::Local {
-            if self.prefetching.as_ref() == Some(&key) {
+            if self.playback.prefetching.as_ref() == Some(&key) {
                 return;
             }
             let Some(p) = self.provider(ProviderId::Local) else {
                 return;
             };
-            self.prefetching = Some(key.clone());
+            self.playback.prefetching = Some(key.clone());
             let id = next.id().to_string();
             let next_track = next.clone();
             self.io(
                 cx,
                 async move { p.stream(&id, quality).await },
                 move |this, res, _| {
-                    if this.prefetching.as_ref() != Some(&key) {
+                    if this.playback.prefetching.as_ref() != Some(&key) {
                         return;
                     }
-                    this.prefetching = None;
+                    this.playback.prefetching = None;
                     if let Ok(PlaybackRoute::Stream(info)) = res {
                         this.queue_next_into_engine(next_track, info, None, None);
                     }
@@ -1230,6 +1248,7 @@ impl AppState {
 
         // Fast path D: already resolved & prefetched URL -> queue it into engine now.
         if let Some(pre) = self
+            .playback
             .prefetched
             .as_ref()
             .filter(|p| p.key == key && !p.source.expires_within(60_000))
@@ -1240,14 +1259,14 @@ impl AppState {
             return;
         }
 
-        if self.prefetching.as_ref() == Some(&key) {
+        if self.playback.prefetching.as_ref() == Some(&key) {
             return;
         }
         let Some(p) = self.provider(next.key.provider) else {
             return;
         };
 
-        self.prefetching = Some(key.clone());
+        self.playback.prefetching = Some(key.clone());
         let id = next.id().to_string();
         let next_dur = next.duration_ms;
         let next_track = next.clone();
@@ -1255,10 +1274,10 @@ impl AppState {
             cx,
             async move { p.stream(&id, quality).await },
             move |this, res, _| {
-                if this.prefetching.as_ref() != Some(&key) {
+                if this.playback.prefetching.as_ref() != Some(&key) {
                     return;
                 }
-                this.prefetching = None;
+                this.playback.prefetching = None;
                 let Ok(PlaybackRoute::Stream(info)) = res else {
                     return;
                 };
@@ -1291,7 +1310,7 @@ impl AppState {
                     });
                 }
                 let ck_opt = Some(ck.clone());
-                this.prefetched = Some(PrefetchedStream {
+                this.playback.prefetched = Some(PrefetchedStream {
                     key,
                     cache_key: ck,
                     source: info.clone(),
@@ -1346,7 +1365,7 @@ impl AppState {
         if self.expire_paused_position() {
             cx.notify();
         }
-        let Some(generation) = self.loaded_generation else {
+        let Some(generation) = self.playback.loaded_generation else {
             let st = self.backend().status();
             let dev_changed = st.output_device != self.status.output_device;
             let sp_changed = st.signal_path != self.status.signal_path;
@@ -1377,21 +1396,22 @@ impl AppState {
                 } if g == generation => {
                     let stale = expired
                         || self
+                            .playback
                             .current_stream
                             .as_ref()
                             .is_some_and(|st| st.expires_within(0));
-                    if stale && !self.stream_refreshed {
+                    if stale && !self.playback.stream_refreshed {
                         // Signed URL expired: get a new one, keep the position.
                         log::info!("stream URL expired, refreshing: {error}");
-                        self.stream_refreshed = true;
+                        self.playback.stream_refreshed = true;
                         let at = self.status.position;
                         let autoplay = self.status.state != PlaybackState::Paused;
                         self.load_current(at, autoplay, LoadKind::Refresh, cx);
                         return;
                     }
-                    self.listening.finish(&self.db, "error");
+                    self.playback.listening.finish(&self.db, "error");
                     self.status.state = PlaybackState::Error(error.clone());
-                    self.loaded_generation = None;
+                    self.playback.loaded_generation = None;
                     cx.emit(AppEvent::Error(error));
                     cx.notify();
                     return;
@@ -1401,31 +1421,32 @@ impl AppState {
         }
         if let Some(next_gen) = transitioned_to
             && self
+                .playback
                 .queued_next
                 .as_ref()
                 .is_some_and(|q| q.generation == next_gen)
         {
-            let queued = self.queued_next.take().unwrap();
-            self.listening.finish(&self.db, "ended");
+            let queued = self.playback.queued_next.take().unwrap();
+            self.playback.listening.finish(&self.db, "ended");
             self.clear_current_position();
             self.queue.advance(true);
-            self.position_updated_at_ms = 0;
-            self.expired_position_ms = self
+            self.playback.position_updated_at_ms = 0;
+            self.playback.expired_position_ms = self
                 .saved_track_position()
                 .filter(|saved| !resume_is_fresh(saved.updated_at_ms, now_ms()))
                 .map(|saved| saved.position_ms);
             self.current_substitute = None;
-            self.current_substitute_track = None;
-            self.play_token += 1;
-            let token = self.play_token;
-            self.loaded_generation = Some(next_gen);
-            self.stream_refreshed = false;
+            self.playback.current_substitute_track = None;
+            self.playback.play_token += 1;
+            let token = self.playback.play_token;
+            self.playback.loaded_generation = Some(next_gen);
+            self.playback.stream_refreshed = false;
             self.stream_quality = queued.source.quality;
-            self.current_stream = Some(queued.source);
+            self.playback.current_stream = Some(queued.source);
             self.current_takeover = queued.takeover;
-            self.bypass_local_takeover = None;
-            self.prefetched = None;
-            self.prefetching = None;
+            self.playback.bypass_local_takeover = None;
+            self.playback.prefetched = None;
+            self.playback.prefetching = None;
             self.lyrics = Load::Loading;
             self.chapters.clear();
             if self.now_tab == NowTab::Chapters {
@@ -1439,7 +1460,8 @@ impl AppState {
             let s = self.backend().status();
             let prev_dev = self.status.output_device.clone();
             self.status = s;
-            self.listening
+            self.playback
+                .listening
                 .observe(&self.db, &queued.track, &self.status);
             if self.status.duration.is_zero() && queued.track.duration_ms > 0 {
                 self.status.duration = Duration::from_millis(queued.track.duration_ms);
@@ -1452,7 +1474,7 @@ impl AppState {
             return;
         }
         if ended {
-            self.listening.finish(&self.db, "ended");
+            self.playback.listening.finish(&self.db, "ended");
         }
         if ended && self.sleep == SleepTimer::AfterTrack {
             // Sleep timer "after this track": stop instead of advancing.
@@ -1481,7 +1503,7 @@ impl AppState {
             return;
         }
         if let Some(track) = self.queue.current() {
-            self.listening.observe(&self.db, track, &s);
+            self.playback.listening.observe(&self.db, track, &s);
         }
         let dev_changed = s.output_device != self.status.output_device;
         let changed = s.state != self.status.state
@@ -1504,7 +1526,7 @@ impl AppState {
         if self.status.state == PlaybackState::Playing {
             self.maybe_extend_queue(cx);
             self.maybe_prefetch_next(cx);
-            if self.last_playback_save.elapsed() >= PLAYBACK_SAVE_INTERVAL {
+            if self.playback.last_playback_save.elapsed() >= PLAYBACK_SAVE_INTERVAL {
                 self.save_playback();
             }
         }

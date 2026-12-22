@@ -22,7 +22,7 @@ impl AppState {
                 cx,
                 async move { p2.track_like_count(&id).await },
                 move |this, res, _| {
-                    if this.play_token == token {
+                    if this.playback.play_token == token {
                         this.like_count = res.ok().map(|(_, desc)| desc);
                     }
                 },
@@ -41,7 +41,7 @@ impl AppState {
             cx,
             async move { p.comments(&id, 0, 30).await },
             move |this, res, _| {
-                if this.play_token == token {
+                if this.playback.play_token == token {
                     this.comments = match res {
                         Ok(page) => Load::Ready(page),
                         Err(e) => Load::Failed(e.to_string()),
@@ -64,14 +64,14 @@ impl AppState {
         };
         self.comments_loading_more = true;
         let offset = page.comments.len() as u32;
-        let token = self.play_token;
+        let token = self.playback.play_token;
         let id = track.id().to_string();
         self.io(
             cx,
             async move { p.comments(&id, offset, 30).await },
             move |this, res, cx| {
                 this.comments_loading_more = false;
-                if this.play_token != token {
+                if this.playback.play_token != token {
                     return;
                 }
                 match (res, &mut this.comments) {
@@ -184,14 +184,14 @@ impl AppState {
         let Some(p) = self.provider(track.key.provider) else {
             return false;
         };
-        let token = self.play_token;
+        let token = self.playback.play_token;
         let id = track.id().to_string();
         self.io(
             cx,
             async move { p.post_comment(&id, &content).await },
             move |this, res, cx| match res {
                 Ok(comment) => {
-                    if this.play_token == token
+                    if this.playback.play_token == token
                         && let Load::Ready(page) = &mut this.comments
                     {
                         page.comments.insert(0, comment);

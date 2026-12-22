@@ -246,3 +246,90 @@ pub fn serialize_lyrics_lrc(lyrics: &Lyrics) -> (String, Option<String>) {
     let tr_opt = (!tr.is_empty()).then_some(tr);
     (lrc, tr_opt)
 }
+
+#[cfg(test)]
+mod tests {
+    use mono_core::{Album, Artist, Lyrics, ProviderId, Track, TrackKey};
+
+    use super::{
+        pick_best_online_match, pick_lyric_fallback, pick_strict_lyric_match, serialize_lyrics_lrc,
+    };
+
+    fn track(id: &str, name: &str, artist: &str, duration_ms: u64) -> Track {
+        Track {
+            key: TrackKey {
+                provider: ProviderId::NetEase,
+                id: id.into(),
+            },
+            name: name.into(),
+            alias: None,
+            artists: if artist.is_empty() {
+                Vec::new()
+            } else {
+                vec![Artist {
+                    id: String::new(),
+                    name: artist.into(),
+                }]
+            },
+            album: Album {
+                id: String::new(),
+                name: String::new(),
+                cover_url: None,
+            },
+            duration_ms,
+            vip: false,
+        }
+    }
+
+    #[test]
+    fn strict_lyric_match_rejects_version_mismatch_and_duration_drift() {
+        let target = track("0", "晴天", "周杰伦", 269_000);
+        let candidates = vec![
+            track("1", "晴天 (Live)", "周杰伦", 269_000),
+            track("2", "晴天 (伴奏)", "周杰伦", 269_000),
+            track("3", "晴天 (Remix)", "周杰伦", 269_000),
+            track("4", "晴天", "周杰伦", 280_000), // > 5s drift
+            track("5", "晴天", "周杰伦", 271_000), // 2s drift
+            track("6", "晴天", "周杰伦", 269_200), // 0.2s drift (best)
+        ];
+        let matched = pick_strict_lyric_match(&target, &candidates).expect("should match");
+        assert_eq!(matched.id(), "6");
+    }
+
+    #[test]
+    fn lyric_fallback_accepts_same_title_within_2s_when_artist_script_differs() {
+        let target = track("0", "Mojito", "Jay Chou", 185_000);
+        let far = vec![track("1", "Mojito", "周杰伦", 188_000)];
+        assert!(pick_strict_lyric_match(&target, &far).is_none());
+        assert!(pick_lyric_fallback(&target, &far).is_none());
+
+        let close = vec![track("2", "Mojito", "周杰伦", 186_500)];
+        let matched = pick_lyric_fallback(&target, &close).expect("fallback within 2s");
+        assert_eq!(matched.id(), "2");
+
+        let zero_dur = track("0", "Mojito", "Jay Chou", 0);
+        assert!(pick_lyric_fallback(&zero_dur, &close).is_none());
+    }
+
+    #[test]
+    fn best_online_match_prefers_exact_title_artist_and_duration() {
+        let local = track("l1", "Yellow", "Coldplay", 266_000);
+        let candidates = vec![
+            track("c1", "Yellow Submarine", "The Beatles", 160_000),
+            track("c2", "Yellow", "Coldplay", 267_000),
+        ];
+        let best = pick_best_online_match(&local, &candidates).expect("match");
+        assert_eq!(best.id(), "c2");
+    }
+
+    #[test]
+    fn serialize_lyrics_lrc_formats_timestamps_and_translations() {
+        let lyrics = Lyrics::from_lrc(
+            "[01:05.23]First line\n[02:00.05]Second line",
+            Some("[01:05.23]第一行"),
+        );
+        let (lrc, tr) = serialize_lyrics_lrc(&lyrics);
+        assert_eq!(lrc, "[01:05.23]First line\n[02:00.05]Second line\n");
+        assert_eq!(tr.as_deref(), Some("[01:05.23]第一行\n"));
+    }
+}

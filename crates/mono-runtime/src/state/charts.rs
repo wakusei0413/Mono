@@ -31,21 +31,22 @@ impl AppState {
     }
 
     pub fn chart_list(&self, pid: ProviderId) -> Load<Vec<ChartSummary>> {
-        self.chart_lists.get(&pid).cloned().unwrap_or(Load::Idle)
+        self.charts.lists.get(&pid).cloned().unwrap_or(Load::Idle)
     }
 
     pub fn selected_chart_id(&self, pid: ProviderId) -> Option<String> {
-        if let Some(id) = self.chart_selected.get(&pid) {
+        if let Some(id) = self.charts.selected.get(&pid) {
             return Some(id.clone());
         }
-        if let Some(Load::Ready(list)) = self.chart_lists.get(&pid) {
+        if let Some(Load::Ready(list)) = self.charts.lists.get(&pid) {
             return list.first().map(|c| c.id.clone());
         }
         None
     }
 
     pub fn chart_detail(&self, pid: ProviderId, id: &str) -> Load<Arc<Chart>> {
-        self.chart_details
+        self.charts
+            .details
             .get(&(pid, id.to_string()))
             .cloned()
             .unwrap_or(Load::Idle)
@@ -60,7 +61,7 @@ impl AppState {
     }
 
     pub fn select_chart(&mut self, pid: ProviderId, chart_id: String, cx: &mut Events) {
-        self.chart_selected.insert(pid, chart_id.clone());
+        self.charts.selected.insert(pid, chart_id.clone());
         self.load_chart_detail(pid, chart_id, false, cx);
         cx.notify();
     }
@@ -82,38 +83,40 @@ impl AppState {
             return;
         }
         // Hydrate from SQLite so switching platforms shows immediately.
-        if !matches!(self.chart_lists.get(&pid), Some(Load::Ready(_)))
+        if !matches!(self.charts.lists.get(&pid), Some(Load::Ready(_)))
             && let Some(cached) = self.db.load_collection::<Vec<ChartSummary>>(pid, "charts")
             && !cached.is_empty()
         {
             let pick = self
-                .chart_selected
+                .charts
+                .selected
                 .get(&pid)
                 .cloned()
                 .filter(|id| cached.iter().any(|c| c.id == *id))
                 .or_else(|| cached.first().map(|c| c.id.clone()));
-            self.chart_lists.insert(pid, Load::Ready(cached));
+            self.charts.lists.insert(pid, Load::Ready(cached));
             if let Some(id) = pick {
-                self.chart_selected.insert(pid, id.clone());
+                self.charts.selected.insert(pid, id.clone());
                 self.load_chart_detail(pid, id, false, cx);
             }
         }
         let is_fresh = self
-            .chart_lists_loaded_at
+            .charts
+            .lists_loaded_at
             .get(&pid)
             .is_some_and(|t| t.elapsed() < CHART_FRESH);
         if !force
-            && (matches!(self.chart_lists.get(&pid), Some(Load::Loading))
-                || (is_fresh && matches!(self.chart_lists.get(&pid), Some(Load::Ready(_)))))
+            && (matches!(self.charts.lists.get(&pid), Some(Load::Loading))
+                || (is_fresh && matches!(self.charts.lists.get(&pid), Some(Load::Ready(_)))))
         {
             if let Some(id) = self.selected_chart_id(pid) {
                 self.load_chart_detail(pid, id, false, cx);
             }
             return;
         }
-        let had = matches!(self.chart_lists.get(&pid), Some(Load::Ready(_)));
+        let had = matches!(self.charts.lists.get(&pid), Some(Load::Ready(_)));
         if !had {
-            self.chart_lists.insert(pid, Load::Loading);
+            self.charts.lists.insert(pid, Load::Loading);
         }
         self.io(
             cx,
@@ -121,22 +124,23 @@ impl AppState {
             move |this, res, cx| match res {
                 Ok(list) => {
                     let _ = this.db.save_collection(pid, "charts", &list);
-                    this.chart_lists_loaded_at.insert(pid, Instant::now());
+                    this.charts.lists_loaded_at.insert(pid, Instant::now());
                     let pick = this
-                        .chart_selected
+                        .charts
+                        .selected
                         .get(&pid)
                         .cloned()
                         .filter(|id| list.iter().any(|c| c.id == *id))
                         .or_else(|| list.first().map(|c| c.id.clone()));
-                    this.chart_lists.insert(pid, Load::Ready(list));
+                    this.charts.lists.insert(pid, Load::Ready(list));
                     if let Some(id) = pick {
-                        this.chart_selected.insert(pid, id.clone());
+                        this.charts.selected.insert(pid, id.clone());
                         this.load_chart_detail(pid, id, force, cx);
                     }
                 }
-                Err(_) if had && matches!(this.chart_lists.get(&pid), Some(Load::Ready(_))) => {}
+                Err(_) if had && matches!(this.charts.lists.get(&pid), Some(Load::Ready(_))) => {}
                 Err(e) => {
-                    this.chart_lists.insert(pid, Load::Failed(e.to_string()));
+                    this.charts.lists.insert(pid, Load::Failed(e.to_string()));
                 }
             },
         );
@@ -150,27 +154,29 @@ impl AppState {
         let key = (pid, id.clone());
         let cache_key = format!("chart_detail:{}:{}", pid.key(), id);
 
-        if !self.chart_details.contains_key(&key)
+        if !self.charts.details.contains_key(&key)
             && let Some((cached, _)) = self.db.load_page::<Chart>(&cache_key)
         {
-            self.chart_details
+            self.charts
+                .details
                 .insert(key.clone(), Load::Ready(Arc::new(cached)));
             self.prune_charts();
         }
 
         let is_fresh = self
-            .chart_loaded_at
+            .charts
+            .loaded_at
             .get(&key)
             .is_some_and(|t| t.elapsed() < CHART_FRESH);
         if !force
-            && (matches!(self.chart_details.get(&key), Some(Load::Loading))
-                || (is_fresh && matches!(self.chart_details.get(&key), Some(Load::Ready(_)))))
+            && (matches!(self.charts.details.get(&key), Some(Load::Loading))
+                || (is_fresh && matches!(self.charts.details.get(&key), Some(Load::Ready(_)))))
         {
             return;
         }
-        let had = matches!(self.chart_details.get(&key), Some(Load::Ready(_)));
+        let had = matches!(self.charts.details.get(&key), Some(Load::Ready(_)));
         if !had {
-            self.chart_details.insert(key.clone(), Load::Loading);
+            self.charts.details.insert(key.clone(), Load::Loading);
         }
         self.io(
             cx,
@@ -179,20 +185,20 @@ impl AppState {
                 Ok(chart) => {
                     let chart = Arc::new(chart);
                     let _ = this.db.save_page(&cache_key, pid, &*chart);
-                    this.chart_loaded_at.insert(key.clone(), Instant::now());
-                    this.chart_details.insert(key, Load::Ready(chart));
+                    this.charts.loaded_at.insert(key.clone(), Instant::now());
+                    this.charts.details.insert(key, Load::Ready(chart));
                     this.prune_charts();
                 }
-                Err(_) if had && matches!(this.chart_details.get(&key), Some(Load::Ready(_))) => {}
+                Err(_) if had && matches!(this.charts.details.get(&key), Some(Load::Ready(_))) => {}
                 Err(e) => {
-                    this.chart_details.insert(key, Load::Failed(e.to_string()));
+                    this.charts.details.insert(key, Load::Failed(e.to_string()));
                 }
             },
         );
     }
 
     pub fn play_chart(&mut self, pid: ProviderId, id: &str, index: usize, cx: &mut Events) {
-        if let Some(Load::Ready(chart)) = self.chart_details.get(&(pid, id.to_string())) {
+        if let Some(Load::Ready(chart)) = self.charts.details.get(&(pid, id.to_string())) {
             let tracks: Vec<Track> = chart.entries.iter().map(|e| e.track.clone()).collect();
             if !tracks.is_empty() {
                 self.play_list(&tracks, index.min(tracks.len() - 1), cx);
@@ -201,7 +207,7 @@ impl AppState {
     }
 
     pub fn shuffle_chart(&mut self, pid: ProviderId, id: &str, cx: &mut Events) {
-        if let Some(Load::Ready(chart)) = self.chart_details.get(&(pid, id.to_string())) {
+        if let Some(Load::Ready(chart)) = self.charts.details.get(&(pid, id.to_string())) {
             let tracks: Vec<Track> = chart.entries.iter().map(|e| e.track.clone()).collect();
             if !tracks.is_empty() {
                 self.play_shuffled(&tracks, cx);
