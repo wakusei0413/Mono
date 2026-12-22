@@ -7,7 +7,7 @@ This directory isolates **all** Windows 7 SP1 (NT 6.1) compatibility code so tha
 ## What lives here
 
 1. **`fetch_yy_thunks.ps1` + `cache/YY_Thunks_for_Win7.obj` (gitignored)**
-   - Links official MIT-licensed [YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks) (`v1.2.3`) via `apps/mono-desktop/build.rs`.
+   - Links official MIT-licensed [YY-Thunks](https://github.com/Chuyu-Team/YY-Thunks) (`v1.2.3`) via `yy_thunks.rs`, shared by the `mono-desktop` and `mono-cli` build scripts.
    - Polyfills Win8/Win10+ APIs statically referenced by Rust `std` and crates (`WaitOnAddress`, `WakeByAddress*`, `ProcessPrng`, `GetSystemTimePreciseAsFileTime`, `combase.dll`, `RoGetActivationFactory`, etc.) down to Windows 7 SP1.
 2. **`gpui-pre-windows/`** (patched via `[patch.crates-io]` in root `Cargo.toml`)
    - `src/win7_compat.rs`: Dynamic `GetProcAddress` wrappers for `GetDpiForWindow`, `GetSystemMetricsForDpi`, `GetDpiForMonitor`, `RegisterSuspendResumeNotification`, `UnregisterSuspendResumeNotification`, `GetPointerType`, and `dcomp.dll!DCompositionCreateDevice`.
