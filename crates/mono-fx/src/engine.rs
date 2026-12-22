@@ -90,19 +90,54 @@ pub(crate) fn create_fullscreen_pipeline(
 }
 
 fn create_engine() -> Option<WgpuFxEngine> {
+    // The FX engine is opportunistic (the UI has complete CPU fallbacks), so a
+    // panic in wgpu or a shader/pipeline validation failure must never take
+    // down the desktop process.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(create_engine_inner)) {
+        Ok(engine) => engine,
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            log::error!("wgpu FX engine initialization failed: {message}");
+            None
+        }
+    }
+}
+
+fn instance_backends() -> wgpu::Backends {
+    #[cfg(all(test, windows))]
+    {
+        // CI registers SwiftShader's Vulkan ICD for the Windows GPU tests.
+        wgpu::Backends::VULKAN
+    }
+    #[cfg(all(not(test), windows))]
+    {
+        // Do NOT enable Vulkan on Windows: wgpu initializes every requested
+        // backend inside the process, and older Intel/AMD Vulkan ICDs
+        // (e.g. Intel HD Graphics 620) can crash or misbehave right after
+        // startup, killing the whole app without a Rust panic. Direct3D 12
+        // ships with Windows 10+ and avoids loading third-party Vulkan ICDs.
+        wgpu::Backends::DX12
+    }
+    #[cfg(not(windows))]
+    {
+        wgpu::Backends::all()
+    }
+}
+
+fn create_engine_inner() -> Option<WgpuFxEngine> {
     #[cfg(windows)]
     if std::env::var("MONO_FORCE_WARP").is_ok_and(|value| value == "1") {
         return None;
     }
-    #[cfg(all(test, windows))]
+    let backends = instance_backends();
     let descriptor = wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     };
-    #[cfg(all(test, not(windows)))]
-    let descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    #[cfg(not(test))]
-    let descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     let instance = wgpu::Instance::new(descriptor);
 
     let adapter = pollster::block_on(async {
@@ -113,16 +148,22 @@ fn create_engine() -> Option<WgpuFxEngine> {
                 compatible_surface: None,
                 ..Default::default()
             })
-            .await;
-        if let Ok(adapter) = &primary
-            && adapter.get_info().device_type != wgpu::DeviceType::Cpu
+            .await
+            .ok();
+        // Tests (SwiftShader) and non-Windows desktops may legitimately use a
+        // software adapter. On Windows production builds WARP/Basic Render
+        // Driver is rejected because DX12 shader translation on WARP has known
+        // driver/validation failures; the CPU visual fallback is safer.
+        let allow_software = cfg!(any(test, not(windows)));
+        if let Some(adapter) = &primary
+            && (allow_software || adapter.get_info().device_type != wgpu::DeviceType::Cpu)
         {
             return Some(adapter.clone());
         }
         // A backend can return a software adapter even for a non-fallback
         // request. Check the other enabled backends before accepting it.
         if let Some(hardware) = instance
-            .enumerate_adapters(wgpu::Backends::all())
+            .enumerate_adapters(backends)
             .await
             .into_iter()
             .filter(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
@@ -130,18 +171,25 @@ fn create_engine() -> Option<WgpuFxEngine> {
         {
             return Some(hardware);
         }
-        if let Ok(adapter) = primary {
-            return Some(adapter);
+        if allow_software {
+            return primary.or(instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    force_fallback_adapter: true,
+                    compatible_surface: None,
+                    ..Default::default()
+                })
+                .await
+                .ok());
         }
-        instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: true,
-                compatible_surface: None,
-                ..Default::default()
-            })
-            .await
-            .ok()
+        match primary {
+            Some(adapter) => log::info!(
+                "GPU FX disabled: only a software adapter is available ({:?})",
+                adapter.get_info()
+            ),
+            None => log::warn!("GPU FX disabled: no hardware GPU adapter (backends={backends:?})"),
+        }
+        None
     })?;
     #[cfg(test)]
     eprintln!("GPU test adapter: {:?}", adapter.get_info());
@@ -175,6 +223,14 @@ fn create_engine() -> Option<WgpuFxEngine> {
     }))
     .ok()?;
 
+    // wgpu's default uncaptured-error handler panics. This runs on a GPUI
+    // background executor thread, where a panic can abort the task/executor;
+    // install a logging handler instead and validate startup pipelines below.
+    let handler: std::sync::Arc<dyn wgpu::UncapturedErrorHandler> =
+        std::sync::Arc::new(|error| log::error!("wgpu FX uncaptured error: {error}"));
+    device.on_uncaptured_error(handler);
+    let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
     log::info!(
         "initialized wgpu WGSL shader FX engine (adapter={}, backend={:?}, type={:?})",
         info.name,
@@ -202,6 +258,15 @@ fn create_engine() -> Option<WgpuFxEngine> {
         has_ts,
     );
     let lyrics = create_lyrics_pipeline(&device);
+
+    if let Some(error) = pollster::block_on(error_scope.pop()) {
+        log::error!(
+            "wgpu FX shader/pipeline validation failed on {} ({:?}): {error}",
+            info.name,
+            info.backend
+        );
+        return None;
+    }
 
     Some(WgpuFxEngine {
         device,
