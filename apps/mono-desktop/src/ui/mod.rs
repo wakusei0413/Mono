@@ -61,6 +61,7 @@ actions!(
         GoBack,
         ToggleFullscreen,
         FocusSearch,
+        FocusSettingsSearch,
         OpenSettings,
         CloseSettings,
         CloseAccounts,
@@ -79,6 +80,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-left", GoBack, Some("MonoApp")),
         KeyBinding::new("f11", ToggleFullscreen, Some("MonoApp")),
         KeyBinding::new("ctrl-f", FocusSearch, Some("MonoApp")),
+        KeyBinding::new("ctrl-f", FocusSettingsSearch, Some("SettingsWindow")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("MonoApp")),
         KeyBinding::new("ctrl-q", QuitApp, Some("MonoApp")),
         KeyBinding::new("ctrl-w", CloseSettings, Some("SettingsWindow")),
@@ -698,8 +700,12 @@ impl MonoApp {
             let _ = app_weak.update(cx, |this, cx| this.open_accounts_window(cx));
         });
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(820.), px(700.)), cx)),
-            window_min_size: Some(size(px(640.), px(520.))),
+            window_bounds: Some(WindowBounds::centered(
+                None,
+                size(px(1020.), px(740.)),
+                cx,
+            )),
+            window_min_size: Some(size(px(760.), px(560.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("Mono - {}", t!("settings.title")).into()),
                 ..gpui_kit::component::TitleBar::title_bar_options()

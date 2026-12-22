@@ -7,6 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Selectable as _, Sizable as _, StyledExt as _, TitleBar,
@@ -14,17 +15,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_audio::{EQ_PRESETS, OutputMode};
+use mono_audio::{DEFAULT_CACHE_LIMIT_MB, EQ_PRESETS, OutputMode};
 use mono_core::{ProviderId, Quality, ReplayGainMode};
 use rust_i18n::t;
 
 use crate::i18n::Language;
 use crate::state::{AppEvent, AppState};
-use crate::theme::AppearanceMode;
+use crate::theme::{AppearanceMode, MonoTheme};
 use crate::updater::{UpdateChannel, UpdateStatus};
 
 use super::widgets::{lucide, mono_logo, sz};
-use super::{CloseSettings, MonoApp};
+use super::{CloseSettings, FocusSettingsSearch, MonoApp};
 
 const SCALES: [(f32, &str); 5] = [
     (0.9, "90%"),
@@ -34,14 +35,152 @@ const SCALES: [(f32, &str); 5] = [
     (1.375, "137%"),
 ];
 
-fn section(title: &str, hint: Option<&str>, cx: &App) -> Div {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPage {
+    General,
+    Appearance,
+    Playback,
+    Equalizer,
+    Sources,
+    Desktop,
+    About,
+}
+
+impl SettingsPage {
+    const ALL: [Self; 7] = [
+        Self::General,
+        Self::Appearance,
+        Self::Playback,
+        Self::Equalizer,
+        Self::Sources,
+        Self::Desktop,
+        Self::About,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            Self::Appearance => "appearance",
+            Self::Playback => "playback",
+            Self::Equalizer => "equalizer",
+            Self::Sources => "sources",
+            Self::Desktop => "desktop",
+            Self::About => "about",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::General => "settings-2",
+            Self::Appearance => "palette",
+            Self::Playback => "volume-2",
+            Self::Equalizer => "sliders-horizontal",
+            Self::Sources => "library",
+            Self::Desktop => "keyboard",
+            Self::About => "info",
+        }
+    }
+
+    fn title(self) -> String {
+        match self {
+            Self::General => t!("settings.page_general").into_owned(),
+            Self::Appearance => t!("settings.page_appearance").into_owned(),
+            Self::Playback => t!("settings.page_playback").into_owned(),
+            Self::Equalizer => t!("settings.page_equalizer").into_owned(),
+            Self::Sources => t!("settings.page_sources").into_owned(),
+            Self::Desktop => t!("settings.desktop").into_owned(),
+            Self::About => t!("settings.about").into_owned(),
+        }
+    }
+
+    fn hint(self) -> String {
+        match self {
+            Self::General => t!("settings.page_general_hint").into_owned(),
+            Self::Appearance => t!("settings.page_appearance_hint").into_owned(),
+            Self::Playback => t!("settings.page_playback_hint").into_owned(),
+            Self::Equalizer => t!("settings.page_equalizer_hint").into_owned(),
+            Self::Sources => t!("settings.sources_hint").into_owned(),
+            Self::Desktop => t!("settings.page_desktop_hint").into_owned(),
+            Self::About => t!("settings.page_about_hint").into_owned(),
+        }
+    }
+
+    fn keywords(self) -> &'static str {
+        match self {
+            Self::General => {
+                "通用 界面 侧栏 侧边栏 位置 语言 缩放 大小 自动播放 续播 \
+                 general interface sidebar position language scale zoom autoplay queue"
+            }
+            Self::Appearance => {
+                "外观 主题 浅色 深色 模式 动效 动态效果 高级视效 水晶 模糊 \
+                 appearance theme light dark mode motion animation effects crystal blur"
+            }
+            Self::Playback => {
+                "播放 输出 输出模式 设备 声卡 wasapi asio 独占 音质 无损 缓存 交叉淡入淡出 淡入淡出 \
+                 无缝 replaygain 响度 均衡 本地无损 接管 \
+                 playback output device shared exclusive quality lossless cache crossfade gapless \
+                 replaygain loudness local take over"
+            }
+            Self::Equalizer => {
+                "均衡器 参数均衡器 音效 eq peq 频段 曲线 预设 autoeq 前置增益 增益 旁路 \
+                 equalizer equaliser audio preset frequency band preamp bypass"
+            }
+            Self::Sources => {
+                "音源 音源与账号 平台 账号 登录 本地 文件夹 音乐库 扫描 曲库 \
+                 sources accounts providers login sign in local folder library scan"
+            }
+            Self::Desktop => {
+                "桌面 窗口 托盘 关闭 最小化 退出 快捷键 全局快捷键 热键 \
+                 desktop window tray close minimize quit shortcut shortcuts hotkey hotkeys keyboard"
+            }
+            Self::About => {
+                "关于 更新 版本 通道 稳定版 夜间 自动更新 自动检查 启动 开机 数据 日志 \
+                 about update version channel stable nightly auto startup launch data logs"
+            }
+        }
+    }
+
+    fn resettable(self) -> bool {
+        !matches!(self, Self::Sources)
+    }
+
+    fn matches(self, query: &str) -> bool {
+        let haystack =
+            format!("{} {} {}", self.title(), self.hint(), self.keywords()).to_lowercase();
+        query
+            .split_whitespace()
+            .all(|term| haystack.contains(&term.to_lowercase()))
+    }
+}
+
+fn matching_pages(query: &str) -> Vec<SettingsPage> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    SettingsPage::ALL
+        .into_iter()
+        .filter(|page| page.matches(query))
+        .collect()
+}
+
+fn settings_card(cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded(cx.theme().radius_lg)
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.85))
+        .bg(cx.theme().secondary.opacity(0.42))
+        .overflow_hidden()
+}
+
+fn settings_section(title: &str, hint: Option<&str>, cx: &App) -> Div {
     v_flex()
         .w_full()
         .min_w_0()
         .gap_1()
-        .mt_8()
-        .mb_3()
-        .child(div().font_bold().text_lg().child(title.to_string()))
+        .child(div().font_semibold().text_lg().child(title.to_string()))
         .when_some(hint, |d, h| {
             d.child(
                 div()
@@ -53,42 +192,147 @@ fn section(title: &str, hint: Option<&str>, cx: &App) -> Div {
         })
 }
 
-fn card(cx: &App) -> Div {
+fn section_group(title: &str, hint: Option<&str>, content: impl IntoElement, cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .child(settings_section(title, hint, cx))
+        .child(content)
+}
+
+fn settings_row(label: &str, hint: &str, control: AnyElement, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
     h_flex()
         .w_full()
         .min_w_0()
         .px_5()
         .py_4()
-        .gap_4()
-        .items_center()
-        .rounded(cx.theme().radius_lg)
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().background)
-}
-
-fn settings_row(label: &str, hint: &str, control: AnyElement, cx: &App) -> Div {
-    let muted = cx.theme().muted_foreground;
-    card(cx)
+        .gap_x_6()
+        .gap_y_3()
         .flex_wrap()
         .justify_between()
-        .gap_x_4()
-        .gap_y_3()
+        .items_center()
         .child(
             v_flex()
                 .flex_1()
-                .min_w(sz(200.))
+                .min_w(sz(220.))
                 .gap_1()
                 .child(div().font_semibold().child(label.to_string()))
-                .child(
-                    div()
-                        .w_full()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(hint.to_string()),
-                ),
+                .when(!hint.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_sm()
+                            .line_height(relative(1.35))
+                            .text_color(muted)
+                            .child(hint.to_string()),
+                    )
+                }),
         )
         .child(div().flex_none().max_w_full().child(control))
+}
+
+fn rows_card(rows: Vec<AnyElement>, cx: &App) -> Div {
+    let count = rows.len();
+    settings_card(cx).children(rows.into_iter().enumerate().map(|(index, row)| {
+        div()
+            .w_full()
+            .min_w_0()
+            .when(index + 1 < count, |d| {
+                d.border_b_1().border_color(cx.theme().border.opacity(0.65))
+            })
+            .child(row)
+    }))
+}
+
+fn segmented(cx: &App) -> Div {
+    h_flex()
+        .flex_wrap()
+        .gap(sz(2.))
+        .p(sz(3.))
+        .rounded(cx.theme().radius_lg)
+        .bg(cx.theme().secondary.opacity(0.72))
+        .border_1()
+        .border_color(cx.theme().border.opacity(0.55))
+}
+
+fn choice_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Button {
+    let theme = cx.theme();
+    Button::new(id)
+        .label(label)
+        .outline()
+        .selected(selected)
+        .when(selected, |button| {
+            button
+                .bg(theme.primary.opacity(0.2))
+                .border_color(theme.primary.opacity(0.6))
+                .text_color(theme.foreground)
+                .font_medium()
+        })
+        .when(!selected, |button| {
+            button
+                .bg(transparent_black())
+                .border_color(transparent_black())
+                .text_color(theme.muted_foreground)
+        })
+}
+
+fn settings_switch(
+    id: &'static str,
+    checked: bool,
+    label: impl Into<SharedString>,
+    on_toggle: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> Switch {
+    Switch::new(id)
+        .large()
+        .checked(checked)
+        .accessibility_label(label)
+        .on_click(on_toggle)
+}
+
+fn reset_page_defaults(state: &Entity<AppState>, page: SettingsPage, cx: &mut App) {
+    state.update(cx, |s, cx| match page {
+        SettingsPage::General => {
+            s.position_sidebar(false, cx);
+            s.set_language(Language::Auto, cx);
+            s.set_ui_scale(1.0, cx);
+            s.set_autoplay(true, cx);
+        }
+        SettingsPage::Appearance => {
+            s.update_theme_field(true, |theme| *theme = MonoTheme::default(), cx);
+        }
+        SettingsPage::Playback => {
+            s.set_output_mode(OutputMode::Shared, cx);
+            s.set_output_device(None, cx);
+            s.set_asio_device(None, cx);
+            s.set_crossfade_ms(0, cx);
+            s.set_replay_gain_mode(ReplayGainMode::Track, cx);
+            s.set_prefer_local_lossless(true, cx);
+            s.set_quality(Quality::Higher, cx);
+            s.set_audio_cache_mb(DEFAULT_CACHE_LIMIT_MB, cx);
+        }
+        SettingsPage::Equalizer => {
+            s.reset_eq(cx);
+            s.set_auto_switch_device_eq(true, cx);
+        }
+        SettingsPage::Desktop => {
+            s.set_close_to_tray(true, cx);
+            s.set_global_hotkeys(true, cx);
+        }
+        SettingsPage::About => {
+            s.set_update_channel(UpdateChannel::default(), cx);
+            s.set_auto_check_updates(true, cx);
+            s.set_auto_start(true, cx);
+            s.set_auto_update(true, cx);
+        }
+        SettingsPage::Sources => {}
+    });
 }
 
 fn badge(id: ProviderId) -> impl IntoElement {
@@ -471,6 +715,8 @@ pub(super) struct SettingsWindow {
     image_cache: Entity<crate::image_cache::LruImageCache>,
     open_accounts: Rc<dyn Fn(&mut App)>,
     focus: FocusHandle,
+    page: SettingsPage,
+    search: Entity<InputState>,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
     _touch: Option<crate::touch::WindowsTouch>,
     _subscriptions: Vec<Subscription>,
@@ -493,13 +739,15 @@ impl SettingsWindow {
         });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t!("settings.search_placeholder")));
 
         let subscriptions = vec![
             cx.observe_in(&state, window, |_, _, _, cx| cx.notify()),
             cx.subscribe_in(
                 &state,
                 window,
-                |_, _, event: &AppEvent, window, cx| match event {
+                |this: &mut Self, _, event: &AppEvent, window, cx| match event {
                     AppEvent::Notify(msg) if window.is_window_active() => {
                         window.push_notification(Notification::new().message(msg.clone()), cx);
                     }
@@ -508,7 +756,24 @@ impl SettingsWindow {
                     }
                     AppEvent::LanguageChanged => {
                         window.set_window_title(&format!("{} - Mono", t!("settings.title")));
+                        this.search.update(cx, |input, cx| {
+                            input.set_placeholder(t!("settings.search_placeholder"), window, cx)
+                        });
                         cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &search,
+                window,
+                |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => {
+                        let query = this.search.read(cx).value().to_string();
+                        if let Some(page) = matching_pages(&query).into_iter().next() {
+                            this.go_to_page(page, Some(window), cx);
+                        }
                     }
                     _ => {}
                 },
@@ -520,156 +785,631 @@ impl SettingsWindow {
             image_cache,
             open_accounts,
             focus,
+            page: SettingsPage::General,
+            search,
             smooth_scroll: Default::default(),
             _touch: crate::touch::WindowsTouch::install(window, cx),
             _subscriptions: subscriptions,
         }
     }
 
+    fn go_to_page(
+        &mut self,
+        page: SettingsPage,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.page = page;
+        if !self.search.read(cx).value().trim().is_empty()
+            && let Some(window) = window
+        {
+            self.search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn confirm_reset_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let page = self.page;
+        let page_title = page.title();
+        let muted = cx.theme().muted_foreground;
+        window.open_dialog(cx, move |dialog, _, _| {
+            let state = state.clone();
+            let page_title = page_title.clone();
+            dialog
+                .title(t!("settings.reset_confirm_title"))
+                .w(sz(420.))
+                .child(
+                    v_flex()
+                        .gap_5()
+                        .pt_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .line_height(relative(1.45))
+                                .text_color(muted)
+                                .child(t!(
+                                    "settings.reset_confirm_desc",
+                                    page = page_title.clone()
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("reset-page-cancel")
+                                        .label(t!("common.cancel"))
+                                        .outline()
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("reset-page-confirm")
+                                        .label(t!("settings.reset_confirm_ok"))
+                                        .primary()
+                                        .on_click(move |_, window, cx| {
+                                            reset_page_defaults(&state, page, cx);
+                                            window.close_dialog(cx);
+                                            let page_title = page.title();
+                                            window.push_notification(
+                                                Notification::new().message(t!(
+                                                    "settings.reset_done",
+                                                    page = page_title
+                                                )),
+                                                cx,
+                                            );
+                                        }),
+                                ),
+                        ),
+                )
+        });
+    }
+
+    fn render_page_header(&self, page: SettingsPage, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .items_start()
+            .child(
+                div()
+                    .size(sz(40.))
+                    .flex_none()
+                    .rounded(theme.radius_lg)
+                    .bg(theme.primary.opacity(0.14))
+                    .text_color(theme.primary)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(lucide(page.icon()).size(sz(20.))),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_bold()
+                            .text_size(sz(24.))
+                            .line_height(relative(1.15))
+                            .child(page.title()),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_sm()
+                            .line_height(relative(1.45))
+                            .text_color(theme.muted_foreground)
+                            .child(page.hint()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_nav_item(
+        &self,
+        page: SettingsPage,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let foreground = theme.foreground;
+        let primary = theme.primary;
+        let secondary = theme.secondary;
+        h_flex()
+            .id(SharedString::from(format!("settings-nav-{}", page.key())))
+            .role(Role::Button)
+            .aria_label(page.title())
+            .aria_selected(active)
+            .w_full()
+            .h(sz(38.))
+            .flex_none()
+            .px_3()
+            .gap_2p5()
+            .items_center()
+            .rounded(theme.radius_lg)
+            .cursor_pointer()
+            .text_sm()
+            .when(active, |item| {
+                item.bg(primary.opacity(0.16))
+                    .text_color(foreground)
+                    .font_medium()
+            })
+            .when(!active, |item| {
+                item.text_color(muted)
+                    .hover(|style| style.bg(secondary.opacity(0.65)).text_color(foreground))
+            })
+            .child(
+                lucide(page.icon())
+                    .size(sz(18.))
+                    .flex_none()
+                    .text_color(if active { primary } else { muted }),
+            )
+            .child(div().min_w_0().flex_1().truncate().child(page.title()))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.go_to_page(page, Some(window), cx)),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let query = self.search.read(cx).value().trim().to_string();
+        let searching = !query.is_empty();
+        let results = matching_pages(&query);
+        let empty = results.is_empty();
+
+        let nav_item = |this: &Self, page: SettingsPage, cx: &mut Context<Self>| {
+            let active = if searching {
+                results.first() == Some(&page)
+            } else {
+                this.page == page && !searching
+            };
+            this.render_nav_item(page, active, cx)
+        };
+
+        let group_label = |label: String| -> AnyElement {
+            div()
+                .w_full()
+                .px_3()
+                .pt_4()
+                .pb_1p5()
+                .text_size(sz(11.))
+                .font_medium()
+                .text_color(muted.opacity(0.8))
+                .child(label)
+                .into_any_element()
+        };
+
+        let search_box = div()
+            .w_full()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border.opacity(0.8))
+            .bg(theme.secondary.opacity(0.56))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        Input::new(&self.search)
+                            .appearance(false)
+                            .cleanable(true)
+                            .aria_label(t!("settings.search_placeholder"))
+                            .prefix(lucide("search").size(sz(15.)).text_color(muted))
+                            .text_sm(),
+                    )
+                    .when(query.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .mr_1()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(sz(5.))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.background.opacity(0.55))
+                                .text_size(sz(10.))
+                                .text_color(muted)
+                                .child(t!("settings.search_shortcut")),
+                        )
+                    }),
+            );
+
+        let mut nav = v_flex()
+            .w_full()
+            .gap_1()
+            .child(nav_item(self, SettingsPage::General, cx));
+        nav = nav
+            .child(nav_item(self, SettingsPage::Appearance, cx))
+            .child(nav_item(self, SettingsPage::Playback, cx))
+            .child(nav_item(self, SettingsPage::Equalizer, cx))
+            .child(group_label(t!("settings.nav_group_content").into_owned()))
+            .child(nav_item(self, SettingsPage::Sources, cx))
+            .child(nav_item(self, SettingsPage::Desktop, cx))
+            .child(group_label(t!("settings.nav_group_other").into_owned()))
+            .child(nav_item(self, SettingsPage::About, cx));
+
+        let search_state = if searching {
+            Some(
+                div()
+                    .w_full()
+                    .mt_4()
+                    .px_3()
+                    .py_2p5()
+                    .rounded(theme.radius_lg)
+                    .bg(if empty {
+                        theme.secondary.opacity(0.5)
+                    } else {
+                        theme.primary.opacity(0.1)
+                    })
+                    .text_xs()
+                    .text_color(if empty { muted } else { theme.primary })
+                    .child(if empty {
+                        t!("settings.search_empty_title").into_owned()
+                    } else {
+                        t!("settings.search_count", count = results.len()).into_owned()
+                    }),
+            )
+        } else {
+            None
+        };
+
+        v_flex()
+            .w(sz(236.))
+            .h_full()
+            .flex_none()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                v_flex()
+                    .w_full()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .gap_2()
+                    .child(search_box)
+                    .when_some(search_state, |column, state| column.child(state)),
+            )
+            .child(
+                div()
+                    .id("settings-nav-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_4()
+                    .child(nav),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_none()
+                    .gap_2()
+                    .items_center()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.sidebar_border)
+                    .child(mono_logo(24.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(theme.sidebar_foreground)
+                            .child("Mono"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(sz(10.))
+                            .text_color(muted.opacity(0.7))
+                            .child(format!("v{}", crate::APP_VERSION)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let searching = !self.search.read(cx).value().trim().is_empty();
+        let title = if searching {
+            t!("settings.search_results").into_owned()
+        } else {
+            self.page.title()
+        };
+        let breadcrumb = div().occlude().child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(t!("settings.nav_root")),
+                )
+                .child(
+                    lucide("chevron-right")
+                        .size(sz(14.))
+                        .text_color(muted.opacity(0.7)),
+                )
+                .child(div().text_sm().font_medium().child(title)),
+        );
+
+        let reset = (!searching && self.page.resettable()).then(|| {
+            div().occlude().child(
+                Button::new("settings-reset-page")
+                    .ghost()
+                    .label(t!("settings.reset_page"))
+                    .icon(lucide("rotate-ccw"))
+                    .tooltip(t!("settings.reset_page_tooltip"))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.confirm_reset_page(window, cx)),
+                    ),
+            )
+        });
+
+        TitleBar::new()
+            .h(sz(52.))
+            .bg(theme.background)
+            .border_b_1()
+            .border_color(theme.border.opacity(0.7))
+            .text_color(theme.foreground)
+            .child(breadcrumb)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .pr_2()
+                    .when_some(reset, |row, reset| row.child(reset)),
+            )
+            .into_any_element()
+    }
+
+    fn render_search_results(&self, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let results = matching_pages(query);
+        let mut body =
+            v_flex().w_full().min_w_0().gap_5().child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        div()
+                            .size(sz(40.))
+                            .flex_none()
+                            .rounded(theme.radius_lg)
+                            .bg(theme.primary.opacity(0.14))
+                            .text_color(theme.primary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lucide("search").size(sz(20.))),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_bold()
+                                    .text_size(sz(24.))
+                                    .line_height(relative(1.15))
+                                    .child(t!("settings.search_results")),
+                            )
+                            .child(div().text_sm().text_color(muted).child(
+                                if results.is_empty() {
+                                    t!("settings.search_empty_title").into_owned()
+                                } else {
+                                    t!("settings.search_count", count = results.len()).into_owned()
+                                },
+                            )),
+                    ),
+            );
+
+        if results.is_empty() {
+            body = body.child(
+                settings_card(cx).child(
+                    v_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .px_6()
+                        .py_12()
+                        .child(
+                            div()
+                                .size(sz(44.))
+                                .rounded_full()
+                                .bg(theme.secondary)
+                                .text_color(muted)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(lucide("search").size(sz(20.))),
+                        )
+                        .child(
+                            div()
+                                .font_semibold()
+                                .child(t!("settings.search_empty_title")),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(t!("settings.search_empty_hint")),
+                        ),
+                ),
+            );
+        } else {
+            body = body.child(v_flex().w_full().min_w_0().gap_2p5().children(
+                results.into_iter().map(|page| {
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "settings-search-{}",
+                            page.key()
+                        )))
+                        .w_full()
+                        .min_w_0()
+                        .gap_4()
+                        .items_center()
+                        .px_4()
+                        .py_3p5()
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(theme.border.opacity(0.85))
+                        .bg(theme.secondary.opacity(0.42))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.secondary.opacity(0.78)))
+                        .child(
+                            div()
+                                .size(sz(38.))
+                                .flex_none()
+                                .rounded(theme.radius_lg)
+                                .bg(theme.primary.opacity(0.14))
+                                .text_color(theme.primary)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(lucide(page.icon()).size(sz(19.))),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child(page.title()),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .line_height(relative(1.4))
+                                        .text_color(muted)
+                                        .child(page.hint()),
+                                ),
+                        )
+                        .child(
+                            lucide("arrow-right")
+                                .size(sz(18.))
+                                .flex_none()
+                                .text_color(muted),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.go_to_page(page, Some(window), cx)
+                        }))
+                }),
+            ));
+        }
+        body.into_any_element()
+    }
+
     #[inline(never)]
     fn render_appearance_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.clone();
         let mono = self.state.read(cx).settings.theme.clone();
-        let muted = cx.theme().muted_foreground;
 
-        let mode_row = h_flex().flex_wrap().gap_2().children(
-            [AppearanceMode::Light, AppearanceMode::Dark]
-                .into_iter()
-                .map(|mode| {
-                    let state = state.clone();
-                    let selected = mono.mode == mode;
-                    Button::new(SharedString::from(format!("theme-mode-{}", mode.key())))
-                        .label(match mode {
-                            AppearanceMode::Light => t!("settings.theme_mode_light"),
-                            AppearanceMode::Dark => t!("settings.theme_mode_dark"),
-                        })
-                        .animated_selection(selected, cx)
-                        .on_click(move |_, window, cx| {
-                            state.update(cx, |s, cx| s.set_theme_mode(mode, Some(window), cx))
-                        })
-                }),
-        );
+        let mode_row =
+            segmented(cx).children([AppearanceMode::Light, AppearanceMode::Dark].map(|mode| {
+                let state = state.clone();
+                let selected = mono.mode == mode;
+                choice_button(
+                    SharedString::from(format!("theme-mode-{}", mode.key())),
+                    match mode {
+                        AppearanceMode::Light => t!("settings.theme_mode_light"),
+                        AppearanceMode::Dark => t!("settings.theme_mode_dark"),
+                    },
+                    selected,
+                    cx,
+                )
+                .on_click(move |_, window, cx| {
+                    state.update(cx, |s, cx| s.set_theme_mode(mode, Some(window), cx))
+                })
+            }));
 
-        let motion_enabled = !mono.reduce_motion;
         let motion_toggle = {
             let state = state.clone();
-            div()
-                .id("motion-effects-toggle")
-                .w(sz(48.))
-                .h(sz(28.))
-                .p(sz(3.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_start()
-                .bg(if motion_enabled {
-                    cx.theme().primary
-                } else {
-                    muted
-                })
-                .child(
-                    div()
-                        .size(sz(22.))
-                        .rounded_full()
-                        .bg(cx.theme().background)
-                        .when(motion_enabled, |d| d.ml(sz(20.))),
-                )
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
+            settings_switch(
+                "motion-effects-toggle",
+                !mono.reduce_motion,
+                t!("settings.theme_motion").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
                     state.update(cx, |s, cx| {
-                        s.update_theme_field(true, |t| t.reduce_motion = !t.reduce_motion, cx)
+                        s.update_theme_field(true, |theme| theme.reduce_motion = !enabled, cx)
                     });
-                })
+                },
+            )
         };
 
-        let advanced_fx_enabled = mono.advanced_visual_effects;
         let advanced_fx_toggle = {
             let state = state.clone();
-            div()
-                .id("advanced-visual-effects-toggle")
-                .w(sz(48.))
-                .h(sz(28.))
-                .p(sz(3.))
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_start()
-                .bg(if advanced_fx_enabled {
-                    cx.theme().primary
-                } else {
-                    muted
-                })
-                .child(
-                    div()
-                        .size(sz(22.))
-                        .rounded_full()
-                        .bg(cx.theme().background)
-                        .when(advanced_fx_enabled, |d| d.ml(sz(20.))),
-                )
-                .cursor_pointer()
-                .on_click(move |_, _, cx| {
+            settings_switch(
+                "advanced-visual-effects-toggle",
+                mono.advanced_visual_effects,
+                t!("settings.theme_advanced_fx").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
                     state.update(cx, |s, cx| {
                         s.update_theme_field(
                             true,
-                            |t| t.advanced_visual_effects = !t.advanced_visual_effects,
+                            |theme| theme.advanced_visual_effects = enabled,
                             cx,
                         )
                     });
-                })
+                },
+            )
         };
 
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_end()
-                    .gap_x_4()
-                    .gap_y_2()
-                    .mt_8()
-                    .mb_3()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(sz(200.))
-                            .gap_1()
-                            .child(div().font_bold().text_lg().child(t!("settings.theme")))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(t!("settings.theme_hint")),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(settings_row(
+        section_group(
+            t!("settings.theme").as_ref(),
+            None,
+            rows_card(
+                vec![
+                    settings_row(
                         t!("settings.theme_mode").as_ref(),
                         t!("settings.theme_mode_hint").as_ref(),
                         mode_row.into_any_element(),
                         cx,
-                    ))
-                    .child(settings_row(
+                    )
+                    .into_any_element(),
+                    settings_row(
                         t!("settings.theme_motion").as_ref(),
                         t!("settings.theme_motion_hint").as_ref(),
                         motion_toggle.into_any_element(),
                         cx,
-                    ))
-                    .child(settings_row(
+                    )
+                    .into_any_element(),
+                    settings_row(
                         t!("settings.theme_advanced_fx").as_ref(),
                         t!("settings.theme_advanced_fx_hint").as_ref(),
                         advanced_fx_toggle.into_any_element(),
                         cx,
-                    )),
-            )
-            .into_any_element()
+                    )
+                    .into_any_element(),
+                ],
+                cx,
+            ),
+            cx,
+        )
+        .into_any_element()
     }
     #[inline(never)]
     fn render_about_and_updates(&self, cx: &App) -> AnyElement {
@@ -692,76 +1432,53 @@ impl SettingsWindow {
                 UpdateChannel::Nightly => t!("updater.channel_nightly").into_owned(),
             }
         };
-        let update_channel_row =
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .children(UpdateChannel::ALL.iter().map(|&ch| {
-                    let state = state.clone();
-                    let selected = update_channel == ch;
-                    Button::new(SharedString::from(format!("upd-ch-{}", ch.key())))
-                        .label(update_channel_label(ch))
-                        .animated_selection(selected, cx)
-                        .on_click(move |_, _, cx| {
-                            state.update(cx, |s, cx| s.set_update_channel(ch, cx))
-                        })
-                }));
-        let auto_check_toggle = h_flex()
-            .gap_2()
-            .child({
-                let state = state.clone();
-                Button::new("auto-upd-on")
-                    .label(t!("common.on"))
-                    .animated_selection(auto_check_updates, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_auto_check_updates(true, cx))
-                    })
-            })
-            .child({
-                let state = state.clone();
-                Button::new("auto-upd-off")
-                    .label(t!("common.off"))
-                    .animated_selection(!auto_check_updates, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_auto_check_updates(false, cx))
-                    })
-            });
-
-        let auto_start_toggle = h_flex()
-            .gap_2()
-            .child({
-                let state = state.clone();
-                Button::new("auto-start-on")
-                    .label(t!("common.on"))
-                    .animated_selection(auto_start, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_start(true, cx)))
-            })
-            .child({
-                let state = state.clone();
-                Button::new("auto-start-off")
-                    .label(t!("common.off"))
-                    .animated_selection(!auto_start, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_start(false, cx)))
-            });
-
-        let auto_update_toggle = h_flex()
-            .gap_2()
-            .child({
-                let state = state.clone();
-                Button::new("auto-install-on")
-                    .label(t!("common.on"))
-                    .animated_selection(auto_update, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_auto_update(true, cx)))
-            })
-            .child({
-                let state = state.clone();
-                Button::new("auto-install-off")
-                    .label(t!("common.off"))
-                    .animated_selection(!auto_update, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_auto_update(false, cx))
-                    })
-            });
+        let update_channel_row = segmented(cx).children(UpdateChannel::ALL.iter().map(|&ch| {
+            let state = state.clone();
+            let selected = update_channel == ch;
+            choice_button(
+                SharedString::from(format!("upd-ch-{}", ch.key())),
+                update_channel_label(ch),
+                selected,
+                cx,
+            )
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_update_channel(ch, cx)))
+        }));
+        let auto_check_toggle = {
+            let state = state.clone();
+            settings_switch(
+                "auto-upd",
+                auto_check_updates,
+                t!("updater.auto_check_title").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
+                    state.update(cx, |s, cx| s.set_auto_check_updates(enabled, cx))
+                },
+            )
+        };
+        let auto_start_toggle = {
+            let state = state.clone();
+            settings_switch(
+                "auto-start",
+                auto_start,
+                t!("updater.auto_start_title").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
+                    state.update(cx, |s, cx| s.set_auto_start(enabled, cx))
+                },
+            )
+        };
+        let auto_update_toggle = {
+            let state = state.clone();
+            settings_switch(
+                "auto-install",
+                auto_update,
+                t!("updater.auto_update_title").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
+                    state.update(cx, |s, cx| s.set_auto_update(enabled, cx))
+                },
+            )
+        };
 
         let (update_hint, update_notes): (String, Option<String>) = match &update_status {
             UpdateStatus::Idle => (
@@ -941,8 +1658,8 @@ impl SettingsWindow {
             .gap_3()
             .rounded(cx.theme().radius_lg)
             .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().background)
+            .border_color(cx.theme().border.opacity(0.85))
+            .bg(cx.theme().secondary.opacity(0.55))
             .child(
                 h_flex()
                     .w_full()
@@ -972,6 +1689,7 @@ impl SettingsWindow {
                                 div()
                                     .w_full()
                                     .text_sm()
+                                    .line_height(relative(1.4))
                                     .text_color(muted)
                                     .child(update_hint),
                             ),
@@ -980,54 +1698,101 @@ impl SettingsWindow {
             )
             .when_some(update_notes_preview, |d, preview| d.child(preview));
 
+        let updates_card = rows_card(
+            vec![
+                settings_row(
+                    t!("updater.channel_title").as_ref(),
+                    &t!("updater.channel_hint", channel = update_effective_channel),
+                    update_channel_row.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+                settings_row(
+                    t!("updater.auto_check_title").as_ref(),
+                    t!("updater.auto_check_hint").as_ref(),
+                    auto_check_toggle.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+                settings_row(
+                    t!("updater.auto_update_title").as_ref(),
+                    t!("updater.auto_update_hint").as_ref(),
+                    auto_update_toggle.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        let startup_card = rows_card(
+            vec![
+                settings_row(
+                    t!("updater.auto_start_title").as_ref(),
+                    t!("updater.auto_start_hint").as_ref(),
+                    auto_start_toggle.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        let data_card = rows_card(
+            vec![
+                settings_row(
+                    t!("settings.data_title").as_ref(),
+                    &t!("settings.data_dir", path = data_dir.display()),
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("open-data")
+                                .icon(lucide("folder-open"))
+                                .label(t!("settings.open_data"))
+                                .outline()
+                                .on_click(move |_, _, cx| cx.open_with_system(&data_dir)),
+                        )
+                        .child(
+                            Button::new("open-logs")
+                                .icon(lucide("file-text"))
+                                .label(t!("settings.open_logs"))
+                                .outline()
+                                .on_click(move |_, _, cx| cx.open_with_system(&log_dir)),
+                        )
+                        .into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
         v_flex()
             .w_full()
             .min_w_0()
-            .gap_3()
-            .child(about_update_card)
-            .child(settings_row(
-                t!("updater.channel_title").as_ref(),
-                &t!("updater.channel_hint", channel = update_effective_channel),
-                update_channel_row.into_any_element(),
+            .gap_7()
+            .child(section_group(
+                t!("settings.section_updates").as_ref(),
+                None,
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_3()
+                    .child(about_update_card)
+                    .child(updates_card),
                 cx,
             ))
-            .child(settings_row(
-                t!("updater.auto_check_title").as_ref(),
-                t!("updater.auto_check_hint").as_ref(),
-                auto_check_toggle.into_any_element(),
+            .child(section_group(
+                t!("settings.section_startup").as_ref(),
+                None,
+                startup_card,
                 cx,
             ))
-            .child(settings_row(
-                t!("updater.auto_start_title").as_ref(),
-                t!("updater.auto_start_hint").as_ref(),
-                auto_start_toggle.into_any_element(),
-                cx,
-            ))
-            .child(settings_row(
-                t!("updater.auto_update_title").as_ref(),
-                t!("updater.auto_update_hint").as_ref(),
-                auto_update_toggle.into_any_element(),
-                cx,
-            ))
-            .child(settings_row(
-                t!("settings.data_title").as_ref(),
-                &t!("settings.data_dir", path = data_dir.display()),
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("open-data")
-                            .label(t!("settings.open_data"))
-                            .outline()
-                            .on_click(move |_, _, cx| cx.open_with_system(&data_dir)),
-                    )
-                    .child(
-                        Button::new("open-logs")
-                            .label(t!("settings.open_logs"))
-                            .outline()
-                            .on_click(move |_, _, cx| cx.open_with_system(&log_dir)),
-                    )
-                    .into_any_element(),
+            .child(section_group(
+                t!("settings.section_data").as_ref(),
+                None,
+                data_card,
                 cx,
             ))
             .into_any_element()
@@ -1046,43 +1811,31 @@ impl SettingsWindow {
         let primary = theme.primary;
         let warning = theme.warning;
 
-        let eq_toggle = h_flex()
-            .gap_2()
-            .child({
-                let state = state.clone();
-                Button::new("eq-on")
-                    .label(t!("common.on"))
-                    .animated_selection(eq.enabled, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_eq_enabled(true, cx)))
-            })
-            .child({
-                let state = state.clone();
-                Button::new("eq-off")
-                    .label(t!("settings.eq_bypass"))
-                    .animated_selection(!eq.enabled, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_eq_enabled(false, cx)))
-            });
+        let eq_toggle = {
+            let state = state.clone();
+            settings_switch(
+                "eq-enabled",
+                eq.enabled,
+                t!("settings.eq_enable").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
+                    state.update(cx, |s, cx| s.set_eq_enabled(enabled, cx))
+                },
+            )
+        };
 
-        let auto_dev_toggle = h_flex()
-            .gap_2()
-            .child({
-                let state = state.clone();
-                Button::new("eq-dev-auto-on")
-                    .label(t!("common.on"))
-                    .animated_selection(auto_dev, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_auto_switch_device_eq(true, cx))
-                    })
-            })
-            .child({
-                let state = state.clone();
-                Button::new("eq-dev-auto-off")
-                    .label(t!("common.off"))
-                    .animated_selection(!auto_dev, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_auto_switch_device_eq(false, cx))
-                    })
-            });
+        let auto_dev_toggle = {
+            let state = state.clone();
+            settings_switch(
+                "eq-device-auto",
+                auto_dev,
+                t!("settings.eq_auto_device").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
+                    state.update(cx, |s, cx| s.set_auto_switch_device_eq(enabled, cx))
+                },
+            )
+        };
 
         let device_hint = match &active_dev {
             Some(dev) => t!(
@@ -1305,120 +2058,117 @@ impl SettingsWindow {
                     )
             }));
 
+        let device_chips = (!saved_devices.is_empty()).then(|| {
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .children(saved_devices.iter().enumerate().map(|(i, dev)| {
+                    let state = state.clone();
+                    let dev_del = dev.clone();
+                    let is_active = active_dev.as_deref() == Some(dev.as_str());
+                    h_flex()
+                        .gap_1()
+                        .pl_2p5()
+                        .pr_1()
+                        .py_1()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(if is_active {
+                            primary.opacity(0.6)
+                        } else {
+                            theme.border
+                        })
+                        .bg(theme.secondary)
+                        .child(
+                            div()
+                                .text_xs()
+                                .max_w(sz(220.))
+                                .truncate()
+                                .child(dev.clone()),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("eq-rm-dev-{i}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(lucide("x"))
+                                .on_click(move |_, _, cx| {
+                                    let d = dev_del.clone();
+                                    state.update(cx, |s, cx| s.delete_device_eq_profile(&d, cx));
+                                }),
+                        )
+                }))
+                .into_any_element()
+        });
+
+        let auto_device_block = v_flex()
+            .w_full()
+            .min_w_0()
+            .child(
+                settings_row(
+                    t!("settings.eq_auto_device").as_ref(),
+                    &device_hint,
+                    auto_dev_toggle.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            )
+            .when_some(device_chips, |column, chips| {
+                column.child(div().w_full().px_5().pb_4().child(chips))
+            });
+
+        let eq_card = rows_card(
+            vec![
+                settings_row(
+                    t!("settings.eq_enable").as_ref(),
+                    t!("settings.eq_enable_hint").as_ref(),
+                    eq_toggle.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+                auto_device_block.into_any_element(),
+            ],
+            cx,
+        );
+
+        let bands_card = settings_card(cx).child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .p_5()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_3()
+                        .items_center()
+                        .child(div().font_semibold().child(t!("settings.eq_presets_title")))
+                        .child(preamp_controls),
+                )
+                .child(presets_row)
+                .child(band_cols),
+        );
+
         v_flex()
             .w_full()
             .min_w_0()
-            .gap_3()
-            .child(settings_row(
-                t!("settings.eq_enable").as_ref(),
-                t!("settings.eq_enable_hint").as_ref(),
-                eq_toggle.into_any_element(),
+            .gap_7()
+            .child(section_group(
+                t!("settings.eq_section").as_ref(),
+                Some(t!("settings.eq_section_hint").as_ref()),
+                eq_card,
                 cx,
             ))
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .px_5()
-                    .py_4()
-                    .gap_3()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(sz(200.))
-                                    .gap_1()
-                                    .child(
-                                        div().font_semibold().child(t!("settings.eq_auto_device")),
-                                    )
-                                    .child(div().text_sm().text_color(muted).child(device_hint)),
-                            )
-                            .child(div().flex_none().child(auto_dev_toggle)),
-                    )
-                    .when(!saved_devices.is_empty(), |v| {
-                        v.child(
-                            h_flex()
-                                .w_full()
-                                .flex_wrap()
-                                .gap_2()
-                                .items_center()
-                                .children(saved_devices.iter().enumerate().map(|(i, dev)| {
-                                    let state = state.clone();
-                                    let dev_del = dev.clone();
-                                    let is_active = active_dev.as_deref() == Some(dev.as_str());
-                                    h_flex()
-                                        .gap_1()
-                                        .pl_2p5()
-                                        .pr_1()
-                                        .py_1()
-                                        .items_center()
-                                        .rounded(theme.radius)
-                                        .border_1()
-                                        .border_color(if is_active {
-                                            primary.opacity(0.6)
-                                        } else {
-                                            theme.border
-                                        })
-                                        .bg(theme.secondary)
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .max_w(sz(220.))
-                                                .truncate()
-                                                .child(dev.clone()),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "eq-rm-dev-{i}"
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(lucide("x"))
-                                            .on_click(move |_, _, cx| {
-                                                let d = dev_del.clone();
-                                                state.update(cx, |s, cx| {
-                                                    s.delete_device_eq_profile(&d, cx)
-                                                });
-                                            }),
-                                        )
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .px_5()
-                    .py_4()
-                    .gap_4()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .justify_between()
-                            .gap_3()
-                            .items_center()
-                            .child(div().font_semibold().child(t!("settings.eq_bands_title")))
-                            .child(preamp_controls),
-                    )
-                    .child(presets_row)
-                    .child(band_cols),
-            )
+            .child(section_group(
+                t!("settings.eq_bands_title").as_ref(),
+                None,
+                bands_card,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -1451,25 +2201,32 @@ impl SettingsWindow {
         .into_owned();
         let open_accounts = self.open_accounts.clone();
 
-        let mut sources = v_flex().gap_3().child(
-            card(cx)
+        let accounts_card = settings_card(cx).child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .justify_between()
+                .gap_4()
+                .items_center()
+                .px_5()
+                .py_4()
                 .child(
                     h_flex()
                         .flex_1()
-                        .min_w_0()
-                        .gap_4()
+                        .min_w(sz(220.))
+                        .gap_3()
                         .items_center()
                         .child(
                             div()
-                                .size(sz(44.))
+                                .size(sz(40.))
                                 .flex_none()
-                                .rounded(sz(12.))
-                                .bg(cx.theme().secondary)
+                                .rounded(cx.theme().radius_lg)
+                                .bg(cx.theme().primary.opacity(0.14))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_color(cx.theme().foreground)
+                                .text_color(cx.theme().primary)
                                 .child(lucide("users").size(sz(20.))),
                         )
                         .child(
@@ -1478,22 +2235,18 @@ impl SettingsWindow {
                                 .min_w_0()
                                 .gap_1()
                                 .child(div().font_semibold().child(t!("accounts.title")))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .truncate()
-                                        .child(accounts_summary),
-                                ),
+                                .child(div().text_sm().text_color(muted).child(accounts_summary)),
                         ),
                 )
                 .child(
                     Button::new("open-accounts-window")
+                        .icon(lucide("external-link"))
                         .outline()
                         .label(t!("accounts.manage_btn"))
                         .on_click(move |_, _, cx| (open_accounts)(cx)),
                 ),
         );
+
         let status_text = if local_scanning {
             t!("settings.scanning_folders").into_owned()
         } else if local_enriching {
@@ -1509,66 +2262,72 @@ impl SettingsWindow {
             .into_owned()
         };
 
-        let folder_rows = v_flex().gap_2().children(local_folders.iter().map(|path| {
-            let p_remove = path.clone();
-            let state = state.clone();
-            let label = path.display().to_string();
-            h_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .gap_3()
-                .items_center()
-                .rounded(cx.theme().radius)
-                .bg(cx.theme().secondary)
-                .child(lucide("folder").small().text_color(muted))
-                .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
-                .child(
-                    Button::new(SharedString::from(format!("rm-dir-{}", path.display())))
-                        .icon(lucide("trash"))
-                        .ghost()
-                        .xsmall()
-                        .tooltip(t!("settings.remove_folder"))
-                        .on_click(move |_, _, cx| {
-                            let p = p_remove.clone();
-                            state.update(cx, |s, cx| s.remove_local_folder(p, cx));
-                        }),
-                )
-        }));
+        let folder_rows = v_flex()
+            .w_full()
+            .gap_2()
+            .children(local_folders.iter().map(|path| {
+                let p_remove = path.clone();
+                let state = state.clone();
+                let label = path.display().to_string();
+                h_flex()
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .items_center()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().secondary.opacity(0.8))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.6))
+                    .child(lucide("folder").small().text_color(muted))
+                    .child(div().flex_1().min_w_0().text_sm().truncate().child(label))
+                    .child(
+                        Button::new(SharedString::from(format!("rm-dir-{}", path.display())))
+                            .icon(lucide("trash"))
+                            .ghost()
+                            .xsmall()
+                            .tooltip(t!("settings.remove_folder"))
+                            .on_click(move |_, _, cx| {
+                                let p = p_remove.clone();
+                                state.update(cx, |s, cx| s.remove_local_folder(p, cx));
+                            }),
+                    )
+            }));
 
         let state_scan = state.clone();
-        sources = sources.child(
+        let local_card = settings_card(cx).child(
             v_flex()
                 .w_full()
+                .min_w_0()
                 .px_5()
                 .py_4()
                 .gap_4()
-                .rounded(cx.theme().radius_lg)
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().background)
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_between()
                         .gap_4()
                         .items_center()
-                        .child(badge(id))
                         .child(
-                            v_flex()
+                            h_flex()
                                 .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(div().font_semibold().child(id.name()))
+                                .min_w(sz(220.))
+                                .gap_3()
+                                .items_center()
+                                .child(badge(id))
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(muted)
-                                        .truncate()
-                                        .child(status_text),
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_1()
+                                        .child(div().font_semibold().child(status_text)),
                                 ),
                         )
                         .child(
                             h_flex()
+                                .flex_wrap()
                                 .gap_2()
                                 .items_center()
                                 .child(
@@ -1596,13 +2355,32 @@ impl SettingsWindow {
                 .when(local_folders.is_empty(), |d| {
                     d.child(
                         div()
+                            .w_full()
                             .text_xs()
+                            .line_height(relative(1.45))
                             .text_color(muted)
                             .child(t!("settings.local_formats")),
                     )
                 }),
         );
-        sources.into_any_element()
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_7()
+            .child(section_group(
+                t!("settings.section_accounts").as_ref(),
+                None,
+                accounts_card,
+                cx,
+            ))
+            .child(section_group(
+                t!("settings.section_local").as_ref(),
+                None,
+                local_card,
+                cx,
+            ))
+            .into_any_element()
     }
 
     fn render_playback_section(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1818,30 +2596,23 @@ impl SettingsWindow {
                 asio_supported,
             ),
         ];
-        let output_mode_toggle =
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .children(
-                    output_mode_modes
-                        .into_iter()
-                        .map(|(mode, key, label, supported)| {
-                            let state = state.clone();
-                            let selected = output_mode == mode;
-                            Button::new(SharedString::from(format!("output-mode-{key}")))
-                                .label(label)
-                                .disabled(!supported)
-                                .selected(selected)
-                                .when(selected, |b| b.primary())
-                                .when(!selected, |b| b.outline())
-                                .on_click(move |_, _, cx| {
-                                    state.update(cx, |s, cx| s.set_output_mode(mode, cx))
-                                })
-                        }),
-                );
+        let output_mode_toggle = segmented(cx).children(output_mode_modes.into_iter().map(
+            |(mode, key, label, supported)| {
+                let state = state.clone();
+                let selected = output_mode == mode;
+                choice_button(
+                    SharedString::from(format!("output-mode-{key}")),
+                    label,
+                    selected,
+                    cx,
+                )
+                .disabled(!supported)
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_output_mode(mode, cx)))
+            },
+        ));
 
-        let crossfade_row = h_flex().flex_wrap().gap_2().children(
-            super::audio_controls::CROSSFADE_OPTIONS.iter().map(|&ms| {
+        let crossfade_row =
+            segmented(cx).children(super::audio_controls::CROSSFADE_OPTIONS.iter().map(|&ms| {
                 let state = state.clone();
                 let label = if ms == 0 {
                     t!("settings.gapless_0s").into_owned()
@@ -1849,65 +2620,55 @@ impl SettingsWindow {
                     super::audio_controls::format_crossfade_short(ms)
                 };
                 let selected = crossfade_ms == ms;
-                Button::new(SharedString::from(format!("xfade-{ms}")))
-                    .small()
-                    .label(label.clone())
-                    .animated_selection(selected, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_crossfade_ms(ms, cx)))
-            }),
-        );
-
-        let replay_gain_row =
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .children(ReplayGainMode::ALL.iter().map(|&mode| {
-                    let state = state.clone();
-                    let selected = rg_mode == mode;
-                    let key = match mode {
-                        ReplayGainMode::Off => "off",
-                        ReplayGainMode::Track => "track",
-                        ReplayGainMode::Album => "album",
-                    };
-                    Button::new(SharedString::from(format!("rg-{key}")))
-                        .label(super::audio_controls::replay_gain_mode_label(mode))
-                        .animated_selection(selected, cx)
-                        .on_click(move |_, _, cx| {
-                            state.update(cx, |s, cx| s.set_replay_gain_mode(mode, cx))
-                        })
-                }));
-
-        let local_takeover_toggle = h_flex()
-            .gap_2()
-            .child({
-                let state = state.clone();
-                Button::new("takeover-on")
-                    .label(t!("common.on"))
-                    .animated_selection(prefer_local_lossless, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_prefer_local_lossless(true, cx))
-                    })
-            })
-            .child({
-                let state = state.clone();
-                Button::new("takeover-off")
-                    .label(t!("common.off"))
-                    .animated_selection(!prefer_local_lossless, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_prefer_local_lossless(false, cx))
-                    })
-            });
-
-        let quality_row = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .children(Quality::ALL.iter().map(|&q| {
-                let state = state.clone();
-                Button::new(SharedString::from(format!("q-{}", q.label())))
-                    .label(q.label())
-                    .animated_selection(q == quality, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_quality(q, cx)))
+                choice_button(
+                    SharedString::from(format!("xfade-{ms}")),
+                    label,
+                    selected,
+                    cx,
+                )
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_crossfade_ms(ms, cx)))
             }));
+
+        let replay_gain_row = segmented(cx).children(ReplayGainMode::ALL.iter().map(|&mode| {
+            let state = state.clone();
+            let selected = rg_mode == mode;
+            let key = match mode {
+                ReplayGainMode::Off => "off",
+                ReplayGainMode::Track => "track",
+                ReplayGainMode::Album => "album",
+            };
+            choice_button(
+                SharedString::from(format!("rg-{key}")),
+                super::audio_controls::replay_gain_mode_label(mode),
+                selected,
+                cx,
+            )
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_replay_gain_mode(mode, cx)))
+        }));
+
+        let local_takeover_toggle = {
+            let state = state.clone();
+            settings_switch(
+                "takeover-local-lossless",
+                prefer_local_lossless,
+                t!("settings.local_takeover").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
+                    state.update(cx, |s, cx| s.set_prefer_local_lossless(enabled, cx))
+                },
+            )
+        };
+
+        let quality_row = segmented(cx).children(Quality::ALL.iter().map(|&q| {
+            let state = state.clone();
+            choice_button(
+                SharedString::from(format!("q-{}", q.label())),
+                q.label(),
+                q == quality,
+                cx,
+            )
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_quality(q, cx)))
+        }));
 
         let cache_limits: [(u64, String); 5] = [
             (0, t!("settings.cache_off").into_owned()),
@@ -1931,68 +2692,111 @@ impl SettingsWindow {
             .flex_wrap()
             .gap_2()
             .items_center()
-            .children(cache_limits.iter().map(|(mb, label)| {
-                let state = state.clone();
-                let mb = *mb;
-                let selected = audio_cache_mb == mb;
-                Button::new(SharedString::from(format!("cache-{mb}")))
-                    .label(label.clone())
-                    .small()
-                    .animated_selection(selected, cx)
+            .child(
+                segmented(cx).children(cache_limits.iter().map(|(mb, label)| {
+                    let state = state.clone();
+                    let mb = *mb;
+                    let selected = audio_cache_mb == mb;
+                    choice_button(
+                        SharedString::from(format!("cache-{mb}")),
+                        label.clone(),
+                        selected,
+                        cx,
+                    )
                     .on_click(move |_, _, cx| {
                         state.update(cx, |s, cx| s.set_audio_cache_mb(mb, cx))
                     })
-            }))
+                })),
+            )
             .child({
                 let state = state.clone();
                 Button::new("clear-audio-cache")
                     .label(t!("common.clear"))
-                    .small()
                     .outline()
                     .disabled(cache_stats.files == 0)
                     .on_click(move |_, _, cx| state.update(cx, |s, cx| s.clear_audio_cache(cx)))
             });
 
-        section(t!("settings.playback").as_ref(), None, cx)
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(row(
-                        t!("settings.output_mode").as_ref(),
-                        &output_mode_hint,
-                        output_mode_toggle.into_any_element(),
-                    ))
-                    .child(row(
-                        output_device_title.as_ref(),
-                        &output_device_hint,
-                        output_device_control,
-                    ))
-                    .child(row(
-                        t!("settings.gapless_crossfade").as_ref(),
-                        t!("settings.gapless_crossfade_hint").as_ref(),
-                        crossfade_row.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.replay_gain").as_ref(),
-                        t!("settings.replay_gain_hint").as_ref(),
-                        replay_gain_row.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.local_takeover").as_ref(),
-                        t!("settings.local_takeover_hint").as_ref(),
-                        local_takeover_toggle.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.quality").as_ref(),
-                        t!("settings.quality_hint").as_ref(),
-                        quality_row.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.audio_cache").as_ref(),
-                        &cache_hint,
-                        cache_controls.into_any_element(),
-                    )),
-            )
+        let output_card = rows_card(
+            vec![
+                row(
+                    t!("settings.output_mode").as_ref(),
+                    &output_mode_hint,
+                    output_mode_toggle.into_any_element(),
+                )
+                .into_any_element(),
+                row(
+                    output_device_title.as_ref(),
+                    &output_device_hint,
+                    output_device_control,
+                )
+                .into_any_element(),
+                row(
+                    t!("settings.quality").as_ref(),
+                    t!("settings.quality_hint").as_ref(),
+                    quality_row.into_any_element(),
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+        let experience_card = rows_card(
+            vec![
+                row(
+                    t!("settings.gapless_crossfade").as_ref(),
+                    t!("settings.gapless_crossfade_hint").as_ref(),
+                    crossfade_row.into_any_element(),
+                )
+                .into_any_element(),
+                row(
+                    t!("settings.replay_gain").as_ref(),
+                    t!("settings.replay_gain_hint").as_ref(),
+                    replay_gain_row.into_any_element(),
+                )
+                .into_any_element(),
+                row(
+                    t!("settings.local_takeover").as_ref(),
+                    t!("settings.local_takeover_hint").as_ref(),
+                    local_takeover_toggle.into_any_element(),
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+        let cache_card = rows_card(
+            vec![
+                row(
+                    t!("settings.audio_cache").as_ref(),
+                    &cache_hint,
+                    cache_controls.into_any_element(),
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_7()
+            .child(section_group(
+                t!("settings.section_output").as_ref(),
+                None,
+                output_card,
+                cx,
+            ))
+            .child(section_group(
+                t!("settings.section_experience").as_ref(),
+                None,
+                experience_card,
+                cx,
+            ))
+            .child(section_group(
+                t!("settings.section_cache").as_ref(),
+                None,
+                cache_card,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -2002,53 +2806,39 @@ impl SettingsWindow {
         let close_to_tray = s.settings.close_to_tray;
         let global_hotkeys = s.settings.global_hotkeys;
         let muted = cx.theme().muted_foreground;
-        let row =
-            |label: &str, hint: &str, control: AnyElement| settings_row(label, hint, control, cx);
-        // ---- Desktop & hotkeys
-        let close_behavior_row = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .child({
-                let state = state.clone();
-                Button::new("close-tray")
-                    .label(t!("settings.minimize_to_tray"))
-                    .animated_selection(close_to_tray, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_close_to_tray(true, cx))
-                    })
-            })
-            .child({
-                let state = state.clone();
-                Button::new("close-quit")
-                    .label(t!("settings.quit_directly"))
-                    .animated_selection(!close_to_tray, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_close_to_tray(false, cx))
-                    })
-            });
 
-        let hotkeys_toggle = h_flex()
-            .gap_2()
-            .child({
+        let close_behavior_row = segmented(cx).children(
+            [
+                (true, t!("settings.minimize_to_tray")),
+                (false, t!("settings.quit_directly")),
+            ]
+            .into_iter()
+            .map(|(tray, label)| {
                 let state = state.clone();
-                Button::new("hotkeys-on")
-                    .label(t!("common.on"))
-                    .animated_selection(global_hotkeys, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_global_hotkeys(true, cx))
-                    })
-            })
-            .child({
-                let state = state.clone();
-                Button::new("hotkeys-off")
-                    .label(t!("common.off"))
-                    .animated_selection(!global_hotkeys, cx)
-                    .on_click(move |_, _, cx| {
-                        state.update(cx, |s, cx| s.set_global_hotkeys(false, cx))
-                    })
-            });
+                choice_button(
+                    if tray { "close-tray" } else { "close-quit" },
+                    label,
+                    close_to_tray == tray,
+                    cx,
+                )
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_close_to_tray(tray, cx)))
+            }),
+        );
 
-        let hotkeys_cheat_sheet = h_flex().flex_wrap().gap_2().children(
+        let hotkeys_toggle = {
+            let state = state.clone();
+            settings_switch(
+                "global-hotkeys",
+                global_hotkeys,
+                t!("settings.global_hotkeys").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
+                    state.update(cx, |s, cx| s.set_global_hotkeys(enabled, cx))
+                },
+            )
+        };
+
+        let hotkeys_cheat_sheet = h_flex().w_full().flex_wrap().gap_2().children(
             crate::hotkeys::shortcut_labels()
                 .into_iter()
                 .map(|(keys, desc)| {
@@ -2057,137 +2847,181 @@ impl SettingsWindow {
                         .px_2p5()
                         .py_1()
                         .rounded(cx.theme().radius)
-                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border.opacity(0.65))
+                        .bg(cx.theme().secondary.opacity(0.8))
                         .text_xs()
                         .child(div().font_semibold().child(keys))
                         .child(div().text_color(muted).child(desc))
                 }),
         );
 
-        section(t!("settings.desktop").as_ref(), None, cx)
+        let window_card = rows_card(
+            vec![
+                settings_row(
+                    t!("settings.close_behavior").as_ref(),
+                    t!("settings.close_behavior_hint").as_ref(),
+                    close_behavior_row.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        let hotkeys_block = v_flex()
+            .w_full()
+            .min_w_0()
             .child(
-                v_flex()
-                    .gap_3()
-                    .child(row(
-                        t!("settings.close_behavior").as_ref(),
-                        t!("settings.close_behavior_hint").as_ref(),
-                        close_behavior_row.into_any_element(),
-                    ))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .px_5()
-                            .py_4()
-                            .gap_3()
-                            .rounded(cx.theme().radius_lg)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().background)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .justify_between()
-                                    .gap_x_4()
-                                    .gap_y_3()
-                                    .items_center()
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w(sz(200.))
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .font_semibold()
-                                                    .child(t!("settings.global_hotkeys")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .text_sm()
-                                                    .text_color(muted)
-                                                    .child(t!("settings.global_hotkeys_hint")),
-                                            ),
-                                    )
-                                    .child(div().flex_none().child(hotkeys_toggle)),
-                            )
-                            .when(global_hotkeys, |d| d.child(hotkeys_cheat_sheet)),
-                    ),
+                settings_row(
+                    t!("settings.global_hotkeys").as_ref(),
+                    t!("settings.global_hotkeys_hint").as_ref(),
+                    hotkeys_toggle.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
             )
+            .when(global_hotkeys, |column| {
+                column.child(div().w_full().px_5().pb_4().child(hotkeys_cheat_sheet))
+            });
+
+        let shortcuts_card = settings_card(cx).child(hotkeys_block);
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_7()
+            .child(section_group(
+                t!("settings.section_window").as_ref(),
+                None,
+                window_card,
+                cx,
+            ))
+            .child(section_group(
+                t!("settings.section_shortcuts").as_ref(),
+                None,
+                shortcuts_card,
+                cx,
+            ))
             .into_any_element()
     }
 
-    fn render_interface_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_general_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.clone();
         let s = self.state.read(cx);
         let ui_scale = s.settings.ui_scale;
         let language = s.settings.language;
-        let row =
-            |label: &str, hint: &str, control: AnyElement| settings_row(label, hint, control, cx);
-        // ---- Interface
-        let scale_row = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .children(SCALES.iter().map(|&(v, label)| {
-                let state = state.clone();
-                let selected = (v - ui_scale).abs() < 0.01;
-                Button::new(SharedString::from(format!("scale-{label}")))
-                    .label(label)
-                    .animated_selection(selected, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_ui_scale(v, cx)))
-            }));
-        let language_row = h_flex()
-            .flex_wrap()
-            .gap_2()
-            .children(Language::ALL.iter().map(|&lang| {
-                let state = state.clone();
-                let selected = language == lang;
-                Button::new(SharedString::from(format!("lang-{}", lang.key())))
-                    .label(lang.label())
-                    .animated_selection(selected, cx)
-                    .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
-            }));
+        let sidebar_right = s.settings.sidebar_right;
+        let autoplay = s.settings.autoplay;
 
-        section(t!("settings.interface").as_ref(), None, cx)
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(row(
-                        t!("settings.sidebar_position").as_ref(),
-                        "",
-                        h_flex()
-                            .gap_2()
-                            .children(
-                                [
-                                    (false, t!("settings.side_left")),
-                                    (true, t!("settings.side_right")),
-                                ]
-                                .into_iter()
-                                .map(|(right, label)| {
-                                    let state = state.clone();
-                                    Button::new(if right { "side-right" } else { "side-left" })
-                                        .label(label)
-                                        .animated_selection(s.settings.sidebar_right == right, cx)
-                                        .on_click(move |_, _, cx| {
-                                            state.update(cx, |s, cx| s.position_sidebar(right, cx))
-                                        })
-                                }),
-                            )
-                            .into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.language").as_ref(),
-                        t!("settings.language_hint").as_ref(),
-                        language_row.into_any_element(),
-                    ))
-                    .child(row(
-                        t!("settings.scale").as_ref(),
-                        t!("settings.scale_hint").as_ref(),
-                        scale_row.into_any_element(),
-                    )),
+        let scale_row = segmented(cx).children(SCALES.iter().map(|&(v, label)| {
+            let state = state.clone();
+            let selected = (v - ui_scale).abs() < 0.01;
+            choice_button(
+                SharedString::from(format!("scale-{label}")),
+                label,
+                selected,
+                cx,
             )
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_ui_scale(v, cx)))
+        }));
+        let language_row = segmented(cx).children(Language::ALL.iter().map(|&lang| {
+            let state = state.clone();
+            let selected = language == lang;
+            choice_button(
+                SharedString::from(format!("lang-{}", lang.key())),
+                lang.label(),
+                selected,
+                cx,
+            )
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.set_language(lang, cx)))
+        }));
+        let sidebar_row = segmented(cx).children(
+            [
+                (false, t!("settings.side_left")),
+                (true, t!("settings.side_right")),
+            ]
+            .into_iter()
+            .map(|(right, label)| {
+                let state = state.clone();
+                choice_button(
+                    if right { "side-right" } else { "side-left" },
+                    label,
+                    sidebar_right == right,
+                    cx,
+                )
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.position_sidebar(right, cx)))
+            }),
+        );
+        let autoplay_toggle = {
+            let state = state.clone();
+            settings_switch(
+                "settings-autoplay",
+                autoplay,
+                t!("queue.autoplay").to_string(),
+                move |enabled, _, cx| {
+                    let enabled = *enabled;
+                    state.update(cx, |s, cx| s.set_autoplay(enabled, cx))
+                },
+            )
+        };
+
+        let interface_card = rows_card(
+            vec![
+                settings_row(
+                    t!("settings.language").as_ref(),
+                    t!("settings.language_hint").as_ref(),
+                    language_row.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+                settings_row(
+                    t!("settings.scale").as_ref(),
+                    t!("settings.scale_hint").as_ref(),
+                    scale_row.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+                settings_row(
+                    t!("settings.sidebar_position").as_ref(),
+                    "",
+                    sidebar_row.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        let playback_behavior_card = rows_card(
+            vec![
+                settings_row(
+                    t!("queue.autoplay").as_ref(),
+                    t!("settings.autoplay_hint").as_ref(),
+                    autoplay_toggle.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_7()
+            .child(section_group(
+                t!("settings.interface").as_ref(),
+                None,
+                interface_card,
+                cx,
+            ))
+            .child(section_group(
+                t!("settings.section_playback_behavior").as_ref(),
+                None,
+                playback_behavior_card,
+                cx,
+            ))
             .into_any_element()
     }
 }
@@ -2203,41 +3037,38 @@ impl Render for SettingsWindow {
         window.set_rem_size(cx.theme().font_size);
         super::widgets::set_device_scale(window.scale_factor());
 
-        let body = v_flex()
-            .w_full()
-            .min_w_0()
-            .max_w(sz(780.))
-            .mx_auto()
-            .child(self.render_sources_section(cx))
-            .child(self.render_playback_section(cx))
-            .child(section(
-                t!("settings.eq_section").as_ref(),
-                Some(t!("settings.eq_section_hint").as_ref()),
-                cx,
-            ))
-            .child(self.render_peq_section(cx))
-            .child(self.render_desktop_section(cx))
-            .child(self.render_interface_section(cx))
-            .child(self.render_appearance_section(cx))
-            .child(section(t!("settings.about").as_ref(), None, cx))
-            .child(self.render_about_and_updates(cx));
-
+        let query = self.search.read(cx).value().trim().to_string();
+        let searching = !query.is_empty();
+        let content: AnyElement = if searching {
+            self.render_search_results(&query, cx)
+        } else {
+            let section: AnyElement = match self.page {
+                SettingsPage::General => self.render_general_section(cx),
+                SettingsPage::Appearance => self.render_appearance_section(cx),
+                SettingsPage::Playback => self.render_playback_section(cx),
+                SettingsPage::Equalizer => self.render_peq_section(cx),
+                SettingsPage::Sources => self.render_sources_section(cx),
+                SettingsPage::Desktop => self.render_desktop_section(cx),
+                SettingsPage::About => self.render_about_and_updates(cx),
+            };
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_7()
+                .child(self.render_page_header(self.page, cx))
+                .child(section)
+                .into_any_element()
+        };
+        let scroll_id = if searching {
+            SharedString::from("settings-scroll-search")
+        } else {
+            SharedString::from(format!("settings-scroll-{}", self.page.key()))
+        };
+        let sidebar = self.render_sidebar(cx);
+        let header = self.render_header(cx);
         let theme = cx.theme();
-        let title_bar = TitleBar::new()
-            .h(sz(44.))
-            .bg(theme.sidebar)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex().gap_2().items_center().child(mono_logo(24.)).child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t!("settings.title")),
-                ),
-            );
 
-        v_flex()
+        h_flex()
             .image_cache(self.image_cache.clone())
             .id("mono-settings-window")
             .key_context("SettingsWindow")
@@ -2245,19 +3076,79 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|_, _: &CloseSettings, window, _| {
                 window.remove_window();
             }))
+            .on_action(cx.listener(|this, _: &FocusSettingsSearch, window, cx| {
+                this.search.update(cx, |input, cx| input.focus(window, cx));
+            }))
+            .items_start()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(self.smooth_scroll.interceptor())
-            .child(title_bar)
+            .child(sidebar)
             .child(
-                div()
-                    .id("settings-scroll")
+                v_flex()
                     .flex_1()
+                    .h_full()
+                    .min_w_0()
                     .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(div().w_full().min_w_0().px_7().pt_5().pb_12().child(body)),
+                    .child(header)
+                    .child(
+                        div()
+                            .id(scroll_id)
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(
+                                div().w_full().min_w_0().px_8().pt_6().pb_12().child(
+                                    v_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .max_w(sz(760.))
+                                        .mx_auto()
+                                        .child(content),
+                                ),
+                            ),
+                    ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SettingsPage, matching_pages};
+
+    #[test]
+    fn search_finds_pages_by_title_and_keywords() {
+        assert!(matching_pages("").is_empty());
+        assert!(matching_pages("   ").is_empty());
+        assert_eq!(matching_pages("asio"), vec![SettingsPage::Playback]);
+        assert_eq!(matching_pages("equalizer"), vec![SettingsPage::Equalizer]);
+        assert_eq!(matching_pages("keyboard"), vec![SettingsPage::Desktop]);
+        assert_eq!(matching_pages("nightly"), vec![SettingsPage::About]);
+    }
+
+    #[test]
+    fn search_requires_every_term_and_supports_multiple_matches() {
+        assert_eq!(
+            matching_pages("local lossless"),
+            vec![SettingsPage::Playback]
+        );
+        assert!(matching_pages("asio theme").is_empty());
+        let ui = matching_pages("theme");
+        assert!(ui.contains(&SettingsPage::Appearance));
+        assert_eq!(matching_pages("no-such-setting-xyz"), Vec::new());
+    }
+
+    #[test]
+    fn sources_page_is_not_resettable() {
+        for page in SettingsPage::ALL {
+            assert_eq!(
+                page.resettable(),
+                page != SettingsPage::Sources,
+                "unexpected reset availability for {}",
+                page.key()
+            );
+        }
     }
 }

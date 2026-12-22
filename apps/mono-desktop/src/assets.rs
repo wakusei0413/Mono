@@ -60,6 +60,11 @@ gpui_kit::assets::icon_assets!(
         Flame,
         RotateCcw,
         RotateCw,
+        Search,
+        Keyboard,
+        Palette,
+        ArrowRight,
+        Settings2,
     ]
 );
 
