@@ -215,6 +215,8 @@ impl LyricsStage {
                 "MiSans",
                 "HarmonyOS Sans SC",
                 "Microsoft YaHei UI",
+                // Windows 7 only ships the non-UI family.
+                "Microsoft YaHei",
             ],
         );
         let latin_family = find_first_installed_family(
