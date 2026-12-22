@@ -84,8 +84,8 @@ struct DirectXRenderPipelines {
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
     path_tile_pipeline: PipelineState<PathTile>,
-    path_curves: StructuredBuffer<PathCurve>,
-    path_paints: StructuredBuffer<PathPaint>,
+    path_curves: TypedBuffer<PathCurve>,
+    path_paints: TypedBuffer<PathPaint>,
     underline_pipeline: PipelineState<Underline>,
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
@@ -998,8 +998,8 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
-        let path_curves = StructuredBuffer::new(device, "path_curves", 256)?;
-        let path_paints = StructuredBuffer::new(device, "path_paints", 64)?;
+        let path_curves = TypedBuffer::new(device, "path_curves", 256)?;
+        let path_paints = TypedBuffer::new(device, "path_paints", 64)?;
         let underline_pipeline = PipelineState::new(
             device,
             "underline_pipeline",
@@ -1118,7 +1118,12 @@ struct BatchParams {
     _padding: [u32; 3],
 }
 
-struct StructuredBuffer<T> {
+/// Typed `Buffer<uint4>` (`DXGI_FORMAT_R32G32B32A32_UINT`) SRV buffer.
+///
+/// Unlike `StructuredBuffer<T>`, typed buffers are part of core Direct3D 10.0+
+/// and work on Windows 7 SP1 WARP 10.1 and D3D10.1 hardware without requiring
+/// `ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x`.
+struct TypedBuffer<T> {
     label: &'static str,
     buffer: ID3D11Buffer,
     capacity: usize,
@@ -1126,11 +1131,11 @@ struct StructuredBuffer<T> {
     _marker: std::marker::PhantomData<T>,
 }
 
-impl<T> StructuredBuffer<T> {
+impl<T> TypedBuffer<T> {
     fn new(device: &ID3D11Device, label: &'static str, capacity: usize) -> Result<Self> {
-        let buffer = create_buffer(device, std::mem::size_of::<T>(), capacity)?;
-        let view = create_buffer_view(device, &buffer)?;
-        Ok(StructuredBuffer {
+        let (buffer, byte_width) = create_buffer(device, std::mem::size_of::<T>(), capacity)?;
+        let view = create_buffer_view(device, &buffer, byte_width)?;
+        Ok(TypedBuffer {
             label,
             buffer,
             capacity,
@@ -1167,8 +1172,9 @@ impl<T> StructuredBuffer<T> {
                 self.capacity,
                 new_capacity
             );
-            let buffer = create_buffer(device, std::mem::size_of::<T>(), new_capacity)?;
-            let view = create_buffer_view(device, &buffer)?;
+            let (buffer, byte_width) =
+                create_buffer(device, std::mem::size_of::<T>(), new_capacity)?;
+            let view = create_buffer_view(device, &buffer, byte_width)?;
             self.buffer = buffer;
             self.view = view;
             self.capacity = new_capacity;
@@ -1180,7 +1186,7 @@ impl<T> StructuredBuffer<T> {
 struct PipelineState<T> {
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
-    instances: StructuredBuffer<T>,
+    instances: TypedBuffer<T>,
     blend_state: ID3D11BlendState,
     depth_stencil_state: ID3D11DepthStencilState,
 }
@@ -1205,7 +1211,7 @@ impl<T> PipelineState<T> {
         Ok(PipelineState {
             vertex,
             fragment,
-            instances: StructuredBuffer::new(device, label, buffer_size)?,
+            instances: TypedBuffer::new(device, label, buffer_size)?,
             blend_state,
             depth_stencil_state: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
         })
@@ -1675,37 +1681,138 @@ fn create_constant_buffer<T>(device: &ID3D11Device) -> Result<Option<ID3D11Buffe
     Ok(buffer)
 }
 
+// Keep `shaders.hlsl` word-offset loaders locked to `gpui`'s `#[repr(C)]` layouts.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+
+    assert!(size_of::<LinearColorStop>() == 20);
+    assert!(size_of::<Background>() == 72);
+    assert!(size_of::<AtlasTile>() == 32);
+    assert!(size_of::<TransformationMatrix>() == 24);
+
+    assert!(size_of::<Quad>() == 40 * 4);
+    assert!(offset_of!(Quad, order) == 0 * 4);
+    assert!(offset_of!(Quad, border_style) == 1 * 4);
+    assert!(offset_of!(Quad, bounds) == 2 * 4);
+    assert!(offset_of!(Quad, content_mask) == 6 * 4);
+    assert!(offset_of!(Quad, background) == 10 * 4);
+    assert!(offset_of!(Quad, border_color) == 28 * 4);
+    assert!(offset_of!(Quad, corner_radii) == 32 * 4);
+    assert!(offset_of!(Quad, border_widths) == 36 * 4);
+
+    assert!(size_of::<Shadow>() == 28 * 4);
+    assert!(offset_of!(Shadow, order) == 0 * 4);
+    assert!(offset_of!(Shadow, blur_radius) == 1 * 4);
+    assert!(offset_of!(Shadow, bounds) == 2 * 4);
+    assert!(offset_of!(Shadow, corner_radii) == 6 * 4);
+    assert!(offset_of!(Shadow, content_mask) == 10 * 4);
+    assert!(offset_of!(Shadow, color) == 14 * 4);
+    assert!(offset_of!(Shadow, shape_bounds) == 18 * 4);
+    assert!(offset_of!(Shadow, shape_corner_radii) == 22 * 4);
+    assert!(offset_of!(Shadow, inset) == 26 * 4);
+
+    assert!(size_of::<PathCurve>() == 10 * 4);
+    assert!(offset_of!(PathCurve, p0) == 0 * 4);
+    assert!(offset_of!(PathCurve, p1) == 2 * 4);
+    assert!(offset_of!(PathCurve, a) == 4 * 4);
+    assert!(offset_of!(PathCurve, b) == 6 * 4);
+    assert!(offset_of!(PathCurve, sign) == 8 * 4);
+
+    assert!(size_of::<PathTile>() == 14 * 4);
+    assert!(offset_of!(PathTile, paint) == 0 * 4);
+    assert!(offset_of!(PathTile, curve_start) == 1 * 4);
+    assert!(offset_of!(PathTile, curve_count) == 2 * 4);
+    assert!(offset_of!(PathTile, backdrop) == 3 * 4);
+    assert!(offset_of!(PathTile, top_left) == 4 * 4);
+    assert!(offset_of!(PathTile, bottom_right) == 6 * 4);
+    assert!(offset_of!(PathTile, reference) == 8 * 4);
+    assert!(offset_of!(PathTile, curves_top_left) == 10 * 4);
+    assert!(offset_of!(PathTile, curves_bottom_right) == 12 * 4);
+
+    assert!(size_of::<PathPaint>() == 28 * 4);
+    assert!(offset_of!(PathPaint, bounds) == 0 * 4);
+    assert!(offset_of!(PathPaint, content_mask) == 4 * 4);
+    assert!(offset_of!(PathPaint, color) == 8 * 4);
+    assert!(offset_of!(PathPaint, even_odd) == 26 * 4);
+
+    assert!(size_of::<Underline>() == 16 * 4);
+    assert!(offset_of!(Underline, order) == 0 * 4);
+    assert!(offset_of!(Underline, bounds) == 2 * 4);
+    assert!(offset_of!(Underline, content_mask) == 6 * 4);
+    assert!(offset_of!(Underline, color) == 10 * 4);
+    assert!(offset_of!(Underline, thickness) == 14 * 4);
+    assert!(offset_of!(Underline, wavy) == 15 * 4);
+
+    assert!(size_of::<MonochromeSprite>() == 28 * 4);
+    assert!(offset_of!(MonochromeSprite, order) == 0 * 4);
+    assert!(offset_of!(MonochromeSprite, tile) == 2 * 4);
+    assert!(offset_of!(MonochromeSprite, bounds) == 10 * 4);
+    assert!(offset_of!(MonochromeSprite, content_mask) == 14 * 4);
+    assert!(offset_of!(MonochromeSprite, color) == 18 * 4);
+    assert!(offset_of!(MonochromeSprite, transformation) == 22 * 4);
+
+    assert!(size_of::<SubpixelSprite>() == 28 * 4);
+    assert!(offset_of!(SubpixelSprite, order) == 0 * 4);
+    assert!(offset_of!(SubpixelSprite, tile) == 2 * 4);
+    assert!(offset_of!(SubpixelSprite, bounds) == 10 * 4);
+    assert!(offset_of!(SubpixelSprite, content_mask) == 14 * 4);
+    assert!(offset_of!(SubpixelSprite, color) == 18 * 4);
+    assert!(offset_of!(SubpixelSprite, transformation) == 22 * 4);
+
+    assert!(size_of::<PolychromeSprite>() == 24 * 4);
+    assert!(offset_of!(PolychromeSprite, order) == 0 * 4);
+    assert!(offset_of!(PolychromeSprite, tile) == 2 * 4);
+    assert!(offset_of!(PolychromeSprite, grayscale) == 10 * 4);
+    assert!(offset_of!(PolychromeSprite, opacity) == 11 * 4);
+    assert!(offset_of!(PolychromeSprite, bounds) == 12 * 4);
+    assert!(offset_of!(PolychromeSprite, content_mask) == 16 * 4);
+    assert!(offset_of!(PolychromeSprite, corner_radii) == 20 * 4);
+};
+
 #[inline]
 fn create_buffer(
     device: &ID3D11Device,
     element_size: usize,
     buffer_size: usize,
-) -> Result<ID3D11Buffer> {
-    let byte_width = element_size
+) -> Result<(ID3D11Buffer, u32)> {
+    let raw_bytes = element_size
         .checked_mul(buffer_size)
+        .and_then(|size| size.checked_next_multiple_of(16))
         .and_then(|size| u32::try_from(size).ok())
-        .context("structured buffer size overflows u32")?;
+        .context("typed buffer size overflows u32")?;
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: byte_width,
+        ByteWidth: raw_bytes,
         Usage: D3D11_USAGE_DYNAMIC,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
-        StructureByteStride: u32::try_from(element_size)
-            .context("structured buffer stride overflows u32")?,
+        MiscFlags: 0,
+        StructureByteStride: 0,
     };
     let mut buffer = None;
     unsafe { device.CreateBuffer(&desc, None, Some(&mut buffer)) }?;
-    Ok(buffer.unwrap())
+    Ok((buffer.unwrap(), raw_bytes))
 }
 
 #[inline]
 fn create_buffer_view(
     device: &ID3D11Device,
     buffer: &ID3D11Buffer,
+    byte_width: u32,
 ) -> Result<Option<ID3D11ShaderResourceView>> {
+    let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32G32B32A32_UINT,
+        ViewDimension: D3D11_SRV_DIMENSION_BUFFER,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D11_BUFFER_SRV {
+                Anonymous1: D3D11_BUFFER_SRV_0 { FirstElement: 0 },
+                Anonymous2: D3D11_BUFFER_SRV_1 {
+                    NumElements: byte_width / 16,
+                },
+            },
+        },
+    };
     let mut view = None;
-    unsafe { device.CreateShaderResourceView(buffer, None, Some(&mut view)) }?;
+    unsafe { device.CreateShaderResourceView(buffer, Some(&desc), Some(&mut view)) }?;
     Ok(view)
 }
 
@@ -2132,5 +2239,60 @@ mod dxgi {
             (number >> 16) & 0xFFFF,
             number & 0xFFFF
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_1,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+        DirectXRenderPipelines, ID3D11Device, ID3D11DeviceContext, PathCurve, Quad, TypedBuffer,
+        point,
+    };
+
+    #[::core::prelude::v1::test]
+    fn pipelines_initialize_on_feature_level_10_1_warp() {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let mut feature_level = D3D_FEATURE_LEVEL::default();
+        let levels = [D3D_FEATURE_LEVEL_10_1];
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut feature_level),
+                Some(&mut context),
+            )
+            .expect("create FL 10.1 WARP device");
+        }
+        assert_eq!(feature_level, D3D_FEATURE_LEVEL_10_1);
+        let device = device.expect("missing device");
+        let context = context.expect("missing context");
+
+        let mut pipelines =
+            DirectXRenderPipelines::new(&device).expect("create pipelines on FL 10.1 WARP");
+        pipelines
+            .quad_pipeline
+            .update_buffer(&device, &context, &[Quad::default()])
+            .expect("upload quad into typed Buffer<uint4>");
+        let mut path_curves = TypedBuffer::<PathCurve>::new(&device, "test_curves", 1).unwrap();
+        let curve = PathCurve {
+            p0: point(0.0, 0.0),
+            p1: point(1.0, 1.0),
+            a: point(0.0, 0.0),
+            b: point(1.0, 1.0),
+            sign: 1.0,
+            pad: 0,
+        };
+        // Also exercise growing past initial capacity (40-byte element -> rounded to 16B).
+        path_curves
+            .write(&device, &context, &[curve, curve, curve])
+            .expect("grow and upload PathCurve typed Buffer<uint4>");
     }
 }
