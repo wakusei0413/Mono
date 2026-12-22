@@ -15,16 +15,36 @@ use gpui::{
 
 pub(crate) struct DirectXAtlas(Mutex<AtlasState<DirectXAtlasTextures>>);
 
+/// Bounded pool of unreferenced atlas pages kept alive across frames so
+/// animated single-tile textures (e.g. a 1188×1188 HiDPI 3D crystal cover)
+/// reuse the same `ID3D11Texture2D` + SRV instead of calling `CreateTexture2D`
+/// and `Release` every frame while dragging.
+const MAX_IDLE_TEXTURES: usize = 4;
+const MAX_IDLE_BYTES: usize = 32 * 1024 * 1024;
+
+struct IdleAtlasTexture {
+    kind: AtlasTextureKind,
+    size: Size<DevicePixels>,
+    bytes_per_pixel: u32,
+    byte_size: usize,
+    allocator: BucketedAtlasAllocator,
+    texture: ID3D11Texture2D,
+    view: [Option<ID3D11ShaderResourceView>; 1],
+}
+
 struct DirectXAtlasTextures {
     device: ID3D11Device,
     device_context: ID3D11DeviceContext,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    idle_textures: Vec<IdleAtlasTexture>,
+    idle_bytes: usize,
 }
 
 struct DirectXAtlasTexture {
     id: AtlasTextureId,
+    size: Size<DevicePixels>,
     bytes_per_pixel: u32,
     allocator: BucketedAtlasAllocator,
     texture: ID3D11Texture2D,
@@ -40,6 +60,8 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            idle_textures: Vec::new(),
+            idle_bytes: 0,
         })))
     }
 
@@ -68,6 +90,8 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.idle_textures.clear();
+            textures.idle_bytes = 0;
         });
     }
 }
@@ -123,6 +147,29 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
+                // Park the texture in a bounded exact-size pool so single-tile
+                // animated surfaces reuse the ID3D11Texture2D + SRV without
+                // per-frame CreateTexture2D/Release driver churn.
+                let byte_size = atlas_byte_size(texture.size, texture.bytes_per_pixel);
+                if byte_size <= MAX_IDLE_BYTES {
+                    texture.allocator.clear();
+                    self.idle_bytes = self.idle_bytes.saturating_add(byte_size);
+                    self.idle_textures.push(IdleAtlasTexture {
+                        kind: id.kind,
+                        size: texture.size,
+                        bytes_per_pixel: texture.bytes_per_pixel,
+                        byte_size,
+                        allocator: texture.allocator,
+                        texture: texture.texture,
+                        view: texture.view,
+                    });
+                    while self.idle_textures.len() > MAX_IDLE_TEXTURES
+                        || self.idle_bytes > MAX_IDLE_BYTES
+                    {
+                        let evicted = self.idle_textures.remove(0);
+                        self.idle_bytes = self.idle_bytes.saturating_sub(evicted.byte_size);
+                    }
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -172,6 +219,42 @@ impl DirectXAtlasTextures {
             height: DevicePixels(16384),
         };
         let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+
+        // Reuse an exact-size idle texture before calling CreateTexture2D.
+        if let Some(pos) = self
+            .idle_textures
+            .iter()
+            .rposition(|t| t.kind == kind && t.size == size)
+        {
+            let idle = self.idle_textures.swap_remove(pos);
+            self.idle_bytes = self.idle_bytes.saturating_sub(idle.byte_size);
+            let texture_list = match kind {
+                AtlasTextureKind::Monochrome => &mut self.monochrome_textures,
+                AtlasTextureKind::Polychrome => &mut self.polychrome_textures,
+                AtlasTextureKind::Subpixel => &mut self.subpixel_textures,
+            };
+            let index = texture_list.free_list.pop();
+            let atlas_texture = DirectXAtlasTexture {
+                id: AtlasTextureId {
+                    index: index.unwrap_or(texture_list.textures.len()) as u32,
+                    kind,
+                },
+                size: idle.size,
+                bytes_per_pixel: idle.bytes_per_pixel,
+                allocator: idle.allocator,
+                texture: idle.texture,
+                view: idle.view,
+                live_atlas_keys: 0,
+            };
+            return if let Some(ix) = index {
+                texture_list.textures[ix] = Some(atlas_texture);
+                texture_list.textures.get_mut(ix).unwrap().as_mut()
+            } else {
+                texture_list.textures.push(Some(atlas_texture));
+                texture_list.textures.last_mut().unwrap().as_mut()
+            };
+        }
+
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;
@@ -235,6 +318,7 @@ impl DirectXAtlasTextures {
                 index: index.unwrap_or(texture_list.textures.len()) as u32,
                 kind,
             },
+            size,
             bytes_per_pixel,
             allocator: etagere::BucketedAtlasAllocator::new(device_size_to_etagere(size)),
             texture,
@@ -328,6 +412,12 @@ impl DirectXAtlasTexture {
     }
 }
 
+fn atlas_byte_size(size: Size<DevicePixels>, bytes_per_pixel: u32) -> usize {
+    (size.width.0.max(0) as usize)
+        .saturating_mul(size.height.0.max(0) as usize)
+        .saturating_mul(bytes_per_pixel as usize)
+}
+
 fn device_size_to_etagere(size: Size<DevicePixels>) -> etagere::Size {
     etagere::Size::new(size.width.into(), size.height.into())
 }
@@ -416,5 +506,48 @@ mod tests {
 
         let tile_b = insert_tile(&atlas, big_key_b, big);
         assert_eq!(tile_b.texture_id, keeper_tile.texture_id);
+    }
+
+    #[test]
+    fn test_single_tile_oversized_texture_is_reused_and_bounded() {
+        use windows::core::Interface as _;
+        let Some(atlas) = create_atlas() else {
+            return;
+        };
+
+        let crystal = Size {
+            width: DevicePixels(1188),
+            height: DevicePixels(1188),
+        };
+        let key_a = make_image_key(10);
+        let key_b = make_image_key(11);
+
+        let tile_a = insert_tile(&atlas, key_a.clone(), crystal);
+        let raw_a = atlas.0.lock().backend.texture(tile_a.texture_id).unwrap().texture.as_raw();
+
+        atlas.remove(&key_a);
+        // Must remain invisible to stale cached scenes while parked idle.
+        assert!(atlas.get_texture_view(tile_a.texture_id).is_none());
+        assert_eq!(atlas.0.lock().backend.idle_textures.len(), 1);
+
+        let tile_b = insert_tile(&atlas, key_b.clone(), crystal);
+        let raw_b = atlas.0.lock().backend.texture(tile_b.texture_id).unwrap().texture.as_raw();
+        assert_eq!(raw_a, raw_b, "expected exact same ID3D11Texture2D to be reused");
+        assert_eq!(atlas.0.lock().backend.idle_textures.len(), 0);
+        atlas.remove(&key_b);
+
+        // Pool must stay bounded by MAX_IDLE_TEXTURES and MAX_IDLE_BYTES.
+        for i in 0..8 {
+            let sz = Size {
+                width: DevicePixels(1100 + i * 16),
+                height: DevicePixels(1100 + i * 16),
+            };
+            let k = make_image_key(100 + i as usize);
+            let _ = insert_tile(&atlas, k.clone(), sz);
+            atlas.remove(&k);
+        }
+        let guard = atlas.0.lock();
+        assert!(guard.backend.idle_textures.len() <= MAX_IDLE_TEXTURES);
+        assert!(guard.backend.idle_bytes <= MAX_IDLE_BYTES);
     }
 }

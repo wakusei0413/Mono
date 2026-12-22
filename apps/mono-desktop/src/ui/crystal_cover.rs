@@ -22,14 +22,27 @@ use image::{Frame, RgbaImage};
 
 use crate::gpu_fx::{self, CrystalRenderParams};
 use crate::image_cache::LruImageCache;
-use crate::ui::widgets::{device_scale, img_resource, scale, sz};
+use crate::ui::widgets::{img_resource, scale};
 
 /// Default logical stage size for track-list headers.
 pub const CRYSTAL_STAGE_PX: f32 = 264.0;
 const MIN_RENDER_PX: u32 = 128;
-/// 576 px (multiple of 64) keeps edges razor-sharp on HiDPI displays while
-/// adaptive edge-only 4x RGSS + 0-pow SDF keeps iGPU utilization very low.
-const MAX_RENDER_PX: u32 = 576;
+/// 1280 px (20 × 64, matching WebGPU 256-byte row alignment) renders at exact 1:1 native
+/// physical resolution across #7 (1860×1230 @ 1.5× -> 1188 px), all 1080p physical displays
+/// @ 1.0–2.0× (1044–1248 px), and 1440p @ 1.0× (1044 px), while bounding iGPU readback to
+/// 6.25 MiB per frame. GPUI's DX11 atlas allocates a dedicated page above 1024 px up to 16384.
+const MAX_RENDER_PX: u32 = 1280;
+
+/// Compute the pixel-snapped logical stage extent and backing render size (in physical px).
+pub(crate) fn crystal_render_size(stage_design_px: f32, ui_scale: f32, dpi: f32) -> (f32, u32) {
+    let dpi = dpi.clamp(1.0, 4.0);
+    let grid = super::motion::PixelGrid::new(dpi);
+    let stage_px = stage_design_px.max(48.0);
+    let snapped_logical = grid.snap(stage_px * ui_scale);
+    let phys_px = (snapped_logical * dpi).round().max(1.0) as u32;
+    let render_px = phys_px.clamp(MIN_RENDER_PX, MAX_RENDER_PX);
+    (snapped_logical, render_px)
+}
 
 /// Iconic Longhorn / Frutiger Aero resting showcase angle (horizontal yaw + gentle fixed pitch).
 const HERO_YAW: f32 = 0.28;
@@ -279,6 +292,8 @@ pub struct CrystalCoverView {
     dirty: bool,
     last_tick: Instant,
     last_submit: Option<Instant>,
+    last_complete: Option<Instant>,
+    pace_wakeup: Option<Task<()>>,
     render_pending: bool,
     last_drag_sample: Instant,
     started_at: Instant,
@@ -339,6 +354,8 @@ impl CrystalCoverView {
             dirty: true,
             last_tick: now,
             last_submit: None,
+            last_complete: None,
+            pace_wakeup: None,
             render_pending: false,
             last_drag_sample: now,
             started_at: now,
@@ -467,6 +484,8 @@ impl CrystalCoverView {
         self.last_drag_sample = now;
         self.last_click_at = None;
 
+        let old_yaw = self.yaw;
+        let old_offset = self.drag_offset;
         match mode {
             DragMode::Rotate => {
                 // Horizontal-only Y-axis rotation (no vertical pitch tumbling).
@@ -487,8 +506,19 @@ impl CrystalCoverView {
                 self.yaw += dx * 0.0035;
             }
         }
+        if (self.yaw - old_yaw).abs() < 1e-6
+            && (self.drag_offset[0] - old_offset[0]).abs() < 1e-6
+            && (self.drag_offset[1] - old_offset[1]).abs() < 1e-6
+        {
+            return;
+        }
         self.dirty = true;
-        cx.notify();
+        // If a GPU frame is already in flight, `cx.spawn_in` notifies immediately
+        // upon completion when `self.dirty` is true — avoiding redundant UI tree
+        // rebuilds when high-Hz mouse polling outpaces display refresh.
+        if !self.render_pending {
+            cx.notify();
+        }
     }
 
     fn end_drag(&mut self, cx: &mut Context<Self>) {
@@ -523,13 +553,20 @@ impl CrystalCoverView {
         let ny = ((py - cy_pos) / (h * 1.8)).tanh();
         let newly_seen = !self.pointer_seen;
         self.pointer_seen = true;
+        // Keep tight response when directly hovered; use a slightly wider deadzone for
+        // subtle ambient window-wide gaze so moving across track rows avoids GPU churn.
+        let threshold = if self.hovered { 0.004 } else { 0.018 };
         if newly_seen
-            || (nx - self.hover_target[0]).abs() > 0.006
-            || (ny - self.hover_target[1]).abs() > 0.006
+            || (nx - self.hover_target[0]).abs() > threshold
+            || (ny - self.hover_target[1]).abs() > threshold
         {
             self.hover_target = [nx, ny];
             self.dirty = true;
-            cx.notify();
+            // While music-reactive orbit is already ticking every frame, let the next
+            // animation frame pick up ambient gaze instead of forcing an extra redraw.
+            if self.hovered || newly_seen || self.music_blend == 0.0 {
+                cx.notify();
+            }
         }
     }
 
@@ -746,17 +783,22 @@ impl Render for CrystalCoverView {
             | (((accent_rgb[1] * 255.0) as u64) << 8)
             | (((accent_rgb[2] * 255.0) as u64) << 16)
             | ((is_dark as u64) << 24);
+        let mut urgent_submit = false;
         if theme_sig != self.last_theme_sig {
             self.last_theme_sig = theme_sig;
             self.dirty = true;
+            urgent_submit = true;
         }
 
+        // Read the window's live DPI directly (never a stale cross-monitor global atomic)
+        // and snap stage size onto the physical pixel grid for exact 1:1 texel mapping.
+        let dpi = window.scale_factor().clamp(1.0, 4.0);
         let stage_px = (self.spec.stage_px as f32).max(48.0);
-        let render_px = ((stage_px * scale() * device_scale()).round() as u32)
-            .clamp(MIN_RENDER_PX, MAX_RENDER_PX);
+        let (snapped_stage_logical, render_px) = crystal_render_size(stage_px, scale(), dpi);
         if render_px != self.last_render_px {
             self.last_render_px = render_px;
             self.dirty = true;
+            urgent_submit = true;
         }
 
         // Resolve cover pixels from LruImageCache (zero extra network requests).
@@ -789,19 +831,77 @@ impl Render for CrystalCoverView {
             self.last_cover_key = cover_key;
             self.cached_cover_tint = cover_img.as_deref().map(extract_cover_crystal_tint);
             self.dirty = true;
+            urgent_submit = true;
         }
 
         // Keep one readback in flight. Input arriving meanwhile updates the next pose.
-        // When the window is unfocused, gently throttle ambient GPU raymarching so
-        // visible background lyrics stay silky smooth with low GPU contention.
-        let unfocused_ambient = !window.is_window_active()
-            && self.drag_mode.is_none()
-            && self.spring_target_yaw.is_none()
-            && self.rendered.is_some();
-        let throttled = unfocused_ambient
-            && self
-                .last_submit
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(45));
+        // Run at full display refresh rate (80+ FPS via request_animation_frame) whenever
+        // the window is focused; only pace ambient renders in unfocused background windows.
+        let (min_interval, min_cooldown) = if urgent_submit
+            || self.drag_mode.is_some()
+            || self.spring_target_yaw.is_some()
+            || self.rendered.is_none()
+            || window.is_window_active()
+        {
+            (None, None)
+        } else {
+            (
+                Some(Duration::from_millis(60)),
+                Some(Duration::from_millis(30)),
+            )
+        };
+        let throttled = min_interval
+            .is_some_and(|interval| self.last_submit.is_some_and(|t| t.elapsed() < interval))
+            || min_cooldown.is_some_and(|cooldown| {
+                self.last_complete.is_some_and(|t| t.elapsed() < cooldown)
+            });
+        // Use a single wakeup timer instead of RAF only while pacing an unfocused window.
+        let active_motion = window.is_window_active()
+            || urgent_submit
+            || self.hovered
+            || self.drag_mode.is_some()
+            || self.spring_target_yaw.is_some()
+            || cover_fade < 1.0;
+        let mut paced_wait: Option<Duration> = None;
+        if self.dirty && throttled && !active_motion {
+            let now = Instant::now();
+            let wait_interval = min_interval
+                .and_then(|iv| {
+                    self.last_submit
+                        .and_then(|t| (t + iv).checked_duration_since(now))
+                })
+                .unwrap_or(Duration::ZERO);
+            let wait_cooldown = min_cooldown
+                .and_then(|cd| {
+                    self.last_complete
+                        .and_then(|t| (t + cd).checked_duration_since(now))
+                })
+                .unwrap_or(Duration::ZERO);
+            let wait = wait_interval.max(wait_cooldown);
+            if !wait.is_zero() {
+                paced_wait = Some(wait);
+                needs_frame = false;
+            }
+        } else if !throttled || active_motion {
+            self.pace_wakeup = None;
+        }
+        if let Some(wait) = paced_wait {
+            if self.pace_wakeup.is_none() {
+                let timer = cx.background_executor().timer(wait);
+                self.pace_wakeup = Some(cx.spawn_in(window, async move |this, cx| {
+                    timer.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.pace_wakeup = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        }
+        // When a background GPU readback is already in flight during ambient playback,
+        // `cx.spawn_in` notifies immediately upon completion, so avoid spinning RAF meanwhile.
+        if self.render_pending && !active_motion {
+            needs_frame = false;
+        }
         if self.dirty && !self.render_pending && !throttled {
             // Compose rotations in camera/world space via unit quaternions:
             //   Q_final = Q_screen_tilt * Q_nutation * Q_orbit
@@ -889,6 +989,10 @@ impl Render for CrystalCoverView {
             self.dirty = cover_img.is_some() && cover_fade < 1.0;
             self.last_submit = Some(Instant::now());
             self.render_pending = true;
+            if !active_motion {
+                // `cx.spawn_in` notifies immediately when this ambient readback completes.
+                needs_frame = false;
+            }
             let spec = self.spec.clone();
             let task = cx.background_executor().spawn(async move {
                 let cover_slice = cover_img.as_ref().and_then(|img| {
@@ -907,18 +1011,28 @@ impl Render for CrystalCoverView {
                 let frame = task.await;
                 let _ = this.update_in(cx, |view, window, cx| {
                     view.render_pending = false;
-                    if view.spec != spec || view.last_cover_key != cover_key
-                        || view.last_render_px != render_px || view.last_theme_sig != theme_sig
+                    view.last_complete = Some(Instant::now());
+                    let mut should_notify = false;
+                    if view.spec != spec
+                        || view.last_cover_key != cover_key
+                        || view.last_render_px != render_px
+                        || view.last_theme_sig != theme_sig
                     {
                         view.dirty = true;
+                        should_notify = true;
                     } else if let Some(frame) = frame {
                         if let Some(prev) = view.rendered.replace(frame) {
                             view.retired.push(prev);
                         } else {
                             window.refresh();
                         }
+                        should_notify = true;
+                    } else if view.dirty {
+                        should_notify = true;
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
             }).detach();
         }
@@ -935,19 +1049,13 @@ impl Render for CrystalCoverView {
         let base = div()
             .id(("crystal-cover-stage", cx.entity_id()))
             .relative()
-            .size(sz(stage_px))
+            .size(px(snapped_stage_logical))
             .flex_none();
 
         if !interactive {
             return base
                 .when_some(self.rendered.clone(), |d, frame| {
-                    d.child(
-                        img(frame)
-                            .absolute()
-                            .inset_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    d.child(img(frame).absolute().inset_0().size_full())
                 })
                 .into_any_element();
         }
@@ -1044,13 +1152,7 @@ impl Render for CrystalCoverView {
             .size_full(),
         )
         .when_some(self.rendered.clone(), |d, frame| {
-            d.child(
-                img(frame)
-                    .absolute()
-                    .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            )
+            d.child(img(frame).absolute().inset_0().size_full())
         })
         .into_any_element()
     }
@@ -1058,7 +1160,7 @@ impl Render for CrystalCoverView {
 
 #[cfg(test)]
 mod tests {
-    use super::Quat;
+    use super::{MAX_RENDER_PX, Quat, crystal_render_size};
 
     #[test]
     fn camera_space_tilt_does_not_invert_at_half_turn() {
@@ -1075,5 +1177,32 @@ mod tests {
         let top_z_180 = m180[2][1];
         assert!((top_z_0 - top_z_180).abs() < 1e-5);
         assert!(top_z_0 > 0.2);
+    }
+
+    #[test]
+    fn crystal_render_size_matches_physical_pixels_at_1x_to_1_5x_1080p() {
+        // #7 window (1240x820 logical @ 1.5x DPI, scale 0.9): stage_design_px = 880 -> 1188 physical px.
+        let (logical, render_px) = crystal_render_size(880.0, 0.9, 1.5);
+        assert_eq!(render_px, 1188);
+        assert!(((logical * 1.5) - render_px as f32).abs() < 1e-3);
+
+        // 1080p physical @ 1.25x DPI (scale 0.9): stage_design_px = 1109 -> 1248 physical px.
+        let (logical, render_px) = crystal_render_size(1109.0, 0.9, 1.25);
+        assert_eq!(render_px, 1248);
+        assert!(((logical * 1.25) - render_px as f32).abs() < 1e-3);
+
+        // 1080p physical @ 1.0x DPI (scale 0.9): stage_design_px = 1160 -> 1044 physical px.
+        let (logical, render_px) = crystal_render_size(1160.0, 0.9, 1.0);
+        assert_eq!(render_px, 1044);
+        assert!(((logical * 1.0) - render_px as f32).abs() < 1e-3);
+
+        // 1440p @ 1.5x DPI clamps cleanly to MAX_RENDER_PX.
+        let (_, render_px) = crystal_render_size(1160.0, 0.9, 1.5);
+        assert_eq!(render_px, MAX_RENDER_PX);
+
+        // Tracks header (264 design px, scale 0.9, 1.5x DPI): 356 physical px exact.
+        let (logical, render_px) = crystal_render_size(264.0, 0.9, 1.5);
+        assert_eq!(render_px, 356);
+        assert!(((logical * 1.5) - render_px as f32).abs() < 1e-3);
     }
 }

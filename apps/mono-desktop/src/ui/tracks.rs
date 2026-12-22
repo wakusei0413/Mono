@@ -415,7 +415,7 @@ impl MonoApp {
                                 CrystalContent::Placeholder
                             },
                             stage_px: CRYSTAL_STAGE_PX as u32,
-                            cover_fetch_px: 240,
+                            cover_fetch_px: 512,
                             force_dark: false,
                             face_front: false,
                             interactive: true,
@@ -427,7 +427,7 @@ impl MonoApp {
                 let page_route = route.clone();
                 let albums = albums.map(Arc::new);
                 let selected_folder_hdr = selected_folder.clone();
-                let track_list_el = list(self.track_list.list.clone(), move |ix, _, cx| {
+                let track_list_el = list(self.track_list.list.clone(), move |ix, window, cx| {
                     if ix == 0 {
                         return header(
                             &app,
@@ -442,6 +442,7 @@ impl MonoApp {
                             sort,
                             local_view,
                             selected_folder_hdr.as_deref(),
+                            window.scale_factor(),
                             cx,
                         )
                         .into_any_element();
@@ -1007,6 +1008,7 @@ fn header(
     sort: TrackSort,
     local_view: LocalLibraryView,
     selected_folder: Option<&std::path::Path>,
+    dpi: f32,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -1212,11 +1214,12 @@ fn header(
                 .when(!is_local_all, |h| h.gap_8().items_end())
                 .when(!is_local_all, |h| {
                     h.child(if let Some(crystal) = crystal_cover {
+                        let grid = super::motion::PixelGrid::new(dpi);
                         div()
                             .flex_none()
-                            .ml(sz(-18.))
-                            .mt(sz(-22.))
-                            .mb(sz(-26.))
+                            .ml(px(grid.snap(sz(-18.).as_f32())))
+                            .mt(px(grid.snap(sz(-22.).as_f32())))
+                            .mb(px(grid.snap(sz(-26.).as_f32())))
                             .child(crystal.clone())
                             .into_any_element()
                     } else {

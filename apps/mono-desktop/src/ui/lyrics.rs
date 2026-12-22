@@ -469,7 +469,7 @@ impl MonoApp {
                 .playback_clock
                 .smooth_position_sec(status_pos_ms, playing, speed);
         let playhead_sec = (smooth_sec + lyric_offset_ms as f64 / 1000.0).max(0.0);
-        let dpi_scale = window.scale_factor().clamp(1.0, 3.0);
+        let dpi_scale = window.scale_factor().clamp(1.0, 4.0);
         let grid = super::motion::PixelGrid::new(dpi_scale);
 
         let active_chapter_idx = chapters.iter().rposition(|c| c.start_ms <= status_pos_ms);
@@ -486,7 +486,7 @@ impl MonoApp {
             active_chapter_title.is_some(),
         );
         let cover_size = layout.cover_design_px;
-        let left_col_w = layout.left_col_w;
+        let left_col_w = px(grid.snap(layout.left_col_w.as_f32()));
         let column_gap = layout.column_gap;
         let right_col_w_f = layout.right_col_w.as_f32();
         let advanced_fx = self.state.read(cx).settings.theme.advanced_visual_effects;
@@ -518,9 +518,9 @@ impl MonoApp {
                 .rendered_frame(crystal_track_key(&track.key), cover_url)
                 .is_some()
         });
-        let horizontal_inset = layout.horizontal_inset;
-        let top_gap = layout.top_gap;
-        let bottom_gap = layout.bottom_gap;
+        let horizontal_inset = px(grid.snap(layout.horizontal_inset.as_f32()));
+        let top_gap = px(grid.snap(layout.top_gap.as_f32()));
+        let bottom_gap = px(grid.snap(layout.bottom_gap.as_f32()));
         let _viewport_h = layout.viewport_h;
         // Full-height lyrics stage (title bar -> player bar), matching AM-Light's open canvas.
         let stage_h = avail_h.max(sz(240.)).as_f32();
@@ -1086,8 +1086,39 @@ impl MonoApp {
                                                 )
                                             })
                                             .when_some(lyrics_crystal, |d, (stage_px, crystal)| {
-                                                let inset = (stage_px - cover_size) * 0.5;
-                                                d.child(div().absolute().left(sz(-inset)).top(sz(-inset)).child(crystal))
+                                                // Snap the crystal stage origin and extent onto the
+                                                // physical pixel grid so it maps 1:1 with zero
+                                                // fractional-DPI resampling at rest.
+                                                let s = super::widgets::scale();
+                                                let slot = grid.centered(
+                                                    left_col_w.as_f32() * 0.5,
+                                                    stage_px * s,
+                                                );
+                                                let (origin_dx, origin_dy) =
+                                                    if progress >= 1.0 && slide == 0.0 {
+                                                        cover_cell
+                                                            .get()
+                                                            .map(|b| {
+                                                                let ox = b.origin.x.as_f32();
+                                                                let oy = b.origin.y.as_f32();
+                                                                (
+                                                                    grid.snap(ox) - ox,
+                                                                    grid.snap(oy) - oy,
+                                                                )
+                                                            })
+                                                            .unwrap_or((0.0, 0.0))
+                                                    } else {
+                                                        (0.0, 0.0)
+                                                    };
+                                                let left = px(slot.origin + origin_dx);
+                                                let top = px(slot.origin + origin_dy);
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(left)
+                                                        .top(top)
+                                                        .child(crystal),
+                                                )
                                             })
                                             // Record the resting position (minus the slide offset).
                                             .child(
