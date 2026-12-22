@@ -885,17 +885,17 @@ impl Render for CrystalCoverView {
         } else if !throttled || active_motion {
             self.pace_wakeup = None;
         }
-        if let Some(wait) = paced_wait {
-            if self.pace_wakeup.is_none() {
-                let timer = cx.background_executor().timer(wait);
-                self.pace_wakeup = Some(cx.spawn_in(window, async move |this, cx| {
-                    timer.await;
-                    let _ = this.update(cx, |view, cx| {
-                        view.pace_wakeup = None;
-                        cx.notify();
-                    });
-                }));
-            }
+        if let Some(wait) = paced_wait
+            && self.pace_wakeup.is_none()
+        {
+            let timer = cx.background_executor().timer(wait);
+            self.pace_wakeup = Some(cx.spawn_in(window, async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.pace_wakeup = None;
+                    cx.notify();
+                });
+            }));
         }
         // When a background GPU readback is already in flight during ambient playback,
         // `cx.spawn_in` notifies immediately upon completion, so avoid spinning RAF meanwhile.

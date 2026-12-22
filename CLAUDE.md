@@ -39,12 +39,20 @@ RUST_LOG=info,mono_provider_netease=debug,mono::image_cache=debug
 ## Architecture
 
 ```
-crates/mono-core              UI-agnostic: domain models, MusicProvider trait, PlayQueue, LRC parser, Local-First SQLite (`db.rs`)
-crates/mono-audio             audio thread + progressive HTTP streaming into rodio/symphonia
+crates/mono-core              UI-agnostic: domain models, MusicProvider trait, PlayQueue, LRC/TTML parser, Local-First SQLite (`db/`)
+crates/mono-contract          Cross-platform frontend contract (`CoreFeature`, `PlatformCapability`, shared design tokens)
+crates/mono-fx                Cross-platform `wgpu` GPU shader effects (Oklab backdrop, glass blur, 3D crystal cover, lyrics bloom)
+crates/mono-audio             audio thread + progressive HTTP streaming into rodio/symphonia + WASAPI Exclusive / ASIO
+crates/mono-runtime           UI-agnostic application controller (`state/`), playback/library/search orchestration, IPC
 crates/mono-provider-netease  NetEase client (weapi/eapi crypto, endpoints, JSON -> model parsing)
-crates/mono-provider-spotify  Spotify metadata via the web player's GraphQL (pathfinder) with the web session
+crates/mono-provider-qqmusic  QQ Music client (login, sign, QRC lyrics, endpoints)
+crates/mono-provider-ytmusic  YouTube Music client (InnerTube API, auth, stream, lyrics)
+crates/mono-provider-spotify  Spotify metadata via the web player's GraphQL (pathfinder) with the web session + librespot Premium streaming
 crates/mono-provider-applemusic Apple Music compliant MusicKit API (metadata, library, charts, TTML syllable lyrics)
-apps/mono-desktop             GPUI + gpui-kit desktop app
+crates/mono-provider-bilibili Bilibili audio/video metadata, chapters, and streaming
+crates/mono-provider-local    Local music scanner, CUE sheets, tag editing, file watcher, smart playlists
+apps/mono-desktop             GPUI + gpui-kit desktop shell
+apps/mono-cli                 Headless CLI & IPC controller
 ```
 
 **Provider abstraction.** `mono_core::MusicProvider` (async-trait, `Send + Sync`) is the single interface to a platform. Only `id`, `capabilities`, `search`, `playlist` and `stream` are required; every other method defaults to a typed `Unsupported` error (`mono_core::is_unsupported`). `capabilities()` returns a `Capabilities` flag set (Home, Daily, LikedTracks, Like, SavedAlbums, Comments, LikeCount, …) plus `login_methods`, and the UI shows or hides entries from it: sidebar categories, like/comment buttons, the comments tab. Login is `login_start(LoginMethod) -> LoginChallenge`, then `login_poll` (QR) or `login_complete` (browser cookie, OAuth PKCE). `LoginMethod::Password` / `SmsCode` skip `login_start`: the dialog shows a form and calls `login_send_code` and `login_with(Credentials)` (NetEase: password, SMS and QR, eapi first since weapi sign-in is risk-controlled; QQ Music: SMS via `music.login.LoginServer` plus QQ/WeChat QR; QQ password sign-in needs Tencent's slider captcha and is not offered). `stream()` returns `PlaybackRoute::Stream(StreamSource { url, headers, expires_at, range… })` for Mono's engine, or `PlaybackRoute::Delegated` for DRM platforms (Spotify via its official embed player, see below; Apple Music not yet). Every `Track` carries a `TrackKey { provider, id }`, and the desktop dispatches each call to the provider that owns the track. Implemented: NetEase, QQ Music, YouTube Music, Spotify, Apple Music, Bilibili, local files. Platforms in `ProviderId::ALL` without an implementation are shown as "即将支持" in settings.
@@ -57,7 +65,7 @@ apps/mono-desktop             GPUI + gpui-kit desktop app
 
 **Apple Music (pure Rust, zero resident WebView, compliant MusicKit API).** Sign-in uses `LoginMethod::BrowserCookie` with Windows' ephemeral WebView2 login window (`webview_login.rs`, isolated temp profile, automatically captures `media-user-token` and destroys itself immediately after sign-in, plus manual paste fallback for token/Cookie/headers/cURL). The public MusicKit Web Developer Token (`iss == "AMPWebPlay"`) is automatically extracted and cached from `music.apple.com`'s JS bundle and refreshed on expiry or HTTP 401. All catalog, recommendation, chart, radio, library, playlist, album, artist, and write endpoints target `amp-api.music.apple.com` using the user's detected storefront (`/v1/me/storefront`) and verified subscription state (`/v1/me/account?meta=subscription`). Lyrics fetch `syllable-lyrics` (word/syllable TTML) with fallback to line-synced `lyrics` TTML parsed by `mono_core::Lyrics::from_ttml`, and fall back to QQ/NetEase when unavailable. Playback (`stream()`) returns the official 30-second AAC preview (`trial: true`) when available so `AppState::play_substitute` automatically plays the full-length lossless recording from another signed-in platform through `mono-audio` (with Gapless/Crossfade, EQ, WASAPI Exclusive/ASIO), falling back to the preview only when no substitute is found.
 
-**Desktop app state.** `state::AppState` (split by domain under `apps/mono-desktop/src/state/`: `mod.rs`, `types.rs`, `playback.rs`, `library.rs`, `navigation.rs`, `accounts.rs`, `search.rs`, `local.rs`, `comments.rs`, `lyrics.rs`, `settings.rs`, `matching.rs`, `updater.rs`, `charts.rs`) is the single controller entity. It owns the provider registry (`accounts: BTreeMap<ProviderId, Account>`), the `Player`, the queue, routes and back stack, and all loaded pages; views read it and call its methods. Key patterns:
+**Application state.** `mono_runtime::state::AppState` (split by domain under `crates/mono-runtime/src/state/`: `mod.rs`, `types.rs`, `playback.rs`, `library.rs`, `navigation.rs`, `accounts.rs`, `search.rs`, `local.rs`, `comments.rs`, `lyrics.rs`, `settings.rs`, `charts.rs`, `cache.rs`, `imports.rs`, `profiles.rs`) is the UI-agnostic controller; `apps/mono-desktop/src/state/mod.rs` wraps it as a GPUI `Entity<AppState>` and handles desktop-specific lifecycle (`updater.rs`, theme/scale, event flushing). It owns the provider registry, the `Player`, the queue, routes and back stack, and all loaded pages; views read it and call its methods. Key patterns:
 - `AppState::io(cx, future, done)` runs a future on the Tokio runtime in `runtime.rs` and applies the result on the GPUI thread. All network I/O goes through it.
 - UI changes are optimistic. Likes, collections and comment likes update local state first and roll back on error.
 - `play_token` invalidates stale async results when the track changes. `loaded_generation` pairs with `mono_audio::Status::generation`.
