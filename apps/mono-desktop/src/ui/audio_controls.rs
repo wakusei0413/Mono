@@ -928,14 +928,9 @@ fn audio_panel(
                 go(View::Sleep, 1),
             ));
 
-            let (mini_open, lyrics_open) = {
-                let view = app.read(cx);
-                (view.is_mini_open(), view.is_desktop_lyrics_open())
-            };
             let tool_btn = |id: &'static str,
                             icon: &'static str,
                             label: SharedString,
-                            active: bool,
                             on_click: ClickHandler| {
                 div()
                     .id(id)
@@ -948,70 +943,12 @@ fn audio_panel(
                     .cursor_pointer()
                     .text_xs()
                     .whitespace_nowrap()
-                    .when(active, |d| {
-                        d.bg(ink.on).text_color(ink.on_fill).font_medium()
-                    })
-                    .when(!active, |d| {
-                        d.text_color(ink.mid)
-                            .hover(|d| d.bg(ink.hover).text_color(ink.strong))
-                    })
+                    .text_color(ink.mid)
+                    .hover(|d| d.bg(ink.hover).text_color(ink.strong))
                     .on_click(move |ev, window, cx| on_click(ev, window, cx))
                     .child(lucide(icon).size(sz(13.)))
                     .child(label)
             };
-            let tools = h_flex()
-                .w_full()
-                .mt(sz(6.))
-                .pt(sz(8.))
-                .gap_1()
-                .items_center()
-                .border_t_1()
-                .border_color(ink.rule)
-                .child(tool_btn(
-                    "audio-mini",
-                    "picture-in-picture-2",
-                    t!("mini.label").into_owned().into(),
-                    mini_open,
-                    Box::new({
-                        let app = app.clone();
-                        let panel = cx.entity();
-                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                            panel.update(cx, |p, cx| p.dismiss(window, cx));
-                            app.update(cx, |this, cx| this.toggle_mini_player(cx));
-                        }
-                    }),
-                ))
-                .child(tool_btn(
-                    "audio-desktop-lyrics",
-                    "captions",
-                    t!("desktop_lyrics.label").into_owned().into(),
-                    lyrics_open,
-                    Box::new({
-                        let app = app.clone();
-                        let panel = cx.entity();
-                        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                            panel.update(cx, |p, cx| p.dismiss(window, cx));
-                            app.update(cx, |this, cx| this.on_desktop_lyrics_bar_click(cx));
-                        }
-                    }),
-                ))
-                .child(div().flex_1())
-                .when(!official, |d| {
-                    d.child(tool_btn(
-                        "audio-signal-path",
-                        "activity",
-                        t!("player.signal_path").into_owned().into(),
-                        false,
-                        Box::new({
-                            let app = app.clone();
-                            let panel = cx.entity();
-                            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                                panel.update(cx, |p, cx| p.dismiss(window, cx));
-                                app.update(cx, |this, cx| this.open_signal_path_dialog(window, cx));
-                            }
-                        }),
-                    ))
-                });
 
             v_flex()
                 .w_full()
@@ -1022,7 +959,33 @@ fn audio_panel(
                         .child(gliding_row_highlight("audio-root-hl", nav, 0., ink))
                         .child(list),
                 )
-                .child(tools)
+                .when(!official, |col| {
+                    col.child(
+                        h_flex()
+                            .w_full()
+                            .mt(sz(6.))
+                            .pt(sz(8.))
+                            .gap_1()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(ink.rule)
+                            .child(tool_btn(
+                                "audio-signal-path",
+                                "activity",
+                                t!("player.signal_path").into_owned().into(),
+                                Box::new({
+                                    let app = app.clone();
+                                    let panel = cx.entity();
+                                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                        panel.update(cx, |p, cx| p.dismiss(window, cx));
+                                        app.update(cx, |this, cx| {
+                                            this.open_signal_path_dialog(window, cx)
+                                        });
+                                    }
+                                }),
+                            )),
+                    )
+                })
         }
         View::Quality => {
             let list = v_flex().relative().w_full().gap(sz(ROW_GAP)).children(

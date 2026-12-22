@@ -143,6 +143,7 @@ pub struct BackdropController {
     flow_started: Instant,
     last_flow_at: Option<Instant>,
     flow_in_flight: bool,
+    flow_wakeup: Option<Task<()>>,
 }
 
 impl BackdropController {
@@ -166,6 +167,7 @@ impl BackdropController {
             flow_started: Instant::now(),
             last_flow_at: None,
             flow_in_flight: false,
+            flow_wakeup: None,
         }
     }
 
@@ -306,17 +308,27 @@ impl BackdropController {
         if !crate::gpu_fx::is_ready() {
             return;
         }
-        window.request_animation_frame();
         if self.flow_in_flight {
             return;
         }
         let now = Instant::now();
-        if self
+        if let Some(wait) = self
             .last_flow_at
-            .is_some_and(|last| now.duration_since(last) < FLOW_FRAME_INTERVAL)
+            .and_then(|last| (last + FLOW_FRAME_INTERVAL).checked_duration_since(now))
         {
+            if self.flow_wakeup.is_none() {
+                let timer = cx.background_executor().timer(wait);
+                self.flow_wakeup = Some(cx.spawn_in(window, async move |this, cx| {
+                    timer.await;
+                    let _ = this.update(cx, |view, cx| {
+                        apply(view).flow_wakeup = None;
+                        cx.notify();
+                    });
+                }));
+            }
             return;
         }
+        self.flow_wakeup = None;
         self.last_flow_at = Some(now);
         self.flow_in_flight = true;
 
@@ -334,8 +346,9 @@ impl BackdropController {
             let _ = this.update_in(cx, |view, window, cx| {
                 let ctrl = apply(view);
                 ctrl.flow_in_flight = false;
-                if ctrl.current.mesh.id != expected_id {
+                if ctrl.current.mesh.id != expected_id || ctrl.last_flow_at != Some(now) {
                     next_live.drop_atlas_images(Some(window), cx);
+                    cx.notify();
                     return;
                 }
                 if let Some(old_live) = ctrl.live_frame.replace(next_live) {
@@ -351,6 +364,7 @@ impl BackdropController {
     pub fn pause_flow(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
         self.drain_retired(window.as_deref_mut(), cx);
         self.last_flow_at = None;
+        self.flow_wakeup = None;
         if let Some(live) = self.live_frame.take() {
             live.drop_atlas_images(window, cx);
         }

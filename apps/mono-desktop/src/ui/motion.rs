@@ -135,10 +135,8 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// Smooths the coarse (100 ms) playback status clock into a monotonic
-/// wall-clock estimate shared by the now-playing page and the floating
-/// desktop lyrics. Both windows must show the *same* syllable at the same
-/// instant, so the seek threshold and the extrapolation cap live here rather
-/// than being duplicated with subtly different constants.
+/// wall-clock estimate for the now-playing page so seeking snaps cleanly
+/// without jitter from the polled clock.
 #[derive(Debug)]
 pub struct PlaybackClock {
     status_pos_ms: u64,

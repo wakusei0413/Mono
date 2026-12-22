@@ -14,7 +14,7 @@ use super::{AppState, LYRICS_CACHE_TTL_MS, Load};
 impl AppState {
     fn set_lyrics(&mut self, lyrics: Lyrics) {
         self.chorus_ms = chorus_starts(&lyrics);
-        self.lyrics = Load::Ready(lyrics);
+        self.lyrics = Load::Ready(Arc::new(lyrics));
     }
 
     pub fn adjust_lyric_offset(&mut self, delta_ms: i64, cx: &mut Events) {
@@ -60,7 +60,7 @@ impl AppState {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
-        let token = self.play_token;
+        let token = self.playback.play_token;
         self.lyrics = Load::Loading;
         self.lyric_offset_ms = self.db.load_lyric_offset(&track.key);
         self.load_track_social(token, &track, cx);
@@ -80,7 +80,7 @@ impl AppState {
                 cx,
                 async move { p_q.track_qualities(&id).await },
                 move |this, res, _| {
-                    if this.play_token == token {
+                    if this.playback.play_token == token {
                         this.track_qualities = res.ok();
                     }
                 },
@@ -93,7 +93,7 @@ impl AppState {
                 cx,
                 async move { p_ch.chapters(&id).await },
                 move |this, res, cx| {
-                    if this.play_token == token {
+                    if this.playback.play_token == token {
                         this.chapters = res.unwrap_or_default();
                         cx.notify();
                     }
@@ -120,7 +120,7 @@ impl AppState {
             cx,
             async move { p.lyrics(&id).await },
             move |this, res, cx| {
-                if this.play_token != token {
+                if this.playback.play_token != token {
                     return;
                 }
                 match res {
@@ -211,7 +211,7 @@ impl AppState {
                 Ok(Lyrics::default())
             },
             move |this, res, cx| {
-                if this.play_token != token {
+                if this.playback.play_token != token {
                     return;
                 }
                 let lyrics = res.unwrap_or_default();
@@ -287,7 +287,7 @@ impl AppState {
                 Ok(None)
             },
             move |this, res, cx| {
-                if this.play_token != token {
+                if this.playback.play_token != token {
                     return;
                 }
                 if let Ok(Some(upgraded)) = res {

@@ -163,7 +163,7 @@ impl AppState {
                         this.local_track_count = count;
                         this.invalidate_local_pages(cx);
                         this.sync_local_account(cx);
-                        if this.loaded_generation.is_none()
+                        if this.playback.loaded_generation.is_none()
                             && this
                                 .current_track()
                                 .is_some_and(|t| t.key.provider == ProviderId::Local)

@@ -6,8 +6,6 @@
 //! lift/scale/glow curves) and `src/lyrics_view.rs` (Latin long-word crest
 //! float, restrained CJK wave shear, reveal & blur handoff logic).
 
-#![allow(dead_code)]
-
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -18,15 +16,7 @@ use mono_core::{LyricLine, LyricWord, Lyrics};
 // Constants matching AM-Light / SyncedLyricsViewController.Specs
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub const LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC: f64 = 0.80;
-pub const LATIN_LONG_WORD_FLOAT_PEAK_MIN_DIP: f32 = 1.1;
-pub const LATIN_LONG_WORD_FLOAT_PEAK_MAX_DIP: f32 = 1.6;
-pub const LATIN_EMPHASIS_FLOAT_PEAK_MIN_DIP: f32 = 2.2;
-pub const LATIN_EMPHASIS_FLOAT_PEAK_MAX_DIP: f32 = 2.8;
 pub const TTML_MELISMA_MIN_DUR_SEC: f64 = 0.75;
-
-pub const CJK_LOCALIZED_WAVE_MAX_SHEAR: f32 = 0.044;
-pub const CJK_LOCALIZED_WAVE_SIGMA: f32 = 0.24;
 
 pub const AUTO_EMPH_CJK_MIN_DUR_SEC: f64 = 1.05;
 pub const AUTO_EMPH_CJK_MAX_DUR_SEC: f64 = 12.0;
@@ -44,15 +34,11 @@ pub const LYRICS_REVEAL_DURATION_SEC: f32 = 0.46;
 pub const LYRICS_REVEAL_MAX_EXTRA_BLUR_DIP: f32 = 8.0;
 pub const LYRICS_REVEAL_MAX_SLIDE_DY_DIP: f32 = 16.0;
 
-pub const EMPHASIZING_SCALE_DELTA: f32 = 0.15;
-pub const NORMAL_WORD_SCALE_DELTA: f32 = 0.07;
-pub const NORMAL_WORD_SCALE_MIN_DUR_SEC: f64 = 0.55;
 pub const DESELECTED_SCALE: f32 = 0.92;
 pub const LINE_DELAY_SEC: f32 = 0.05;
 pub const MAX_END_TIME_OFFSET_SEC: f64 = 0.50;
 pub const ANIMATION_HEADSTART_SEC: f64 = 0.10;
 pub const SWEEP_HEADSTART_SEC: f64 = 0.10;
-pub const CHAR_LIFT_PX: f32 = 0.0;
 pub const BG_VOCALS_TOP_SPACING: f32 = 15.0;
 pub const INTERLUDE_MIN_SEC: f64 = 7.0;
 pub const INTERLUDE_HEIGHT: f32 = 40.0;
@@ -76,11 +62,6 @@ pub fn is_cjk_char(ch: char) -> bool {
 }
 
 #[inline]
-pub fn is_cjk_ideographic_unit(text: &str) -> bool {
-    text.chars().any(is_cjk_char)
-}
-
-#[inline]
 pub fn contains_rtl_chars(s: &str) -> bool {
     s.chars().any(|c| {
         let u = c as u32;
@@ -91,6 +72,7 @@ pub fn contains_rtl_chars(s: &str) -> bool {
 /// Stroke-density glow attenuation factor: dense CJK ideographs pack ~3× more
 /// bright ink area inside a cell than thin Latin glyphs, so scaling emission
 /// keeps halos airy without washing out inner strokes.
+#[cfg(test)]
 #[inline]
 pub fn cjk_glow_density_scale(s: &str) -> f32 {
     let mut sum = 0.0f32;
@@ -157,11 +139,6 @@ impl Spring1D {
     /// Fluid line-scroll spring (`zeta ≈ 1.00`, strictly monotonic cushion settle).
     pub const fn line_change(initial: f32) -> Self {
         Self::new(initial, 1.0, 92.0, 19.2)
-    }
-
-    /// Ultra-smooth critically-damped spring for in-place word scale emphasis (`zeta ≈ 1.00`).
-    pub const fn char_lift(initial: f32) -> Self {
-        Self::new(initial, 1.0, 78.0, 17.6)
     }
 
     pub fn set_highlight_pressed(&mut self, pressed: bool) {
@@ -245,201 +222,8 @@ impl Spring1D {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Frontier lift, scale, wave shear, glow profile & blur handoff math
+// Depth-of-field scale, blur handoff & reveal math
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[inline]
-pub fn eval_frontier_lift_weight(local_u: f32, prog: f32, is_rtl: bool) -> f32 {
-    if prog <= 0.002 {
-        return 0.0;
-    }
-    if prog >= 0.996 {
-        return 1.0;
-    }
-    let u = if is_rtl { 1.0 - local_u } else { local_u }.clamp(0.0, 1.0);
-    let p = prog.clamp(0.0, 1.0);
-    let half_w = 0.22f32;
-    let f = p * 1.24 - 0.12 * (1.0 - p);
-    let x = ((f - u + half_w) / (half_w * 2.0)).clamp(0.0, 1.0);
-    let s = x * x * (3.0 - 2.0 * x);
-    let onset = (p / 0.08).clamp(0.0, 1.0);
-    (s * onset).clamp(0.0, 1.0)
-}
-
-#[inline]
-pub fn eval_frontier_scale_delta(local_u: f32, prog: f32, max_delta: f32, is_rtl: bool) -> f32 {
-    if prog <= 0.002 || prog >= 0.998 || max_delta <= 0.0001 {
-        return 0.0;
-    }
-    let u = if is_rtl { 1.0 - local_u } else { local_u }.clamp(0.0, 1.0);
-    let p = prog.clamp(0.0, 1.0);
-    let dist = u - p;
-    let sigma = 0.26f32;
-    let bump = (-0.5 * (dist / sigma) * (dist / sigma)).exp();
-    let entry_env = (p / 0.08).clamp(0.0, 1.0);
-    let exit_env = ((1.0 - p) / 0.10).clamp(0.0, 1.0);
-    max_delta * bump * entry_env.min(exit_env)
-}
-
-#[inline]
-pub fn eval_latin_char_float_offset_with_scale(
-    local_u: f32,
-    prog: f32,
-    base_lift_y: f32,
-    word_dur_sec: f64,
-    is_rtl: bool,
-    is_emphasized: bool,
-    lift_scale: f32,
-) -> f32 {
-    if prog <= 0.002 {
-        return 0.0;
-    }
-    if prog >= 0.996 {
-        return base_lift_y;
-    }
-    let w = eval_frontier_lift_weight(local_u, prog, is_rtl);
-    let u = if is_rtl { 1.0 - local_u } else { local_u }.clamp(0.0, 1.0);
-    let p = prog.clamp(0.0, 1.0);
-    let dist = u - p;
-    let crest_kernel = (-0.5 * (dist / 0.22) * (dist / 0.22)).exp();
-    let entry_env = (p / 0.10).clamp(0.0, 1.0);
-    let exit_env = ((1.0 - p) / 0.14).clamp(0.0, 1.0);
-    let (min_dip, max_dip, dur_ref) = if is_emphasized {
-        (
-            LATIN_EMPHASIS_FLOAT_PEAK_MIN_DIP,
-            LATIN_EMPHASIS_FLOAT_PEAK_MAX_DIP,
-            TTML_MELISMA_MIN_DUR_SEC,
-        )
-    } else {
-        (
-            LATIN_LONG_WORD_FLOAT_PEAK_MIN_DIP,
-            LATIN_LONG_WORD_FLOAT_PEAK_MAX_DIP,
-            LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC,
-        )
-    };
-    let dur_boost = ((word_dur_sec - dur_ref) / 1.2).clamp(0.0, 1.0) as f32;
-    let peak_dip = (min_dip + (max_dip - min_dip) * dur_boost) * lift_scale.clamp(0.0, 1.0);
-    let extra_float = -peak_dip * crest_kernel * entry_env.min(exit_env);
-    base_lift_y * w + extra_float
-}
-
-#[inline]
-pub fn eval_restrained_cjk_wave_motion(
-    lift_y: f32,
-    glyph_w: f32,
-    prog: f32,
-    is_rtl: bool,
-    cjk_wave_enabled: bool,
-) -> (f32, f32) {
-    if !cjk_wave_enabled {
-        return (lift_y, 0.0);
-    }
-    if prog <= 0.0 {
-        return (0.0, 0.0);
-    }
-    if prog >= 0.995 {
-        return (lift_y, 0.0);
-    }
-    let p = prog.clamp(0.0, 1.0);
-    let dist = p - 0.50;
-    let sigma = CJK_LOCALIZED_WAVE_SIGMA;
-    let kernel = (-0.5 * (dist / sigma) * (dist / sigma)).exp();
-    let edge_env = (p / 0.14).clamp(0.0, 1.0) * ((1.0 - p) / 0.14).clamp(0.0, 1.0);
-    let local_env = kernel * edge_env;
-    let smooth_p = p * p * (3.0 - 2.0 * p);
-    let center_lift = lift_y * smooth_p;
-    let raw_slope = (-lift_y / glyph_w.max(20.0)) * 0.52 * local_env;
-    let signed_shear = if is_rtl { -raw_slope } else { raw_slope };
-    let shear_m12 = signed_shear.clamp(
-        -CJK_LOCALIZED_WAVE_MAX_SHEAR,
-        CJK_LOCALIZED_WAVE_MAX_SHEAR,
-    );
-    (center_lift, shear_m12)
-}
-
-/// Returns `(body_alpha, frontier_peak_alpha, tail_decay)`.
-#[inline]
-pub fn eval_frontier_glow_profile_ex(
-    prog: f32,
-    hold_after_end_sec: f32,
-    decay_sec: f32,
-    is_holding_at_word_end: bool,
-    is_emphasized: bool,
-    dur_factor: f32,
-    end_hold_glow: bool,
-) -> (f32, f32, f32) {
-    if prog <= 0.002 {
-        return (0.0, 0.0, 0.0);
-    }
-    let df = dur_factor.clamp(0.0, 1.0);
-    let peak_base = if is_emphasized {
-        0.58 + 0.20 * df
-    } else {
-        0.40
-    };
-    let body_base = if is_emphasized {
-        0.34 + 0.14 * df
-    } else {
-        0.24
-    };
-    let body_at_end = if end_hold_glow {
-        (peak_base * 0.78).max(body_base)
-    } else {
-        body_base
-    };
-
-    if prog < 0.996 {
-        // Gentle smoothstep breathe-in over the first 28% of the held note (never flashes!).
-        let entry_raw = (prog / 0.28).clamp(0.0, 1.0);
-        let entry = entry_raw * entry_raw * (3.0 - 2.0 * entry_raw);
-        let bell = 0.84 + 0.16 * (prog * std::f32::consts::PI).sin().max(0.0);
-        let env = entry * bell;
-        let swept_body = if end_hold_glow {
-            let ramp_t = ((prog - 0.25) / 0.75).clamp(0.0, 1.0);
-            let ramp = ramp_t * ramp_t * (3.0 - 2.0 * ramp_t);
-            body_base + (body_at_end - body_base) * ramp
-        } else {
-            body_base
-        };
-        return (
-            (swept_body * env).clamp(0.0, 1.0),
-            (peak_base * env).clamp(0.0, 1.0),
-            1.0,
-        );
-    }
-
-    if !end_hold_glow {
-        let relax_t = (hold_after_end_sec.max(0.0) / 0.32).clamp(0.0, 1.0);
-        let relax = relax_t * relax_t * (3.0 - 2.0 * relax_t);
-        let held_body = body_base * (1.0 - 0.20 * relax);
-        let held_peak = peak_base + (held_body - peak_base) * relax;
-        if is_holding_at_word_end {
-            return (held_body.clamp(0.0, 1.0), held_peak.clamp(0.0, 1.0), 1.0);
-        }
-        let after = (1.0 - decay_sec.max(0.0) / 0.34).clamp(0.0, 1.0);
-        let tail_decay = after * after;
-        return (
-            (held_body * tail_decay).clamp(0.0, 1.0),
-            (held_peak * tail_decay).clamp(0.0, 1.0),
-            tail_decay,
-        );
-    }
-
-    let rise_t = (hold_after_end_sec.max(0.0) / 0.42).clamp(0.0, 1.0);
-    let rise = rise_t * rise_t * (3.0 - 2.0 * rise_t);
-    let body_held = body_at_end + (peak_base - body_at_end) * rise;
-    if is_holding_at_word_end {
-        (body_held.clamp(0.0, 1.0), peak_base.clamp(0.0, 1.0), 1.0)
-    } else {
-        let after = (1.0 - decay_sec.max(0.0) / 0.48).clamp(0.0, 1.0);
-        let tail_decay = after * after;
-        (
-            (body_held * tail_decay).clamp(0.0, 1.0),
-            (peak_base * tail_decay).clamp(0.0, 1.0),
-            tail_decay,
-        )
-    }
-}
 
 /// Refined depth-of-field scale hierarchy by line distance from the active anchor.
 /// Keeps distant lines legible and well-proportioned while giving the active line clear authority.
@@ -565,6 +349,8 @@ pub struct LyricSubSpan {
 
 #[derive(Clone, Debug)]
 pub struct LyricCharUnit {
+    /// Verified by unit tests to confirm Latin syllable merging and CJK splitting.
+    #[allow(dead_code)]
     pub ch_str: String,
     pub start_sec: f64,
     pub end_sec: f64,
@@ -574,18 +360,12 @@ pub struct LyricCharUnit {
     pub is_sustained: bool,
     pub is_explicit_emphasis: bool,
     pub sub_spans: Vec<LyricSubSpan>,
-    pub word_alnum_count: u16,
 }
 
 impl LyricCharUnit {
     #[inline]
     pub fn effective_word_dur_sec(&self) -> f64 {
         self.word_dur_sec.max((self.end_sec - self.start_sec).max(0.0))
-    }
-
-    #[inline]
-    pub fn is_emphasized(&self) -> bool {
-        self.is_explicit_emphasis || self.is_sustained
     }
 
     #[inline]
@@ -612,30 +392,6 @@ impl LyricCharUnit {
         }
         let dur = (self.end_sec - self.start_sec).max(0.025);
         ((t_sec - self.start_sec) / dur).clamp(0.0, 1.0) as f32
-    }
-
-    #[inline]
-    pub fn should_latin_char_float(&self, reduce_motion: bool) -> bool {
-        if reduce_motion || is_cjk_ideographic_unit(&self.ch_str) {
-            return false;
-        }
-        let alnum = if self.word_alnum_count > 0 {
-            self.word_alnum_count as usize
-        } else {
-            self.ch_str.chars().filter(|c| c.is_alphanumeric()).count()
-        };
-        if alnum < 2 {
-            return false;
-        }
-        let dur = self.effective_word_dur_sec();
-        if !dur.is_finite() {
-            return false;
-        }
-        if self.is_emphasized() {
-            dur > 0.0
-        } else {
-            dur >= LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC
-        }
     }
 }
 
@@ -729,7 +485,6 @@ pub fn build_word_cjk_units(words: &[LyricWord], full_text: &str) -> Vec<LyricCh
                         is_sustained,
                         is_explicit_emphasis: sp.is_explicit_emphasis,
                         sub_spans: Vec::new(),
-                        word_alnum_count: 1,
                     });
                 }
                 local_u16 += ch_u16;
@@ -805,7 +560,6 @@ pub fn build_word_cjk_units(words: &[LyricWord], full_text: &str) -> Vec<LyricCh
                 is_sustained: explicit_emph || is_melisma || is_auto_emph,
                 is_explicit_emphasis: explicit_emph,
                 sub_spans,
-                word_alnum_count: alnum_count.min(u16::MAX as usize) as u16,
             });
         }
 
@@ -883,7 +637,6 @@ impl PreparedLine {
 pub struct PreparedLyrics {
     pub content_hash: u64,
     pub lines: Vec<PreparedLine>,
-    pub has_word_sync: bool,
 }
 
 impl PreparedLyrics {
@@ -898,8 +651,8 @@ impl PreparedLyrics {
             l.romaji.hash(&mut h);
             l.bg_text.hash(&mut h);
             l.is_duet_secondary.hash(&mut h);
-            l.words.len().hash(&mut h);
-            l.bg_words.len().hash(&mut h);
+            l.words.hash(&mut h);
+            l.bg_words.hash(&mut h);
         }
         h.finish()
     }
@@ -907,11 +660,9 @@ impl PreparedLyrics {
     pub fn from_core(lyrics: &Lyrics) -> Self {
         let content_hash = Self::core_content_hash(lyrics);
         let lines: Vec<PreparedLine> = lyrics.lines.iter().map(PreparedLine::from_core).collect();
-        let has_word_sync = lines.iter().any(|l| l.has_word_sync);
         Self {
             content_hash,
             lines,
-            has_word_sync,
         }
     }
 }
@@ -985,7 +736,6 @@ pub struct LyricsAnimator {
     pub user_scroll_until: Option<Instant>,
     pub pressed_line: Option<usize>,
     pub hovered_line: Option<usize>,
-    pub lift_distance_scale: f32,
     interlude_latched: Option<Option<usize>>,
     layout_initialized: bool,
     heights_backfilled: bool,
@@ -1012,7 +762,6 @@ impl Default for LyricsAnimator {
             user_scroll_until: None,
             pressed_line: None,
             hovered_line: None,
-            lift_distance_scale: 1.0,
             interlude_latched: None,
             layout_initialized: false,
             heights_backfilled: false,

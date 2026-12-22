@@ -18,7 +18,8 @@ impl AppState {
         keyword: &str,
         kind: SearchKind,
     ) -> Load<SearchPage> {
-        self.searches
+        self.search
+            .results
             .get(&(pid, keyword.to_string(), kind))
             .cloned()
             .unwrap_or(Load::Idle)
@@ -52,7 +53,8 @@ impl AppState {
     /// Search-box dropdown entries for `keyword` (hot searches when empty),
     /// always from the primary platform.
     pub fn suggestions(&self, keyword: &str) -> Load<Vec<String>> {
-        self.suggestions
+        self.search
+            .suggestions
             .get(keyword.trim())
             .cloned()
             .unwrap_or(Load::Idle)
@@ -60,19 +62,21 @@ impl AppState {
 
     pub fn request_suggestions(&mut self, keyword: &str, cx: &mut Events) {
         let keyword = keyword.trim().to_string();
-        if let Some(Load::Ready(_) | Load::Loading) = self.suggestions.get(&keyword) {
+        if let Some(Load::Ready(_) | Load::Loading) = self.search.suggestions.get(&keyword) {
             return;
         }
         let Some(p) = self.provider(self.primary()) else {
             return;
         };
         // Typed keywords are many and short-lived; hot searches are kept.
-        if self.suggestions.len() > 200 {
-            self.suggestions.retain(|k, _| k.is_empty());
+        if self.search.suggestions.len() > 200 {
+            self.search.suggestions.retain(|k, _| k.is_empty());
         }
-        self.suggestions.insert(keyword.clone(), Load::Loading);
+        self.search
+            .suggestions
+            .insert(keyword.clone(), Load::Loading);
         let kw = keyword.clone();
-        let epoch = self.search_epoch;
+        let epoch = self.search.epoch;
         self.io(
             cx,
             async move {
@@ -83,7 +87,7 @@ impl AppState {
                 }
             },
             move |this, res, _| {
-                if this.search_epoch != epoch {
+                if this.search.epoch != epoch {
                     return;
                 }
                 let value = match res {
@@ -95,7 +99,7 @@ impl AppState {
                         Load::Failed(e.to_string())
                     }
                 };
-                this.suggestions.insert(keyword, value);
+                this.search.suggestions.insert(keyword, value);
             },
         );
     }
@@ -168,7 +172,7 @@ impl AppState {
         cx: &mut Events,
     ) {
         let key = (pid, keyword.clone(), kind);
-        match self.searches.get(&key) {
+        match self.search.results.get(&key) {
             Some(Load::Loading) => return,
             Some(Load::Ready(_)) if !force => return,
             _ => {}
@@ -176,9 +180,9 @@ impl AppState {
         let Some(p) = self.provider(pid) else {
             return;
         };
-        self.searches.insert(key.clone(), Load::Loading);
-        self.search_loading_more.remove(&key);
-        self.search_exhausted.remove(&key);
+        self.search.results.insert(key.clone(), Load::Loading);
+        self.search.loading_more.remove(&key);
+        self.search.exhausted.remove(&key);
         let limit = if pid == ProviderId::Bilibili {
             50
         } else if kind == SearchKind::Tracks {
@@ -186,8 +190,8 @@ impl AppState {
         } else {
             60
         };
-        let slots = self.search_slots.clone();
-        let epoch = self.search_epoch;
+        let slots = self.search.slots.clone();
+        let epoch = self.search.epoch;
         self.io(
             cx,
             async move {
@@ -198,14 +202,14 @@ impl AppState {
                 ).await?
             },
             move |this, res, cx| {
-                if this.search_epoch != epoch {
+                if this.search.epoch != epoch {
                     return;
                 }
                 let is_autoplay_target = kind == SearchKind::Tracks
                     && pid == this.search_provider
-                    && this.autoplay_route == Some(Route::Search(key.1.clone()));
+                    && this.playback.autoplay_route == Some(Route::Search(key.1.clone()));
                 if is_autoplay_target {
-                    this.autoplay_route = None;
+                    this.playback.autoplay_route = None;
                 }
                 if let (
                     true,
@@ -218,7 +222,7 @@ impl AppState {
                     let tracks = tracks.clone();
                     this.play_list(&tracks, 0, cx);
                 }
-                this.searches.insert(
+                this.search.results.insert(
                     key,
                     match res {
                         Ok(page) => Load::Ready(page),
@@ -237,17 +241,18 @@ impl AppState {
 
     pub fn can_load_more_search(&self, pid: ProviderId, keyword: &str, kind: SearchKind) -> bool {
         let key = (pid, keyword.to_string(), kind);
-        if self.search_exhausted.contains(&key) {
+        if self.search.exhausted.contains(&key) {
             return false;
         }
         matches!(
-            self.searches.get(&key),
+            self.search.results.get(&key),
             Some(Load::Ready(page)) if !page.is_empty() && (page.len() as u64) < page.total
         )
     }
 
     pub fn is_loading_more_search(&self, pid: ProviderId, keyword: &str, kind: SearchKind) -> bool {
-        self.search_loading_more
+        self.search
+            .loading_more
             .contains(&(pid, keyword.to_string(), kind))
     }
 
@@ -262,18 +267,18 @@ impl AppState {
             return;
         }
         let key = (pid, keyword.clone(), kind);
-        if !self.search_loading_more.insert(key.clone()) {
+        if !self.search.loading_more.insert(key.clone()) {
             return;
         }
-        let offset = match self.searches.get(&key) {
+        let offset = match self.search.results.get(&key) {
             Some(Load::Ready(page)) => page.len() as u32,
             _ => {
-                self.search_loading_more.remove(&key);
+                self.search.loading_more.remove(&key);
                 return;
             }
         };
         let Some(p) = self.provider(pid) else {
-            self.search_loading_more.remove(&key);
+            self.search.loading_more.remove(&key);
             return;
         };
         let limit = if pid == ProviderId::Bilibili {
@@ -283,8 +288,8 @@ impl AppState {
         } else {
             60
         };
-        let slots = self.search_slots.clone();
-        let epoch = self.search_epoch;
+        let slots = self.search.slots.clone();
+        let epoch = self.search.epoch;
         cx.notify();
         self.io(
             cx,
@@ -297,14 +302,14 @@ impl AppState {
                 .await?
             },
             move |this, res, cx| {
-                if this.search_epoch != epoch {
+                if this.search.epoch != epoch {
                     return;
                 }
-                this.search_loading_more.remove(&key);
+                this.search.loading_more.remove(&key);
                 match res {
                     Ok(next) => {
                         let mut added = 0usize;
-                        if let Some(Load::Ready(page)) = this.searches.get_mut(&key) {
+                        if let Some(Load::Ready(page)) = this.search.results.get_mut(&key) {
                             page.total = page.total.max(next.total);
                             match (&mut page.results, next.results) {
                                 (SearchResults::Tracks(dst), SearchResults::Tracks(src)) => {
@@ -343,7 +348,7 @@ impl AppState {
                             }
                         }
                         if added == 0 {
-                            this.search_exhausted.insert(key);
+                            this.search.exhausted.insert(key);
                         }
                     }
                     Err(e) => {

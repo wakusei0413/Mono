@@ -104,8 +104,10 @@ pub fn thumb(url: &str, display_px: f32) -> SharedString {
             "/200x200bb."
         } else if n <= 400 {
             "/400x400bb."
-        } else {
+        } else if n <= 600 {
             "/600x600bb."
+        } else {
+            "/1000x1000bb."
         };
         return url.replace("/600x600bb.", bucket).into();
     }

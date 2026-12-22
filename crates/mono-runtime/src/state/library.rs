@@ -491,7 +491,7 @@ impl AppState {
             move |this, res, cx| match res {
                 Ok(()) => {
                     let route = Route::Playlist(pid, playlist_id.clone());
-                    this.pages.remove(&route);
+                    this.pages.entries.remove(&route);
                     if let Some((_, cache_key)) = route_cache_key(&route) {
                         let _ = this.db.remove_page(&cache_key);
                     }
@@ -531,7 +531,7 @@ impl AppState {
         };
         let route = Route::Playlist(pid, playlist_id.clone());
         // Optimistically remove from the open page.
-        if let Some(Load::Ready(page)) = self.pages.get_mut(&route) {
+        if let Some(Load::Ready(page)) = self.pages.entries.get_mut(&route) {
             let mut tracks = (*page.tracks).clone();
             tracks.retain(|t| t.id() != track_id);
             page.tracks = Arc::new(tracks);
@@ -546,7 +546,7 @@ impl AppState {
             async move { p.remove_from_playlist(&pl_id, &tid).await },
             move |this, res, cx| match res {
                 Ok(()) => {
-                    if let Some(Load::Ready(page)) = this.pages.get(&route)
+                    if let Some(Load::Ready(page)) = this.pages.entries.get(&route)
                         && let Some((p, cache_key)) = route_cache_key(&route)
                     {
                         let _ = this
@@ -573,12 +573,13 @@ impl AppState {
     pub fn sync_library(&mut self, force: bool, cx: &mut Events) {
         if !force
             && self
+                .pages
                 .library_synced_at
                 .is_some_and(|t| t.elapsed() < LIBRARY_SYNC_GAP)
         {
             return;
         }
-        self.library_synced_at = Some(Instant::now());
+        self.pages.library_synced_at = Some(Instant::now());
         let ids: Vec<ProviderId> = self.signed_in().into_iter().map(|(id, _)| id).collect();
         for id in ids {
             self.reload_playlists(id, cx);
@@ -775,7 +776,7 @@ impl AppState {
         if let Some(liked) = account
             .liked_playlist()
             .map(|p| Route::Playlist(pid, p.id.clone()))
-            && let Some(Load::Ready(page)) = self.pages.get_mut(&liked)
+            && let Some(Load::Ready(page)) = self.pages.entries.get_mut(&liked)
         {
             let mut tracks = (*page.tracks).clone();
             if like {
@@ -807,7 +808,7 @@ impl AppState {
                         if let Some(liked_route) = a
                             .liked_playlist()
                             .map(|p| Route::Playlist(pid, p.id.clone()))
-                            && let Some(Load::Ready(page)) = this.pages.get(&liked_route)
+                            && let Some(Load::Ready(page)) = this.pages.entries.get(&liked_route)
                             && let Some((p, cache_key)) = route_cache_key(&liked_route)
                         {
                             let _ = this

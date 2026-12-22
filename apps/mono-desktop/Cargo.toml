@@ -55,6 +55,7 @@ raw-window-handle = "0.6"
 cosmic-text = "0.19"
 
 [target.'cfg(windows)'.dependencies]
+gpui-pre-windows = "=0.3.14"
 windows = { version = "0.62", features = [
     "UI_Core",
     "UI_Input",

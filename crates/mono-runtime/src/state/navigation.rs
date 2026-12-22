@@ -62,7 +62,7 @@ impl AppState {
     /// the first one.
     pub fn feed_entry(&self, feed: Feed) -> Option<Route> {
         let routes = self.feed_routes(feed);
-        let last = self.feed_pick.get(&feed).copied();
+        let last = self.pages.feed_pick.get(&feed).copied();
         routes
             .iter()
             .find(|(pid, _)| Some(*pid) == last)
@@ -89,7 +89,7 @@ impl AppState {
             _ => return,
         };
         if let Some(feed) = self.feed_of(route) {
-            self.feed_pick.insert(feed, pid);
+            self.pages.feed_pick.insert(feed, pid);
         }
     }
 
@@ -115,9 +115,9 @@ impl AppState {
         }
         self.remember_feed(&route);
         let prev = std::mem::replace(&mut self.route, route.clone());
-        self.back_stack.push(prev);
-        if self.back_stack.len() > 50 {
-            self.back_stack.remove(0);
+        self.pages.back_stack.push(prev);
+        if self.pages.back_stack.len() > 50 {
+            self.pages.back_stack.remove(0);
         }
         self.open_route(&route, cx);
         self.prefetch_artist_albums(cx);
@@ -141,9 +141,10 @@ impl AppState {
             | Route::Artist(..)
             | Route::Daily(_)
             | Route::Radio(_) => {
-                let stale = matches!(self.pages.get(route), Some(Load::Ready(_)))
+                let stale = matches!(self.pages.entries.get(route), Some(Load::Ready(_)))
                     && self
-                        .page_loaded_at
+                        .pages
+                        .loaded_at
                         .get(route)
                         .is_none_or(|t| t.elapsed() > PAGE_FRESH);
                 // The liked list and the user's own playlists also refresh the
@@ -160,11 +161,11 @@ impl AppState {
     }
 
     pub fn can_go_back(&self) -> bool {
-        !self.back_stack.is_empty()
+        !self.pages.back_stack.is_empty()
     }
 
     pub fn go_back(&mut self, cx: &mut Events) {
-        if let Some(r) = self.back_stack.pop() {
+        if let Some(r) = self.pages.back_stack.pop() {
             self.route = r.clone();
             self.show_lyrics = false;
             self.open_route(&r, cx);
@@ -213,7 +214,7 @@ impl AppState {
                 None => Load::Failed(t!("state.playlist_not_found").into_owned()),
             };
         }
-        self.pages.get(route).cloned().unwrap_or(Load::Idle)
+        self.pages.entries.get(route).cloned().unwrap_or(Load::Idle)
     }
 
     pub fn clear_recent(&mut self, cx: &mut Events) {
@@ -221,7 +222,7 @@ impl AppState {
         if let Err(e) = self.db.clear_play_history() {
             cx.emit(AppEvent::Error(e.to_string()));
         } else {
-            self.listening = Default::default();
+            self.playback.listening = Default::default();
         }
         cx.notify();
     }
@@ -238,7 +239,8 @@ impl AppState {
     // ----------------------------------------------------------- artist tabs
 
     pub fn artist_albums(&self, pid: ProviderId, id: &str) -> Load<Vec<AlbumSummary>> {
-        self.artist_albums
+        self.pages
+            .artist_albums
             .get(&(pid, id.to_string()))
             .cloned()
             .unwrap_or(Load::Idle)
@@ -249,11 +251,11 @@ impl AppState {
             return false;
         }
         let key = (pid, id.to_string());
-        if self.artist_exhausted.contains(&key) {
+        if self.pages.artist_exhausted.contains(&key) {
             return false;
         }
         let route = Route::Artist(pid, id.to_string());
-        match self.pages.get(&route) {
+        match self.pages.entries.get(&route) {
             Some(Load::Ready(page)) => match page.subtitle {
                 PageSubtitle::Artist { albums, .. } => {
                     !page.tracks.is_empty() && (page.tracks.len() as u64) < albums
@@ -265,7 +267,9 @@ impl AppState {
     }
 
     pub fn is_loading_more_artist(&self, pid: ProviderId, id: &str) -> bool {
-        self.artist_loading_more.contains(&(pid, id.to_string()))
+        self.pages
+            .artist_loading_more
+            .contains(&(pid, id.to_string()))
     }
 
     pub fn load_more_artist_tracks(&mut self, pid: ProviderId, id: String, cx: &mut Events) {
@@ -273,19 +277,19 @@ impl AppState {
             return;
         }
         let key = (pid, id.clone());
-        if !self.artist_loading_more.insert(key.clone()) {
+        if !self.pages.artist_loading_more.insert(key.clone()) {
             return;
         }
         let route = Route::Artist(pid, id.clone());
-        let offset = match self.pages.get(&route) {
+        let offset = match self.pages.entries.get(&route) {
             Some(Load::Ready(p)) => p.tracks.len() as u32,
             _ => {
-                self.artist_loading_more.remove(&key);
+                self.pages.artist_loading_more.remove(&key);
                 return;
             }
         };
         let Some(p) = self.provider(pid) else {
-            self.artist_loading_more.remove(&key);
+            self.pages.artist_loading_more.remove(&key);
             return;
         };
         cx.notify();
@@ -294,11 +298,11 @@ impl AppState {
             cx,
             async move { p.artist_tracks(&id, offset, 50).await },
             move |this, res, cx| {
-                this.artist_loading_more.remove(&key);
+                this.pages.artist_loading_more.remove(&key);
                 match res {
                     Ok(more) => {
                         let mut added = 0usize;
-                        if let Some(Load::Ready(page)) = this.pages.get_mut(&route) {
+                        if let Some(Load::Ready(page)) = this.pages.entries.get_mut(&route) {
                             let mut tracks = (*page.tracks).clone();
                             for t in more {
                                 if !tracks.iter().any(|old| old.key == t.key) {
@@ -322,11 +326,11 @@ impl AppState {
                             }
                         }
                         if added == 0 {
-                            this.artist_exhausted.insert(key);
+                            this.pages.artist_exhausted.insert(key);
                         }
                     }
                     Err(e) if is_unsupported(&e) => {
-                        this.artist_exhausted.insert(key);
+                        this.pages.artist_exhausted.insert(key);
                     }
                     Err(e) => {
                         cx.emit(AppEvent::Error(e.to_string()));
@@ -347,17 +351,17 @@ impl AppState {
         if let Route::Artist(pid, id) = self.route.clone() {
             let key = (pid, id.clone());
             if !matches!(
-                self.artist_albums.get(&key),
+                self.pages.artist_albums.get(&key),
                 Some(Load::Ready(_) | Load::Loading)
             ) && let Some(p) = self.provider(pid)
             {
-                self.artist_albums.insert(key.clone(), Load::Loading);
+                self.pages.artist_albums.insert(key.clone(), Load::Loading);
                 self.account_io(
                     pid,
                     cx,
                     async move { p.artist_albums(&id).await },
                     move |this, res, _| {
-                        this.artist_albums.insert(
+                        this.pages.artist_albums.insert(
                             key,
                             match res {
                                 Ok(list) => Load::Ready(list),
@@ -427,22 +431,29 @@ impl AppState {
             }
             _ => {}
         }
-        self.page_accessed_at.insert(route.clone(), Instant::now());
-        if !force && matches!(self.pages.get(route), Some(Load::Ready(_) | Load::Loading)) {
+        self.pages.accessed_at.insert(route.clone(), Instant::now());
+        if !force
+            && matches!(
+                self.pages.entries.get(route),
+                Some(Load::Ready(_) | Load::Loading)
+            )
+        {
             return;
         }
         // Hydrate from SQLite page cache so navigating to a previously visited
         // playlist/album/artist shows instantly while refreshing in the background.
-        if !self.pages.contains_key(route)
+        if !self.pages.entries.contains_key(route)
             && let Some((_, cache_key)) = route_cache_key(route)
             && let Some((cached, _)) = self.db.load_page::<CachedTrackPage>(&cache_key)
         {
-            self.pages.insert(route.clone(), Load::Ready(cached.into()));
+            self.pages
+                .entries
+                .insert(route.clone(), Load::Ready(cached.into()));
             self.prune_pages();
         }
         // A forced reload of a shown page keeps the old content on screen
         // (stale-while-revalidate) instead of flashing a spinner.
-        let revalidating = matches!(self.pages.get(route), Some(Load::Ready(_)));
+        let revalidating = matches!(self.pages.entries.get(route), Some(Load::Ready(_)));
         let provider_id = match route {
             Route::Daily(p)
             | Route::Radio(p)
@@ -452,7 +463,7 @@ impl AppState {
             _ => self.primary(),
         };
         let Some(p) = self.provider(provider_id) else {
-            self.pages.insert(
+            self.pages.entries.insert(
                 route.clone(),
                 Load::Failed(
                     t!("state.provider_unsupported", provider = provider_id.name()).into_owned(),
@@ -461,13 +472,13 @@ impl AppState {
             return;
         };
         if !revalidating {
-            self.pages.insert(route.clone(), Load::Loading);
+            self.pages.entries.insert(route.clone(), Load::Loading);
         }
         let key = route.clone();
         let done = move |this: &mut Self, res: Result<TrackPage>, cx: &mut Events| {
-            let autoplay = res.is_ok() && this.autoplay_route.as_ref() == Some(&key);
-            if this.autoplay_route.as_ref() == Some(&key) {
-                this.autoplay_route = None;
+            let autoplay = res.is_ok() && this.playback.autoplay_route.as_ref() == Some(&key);
+            if this.playback.autoplay_route.as_ref() == Some(&key) {
+                this.playback.autoplay_route = None;
             }
             match res {
                 Ok(page) => {
@@ -478,18 +489,20 @@ impl AppState {
                     }
                     let tracks = page.tracks.clone();
                     let now = Instant::now();
-                    this.page_loaded_at.insert(key.clone(), now);
-                    this.page_accessed_at.insert(key.clone(), now);
-                    this.pages.insert(key, Load::Ready(page));
+                    this.pages.loaded_at.insert(key.clone(), now);
+                    this.pages.accessed_at.insert(key.clone(), now);
+                    this.pages.entries.insert(key, Load::Ready(page));
                     this.prune_pages();
                     if autoplay {
                         this.play_list(&tracks, 0, cx);
                     }
                 }
                 // A failed background refresh keeps what is already shown.
-                Err(_) if revalidating && matches!(this.pages.get(&key), Some(Load::Ready(_))) => {}
+                Err(_)
+                    if revalidating
+                        && matches!(this.pages.entries.get(&key), Some(Load::Ready(_))) => {}
                 Err(e) => {
-                    this.pages.insert(key, Load::Failed(e.to_string()));
+                    this.pages.entries.insert(key, Load::Failed(e.to_string()));
                 }
             }
         };
@@ -575,8 +588,8 @@ impl AppState {
                 done,
             ),
             Route::Search(keyword) => {
-                // Search results live in `searches`, keyed by tab.
-                self.pages.remove(route);
+                // Search results live in `search.results`, keyed by tab.
+                self.pages.entries.remove(route);
                 let kind = self.search_kind;
                 self.load_search(keyword, kind, force, cx);
             }
@@ -600,8 +613,8 @@ impl AppState {
                 done,
             ),
             Route::Artist(pid, id) => {
-                self.artist_loading_more.remove(&(pid, id.clone()));
-                self.artist_exhausted.remove(&(pid, id.clone()));
+                self.pages.artist_loading_more.remove(&(pid, id.clone()));
+                self.pages.artist_exhausted.remove(&(pid, id.clone()));
                 self.account_io(
                     provider_id,
                     cx,

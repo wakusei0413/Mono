@@ -6,6 +6,7 @@ use std::time::Duration;
 pub struct AppState {
     model: mono_runtime::state::AppState,
     pub update: crate::updater::UpdateState,
+    _io_wakeup: Task<()>,
     _ticker: Task<()>,
     _update_checker: Task<()>,
 }
@@ -44,13 +45,33 @@ impl AppState {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let incoming = crate::CONTROL.with(|slot| slot.get()?.handoff.take());
         let mut events = Events::default();
-        let model = mono_runtime::state::AppState::new(&mut events, incoming);
+        let mut model = mono_runtime::state::AppState::new(&mut events, incoming);
+        let io_notify = Arc::new(tokio::sync::Notify::new());
+        {
+            let notify = io_notify.clone();
+            model.set_io_waker(move || notify.notify_one());
+        }
         if let Err(e) = crate::autostart::sync(model.settings.auto_start) {
             log::warn!("autostart: {e}");
         }
         crate::theme::set_ui_scale(model.settings.ui_scale * UI_BASE);
         crate::theme::apply(&model.settings.theme, None, cx);
         Self::flush(events, cx);
+        let io_wakeup = cx.spawn(async move |this, cx| {
+            loop {
+                io_notify.notified().await;
+                if this
+                    .update(cx, |this, cx| {
+                        let mut events = Events::default();
+                        this.model.pump(None, &mut events);
+                        Self::flush(events, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -106,6 +127,7 @@ impl AppState {
         Self {
             model,
             update,
+            _io_wakeup: io_wakeup,
             _ticker: ticker,
             _update_checker: update_checker,
         }
@@ -264,13 +286,6 @@ impl AppState {
         gpui_kit::component::set_locale(self.settings.language.tag());
         Self::flush(events, cx);
     }
-
-    pub fn adjust_desktop_lyrics_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        let mut events = Events::default();
-        self.model
-            .adjust_desktop_lyrics_font_size(delta, &mut events);
-        Self::flush(events, cx);
-    }
 }
 
 // Adapt synchronous runtime calls to GPUI notifications without duplicating business rules.
@@ -383,6 +398,5 @@ forward! {
     import_autoeq(text: &str) -> Result<(), String>;
     set_auto_switch_device_eq(on: bool);
     delete_device_eq_profile(device: &str);
-    toggle_desktop_lyrics_translation();
     set_sleep_timer(timer: SleepTimer);
 }

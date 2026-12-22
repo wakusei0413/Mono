@@ -216,7 +216,7 @@ impl AppState {
         account.user = Some(user);
         let p = account.provider.clone();
         self.persist_session(id);
-        self.pages.retain(|r, _| {
+        self.pages.entries.retain(|r, _| {
             !matches!(
                 r,
                 Route::Daily(p)
@@ -227,10 +227,11 @@ impl AppState {
                     if *p == id
             )
         });
-        if matches!(self.chart_lists.get(&id), Some(Load::Failed(_))) {
-            self.chart_lists.remove(&id);
+        if matches!(self.charts.lists.get(&id), Some(Load::Failed(_))) {
+            self.charts.lists.remove(&id);
         }
-        self.chart_details
+        self.charts
+            .details
             .retain(|(p, _), v| *p != id || !matches!(v, Load::Failed(_)));
         if id == self.primary() {
             self.load_home(cx);
@@ -306,7 +307,7 @@ impl AppState {
         if let Err(e) = self.db.clear_provider_cache(id) {
             log::warn!("clear provider cache failed for {}: {e}", id.key());
         }
-        self.pages.clear();
+        self.pages.entries.clear();
         // Leave pages that belong to the signed-out account.
         let stale = |r: &Route| {
             matches!(
@@ -314,15 +315,11 @@ impl AppState {
                 Route::Daily(p) | Route::Radio(p) | Route::Playlist(p, _) if *p == id
             )
         };
-        self.search_epoch = self.search_epoch.wrapping_add(1);
-        self.searches.clear();
-        self.search_loading_more.clear();
-        self.search_exhausted.clear();
-        self.suggestions.clear();
+        self.search.reset();
         if self.library_source == Some(id) {
             self.library_source = None;
         }
-        self.back_stack.retain(|r| !stale(r));
+        self.pages.back_stack.retain(|r| !stale(r));
         if stale(&self.route) {
             self.route = Route::Home;
             cx.emit(AppEvent::Navigated);
@@ -371,7 +368,7 @@ impl AppState {
         }
         self.settings.primary = id;
         self.search_provider = id;
-        self.suggestions.clear();
+        self.search.suggestions.clear();
         self.save_settings();
         self.home = Load::Idle;
         self.load_home(cx);
