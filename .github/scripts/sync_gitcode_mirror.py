@@ -14,12 +14,14 @@ Design constraints:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,9 +34,11 @@ GITCODE_API = "https://api.gitcode.com/api/v5"
 CHANNELS = ("win-x64-stable", "win-x64-nightly")
 USER_AGENT = "mono-gitcode-mirror-sync/1.0"
 PRUNABLE_SUFFIXES = (".nupkg", ".exe", ".zip", ".tar.gz")
-# The updater needs Velopack packages and the feed. GitHub remains the complete
-# release archive for installers, portable archives, and source distributions.
-MIRROR_ASSET_SUFFIXES = (".nupkg", "SHA256SUMS.txt")
+# Upload a few release assets concurrently: a single GitHub-runner connection to
+# GitCode is heavily throttled, while parallel streams finish a full release in
+# a fraction of the time. All assets are mirrored so GitCode release pages expose
+# the same Setup/Portable/updater/changelog/checksum files as GitHub.
+UPLOAD_WORKERS = max(1, int(os.environ.get("MIRROR_UPLOAD_WORKERS", "4")))
 
 
 def log(msg: str) -> None:
@@ -217,13 +221,15 @@ class GitCodeClient:
         self.name_enc = urllib.parse.quote(self.name, safe="")
         self.token = token
         self.last_call = 0.0
+        self._pace_lock = threading.Lock()
 
     def _pace(self) -> None:
         # Gentle pacing to avoid GitCode API rate limits (429).
-        elapsed = time.monotonic() - self.last_call
-        if elapsed < 0.6:
-            time.sleep(0.6 - elapsed)
-        self.last_call = time.monotonic()
+        with self._pace_lock:
+            elapsed = time.monotonic() - self.last_call
+            if elapsed < 0.6:
+                time.sleep(0.6 - elapsed)
+            self.last_call = time.monotonic()
 
     def _url(self, path: str, extra: dict[str, str] | None = None) -> str:
         params = {"access_token": self.token}
@@ -417,16 +423,13 @@ def sync_release(
             gh.download_asset(sums_asset, sums_path)
             checksums = parse_checksums(sums_path.read_text(encoding="utf-8", errors="replace"))
 
-        for asset in assets:
+        def mirror_asset(asset: dict[str, Any]) -> None:
             fname = asset["name"]
-            if not fname.endswith(MIRROR_ASSET_SUFFIXES):
-                log(f"Skipping {fname} from domestic mirror (not required by updater)")
-                continue
             expected_size = int(asset["size"])
             current = existing.get(fname)
             if current and int(current.get("size") or -1) == expected_size:
                 log(f"Skipping {fname} (already present with size {expected_size})")
-                continue
+                return
 
             local_path = tmp_dir / fname
             if not local_path.exists():
@@ -445,6 +448,13 @@ def sync_release(
                 gc.delete_attachment(tag, current["id"])
 
             gc.upload_attachment(tag, fname, local_path)
+
+        if assets:
+            workers = min(UPLOAD_WORKERS, len(assets))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(mirror_asset, asset) for asset in assets]
+                for future in concurrent.futures.as_completed(futures):
+                    future.result()
 
 
 def sync_feed_release(gc: GitCodeClient, channel: str, feed_bytes: bytes, dry_run: bool) -> None:

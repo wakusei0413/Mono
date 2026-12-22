@@ -30,7 +30,7 @@ jobs:
     name: Sync Releases & Feeds to AtomGit / GitCode
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'release' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - name: Check mirror token
         id: check
@@ -97,6 +97,7 @@ jobs:
           KEEP_NIGHTLY_RELEASES: ${{ vars.KEEP_NIGHTLY_RELEASES || '30' }}
           KEEP_STABLE_RELEASES: ${{ vars.KEEP_STABLE_RELEASES || '-1' }}
           SKIP_PRUNE: ${{ inputs.skip_prune || false }}
+          MIRROR_UPLOAD_WORKERS: ${{ vars.MIRROR_UPLOAD_WORKERS || '4' }}
         run: |
           set -euo pipefail
           args=()
