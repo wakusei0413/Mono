@@ -96,6 +96,101 @@ struct TransformationMatrix {
     float2 translation;
 };
 
+// Typed Buffer<uint4> loaders (core D3D10.0+; avoids StructuredBuffer which
+// requires optional ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x
+// on feature level 10.1 devices such as Win7 SP1 WARP).
+uint load_u32(Buffer<uint4> buf, uint word) {
+    uint4 v = buf.Load(int(word >> 2u));
+    uint lane = word & 3u;
+    return lane == 0u ? v.x : (lane == 1u ? v.y : (lane == 2u ? v.z : v.w));
+}
+
+float load_f32(Buffer<uint4> buf, uint word) {
+    return asfloat(load_u32(buf, word));
+}
+
+int load_i32(Buffer<uint4> buf, uint word) {
+    return asint(load_u32(buf, word));
+}
+
+Bounds load_bounds(Buffer<uint4> buf, uint base) {
+    Bounds b;
+    b.origin = float2(load_f32(buf, base + 0u), load_f32(buf, base + 1u));
+    b.size = float2(load_f32(buf, base + 2u), load_f32(buf, base + 3u));
+    return b;
+}
+
+Corners load_corners(Buffer<uint4> buf, uint base) {
+    Corners c;
+    c.top_left = load_f32(buf, base + 0u);
+    c.top_right = load_f32(buf, base + 1u);
+    c.bottom_right = load_f32(buf, base + 2u);
+    c.bottom_left = load_f32(buf, base + 3u);
+    return c;
+}
+
+Edges load_edges(Buffer<uint4> buf, uint base) {
+    Edges e;
+    e.top = load_f32(buf, base + 0u);
+    e.right = load_f32(buf, base + 1u);
+    e.bottom = load_f32(buf, base + 2u);
+    e.left = load_f32(buf, base + 3u);
+    return e;
+}
+
+Hsla load_hsla(Buffer<uint4> buf, uint base) {
+    Hsla c;
+    c.h = load_f32(buf, base + 0u);
+    c.s = load_f32(buf, base + 1u);
+    c.l = load_f32(buf, base + 2u);
+    c.a = load_f32(buf, base + 3u);
+    return c;
+}
+
+LinearColorStop load_color_stop(Buffer<uint4> buf, uint base) {
+    LinearColorStop s;
+    s.color = load_hsla(buf, base + 0u);
+    s.percentage = load_f32(buf, base + 4u);
+    return s;
+}
+
+Background load_background(Buffer<uint4> buf, uint base) {
+    Background bg;
+    bg.tag = load_u32(buf, base + 0u);
+    bg.color_space = load_u32(buf, base + 1u);
+    bg.solid = load_hsla(buf, base + 2u);
+    bg.gradient_angle_or_pattern_height = load_f32(buf, base + 6u);
+    bg.colors[0] = load_color_stop(buf, base + 7u);
+    bg.colors[1] = load_color_stop(buf, base + 12u);
+    bg.pad = load_u32(buf, base + 17u);
+    return bg;
+}
+
+AtlasTile load_atlas_tile(Buffer<uint4> buf, uint base) {
+    AtlasTile t;
+    t.texture_id.index = load_u32(buf, base + 0u);
+    t.texture_id.kind = load_u32(buf, base + 1u);
+    t.tile_id = load_u32(buf, base + 2u);
+    t.padding = load_u32(buf, base + 3u);
+    t.bounds.origin = int2(load_i32(buf, base + 4u), load_i32(buf, base + 5u));
+    t.bounds.size = int2(load_i32(buf, base + 6u), load_i32(buf, base + 7u));
+    return t;
+}
+
+TransformationMatrix load_transform(Buffer<uint4> buf, uint base) {
+    TransformationMatrix m;
+    float xx = load_f32(buf, base + 0u);
+    float xy = load_f32(buf, base + 1u);
+    float yx = load_f32(buf, base + 2u);
+    float yy = load_f32(buf, base + 3u);
+    // Rust stores [[xx, xy], [yx, yy]] row-major and evaluates
+    // (x*xx + y*xy, x*yx + y*yy); mul(row_vec, float2x2(...)) expects
+    // transposed rows because float2x2(...) initializes row-by-row.
+    m.rotation_scale = float2x2(xx, yx, xy, yy);
+    m.translation = float2(load_f32(buf, base + 4u), load_f32(buf, base + 5u));
+    return m;
+}
+
 static const float M_PI_F = 3.141592653f;
 static const float3 GRAYSCALE_FACTORS = float3(0.2126f, 0.7152f, 0.0722f);
 
@@ -528,11 +623,25 @@ bool is_opaque_rectangle(Quad quad) {
         && !has_border(quad.border_widths);
 }
 
-StructuredBuffer<Quad> quads: register(t1);
+Buffer<uint4> quads: register(t1);
+
+Quad load_quad(uint index) {
+    uint base = index * 40u;
+    Quad q;
+    q.order = load_u32(quads, base + 0u);
+    q.border_style = load_u32(quads, base + 1u);
+    q.bounds = load_bounds(quads, base + 2u);
+    q.content_mask = load_bounds(quads, base + 6u);
+    q.background = load_background(quads, base + 10u);
+    q.border_color = load_hsla(quads, base + 28u);
+    q.corner_radii = load_corners(quads, base + 32u);
+    q.border_widths = load_edges(quads, base + 36u);
+    return q;
+}
 
 QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     uint quad_id = batch_start_index + instance_id;
-    Quad quad = quads[quad_id];
+    Quad quad = load_quad(quad_id);
 
     if (is_opaque_rectangle(quad)) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
@@ -561,7 +670,7 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
         return input.background.color0;
     }
 
-    Quad quad = quads[input.quad_id];
+    Quad quad = load_quad(input.quad_id);
     float4 background =
         background_color(input.background, quad.background, quad.bounds, input.position.xy);
     bool unrounded = !has_rounded_corners(quad.corner_radii);
@@ -848,7 +957,7 @@ struct OpaqueQuadFragmentInput {
 
 OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     uint quad_id = batch_start_index - instance_id;
-    Quad quad = quads[quad_id];
+    Quad quad = load_quad(quad_id);
 
     OpaqueQuadFragmentInput output;
     if (!is_opaque_rectangle(quad)) {
@@ -903,7 +1012,23 @@ struct ShadowFragmentInput {
     PreparedBlurredRoundedRect blur;
 };
 
-StructuredBuffer<Shadow> shadows: register(t1);
+Buffer<uint4> shadows: register(t1);
+
+Shadow load_shadow(uint index) {
+    uint base = index * 28u;
+    Shadow s;
+    s.order = load_u32(shadows, base + 0u);
+    s.blur_radius = load_f32(shadows, base + 1u);
+    s.bounds = load_bounds(shadows, base + 2u);
+    s.corner_radii = load_corners(shadows, base + 6u);
+    s.content_mask = load_bounds(shadows, base + 10u);
+    s.color = load_hsla(shadows, base + 14u);
+    s.shape_bounds = load_bounds(shadows, base + 18u);
+    s.shape_corner_radii = load_corners(shadows, base + 22u);
+    s.inset = load_u32(shadows, base + 26u);
+    s.pad = load_u32(shadows, base + 27u);
+    return s;
+}
 
 float erf7(float x) {
     x = clamp(x, -10., 10.) * (2. / sqrt(M_PI_F));
@@ -966,7 +1091,7 @@ float blurred_rounded_rect(float2 center_to_point, PreparedBlurredRoundedRect pr
 ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint shadow_id = batch_start_index + instance_id;
-    Shadow shadow = shadows[shadow_id];
+    Shadow shadow = load_shadow(shadow_id);
 
     ClippedVertex vertex = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
@@ -982,7 +1107,7 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
 }
 
 float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
-    Shadow shadow = shadows[input.shadow_id];
+    Shadow shadow = load_shadow(input.shadow_id);
 
     float alpha;
     if (shadow.blur_radius == 0.) {
@@ -1039,9 +1164,47 @@ struct PathPaint {
     uint pad;
 };
 
-StructuredBuffer<PathTile> path_tiles: register(t1);
-StructuredBuffer<PathCurve> path_curves: register(t2);
-StructuredBuffer<PathPaint> path_paints: register(t3);
+Buffer<uint4> path_tiles: register(t1);
+Buffer<uint4> path_curves: register(t2);
+Buffer<uint4> path_paints: register(t3);
+
+PathCurve load_path_curve(uint index) {
+    uint base = index * 10u;
+    PathCurve c;
+    c.p0 = float2(load_f32(path_curves, base + 0u), load_f32(path_curves, base + 1u));
+    c.p1 = float2(load_f32(path_curves, base + 2u), load_f32(path_curves, base + 3u));
+    c.a = float2(load_f32(path_curves, base + 4u), load_f32(path_curves, base + 5u));
+    c.b = float2(load_f32(path_curves, base + 6u), load_f32(path_curves, base + 7u));
+    c.sign = load_f32(path_curves, base + 8u);
+    c.pad = load_u32(path_curves, base + 9u);
+    return c;
+}
+
+PathTile load_path_tile(uint index) {
+    uint base = index * 14u;
+    PathTile t;
+    t.paint = load_u32(path_tiles, base + 0u);
+    t.curve_start = load_u32(path_tiles, base + 1u);
+    t.curve_count = load_u32(path_tiles, base + 2u);
+    t.backdrop = load_i32(path_tiles, base + 3u);
+    t.top_left = float2(load_f32(path_tiles, base + 4u), load_f32(path_tiles, base + 5u));
+    t.bottom_right = float2(load_f32(path_tiles, base + 6u), load_f32(path_tiles, base + 7u));
+    t.reference = float2(load_f32(path_tiles, base + 8u), load_f32(path_tiles, base + 9u));
+    t.curves_top_left = float2(load_f32(path_tiles, base + 10u), load_f32(path_tiles, base + 11u));
+    t.curves_bottom_right = float2(load_f32(path_tiles, base + 12u), load_f32(path_tiles, base + 13u));
+    return t;
+}
+
+PathPaint load_path_paint(uint index) {
+    uint base = index * 28u;
+    PathPaint p;
+    p.bounds = load_bounds(path_paints, base + 0u);
+    p.content_mask = load_bounds(path_paints, base + 4u);
+    p.color = load_background(path_paints, base + 8u);
+    p.even_odd = load_u32(path_paints, base + 26u);
+    p.pad = load_u32(path_paints, base + 27u);
+    return p;
+}
 
 struct PathTileFragmentInput {
     float4 position: SV_Position;
@@ -1052,8 +1215,8 @@ struct PathTileFragmentInput {
 
 PathTileFragmentInput path_tile_vertex(uint vertex_id: SV_VertexID, uint tile_id: SV_InstanceID) {
     uint tile_index = batch_start_index + tile_id;
-    PathTile tile = path_tiles[tile_index];
-    PathPaint paint = path_paints[tile.paint];
+    PathTile tile = load_path_tile(tile_index);
+    PathPaint paint = load_path_paint(tile.paint);
 
     // Neighboring tiles store their shared edge as the same number, so clipping each corner on its
     // own gives them bit-identical edges, which the rasterizer neither overlaps nor leaves gaps
@@ -1145,14 +1308,14 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
         return input.background.color0;
     }
-    PathTile tile = path_tiles[input.tile_id];
-    PathPaint paint = path_paints[tile.paint];
+    PathTile tile = load_path_tile(input.tile_id);
+    PathPaint paint = load_path_paint(tile.paint);
 
     float2 winding = float(tile.backdrop);
     float2 weight = float2(0.0, 0.0);
     [loop]
     for (uint i = 0u; i < tile.curve_count; i++) {
-        PathCurve curve = path_curves[tile.curve_start + i];
+        PathCurve curve = load_path_curve(tile.curve_start + i);
         if (min(curve.p0.x, curve.p1.x) >= center.x + 0.5) {
             break;
         }
@@ -1203,12 +1366,25 @@ struct UnderlineFragmentInput {
   nointerpolation float4 color: COLOR;
 };
 
-StructuredBuffer<Underline> underlines: register(t1);
+Buffer<uint4> underlines: register(t1);
+
+Underline load_underline(uint index) {
+    uint base = index * 16u;
+    Underline u;
+    u.order = load_u32(underlines, base + 0u);
+    u.pad = load_u32(underlines, base + 1u);
+    u.bounds = load_bounds(underlines, base + 2u);
+    u.content_mask = load_bounds(underlines, base + 6u);
+    u.color = load_hsla(underlines, base + 10u);
+    u.thickness = load_f32(underlines, base + 14u);
+    u.wavy = load_u32(underlines, base + 15u);
+    return u;
+}
 
 UnderlineFragmentInput underline_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint underline_id = batch_start_index + instance_id;
-    Underline underline = underlines[underline_id];
+    Underline underline = load_underline(underline_id);
     ClippedVertex vertex = clip_to_mask(unit_vertex, underline.bounds, underline.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
     float4 color = hsla_to_rgba(underline.color);
@@ -1228,7 +1404,7 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
         return input.color;
     }
 
-    Underline underline = underlines[input.underline_id];
+    Underline underline = load_underline(input.underline_id);
     float half_thickness = underline.thickness * 0.5;
     float2 origin = underline.bounds.origin;
 
@@ -1270,12 +1446,25 @@ struct MonochromeSpriteFragmentInput {
     float4 clip_distance: SV_ClipDistance;
 };
 
-StructuredBuffer<MonochromeSprite> mono_sprites: register(t1);
+Buffer<uint4> mono_sprites: register(t1);
+
+MonochromeSprite load_monochrome_sprite(uint index) {
+    uint base = index * 28u;
+    MonochromeSprite s;
+    s.order = load_u32(mono_sprites, base + 0u);
+    s.pad = load_u32(mono_sprites, base + 1u);
+    s.tile = load_atlas_tile(mono_sprites, base + 2u);
+    s.bounds = load_bounds(mono_sprites, base + 10u);
+    s.content_mask = load_bounds(mono_sprites, base + 14u);
+    s.color = load_hsla(mono_sprites, base + 18u);
+    s.transformation = load_transform(mono_sprites, base + 22u);
+    return s;
+}
 
 MonochromeSpriteFragmentInput monochrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint sprite_id = batch_start_index + instance_id;
-    MonochromeSprite sprite = mono_sprites[sprite_id];
+    MonochromeSprite sprite = load_monochrome_sprite(sprite_id);
     float4 device_position =
         to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation);
     float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds, sprite.content_mask, sprite.transformation);
@@ -1338,12 +1527,26 @@ struct PolychromeSpriteFragmentInput {
     nointerpolation float4 tile_sample_bounds: TEXCOORD2;
 };
 
-StructuredBuffer<PolychromeSprite> poly_sprites: register(t1);
+Buffer<uint4> poly_sprites: register(t1);
+
+PolychromeSprite load_polychrome_sprite(uint index) {
+    uint base = index * 24u;
+    PolychromeSprite s;
+    s.order = load_u32(poly_sprites, base + 0u);
+    s.pad = load_u32(poly_sprites, base + 1u);
+    s.tile = load_atlas_tile(poly_sprites, base + 2u);
+    s.grayscale = load_u32(poly_sprites, base + 10u);
+    s.opacity = load_f32(poly_sprites, base + 11u);
+    s.bounds = load_bounds(poly_sprites, base + 12u);
+    s.content_mask = load_bounds(poly_sprites, base + 16u);
+    s.corner_radii = load_corners(poly_sprites, base + 20u);
+    return s;
+}
 
 PolychromeSpriteFragmentInput polychrome_sprite_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     uint sprite_id = batch_start_index + instance_id;
-    PolychromeSprite sprite = poly_sprites[sprite_id];
+    PolychromeSprite sprite = load_polychrome_sprite(sprite_id);
     ClippedVertex vertex = clip_to_mask(unit_vertex, sprite.bounds, sprite.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
     float2 atlas_size;
@@ -1372,7 +1575,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
         return float4(color.rgb, color.a * input.opacity);
     }
 
-    PolychromeSprite sprite = poly_sprites[input.sprite_id];
+    PolychromeSprite sprite = load_polychrome_sprite(input.sprite_id);
     if (sprite.grayscale != 0u) {
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
