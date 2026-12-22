@@ -2,7 +2,8 @@
 
 use std::rc::Rc;
 
-use super::selection::AnimatedButtonExt as _;
+use super::motion::{self, SPRING_SILK};
+use super::selection::{AnimatedButtonExt as _, Marker, Selection};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -24,7 +25,7 @@ use crate::state::{AppEvent, AppState};
 use crate::theme::{AppearanceMode, MonoTheme};
 use crate::updater::{UpdateChannel, UpdateStatus};
 
-use super::widgets::{lucide, mono_logo, sz};
+use super::widgets::{blend, lucide, mono_logo, sz};
 use super::{CloseSettings, FocusSettingsSearch, MonoApp};
 
 const SCALES: [(f32, &str); 5] = [
@@ -56,6 +57,10 @@ impl SettingsPage {
         Self::Desktop,
         Self::About,
     ];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|p| *p == self).unwrap_or(0)
+    }
 
     fn key(self) -> &'static str {
         match self {
@@ -257,30 +262,69 @@ fn segmented(cx: &App) -> Div {
         .border_color(cx.theme().border.opacity(0.55))
 }
 
+#[derive(IntoElement)]
+struct ChoiceButton {
+    button: Button,
+    id: ElementId,
+    selected: bool,
+    primary: Hsla,
+    foreground: Hsla,
+    muted: Hsla,
+}
+
+impl ChoiceButton {
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.button = self.button.disabled(disabled);
+        self
+    }
+
+    fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.button = self.button.on_click(handler);
+        self
+    }
+}
+
+impl RenderOnce for ChoiceButton {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.button.with_spring(
+            self.id,
+            SpringAnimation::new(SPRING_SILK)
+                .to(f32::from(self.selected))
+                .with_epsilon(0.004),
+            move |button, t| {
+                let t = t.clamp(0., 1.);
+                button
+                    .bg(self.primary.opacity(0.2 * t))
+                    .border_color(self.primary.opacity(0.6 * t))
+                    .text_color(blend(self.muted, self.foreground, t))
+                    .when(t >= 0.5, |button| button.font_medium())
+            },
+        )
+    }
+}
+
 fn choice_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     selected: bool,
     cx: &App,
-) -> Button {
+) -> ChoiceButton {
+    let id = id.into();
     let theme = cx.theme();
-    Button::new(id)
-        .label(label)
-        .outline()
-        .selected(selected)
-        .when(selected, |button| {
-            button
-                .bg(theme.primary.opacity(0.2))
-                .border_color(theme.primary.opacity(0.6))
-                .text_color(theme.foreground)
-                .font_medium()
-        })
-        .when(!selected, |button| {
-            button
-                .bg(transparent_black())
-                .border_color(transparent_black())
-                .text_color(theme.muted_foreground)
-        })
+    ChoiceButton {
+        button: Button::new(id.clone())
+            .label(label)
+            .outline()
+            .selected(selected),
+        id,
+        selected,
+        primary: theme.primary,
+        foreground: theme.foreground,
+        muted: theme.muted_foreground,
+    }
 }
 
 fn settings_switch(
@@ -716,6 +760,10 @@ pub(super) struct SettingsWindow {
     open_accounts: Rc<dyn Fn(&mut App)>,
     focus: FocusHandle,
     page: SettingsPage,
+    page_seq: usize,
+    page_dir: i8,
+    last_searching: bool,
+    hovered_nav: Option<SettingsPage>,
     search: Entity<InputState>,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
     _touch: Option<crate::touch::WindowsTouch>,
@@ -768,7 +816,15 @@ impl SettingsWindow {
                 &search,
                 window,
                 |this: &mut Self, _, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => {
+                        let searching = !this.search.read(cx).value().trim().is_empty();
+                        if searching != this.last_searching {
+                            this.last_searching = searching;
+                            this.page_dir = 0;
+                            this.page_seq = this.page_seq.wrapping_add(1);
+                        }
+                        cx.notify();
+                    }
                     InputEvent::PressEnter { .. } => {
                         let query = this.search.read(cx).value().to_string();
                         if let Some(page) = matching_pages(&query).into_iter().next() {
@@ -786,6 +842,10 @@ impl SettingsWindow {
             open_accounts,
             focus,
             page: SettingsPage::General,
+            page_seq: 0,
+            page_dir: 0,
+            last_searching: false,
+            hovered_nav: None,
             search,
             smooth_scroll: Default::default(),
             _touch: crate::touch::WindowsTouch::install(window, cx),
@@ -799,10 +859,21 @@ impl SettingsWindow {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.page = page;
-        if !self.search.read(cx).value().trim().is_empty()
-            && let Some(window) = window
-        {
+        let was_searching = !self.search.read(cx).value().trim().is_empty();
+        if page != self.page {
+            self.page_dir = if page.index() > self.page.index() {
+                1
+            } else {
+                -1
+            };
+            self.page_seq = self.page_seq.wrapping_add(1);
+            self.page = page;
+        } else if was_searching {
+            self.page_dir = 0;
+            self.page_seq = self.page_seq.wrapping_add(1);
+        }
+        if was_searching && let Some(window) = window {
+            self.last_searching = false;
             self.search
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -913,6 +984,7 @@ impl SettingsWindow {
         &self,
         page: SettingsPage,
         active: bool,
+        selection: &Selection,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -920,8 +992,16 @@ impl SettingsWindow {
         let foreground = theme.foreground;
         let primary = theme.primary;
         let secondary = theme.secondary;
+        let hovered = self.hovered_nav == Some(page);
+        let label_base = if hovered {
+            blend(muted, foreground, 0.85)
+        } else {
+            muted
+        };
+        let key = page.key();
         h_flex()
-            .id(SharedString::from(format!("settings-nav-{}", page.key())))
+            .id(SharedString::from(format!("settings-nav-{key}")))
+            .relative()
             .role(Role::Button)
             .aria_label(page.title())
             .aria_selected(active)
@@ -934,24 +1014,73 @@ impl SettingsWindow {
             .rounded(theme.radius_lg)
             .cursor_pointer()
             .text_sm()
-            .when(active, |item| {
-                item.bg(primary.opacity(0.16))
-                    .text_color(foreground)
-                    .font_medium()
-            })
-            .when(!active, |item| {
-                item.text_color(muted)
-                    .hover(|style| style.bg(secondary.opacity(0.65)).text_color(foreground))
-            })
+            .active(|style| style.opacity(0.82))
+            .when(active, |item| item.child(selection.target()))
+            .on_hover(cx.listener(move |this, is_hovered: &bool, _, cx| {
+                if *is_hovered {
+                    if this.hovered_nav != Some(page) {
+                        this.hovered_nav = Some(page);
+                        cx.notify();
+                    }
+                } else if this.hovered_nav == Some(page) {
+                    this.hovered_nav = None;
+                    cx.notify();
+                }
+            }))
             .child(
-                lucide(page.icon())
-                    .size(sz(18.))
+                div()
                     .flex_none()
-                    .text_color(if active { primary } else { muted }),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(lucide(page.icon()).size(sz(18.)))
+                    .with_spring(
+                        SharedString::from(format!("settings-nav-icon-{key}")),
+                        SpringAnimation::new(SPRING_SILK)
+                            .to(f32::from(active))
+                            .with_epsilon(0.004),
+                        move |icon, t| {
+                            let t = t.clamp(0., 1.);
+                            let rest = if hovered {
+                                blend(muted, foreground, 0.65)
+                            } else {
+                                muted
+                            };
+                            icon.text_color(blend(rest, primary, t))
+                        },
+                    ),
             )
-            .child(div().min_w_0().flex_1().truncate().child(page.title()))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(page.title())
+                    .with_spring(
+                        SharedString::from(format!("settings-nav-label-{key}")),
+                        SpringAnimation::new(SPRING_SILK)
+                            .to(f32::from(active))
+                            .with_epsilon(0.004),
+                        move |label, t| {
+                            let t = t.clamp(0., 1.);
+                            label
+                                .text_color(blend(label_base, foreground, t))
+                                .when(t >= 0.5, |label| label.font_medium())
+                        },
+                    ),
+            )
             .on_click(
                 cx.listener(move |this, _, window, cx| this.go_to_page(page, Some(window), cx)),
+            )
+            .with_spring(
+                SharedString::from(format!("settings-nav-hover-{key}")),
+                SpringAnimation::new(SPRING_SILK)
+                    .to(f32::from(hovered && !active))
+                    .with_epsilon(0.004),
+                move |item, h| {
+                    let h = h.clamp(0., 1.);
+                    item.bg(secondary.opacity(0.65 * h))
+                },
             )
             .into_any_element()
     }
@@ -964,13 +1093,14 @@ impl SettingsWindow {
         let results = matching_pages(&query);
         let empty = results.is_empty();
 
+        let selection = Selection::default();
         let nav_item = |this: &Self, page: SettingsPage, cx: &mut Context<Self>| {
             let active = if searching {
                 results.first() == Some(&page)
             } else {
                 this.page == page && !searching
             };
-            this.render_nav_item(page, active, cx)
+            this.render_nav_item(page, active, &selection, cx)
         };
 
         let group_label = |label: String| -> AnyElement {
@@ -1026,8 +1156,14 @@ impl SettingsWindow {
             );
 
         let mut nav = v_flex()
+            .relative()
             .w_full()
             .gap_1()
+            .child(selection.indicator(
+                "settings-nav-indicator",
+                Marker::Rounded(theme.radius_lg),
+                theme.primary.opacity(0.16),
+            ))
             .child(nav_item(self, SettingsPage::General, cx));
         nav = nav
             .child(nav_item(self, SettingsPage::Appearance, cx))
@@ -1043,7 +1179,7 @@ impl SettingsWindow {
             Some(
                 div()
                     .w_full()
-                    .mt_4()
+                    .mt_1()
                     .px_3()
                     .py_2p5()
                     .rounded(theme.radius_lg)
@@ -1058,7 +1194,18 @@ impl SettingsWindow {
                         t!("settings.search_empty_title").into_owned()
                     } else {
                         t!("settings.search_count", count = results.len()).into_owned()
-                    }),
+                    })
+                    .with_animation(
+                        ("settings-search-state", usize::from(empty)),
+                        Animation::new(motion::motion_duration(motion::duration::PAGE))
+                            .with_easing(motion::out_quart),
+                        |el, t| {
+                            if motion::reduced_motion() {
+                                return el;
+                            }
+                            el.opacity(t)
+                        },
+                    ),
             )
         } else {
             None
@@ -1076,7 +1223,7 @@ impl SettingsWindow {
                     .w_full()
                     .px_3()
                     .pt_3()
-                    .pb_2()
+                    .pb_4()
                     .gap_2()
                     .child(search_box)
                     .when_some(search_state, |column, state| column.child(state)),
@@ -1089,6 +1236,7 @@ impl SettingsWindow {
                     .w_full()
                     .overflow_y_scroll()
                     .px_3()
+                    .pt_2()
                     .pb_4()
                     .child(nav),
             )
@@ -1109,13 +1257,6 @@ impl SettingsWindow {
                             .font_semibold()
                             .text_color(theme.sidebar_foreground)
                             .child("Mono"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(sz(10.))
-                            .text_color(muted.opacity(0.7))
-                            .child(format!("v{}", crate::APP_VERSION)),
                     ),
             )
             .into_any_element()
@@ -1130,6 +1271,8 @@ impl SettingsWindow {
         } else {
             self.page.title()
         };
+        let page_seq = self.page_seq;
+        let page_dir = self.page_dir;
         let breadcrumb = div().occlude().child(
             h_flex()
                 .gap_2()
@@ -1145,7 +1288,30 @@ impl SettingsWindow {
                         .size(sz(14.))
                         .text_color(muted.opacity(0.7)),
                 )
-                .child(div().text_sm().font_medium().child(title)),
+                .child(
+                    div()
+                        .relative()
+                        .text_sm()
+                        .font_medium()
+                        .child(title)
+                        .with_animation(
+                            ("settings-breadcrumb-title", page_seq),
+                            Animation::new(motion::motion_duration(motion::duration::PAGE))
+                                .with_easing(motion::out_quart),
+                            move |el, t| {
+                                if page_seq == 0 || motion::reduced_motion() {
+                                    return el;
+                                }
+                                let rem = 1.0 - t;
+                                let offset_y = match page_dir {
+                                    1 => 6.0 * rem,
+                                    -1 => -6.0 * rem,
+                                    _ => 4.0 * rem,
+                                };
+                                el.top(sz(offset_y)).opacity(motion::lerp(0.25, 1.0, t))
+                            },
+                        ),
+                ),
         );
 
         let reset = (!searching && self.page.resettable()).then(|| {
@@ -1274,7 +1440,12 @@ impl SettingsWindow {
                         .border_color(theme.border.opacity(0.85))
                         .bg(theme.secondary.opacity(0.42))
                         .cursor_pointer()
-                        .hover(|style| style.bg(theme.secondary.opacity(0.78)))
+                        .hover(|style| {
+                            style
+                                .bg(theme.secondary.opacity(0.78))
+                                .border_color(theme.primary.opacity(0.35))
+                        })
+                        .active(|style| style.opacity(0.88))
                         .child(
                             div()
                                 .size(sz(38.))
@@ -2002,7 +2173,13 @@ impl SettingsWindow {
                                     .h(sz(half_h))
                                     .flex()
                                     .items_end()
-                                    .child(div().w_full().h(sz(pos_h)).bg(bar_color)),
+                                    .child(div().w_full().bg(bar_color).with_spring(
+                                        SharedString::from(format!("eq-bar-pos-{idx}")),
+                                        SpringAnimation::new(SPRING_SILK)
+                                            .to(pos_h)
+                                            .with_epsilon(0.15),
+                                        |bar, h| bar.h(sz(h.max(0.))),
+                                    )),
                             )
                             .child(
                                 div()
@@ -2016,7 +2193,13 @@ impl SettingsWindow {
                                     .h(sz(half_h))
                                     .flex()
                                     .items_start()
-                                    .child(div().w_full().h(sz(neg_h)).bg(bar_color)),
+                                    .child(div().w_full().bg(bar_color).with_spring(
+                                        SharedString::from(format!("eq-bar-neg-{idx}")),
+                                        SpringAnimation::new(SPRING_SILK)
+                                            .to(neg_h)
+                                            .with_epsilon(0.15),
+                                        |bar, h| bar.h(sz(h.max(0.))),
+                                    )),
                             ),
                     )
                     .child(
@@ -3059,6 +3242,30 @@ impl Render for SettingsWindow {
                 .child(section)
                 .into_any_element()
         };
+        let page_seq = self.page_seq;
+        let page_dir = self.page_dir;
+        let animated_content = div()
+            .w_full()
+            .min_w_0()
+            .relative()
+            .child(content)
+            .with_animation(
+                ("settings-page-enter", page_seq),
+                Animation::new(motion::motion_duration(motion::duration::LIST))
+                    .with_easing(motion::out_quint),
+                move |el, t| {
+                    if page_seq == 0 || motion::reduced_motion() {
+                        return el;
+                    }
+                    let rem = 1.0 - t;
+                    let offset_y = match page_dir {
+                        1 => 14.0 * rem,
+                        -1 => -14.0 * rem,
+                        _ => 8.0 * rem,
+                    };
+                    el.top(sz(offset_y)).opacity(motion::lerp(0.12, 1.0, t))
+                },
+            );
         let scroll_id = if searching {
             SharedString::from("settings-scroll-search")
         } else {
@@ -3106,7 +3313,7 @@ impl Render for SettingsWindow {
                                         .min_w_0()
                                         .max_w(sz(760.))
                                         .mx_auto()
-                                        .child(content),
+                                        .child(animated_content),
                                 ),
                             ),
                     ),
