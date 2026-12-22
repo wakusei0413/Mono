@@ -427,6 +427,15 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     pub(crate) fn handle_keydown_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        // GPUI stops treating anything as hovered once a key arrives, which cancels
+        // a click in progress. A key that is stuck or held down auto-repeats between
+        // nearly every button press and release and would make the whole UI
+        // unclickable, so ignore repeats while a mouse button is held.
+        let is_repeat = lparam.0 & (0x1 << 30) > 0;
+        if is_repeat && unsafe { GetCapture() } == self.hwnd {
+            return Some(0);
+        }
+
         let Some(input) = handle_key_event(
             wparam,
             lparam,
