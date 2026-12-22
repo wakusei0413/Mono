@@ -40,19 +40,29 @@ impl AppState {
         if self.settings.auto_start == enabled {
             return;
         }
-        match crate::autostart::sync(enabled) {
-            Ok(()) => {
-                self.settings.auto_start = enabled;
-                self.save_settings();
-                cx.notify();
-            }
-            Err(err) => {
-                log::warn!("autostart: failed to set enabled={enabled}: {err}");
+        self.settings.auto_start = enabled;
+        self.save_settings();
+        cx.notify();
+        // Security software can block the registry write while it prompts the
+        // user, so do it off the UI thread and roll the switch back on failure.
+        let write = cx
+            .background_executor()
+            .spawn(async move { crate::autostart::sync(enabled) });
+        cx.spawn(async move |this, cx| {
+            let Err(err) = write.await else { return };
+            log::warn!("autostart: failed to set enabled={enabled}: {err}");
+            let _ = this.update(cx, |this, cx| {
+                if this.settings.auto_start == enabled {
+                    this.settings.auto_start = !enabled;
+                    this.save_settings();
+                }
                 cx.emit(AppEvent::Error(
                     t!("updater.autostart_failed", error = err).into_owned(),
                 ));
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Enable / disable automatic download + staged install of updates found

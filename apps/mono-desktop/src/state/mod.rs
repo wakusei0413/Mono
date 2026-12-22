@@ -51,9 +51,16 @@ impl AppState {
             let notify = io_notify.clone();
             model.set_io_waker(move || notify.notify_one());
         }
-        if let Err(e) = crate::autostart::sync(model.settings.auto_start) {
-            log::warn!("autostart: {e}");
-        }
+        // Security software can hold a Run-key write until its prompt is answered
+        // (30+ s), so never wait for it on the UI thread.
+        let auto_start = model.settings.auto_start;
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(e) = crate::autostart::sync(auto_start) {
+                    log::warn!("autostart: {e}");
+                }
+            })
+            .detach();
         crate::theme::set_ui_scale(model.settings.ui_scale * UI_BASE);
         crate::theme::apply(&model.settings.theme, None, cx);
         Self::flush(events, cx);
