@@ -124,6 +124,7 @@ pub struct AppState {
     pub local_scanning: bool,
     pub importing_audio: bool,
     pub local_enriching: bool,
+    opening: local::OpenRequests,
     /// Mono cross-platform hybrid playlists stored locally in SQLite.
     pub hybrid_playlists: Vec<HybridPlaylistRecord>,
 
@@ -441,6 +442,7 @@ impl AppState {
             local_scanning: false,
             importing_audio: false,
             local_enriching: false,
+            opening: Default::default(),
             hybrid_playlists,
             route: Route::Home,
             queue,

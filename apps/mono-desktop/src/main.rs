@@ -7,6 +7,7 @@ mod assets;
 mod autostart;
 mod backdrop;
 mod contract;
+mod file_open;
 mod gpu_fx;
 mod hotkeys;
 mod i18n;
@@ -37,7 +38,7 @@ pub const APP_VERSION: &str = match option_env!("MONO_VERSION") {
 };
 
 thread_local! {
-    static CONTROL: std::cell::OnceCell<mono_runtime::ipc::Host> = const { std::cell::OnceCell::new() };
+    static CONTROL: std::cell::RefCell<Option<mono_runtime::ipc::Host>> = const { std::cell::RefCell::new(None) };
 }
 
 fn main() {
@@ -53,12 +54,11 @@ fn main() {
     updater::init_velopack();
 
     let Some(_instance_guard) = instance::acquire() else {
+        file_open::forward_to_running_instance();
         return;
     };
     match mono_runtime::ipc::Host::start() {
-        Ok(host) => CONTROL.with(|slot| {
-            let _ = slot.set(host);
-        }),
+        Ok(host) => CONTROL.set(Some(host)),
         Err(e) => {
             log::error!("Cannot start Mono runtime: {e:#}");
             return;
@@ -130,4 +130,8 @@ fn main() {
                 cx.activate(true);
             }
         });
+
+    // Release the profile lock here, not in a thread-local destructor that
+    // would run in the middle of process teardown.
+    drop(CONTROL.take());
 }

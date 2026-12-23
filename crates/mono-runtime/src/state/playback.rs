@@ -262,6 +262,33 @@ impl AppState {
         self.start_current(cx);
     }
 
+    /// Play files the user opened, replacing the queue.
+    pub(super) fn play_opened(&mut self, tracks: Vec<Track>, cx: &mut Events) {
+        // `play_list` treats a same-sized list as the one already playing, so
+        // only use it when nothing would change.
+        if tracks.len() == self.queue.len()
+            && tracks
+                .iter()
+                .zip(self.queue.tracks())
+                .all(|(a, b)| a.key == b.key)
+        {
+            self.play_list(&tracks, 0, cx);
+            return;
+        }
+        self.record_playing_position();
+        self.queue.replace(tracks, 0);
+        self.radio = None;
+        self.playback.failures = 0;
+        self.start_current(cx);
+    }
+
+    pub(super) fn append_opened(&mut self, tracks: Vec<Track>, cx: &mut Events) {
+        self.queue.append(tracks);
+        self.clear_prefetch();
+        self.save_playback_queue();
+        cx.notify();
+    }
+
     /// Playing a radio page's tracks keeps the station going.
     fn radio_for_list(&self, tracks: &[Track]) -> Option<RadioSession> {
         let Route::Radio(pid) = self.route else {
@@ -904,9 +931,18 @@ impl AppState {
         let cache_key = (track.key.provider != ProviderId::Local)
             .then(|| mono_audio::cache_key(track.key.provider, track.id(), quality));
 
-        if let Some(source) = crate::file_source(&track) {
-            self.lyrics = Load::Idle;
+        if let Some(source) = (track.key.provider == ProviderId::Local)
+            .then(|| self.local.opened_source(track.id()))
+            .flatten()
+            .or_else(|| crate::file_source(&track))
+        {
+            self.current_takeover = None;
             self.load_into_engine(&track, source, start_at, autoplay, kind, None, cx);
+            if self.headless {
+                self.lyrics = Load::Idle;
+            } else if kind == LoadKind::Fresh {
+                self.load_track_aux(token, &track, cx);
+            }
             return;
         }
 
@@ -1343,6 +1379,7 @@ impl AppState {
                 ));
             }
             C::Play(paths) => self.play_list(&crate::files(paths), 0, cx),
+            C::Open(paths) => self.open_from_shell(paths, cx),
             C::Online(key) => {
                 let track = self.catalog.resolve(key);
                 self.play_list(&[track], 0, cx);

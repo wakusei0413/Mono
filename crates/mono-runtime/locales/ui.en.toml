@@ -550,6 +550,8 @@ playlist_not_found = "Playlist not found"
 added_to_local_playlist = "Added to local playlist"
 already_in_playlist = "Track is already in the playlist"
 removed_from_local_playlist = "Removed from local playlist"
+open_nothing = "No playable audio files found"
+files_opened = "Opened %{count} tracks"
 
 [updater]
 channel_stable = "Stable"

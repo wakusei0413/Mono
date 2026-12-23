@@ -105,6 +105,22 @@ pub(super) fn network_dialog(
     });
 }
 
+/// Pick audio files, CUE sheets or playlists and play them.
+pub(super) fn open_files(state: Entity<AppState>, cx: &mut App) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some(t!("tracks.open_files").into()),
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = rx.await {
+            state.update(cx, |s, cx| s.open_files(paths, cx));
+        }
+    })
+    .detach();
+}
+
 pub(super) fn import_playlist(state: Entity<AppState>, cx: &mut App) {
     let rx = cx.prompt_for_paths(PathPromptOptions {
         files: true,

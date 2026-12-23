@@ -87,6 +87,8 @@ pub enum Command {
     Status,
     Queue,
     Play(Vec<PathBuf>),
+    /// Files, folders, CUE sheets or playlists opened from the system shell.
+    Open(Vec<PathBuf>),
     Resume,
     Pause,
     Next,
@@ -156,6 +158,12 @@ impl Command {
                     );
                 }
             }
+            Self::Open(paths) => ensure!(
+                !paths.is_empty()
+                    && paths.len() <= 4096
+                    && paths.iter().all(|path| path.is_absolute()),
+                "expected 1..4096 absolute paths"
+            ),
             _ => {}
         }
         Ok(())

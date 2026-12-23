@@ -6,6 +6,8 @@
 //! covers/lyrics inside Mono's own data directory without modifying user files.
 
 pub mod cue;
+mod open;
+pub use open::openable_extensions;
 mod playlist_file;
 mod query;
 pub use query::LibraryQuery;
@@ -149,6 +151,8 @@ struct Inner {
 pub struct LocalProvider {
     db: Arc<Database>,
     inner: RwLock<Inner>,
+    /// Files opened directly this session, keyed by their path-based id.
+    opened: RwLock<HashMap<String, ScannedTrack>>,
     scan_lock: parking_lot::Mutex<()>,
 }
 
@@ -185,6 +189,7 @@ impl LocalProvider {
                 by_id,
                 watcher,
             }),
+            opened: RwLock::default(),
             scan_lock: parking_lot::Mutex::new(()),
         }
     }
@@ -573,16 +578,19 @@ impl LocalProvider {
 
     pub fn cached_format(&self, id: &str) -> Option<String> {
         let inner = self.inner.read();
-        let st = inner.tracks.get(*inner.by_id.get(id)?)?;
+        let opened = self.opened.read();
+        let st = match inner.by_id.get(id) {
+            Some(&ix) => &inner.tracks[ix],
+            None => opened.get(id)?,
+        };
         (!st.format.is_empty()).then(|| st.format.to_uppercase())
     }
 
     /// Full technical & file properties for a local track.
     pub fn track_details(&self, track_id: &str) -> Option<LocalTrackDetails> {
         let (st, resolved_track) = {
+            let st = self.find_track(track_id)?;
             let inner = self.inner.read();
-            let &ix = inner.by_id.get(track_id)?;
-            let st = inner.tracks[ix].clone();
             let resolved = Self::resolved_track(&inner, &st);
             (st, resolved)
         };
@@ -1098,14 +1106,9 @@ impl MusicProvider for LocalProvider {
     }
 
     async fn stream(&self, track_id: &str, _quality: Quality) -> Result<PlaybackRoute> {
-        let st = {
-            let inner = self.inner.read();
-            let &ix = inner
-                .by_id
-                .get(track_id)
-                .ok_or_else(|| anyhow!(t!("error.track_missing").into_owned()))?;
-            inner.tracks[ix].clone()
-        };
+        let st = self
+            .find_track(track_id)
+            .ok_or_else(|| anyhow!(t!("error.track_missing").into_owned()))?;
         if !st.path.is_file() {
             bail!(t!("error.file_missing", path = st.path.display()).into_owned());
         }
@@ -1113,28 +1116,27 @@ impl MusicProvider for LocalProvider {
     }
 
     async fn track_qualities(&self, track_id: &str) -> Result<Vec<Quality>> {
-        let inner = self.inner.read();
-        if let Some(&ix) = inner.by_id.get(track_id) {
-            return Ok(vec![inner.tracks[ix].quality]);
-        }
-        Ok(Vec::new())
+        Ok(self
+            .find_track(track_id)
+            .map(|st| st.quality)
+            .into_iter()
+            .collect())
     }
 
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
         let (embedded_lyrics, sidecar_lrc, enriched_lrc) = {
-            let inner = self.inner.read();
-            let Some(&ix) = inner.by_id.get(track_id) else {
+            let Some(st) = self.find_track(track_id) else {
                 return Ok(Lyrics::default());
             };
-            let st = &inner.tracks[ix];
+            let inner = self.inner.read();
             let enriched = inner
                 .store
                 .enrichment
                 .get(track_id)
                 .and_then(|e| e.lrc.clone().map(|lrc| (lrc, e.tlyric.clone())));
             (
-                st.embedded_lyrics.clone(),
-                st.sidecar_lrc.clone(),
+                st.embedded_lyrics,
+                st.sidecar_lrc,
                 enriched,
             )
         };

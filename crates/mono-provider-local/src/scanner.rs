@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::cue;
 
-const AUDIO_EXTS: &[&str] = &[
+pub(crate) const AUDIO_EXTS: &[&str] = &[
     "mp3", "flac", "wav", "ogg", "oga", "m4a", "aac", "alac", "opus", "aiff", "aif",
 ];
 
@@ -144,9 +144,6 @@ struct BackingInfo {
 }
 
 pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) -> ScanOutcome {
-    let cover_dir = storage::data_dir().join("local-covers");
-    let _ = std::fs::create_dir_all(&cover_dir);
-
     let mut cue_files = Vec::new();
     let mut audio_files = Vec::new();
     let mut seen_dirs = HashSet::new();
@@ -164,6 +161,70 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
             );
         }
     }
+
+    let ScanOutcome {
+        tracks: mut results,
+        reused,
+        reparsed,
+        ..
+    } = scan_files(&cue_files, audio_files, cached);
+
+    // Keep an unreachable share indexed until it returns or is explicitly removed.
+    for root in folders
+        .iter()
+        .filter(|root| std::fs::read_dir(root).is_err())
+    {
+        let known: HashSet<_> = results.iter().map(|t| t.track.id().to_owned()).collect();
+        results.extend(
+            cached
+                .iter()
+                .filter(|t| t.path.starts_with(root) && !known.contains(t.track.id()))
+                .cloned(),
+        );
+    }
+
+    // Stable deterministic order: album, then path / track start.
+    results.sort_by(|a, b| {
+        a.track
+            .album
+            .name
+            .cmp(&b.track.album.name)
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.range_start_ms.cmp(&b.range_start_ms))
+    });
+
+    let changed = reparsed > 0 || results.len() != cached.len();
+    ScanOutcome {
+        tracks: results,
+        changed,
+        reused,
+        reparsed,
+    }
+}
+
+/// List the CUE sheets and audio files below `root`.
+pub(crate) fn list_folder(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut cues, mut audio) = (Vec::new(), Vec::new());
+    walk_dir(root, 0, &mut 0, &mut HashSet::new(), &mut cues, &mut audio);
+    (cues, audio)
+}
+
+pub(crate) fn is_audio(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| AUDIO_EXTS.iter().any(|known| known.eq_ignore_ascii_case(e)))
+        || ffmpeg::handles(path)
+}
+
+/// Read the given CUE sheets, then the audio files they don't own, in order.
+/// Files unchanged since `cached` are not parsed again.
+pub(crate) fn scan_files(
+    cue_files: &[PathBuf],
+    audio_files: Vec<PathBuf>,
+    cached: &[ScannedTrack],
+) -> ScanOutcome {
+    let cover_dir = storage::data_dir().join("local-covers");
+    let _ = std::fs::create_dir_all(&cover_dir);
 
     // Index cached entries for O(1) lookup during incremental scan.
     let mut cached_standalone: HashMap<PathBuf, &ScannedTrack> = HashMap::new();
@@ -187,7 +248,7 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
     let mut reparsed = 0usize;
 
     // 1. Process CUE sheets first and record which backing audio images they own.
-    for cue_path in &cue_files {
+    for cue_path in cue_files {
         let cue_key = canonical_key(cue_path);
         let cue_mtime = file_mtime_and_size(cue_path).map(|(m, _)| m).unwrap_or(0);
 
@@ -291,34 +352,9 @@ pub fn scan_folders_incremental(folders: &[PathBuf], cached: &[ScannedTrack]) ->
         }
     }
 
-    // Keep an unreachable share indexed until it returns or is explicitly removed.
-    for root in folders
-        .iter()
-        .filter(|root| std::fs::read_dir(root).is_err())
-    {
-        let known: HashSet<_> = results.iter().map(|t| t.track.id().to_owned()).collect();
-        results.extend(
-            cached
-                .iter()
-                .filter(|t| t.path.starts_with(root) && !known.contains(t.track.id()))
-                .cloned(),
-        );
-    }
-
-    // Stable deterministic order: album, then path / track start.
-    results.sort_by(|a, b| {
-        a.track
-            .album
-            .name
-            .cmp(&b.track.album.name)
-            .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| a.range_start_ms.cmp(&b.range_start_ms))
-    });
-
-    let changed = reparsed > 0 || results.len() != cached.len();
     ScanOutcome {
         tracks: results,
-        changed,
+        changed: reparsed > 0,
         reused,
         reparsed,
     }

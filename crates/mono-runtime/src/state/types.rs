@@ -298,6 +298,12 @@ pub struct Settings {
     pub auto_check_updates: bool,
     /// Launch Mono automatically at Windows sign-in (registry Run key).
     pub auto_start: bool,
+    /// Offer Mono in Explorer's "Open with" for the audio formats it plays.
+    pub file_associations: bool,
+    /// Make Mono the default player for those formats where Windows allows it.
+    pub default_player: bool,
+    /// The one-time takeover of the default player on first launch is done.
+    pub default_player_initialized: bool,
     /// Silently download background-detected updates and stage them for install.
     pub auto_update: bool,
     /// Show lyric translations on the full now-playing page.
@@ -351,6 +357,9 @@ impl Default for Settings {
             update_channel: crate::preferences::UpdateChannel::default(),
             auto_check_updates: true,
             auto_start: true,
+            file_associations: true,
+            default_player: true,
+            default_player_initialized: false,
             auto_update: true,
             show_lyric_translation: true,
             show_lyric_romaji: true,

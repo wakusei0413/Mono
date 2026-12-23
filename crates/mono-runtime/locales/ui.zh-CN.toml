@@ -550,6 +550,8 @@ playlist_not_found = "播放列表不存在"
 added_to_local_playlist = "已添加到本地播放列表"
 already_in_playlist = "该曲目已在播放列表中"
 removed_from_local_playlist = "已从本地播放列表移除"
+open_nothing = "没有找到可播放的音频文件"
+files_opened = "已打开 %{count} 首"
 
 [updater]
 channel_stable = "稳定版"

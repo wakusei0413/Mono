@@ -136,8 +136,9 @@ impl SettingsPage {
                  sources accounts providers login sign in local folder library scan"
             }
             Self::Desktop => {
-                "桌面 窗口 托盘 关闭 最小化 退出 快捷键 全局快捷键 热键 \
-                 desktop window tray close minimize quit shortcut shortcuts hotkey hotkeys keyboard"
+                "桌面 窗口 托盘 关闭 最小化 退出 快捷键 全局快捷键 热键 文件关联 打开方式 默认播放器 \
+                 desktop window tray close minimize quit shortcut shortcuts hotkey hotkeys keyboard \
+                 file association open with default player"
             }
             Self::About => {
                 "关于 更新 版本 通道 稳定版 夜间 自动更新 自动检查 启动 开机 数据 日志 \
@@ -237,6 +238,20 @@ fn settings_row(label: &str, hint: &str, control: AnyElement, cx: &App) -> Div {
                 }),
         )
         .child(div().flex_none().max_w_full().child(control))
+}
+
+/// `.mp3 .flac .wav …`
+pub(super) fn format_list(exts: &[&str]) -> String {
+    const SHOWN: usize = 8;
+    let mut list: Vec<_> = exts
+        .iter()
+        .take(SHOWN)
+        .map(|ext| format!(".{ext}"))
+        .collect();
+    if exts.len() > SHOWN {
+        list.push("…".into());
+    }
+    list.join(" ")
 }
 
 fn rows_card(rows: Vec<AnyElement>, cx: &App) -> Div {
@@ -368,6 +383,7 @@ fn reset_page_defaults(state: &Entity<AppState>, page: SettingsPage, cx: &mut Ap
         }
         SettingsPage::Desktop => {
             s.set_close_to_tray(true, cx);
+            s.set_default_player(true, cx);
             s.set_global_hotkeys(true, cx);
             s.reset_hotkey_bindings(cx);
         }
@@ -864,6 +880,9 @@ impl SettingsWindow {
             cx.observe_window_activation(window, |this, window, cx| {
                 if !window.is_window_active() {
                     this.stop_recording(cx);
+                } else {
+                    // Back from the Windows settings, perhaps.
+                    this.state.update(cx, |s, cx| s.refresh_default_player(cx));
                 }
             }),
             cx.on_release(|this, cx| {
@@ -3220,6 +3239,9 @@ impl SettingsWindow {
         let state = self.state.clone();
         let s = self.state.read(cx);
         let close_to_tray = s.settings.close_to_tray;
+        let file_associations = s.has_file_associations();
+        let default_player = s.is_default_player();
+        let not_default_for = s.not_default_for.clone();
         let global_hotkeys = s.settings.global_hotkeys;
 
         let close_behavior_row = segmented(cx).children(
@@ -3253,18 +3275,77 @@ impl SettingsWindow {
             )
         };
 
-        let window_card = rows_card(
-            vec![
+        let mut window_rows = vec![
+            settings_row(
+                t!("settings.close_behavior").as_ref(),
+                t!("settings.close_behavior_hint").as_ref(),
+                close_behavior_row.into_any_element(),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if cfg!(windows) {
+            let state = state.clone();
+            window_rows.push(
                 settings_row(
-                    t!("settings.close_behavior").as_ref(),
-                    t!("settings.close_behavior_hint").as_ref(),
-                    close_behavior_row.into_any_element(),
+                    t!("settings.file_associations").as_ref(),
+                    t!("settings.file_associations_hint").as_ref(),
+                    settings_switch(
+                        "file-associations",
+                        file_associations,
+                        t!("settings.file_associations").to_string(),
+                        move |enabled, _, cx| {
+                            let enabled = *enabled;
+                            state.update(cx, |s, cx| s.set_file_associations(enabled, cx))
+                        },
+                    )
+                    .into_any_element(),
                     cx,
                 )
                 .into_any_element(),
-            ],
-            cx,
-        );
+            );
+            let hint = if !default_player {
+                t!("settings.default_player_hint")
+            } else if not_default_for.is_empty() {
+                t!("settings.default_player_all")
+            } else {
+                t!(
+                    "settings.default_player_locked",
+                    formats = format_list(&not_default_for)
+                )
+            };
+            let state = self.state.clone();
+            let controls = h_flex()
+                .gap_3()
+                .items_center()
+                .when(!not_default_for.is_empty(), |d| {
+                    d.child(
+                        Button::new("default-apps")
+                            .outline()
+                            .label(t!("settings.set_default_app"))
+                            .on_click(|_, _, cx| cx.open_url(crate::file_open::DEFAULT_APPS_URL)),
+                    )
+                })
+                .child(settings_switch(
+                    "default-player",
+                    default_player,
+                    t!("settings.default_player").to_string(),
+                    move |enabled, _, cx| {
+                        let enabled = *enabled;
+                        state.update(cx, |s, cx| s.set_default_player(enabled, cx))
+                    },
+                ));
+            window_rows.push(
+                settings_row(
+                    t!("settings.default_player").as_ref(),
+                    hint.as_ref(),
+                    controls.into_any_element(),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        let window_card = rows_card(window_rows, cx);
 
         let hotkeys_block = v_flex()
             .w_full()

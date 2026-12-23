@@ -1,9 +1,10 @@
 //! Local music folders, incremental scanning, online cover/lyrics enrichment, and local playlists.
 use anyhow::Result;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Events;
 use mono_core::{MusicProvider, ProviderId, SearchKind, SearchResults};
@@ -13,7 +14,87 @@ use rust_i18n::t;
 use super::matching::{pick_best_online_match, serialize_lyrics_lrc};
 use super::{AppEvent, AppState, Route};
 
+/// Explorer starts one process per selected file; requests this close together
+/// belong to the same selection.
+const SHELL_BATCH_GAP: Duration = Duration::from_millis(1000);
+
+/// Files waiting to be opened, handled strictly in order.
+#[derive(Default)]
+pub(super) struct OpenRequests {
+    /// Paths, and whether they continue the previous request.
+    waiting: VecDeque<(Vec<PathBuf>, bool)>,
+    busy: bool,
+    last_shell: Option<Instant>,
+    /// The current batch is playing, so continuations can be appended.
+    started: bool,
+}
+
 impl AppState {
+    // ---------------------------------------------------------- opening files
+
+    /// Play files, folders, CUE sheets or playlists without adding them to the
+    /// library.
+    pub fn open_files(&mut self, paths: Vec<PathBuf>, cx: &mut Events) {
+        self.opening.last_shell = None;
+        self.request_open(paths, false, cx);
+    }
+
+    /// Like [`Self::open_files`], merging the burst of requests Explorer sends
+    /// for a multi-file selection into one queue.
+    pub fn open_from_shell(&mut self, paths: Vec<PathBuf>, cx: &mut Events) {
+        let now = Instant::now();
+        let more = self
+            .opening
+            .last_shell
+            .replace(now)
+            .is_some_and(|last| now.duration_since(last) < SHELL_BATCH_GAP);
+        self.request_open(paths, more, cx);
+    }
+
+    fn request_open(&mut self, paths: Vec<PathBuf>, more: bool, cx: &mut Events) {
+        if paths.is_empty() {
+            return;
+        }
+        self.opening.waiting.push_back((paths, more));
+        self.open_next(cx);
+    }
+
+    fn open_next(&mut self, cx: &mut Events) {
+        if self.opening.busy {
+            return;
+        }
+        let Some((paths, more)) = self.opening.waiting.pop_front() else {
+            return;
+        };
+        self.opening.busy = true;
+        self.opening.started &= more;
+        let local = self.local.clone();
+        self.io(
+            cx,
+            async move { Ok(tokio::task::spawn_blocking(move || local.open_paths(&paths)).await?) },
+            |this, result, cx| {
+                this.opening.busy = false;
+                match result {
+                    Ok(tracks) if tracks.is_empty() => {
+                        cx.emit(AppEvent::Error(t!("state.open_nothing").into_owned()));
+                    }
+                    Ok(tracks) if this.opening.started => this.append_opened(tracks, cx),
+                    Ok(tracks) => {
+                        this.opening.started = true;
+                        if tracks.len() > 1 {
+                            cx.emit(AppEvent::Notify(
+                                t!("state.files_opened", count = tracks.len()).into_owned(),
+                            ));
+                        }
+                        this.play_opened(tracks, cx);
+                    }
+                    Err(e) => cx.emit(AppEvent::Error(e.to_string())),
+                }
+                this.open_next(cx);
+            },
+        );
+    }
+
     // ---------------------------------------------------------- local library
 
     pub fn save_smart_playlist(&mut self, name: &str, query: &str, cx: &mut Events) -> bool {
