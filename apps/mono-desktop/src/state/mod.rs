@@ -7,6 +7,11 @@ pub struct AppState {
     model: mono_runtime::state::AppState,
     pub update: crate::updater::UpdateState,
     _io_wakeup: Task<()>,
+    /// Global hotkeys are released while the settings window records a new one,
+    /// otherwise the system would swallow the combinations Mono already owns.
+    pub hotkeys_suspended: bool,
+    /// Actions whose global hotkey could not be registered.
+    pub hotkeys_failed: Vec<crate::hotkeys::HotkeyAction>,
     _ticker: Task<()>,
     _update_checker: Task<()>,
 }
@@ -135,6 +140,8 @@ impl AppState {
             model,
             update,
             _io_wakeup: io_wakeup,
+            hotkeys_suspended: false,
+            hotkeys_failed: Vec::new(),
             _ticker: ticker,
             _update_checker: update_checker,
         }
@@ -386,6 +393,8 @@ forward! {
     load_more_search(pid: ProviderId, keyword: String, kind: SearchKind);
     set_close_to_tray(enabled: bool);
     set_global_hotkeys(enabled: bool);
+    set_hotkey_binding(action: &str, binding: Option<String>);
+    reset_hotkey_bindings();
     set_audio_cache_mb(mb: u64);
     clear_audio_cache();
     set_quality(q: Quality);

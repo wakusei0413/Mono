@@ -227,10 +227,9 @@ impl MonoApp {
         crate::instance::register_main_window(window);
 
         let state = cx.new(AppState::new);
-        let (search, comment_input, progress, volume, global_hotkeys_enabled) =
+        let (search, comment_input, progress, volume) =
             Self::init_sliders_and_inputs(&state, window, cx);
-        let (system, launched_at_boot) =
-            Self::init_system_integrations(&state, global_hotkeys_enabled, window, cx);
+        let (system, launched_at_boot) = Self::init_system_integrations(&state, window, cx);
         let subscriptions =
             Self::init_subscriptions(&state, &search, &comment_input, &progress, &volume, window, cx);
 
@@ -283,16 +282,12 @@ impl MonoApp {
         Entity<InputState>,
         Entity<SliderState>,
         Entity<SliderState>,
-        bool,
     ) {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search.placeholder")));
         let comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("comments.input_placeholder")));
         let progress = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
-        let (volume_value, global_hotkeys_enabled) = {
-            let s = state.read(cx);
-            (s.settings.volume, s.settings.global_hotkeys)
-        };
+        let volume_value = state.read(cx).settings.volume;
         let volume = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -300,12 +295,11 @@ impl MonoApp {
                 .step(0.01)
                 .default_value(volume_value)
         });
-        (search, comment_input, progress, volume, global_hotkeys_enabled)
+        (search, comment_input, progress, volume)
     }
 
     fn init_system_integrations(
         state: &Entity<AppState>,
-        global_hotkeys_enabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (SystemIntegration, bool) {
@@ -371,7 +365,7 @@ impl MonoApp {
         let system = SystemIntegration {
             media: crate::media::MediaKeys::new(window),
             tray,
-            hotkeys: crate::hotkeys::GlobalHotkeys::new(global_hotkeys_enabled),
+            hotkeys: crate::hotkeys::GlobalHotkeys::new(),
             _touch: crate::touch::WindowsTouch::install(window, cx),
             #[cfg(windows)]
             touchpad: touchpad::PlaybackSwipe::install(window, cx),
@@ -534,6 +528,7 @@ impl MonoApp {
                 this.show_window(window, cx);
             }
             this.sync_progress(window, cx);
+            this.sync_volume_and_hotkeys(window, cx);
             // Prewarm wgpu shaders and cosmic-text's FontSystem in the background
             // so the very first click into the now-playing page animates smoothly
             // instead of blocking the UI thread.
@@ -825,16 +820,29 @@ impl MonoApp {
     }
 
     fn sync_volume_and_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (vol, hotkeys_on) = {
-            let s = self.state.read(cx);
-            (s.settings.volume, s.settings.global_hotkeys)
-        };
+        let vol = self.state.read(cx).settings.volume;
         let cur_slider = self.volume.read(cx).value().end();
         if (cur_slider - vol).abs() > 0.005 {
             self.volume.update(cx, |v, cx| v.set_value(vol, window, cx));
         }
         if let Some(hk) = self.system.hotkeys.as_mut() {
-            hk.set_enabled(hotkeys_on);
+            let s = self.state.read(cx);
+            if s.hotkeys_suspended {
+                hk.apply(None);
+                return;
+            }
+            hk.apply(
+                s.settings
+                    .global_hotkeys
+                    .then_some(&s.settings.hotkey_bindings),
+            );
+            if s.hotkeys_failed != hk.failed() {
+                let failed = hk.failed().to_vec();
+                self.state.update(cx, |s, cx| {
+                    s.hotkeys_failed = failed;
+                    cx.notify();
+                });
+            }
         }
     }
 

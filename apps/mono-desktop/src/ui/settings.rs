@@ -20,6 +20,7 @@ use mono_audio::{DEFAULT_CACHE_LIMIT_MB, EQ_PRESETS, OutputMode};
 use mono_core::{ProviderId, Quality, ReplayGainMode};
 use rust_i18n::t;
 
+use crate::hotkeys::{self, CaptureError, HotkeyAction};
 use crate::i18n::Language;
 use crate::state::{AppEvent, AppState};
 use crate::theme::{AppearanceMode, MonoTheme};
@@ -368,6 +369,7 @@ fn reset_page_defaults(state: &Entity<AppState>, page: SettingsPage, cx: &mut Ap
         SettingsPage::Desktop => {
             s.set_close_to_tray(true, cx);
             s.set_global_hotkeys(true, cx);
+            s.reset_hotkey_bindings(cx);
         }
         SettingsPage::About => {
             s.set_update_channel(UpdateChannel::default(), cx);
@@ -753,6 +755,16 @@ impl MonoApp {
     }
 }
 
+/// Recording state of the global-hotkey rows.
+#[derive(Default)]
+struct HotkeyRecorder {
+    action: Option<HotkeyAction>,
+    /// Modifiers held so far, previewed in the row.
+    held: Modifiers,
+    /// Why the last attempt was rejected.
+    error: Option<String>,
+}
+
 /// Standalone settings window sharing `AppState` and `LruImageCache` with the main window.
 pub(super) struct SettingsWindow {
     state: Entity<AppState>,
@@ -766,6 +778,7 @@ pub(super) struct SettingsWindow {
     hovered_nav: Option<SettingsPage>,
     search: Entity<InputState>,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
+    recorder: HotkeyRecorder,
     _touch: Option<crate::touch::WindowsTouch>,
     _subscriptions: Vec<Subscription>,
 }
@@ -834,6 +847,31 @@ impl SettingsWindow {
                     _ => {}
                 },
             ),
+            // Runs before key bindings, so a recorded Ctrl+W doesn't close the window.
+            {
+                let this = cx.weak_entity();
+                let handle = window.window_handle();
+                cx.intercept_keystrokes(move |event, window, cx| {
+                    if window.window_handle() == handle
+                        && this
+                            .update(cx, |this, cx| this.capture_hotkey(&event.keystroke, cx))
+                            .unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                    }
+                })
+            },
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.stop_recording(cx);
+                }
+            }),
+            cx.on_release(|this, cx| {
+                this.state.update(cx, |s, cx| {
+                    s.hotkeys_suspended = false;
+                    cx.notify();
+                });
+            }),
         ];
 
         Self {
@@ -848,6 +886,7 @@ impl SettingsWindow {
             hovered_nav: None,
             search,
             smooth_scroll: Default::default(),
+            recorder: HotkeyRecorder::default(),
             _touch: crate::touch::WindowsTouch::install(window, cx),
             _subscriptions: subscriptions,
         }
@@ -859,6 +898,7 @@ impl SettingsWindow {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.stop_recording(cx);
         let was_searching = !self.search.read(cx).value().trim().is_empty();
         if page != self.page {
             self.page_dir = if page.index() > self.page.index() {
@@ -878,6 +918,199 @@ impl SettingsWindow {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         cx.notify();
+    }
+
+    fn set_hotkeys_suspended(&self, suspended: bool, cx: &mut Context<Self>) {
+        if self.state.read(cx).hotkeys_suspended != suspended {
+            self.state.update(cx, |s, cx| {
+                s.hotkeys_suspended = suspended;
+                cx.notify();
+            });
+        }
+    }
+
+    fn start_recording(
+        &mut self,
+        action: HotkeyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus.focus(window, cx);
+        self.recorder = HotkeyRecorder {
+            action: Some(action),
+            ..Default::default()
+        };
+        self.set_hotkeys_suspended(true, cx);
+        cx.notify();
+    }
+
+    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+        if self.recorder.action.is_some() {
+            self.recorder = HotkeyRecorder::default();
+            cx.notify();
+        }
+        self.set_hotkeys_suspended(false, cx);
+    }
+
+    /// Hotkeys come back once the recorded combination is released, so holding
+    /// it a moment longer doesn't trigger it.
+    fn resume_hotkeys_after_capture(&mut self, cx: &mut Context<Self>) {
+        if self.recorder.action.is_none() {
+            self.set_hotkeys_suspended(false, cx);
+        }
+    }
+
+    /// Handles a key press while recording; returns whether it was consumed.
+    fn capture_hotkey(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if !self.state.read(cx).hotkeys_suspended || keystroke.is_modifier_key() {
+            return false;
+        }
+        let Some(action) = self.recorder.action else {
+            // Auto-repeat of the combination that was just recorded.
+            return true;
+        };
+        let plain = !keystroke.modifiers.modified();
+        let hotkey = match keystroke.key.as_str() {
+            "escape" if plain => {
+                self.recorder = HotkeyRecorder::default();
+                cx.notify();
+                return true;
+            }
+            "backspace" | "delete" if plain => None,
+            _ => match hotkeys::from_keystroke(keystroke) {
+                Ok(hotkey) => Some(hotkey),
+                Err(e) => {
+                    self.recorder.error = Some(
+                        match e {
+                            CaptureError::NeedsModifier => t!("hotkeys.needs_modifier"),
+                            CaptureError::Unsupported => t!("hotkeys.unsupported"),
+                        }
+                        .into_owned(),
+                    );
+                    cx.notify();
+                    return true;
+                }
+            },
+        };
+        match self.bind_hotkey(action, hotkey, cx) {
+            Ok(()) => self.recorder = HotkeyRecorder::default(),
+            Err(error) => self.recorder.error = Some(error),
+        }
+        cx.notify();
+        true
+    }
+
+    /// Saves a hotkey unless another action already uses it.
+    fn bind_hotkey(
+        &self,
+        action: HotkeyAction,
+        hotkey: Option<global_hotkey::hotkey::HotKey>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let bindings = &self.state.read(cx).settings.hotkey_bindings;
+        if let Some(hotkey) = hotkey
+            && let Some(other) = hotkeys::conflict(action, hotkey, bindings)
+        {
+            return Err(t!(
+                "hotkeys.conflict",
+                keys = hotkeys::display(hotkey),
+                action = other.label()
+            )
+            .into_owned());
+        }
+        self.state.update(cx, |s, cx| {
+            s.set_hotkey_binding(action.key(), action.override_for(hotkey), cx)
+        });
+        Ok(())
+    }
+
+    fn render_hotkey_row(&self, action: HotkeyAction, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, danger, primary) = (theme.muted_foreground, theme.danger, theme.primary);
+        let s = self.state.read(cx);
+        let hotkey = action.hotkey(&s.settings.hotkey_bindings);
+        let customized = s.settings.hotkey_bindings.contains_key(action.key());
+        let recording = self.recorder.action == Some(action);
+
+        let (hint, hint_color) = if recording {
+            match &self.recorder.error {
+                Some(error) => (error.clone(), danger),
+                None => (t!("hotkeys.recording_hint").into_owned(), muted),
+            }
+        } else if s.hotkeys_failed.contains(&action) {
+            (t!("hotkeys.register_failed").into_owned(), danger)
+        } else {
+            (String::new(), muted)
+        };
+        let keys = if recording {
+            hotkeys::display_partial(&self.recorder.held)
+                .unwrap_or_else(|| t!("hotkeys.recording").into_owned())
+        } else {
+            hotkey.map_or_else(|| t!("hotkeys.unset").into_owned(), hotkeys::display)
+        };
+        let id = |part: &str| SharedString::from(format!("hotkey-{part}-{}", action.key()));
+
+        h_flex()
+            .w_full()
+            .min_w_0()
+            // Tall enough for the hint line, so rows never jump while recording.
+            .min_h(sz(62.))
+            .px_5()
+            .py_2()
+            .gap_3()
+            .items_center()
+            .border_t_1()
+            .border_color(theme.border.opacity(0.65))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().child(action.label()))
+                    .when(!hint.is_empty(), |d| {
+                        d.child(div().text_xs().text_color(hint_color).child(hint))
+                    }),
+            )
+            .when(customized && !recording, |row| {
+                row.child(
+                    Button::new(id("restore"))
+                        .ghost()
+                        .small()
+                        .icon(lucide("rotate-ccw"))
+                        .tooltip(t!("hotkeys.restore"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Err(error) =
+                                this.bind_hotkey(action, Some(action.default_hotkey()), cx)
+                            {
+                                window.push_notification(Notification::error(error), cx);
+                            }
+                        })),
+                )
+            })
+            .when(hotkey.is_some() && !recording, |row| {
+                row.child(
+                    Button::new(id("clear"))
+                        .ghost()
+                        .small()
+                        .icon(lucide("x"))
+                        .tooltip(t!("hotkeys.clear"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.bind_hotkey(action, None, cx);
+                        })),
+                )
+            })
+            .child(
+                Button::new(id("record"))
+                    .outline()
+                    .min_w(sz(170.))
+                    .label(keys)
+                    .when(recording, |b| b.border_color(primary).text_color(primary))
+                    .when(hotkey.is_none() && !recording, |b| b.text_color(muted))
+                    .tooltip(t!("hotkeys.change"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_recording(action, window, cx)
+                    })),
+            )
+            .into_any_element()
     }
 
     fn confirm_reset_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2988,7 +3221,6 @@ impl SettingsWindow {
         let s = self.state.read(cx);
         let close_to_tray = s.settings.close_to_tray;
         let global_hotkeys = s.settings.global_hotkeys;
-        let muted = cx.theme().muted_foreground;
 
         let close_behavior_row = segmented(cx).children(
             [
@@ -3021,24 +3253,6 @@ impl SettingsWindow {
             )
         };
 
-        let hotkeys_cheat_sheet = h_flex().w_full().flex_wrap().gap_2().children(
-            crate::hotkeys::shortcut_labels()
-                .into_iter()
-                .map(|(keys, desc)| {
-                    h_flex()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_1()
-                        .rounded(cx.theme().radius)
-                        .border_1()
-                        .border_color(cx.theme().border.opacity(0.65))
-                        .bg(cx.theme().secondary.opacity(0.8))
-                        .text_xs()
-                        .child(div().font_semibold().child(keys))
-                        .child(div().text_color(muted).child(desc))
-                }),
-        );
-
         let window_card = rows_card(
             vec![
                 settings_row(
@@ -3065,7 +3279,7 @@ impl SettingsWindow {
                 .into_any_element(),
             )
             .when(global_hotkeys, |column| {
-                column.child(div().w_full().px_5().pb_4().child(hotkeys_cheat_sheet))
+                column.children(HotkeyAction::ALL.map(|action| self.render_hotkey_row(action, cx)))
             });
 
         let shortcuts_card = settings_card(cx).child(hotkeys_block);
@@ -3285,6 +3499,17 @@ impl Render for SettingsWindow {
             }))
             .on_action(cx.listener(|this, _: &FocusSettingsSearch, window, cx| {
                 this.search.update(cx, |input, cx| input.focus(window, cx));
+            }))
+            // Clicking anywhere cancels a recording (a row's own click restarts it).
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.stop_recording(cx)))
+            .on_key_up(cx.listener(|this, _, _, cx| this.resume_hotkeys_after_capture(cx)))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                if this.recorder.action.is_some() {
+                    this.recorder.held = event.modifiers;
+                    cx.notify();
+                } else if !event.modifiers.modified() {
+                    this.resume_hotkeys_after_capture(cx);
+                }
             }))
             .items_start()
             .size_full()

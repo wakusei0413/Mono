@@ -283,8 +283,11 @@ pub struct Settings {
     pub sidebar_toggled: BTreeSet<String>,
     /// Hide the window to the system tray when clicking close instead of exiting.
     pub close_to_tray: bool,
-    /// Register system-wide global media hotkeys (`Ctrl+Alt+...`).
+    /// Register system-wide global media hotkeys.
     pub global_hotkeys: bool,
+    /// User-changed global hotkeys (action key -> hotkey string, empty = cleared).
+    /// Actions without an entry use the frontend's default.
+    pub hotkey_bindings: BTreeMap<String, String>,
     /// Disk budget for cached audio streams in MiB (0 disables caching).
     pub audio_cache_mb: u64,
     /// UI language; `Auto` follows the system language.
@@ -342,6 +345,7 @@ impl Default for Settings {
             sidebar_toggled: BTreeSet::new(),
             close_to_tray: true,
             global_hotkeys: true,
+            hotkey_bindings: BTreeMap::new(),
             audio_cache_mb: DEFAULT_CACHE_LIMIT_MB,
             language: crate::preferences::Language::Auto,
             update_channel: crate::preferences::UpdateChannel::default(),

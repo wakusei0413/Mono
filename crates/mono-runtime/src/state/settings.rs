@@ -34,6 +34,29 @@ impl AppState {
         cx.notify();
     }
 
+    /// Overrides one global hotkey; `None` restores its default.
+    pub fn set_hotkey_binding(&mut self, action: &str, binding: Option<String>, cx: &mut Events) {
+        let bindings = &mut self.settings.hotkey_bindings;
+        if bindings.get(action) == binding.as_ref() {
+            return;
+        }
+        match binding {
+            Some(binding) => bindings.insert(action.to_string(), binding),
+            None => bindings.remove(action),
+        };
+        self.save_settings();
+        cx.notify();
+    }
+
+    pub fn reset_hotkey_bindings(&mut self, cx: &mut Events) {
+        if self.settings.hotkey_bindings.is_empty() {
+            return;
+        }
+        self.settings.hotkey_bindings.clear();
+        self.save_settings();
+        cx.notify();
+    }
+
     pub fn audio_cache_stats(&self) -> CacheStats {
         self.audio_cache.stats()
     }
