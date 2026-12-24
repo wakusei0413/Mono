@@ -51,6 +51,33 @@ fn entries(text: &str, format: Format) -> Vec<&str> {
     }
 }
 
+/// Existing local files a playlist points to, in order. URLs and network
+/// shares are ignored so opening a playlist never contacts another machine.
+pub(crate) fn local_entries(path: &Path) -> Vec<PathBuf> {
+    let (Ok(format), Some(bytes)) = (
+        format(path),
+        crate::read_bounded_bytes(path, 16 * 1024 * 1024),
+    ) else {
+        return Vec::new();
+    };
+    let text = crate::cue::decode_text(&bytes);
+    let parent = path.parent().unwrap_or(Path::new("."));
+    entries(text.trim_start_matches('\u{feff}'), format)
+        .into_iter()
+        .filter(|e| !e.contains("://") && !is_network_path(e))
+        .map(|e| parent.join(e))
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+fn is_network_path(entry: &str) -> bool {
+    let mut chars = entry.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('/' | '\\'), Some('/' | '\\'))
+    )
+}
+
 impl LocalProvider {
     pub fn import_playlist(&self, path: &Path) -> Result<(LocalPlaylist, usize)> {
         let format = format(path)?;

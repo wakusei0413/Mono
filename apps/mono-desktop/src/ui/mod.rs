@@ -37,7 +37,7 @@ use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, WindowExt};
+use gpui_kit::component::{ActiveTheme, Icon, WindowExt};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
@@ -61,6 +61,7 @@ actions!(
         GoBack,
         ToggleFullscreen,
         FocusSearch,
+        OpenFiles,
         FocusSettingsSearch,
         OpenSettings,
         CloseSettings,
@@ -80,6 +81,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-left", GoBack, Some("MonoApp")),
         KeyBinding::new("f11", ToggleFullscreen, Some("MonoApp")),
         KeyBinding::new("ctrl-f", FocusSearch, Some("MonoApp")),
+        KeyBinding::new("ctrl-o", OpenFiles, Some("MonoApp")),
         KeyBinding::new("ctrl-f", FocusSettingsSearch, Some("SettingsWindow")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("MonoApp")),
         KeyBinding::new("ctrl-q", QuitApp, Some("MonoApp")),
@@ -191,6 +193,8 @@ pub struct MonoApp {
     comment_input: Entity<InputState>,
     progress: Entity<SliderState>,
     volume: Entity<SliderState>,
+    /// Files from another application are being dragged over the window.
+    file_drag: bool,
     /// User is dragging the progress slider; don't overwrite it from playback.
     seeking: bool,
     home_scroll: ScrollHandle,
@@ -227,10 +231,9 @@ impl MonoApp {
         crate::instance::register_main_window(window);
 
         let state = cx.new(AppState::new);
-        let (search, comment_input, progress, volume, global_hotkeys_enabled) =
+        let (search, comment_input, progress, volume) =
             Self::init_sliders_and_inputs(&state, window, cx);
-        let (system, launched_at_boot) =
-            Self::init_system_integrations(&state, global_hotkeys_enabled, window, cx);
+        let (system, launched_at_boot) = Self::init_system_integrations(&state, window, cx);
         let subscriptions =
             Self::init_subscriptions(&state, &search, &comment_input, &progress, &volume, window, cx);
 
@@ -248,6 +251,7 @@ impl MonoApp {
             comment_input,
             progress,
             volume,
+            file_drag: false,
             seeking: false,
             home_scroll: ScrollHandle::new(),
             charts_list: charts::ChartsListState::default(),
@@ -283,16 +287,12 @@ impl MonoApp {
         Entity<InputState>,
         Entity<SliderState>,
         Entity<SliderState>,
-        bool,
     ) {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("search.placeholder")));
         let comment_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("comments.input_placeholder")));
         let progress = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
-        let (volume_value, global_hotkeys_enabled) = {
-            let s = state.read(cx);
-            (s.settings.volume, s.settings.global_hotkeys)
-        };
+        let volume_value = state.read(cx).settings.volume;
         let volume = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -300,12 +300,11 @@ impl MonoApp {
                 .step(0.01)
                 .default_value(volume_value)
         });
-        (search, comment_input, progress, volume, global_hotkeys_enabled)
+        (search, comment_input, progress, volume)
     }
 
     fn init_system_integrations(
         state: &Entity<AppState>,
-        global_hotkeys_enabled: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (SystemIntegration, bool) {
@@ -371,7 +370,7 @@ impl MonoApp {
         let system = SystemIntegration {
             media: crate::media::MediaKeys::new(window),
             tray,
-            hotkeys: crate::hotkeys::GlobalHotkeys::new(global_hotkeys_enabled),
+            hotkeys: crate::hotkeys::GlobalHotkeys::new(),
             _touch: crate::touch::WindowsTouch::install(window, cx),
             #[cfg(windows)]
             touchpad: touchpad::PlaybackSwipe::install(window, cx),
@@ -534,6 +533,7 @@ impl MonoApp {
                 this.show_window(window, cx);
             }
             this.sync_progress(window, cx);
+            this.sync_volume_and_hotkeys(window, cx);
             // Prewarm wgpu shaders and cosmic-text's FontSystem in the background
             // so the very first click into the now-playing page animates smoothly
             // instead of blocking the UI thread.
@@ -574,6 +574,16 @@ impl MonoApp {
             }
         });
 
+        // First launch: become the default player. Not while starting quietly
+        // in the tray, where nobody would see what is left to confirm.
+        if !launched_at_boot {
+            cx.defer_in(window, |this, window, cx| {
+                if this.state.update(cx, |s, cx| s.init_file_types(cx)) {
+                    this.ask_to_confirm_default_player(window, cx);
+                }
+            });
+        }
+
         // Dev shortcuts: `MONO_DEV_ROUTE=settings|accounts` open the standalone windows.
         if let Ok(route) = std::env::var("MONO_DEV_ROUTE") {
             match route.as_str() {
@@ -601,6 +611,29 @@ impl MonoApp {
                 this.open_login(primary, window, cx)
             });
         }
+    }
+
+    fn ask_to_confirm_default_player(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let formats = settings::format_list(&self.state.read(cx).not_default_for);
+        window.push_notification(
+            Notification::info(
+                t!("settings.default_player_locked", formats = formats).into_owned(),
+            )
+            .title(t!("settings.default_player_confirm").into_owned())
+            .autohide(false)
+            .action(|_, _, cx| {
+                use gpui_kit::component::button::{Button, ButtonVariants as _};
+                let note = cx.entity();
+                Button::new("confirm-default-player")
+                    .primary()
+                    .label(t!("settings.set_default_app"))
+                    .on_click(move |_, window, cx| {
+                        note.update(cx, |n, cx| n.dismiss(window, cx));
+                        cx.open_url(crate::file_open::DEFAULT_APPS_URL);
+                    })
+            }),
+            cx,
+        );
     }
 
     pub(super) fn reclaim_root_focus_if_unfocused(
@@ -825,16 +858,29 @@ impl MonoApp {
     }
 
     fn sync_volume_and_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (vol, hotkeys_on) = {
-            let s = self.state.read(cx);
-            (s.settings.volume, s.settings.global_hotkeys)
-        };
+        let vol = self.state.read(cx).settings.volume;
         let cur_slider = self.volume.read(cx).value().end();
         if (cur_slider - vol).abs() > 0.005 {
             self.volume.update(cx, |v, cx| v.set_value(vol, window, cx));
         }
         if let Some(hk) = self.system.hotkeys.as_mut() {
-            hk.set_enabled(hotkeys_on);
+            let s = self.state.read(cx);
+            if s.hotkeys_suspended {
+                hk.apply(None);
+                return;
+            }
+            hk.apply(
+                s.settings
+                    .global_hotkeys
+                    .then_some(&s.settings.hotkey_bindings),
+            );
+            if s.hotkeys_failed != hk.failed() {
+                let failed = hk.failed().to_vec();
+                self.state.update(cx, |s, cx| {
+                    s.hotkeys_failed = failed;
+                    cx.notify();
+                });
+            }
         }
     }
 
@@ -995,6 +1041,53 @@ impl MonoApp {
                 |el, t| el.opacity(motion::lerp(0.86, 1., t)),
             )
             .into_any_element()
+    }
+
+    fn drop_files(&mut self, files: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
+        self.file_drag = false;
+        let paths = files.paths().to_vec();
+        self.state.update(cx, |s, cx| s.open_files(paths, cx));
+        cx.notify();
+    }
+
+    /// Covers the whole window while files are dragged over it, so they can be
+    /// dropped anywhere, including on surfaces that block the pointer.
+    fn render_drop_target(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("file-drop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_drop(cx.listener(Self::drop_files))
+            .p(sz(16.))
+            .bg(theme.background.opacity(0.82))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .rounded(sz(12.))
+                    .border_2()
+                    .border_dashed()
+                    .border_color(theme.primary)
+                    .text_color(theme.foreground)
+                    .child(
+                        Icon::new(widgets::lucide("list-music"))
+                            .size(sz(40.))
+                            .text_color(theme.primary),
+                    )
+                    .child(div().text_lg().child(t!("tracks.drop_to_play")))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(t!("tracks.drop_hint")),
+                    ),
+            )
     }
 
     fn surface(&self, color: Hsla) -> Hsla {
@@ -1244,6 +1337,9 @@ impl MonoApp {
         })
         .children(frame.flight)
         .children(search_dropdown)
+        .when(self.file_drag, |this| {
+            this.child(self.render_drop_target(cx))
+        })
         .when_some(frame.perf_hud, |this, text| {
             this.child(
                 div()
@@ -1270,6 +1366,8 @@ impl Render for MonoApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.sync_frame_state(window, cx);
         let search_dropdown = self.render_search_dropdown(window, cx);
+        // GPUI drops the drag when it leaves the window or ends.
+        self.file_drag &= cx.has_active_drag();
         let root = v_flex_full()
             .image_cache(self.image_cache.clone())
             .id("mono-app")
@@ -1311,6 +1409,18 @@ impl Render for MonoApp {
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.search.update(cx, |s, cx| s.focus(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &OpenFiles, _, cx| {
+                local_tools::open_files(this.state.clone(), cx);
+            }))
+            .on_drag_move(
+                cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    if !this.file_drag {
+                        this.file_drag = true;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drop(cx.listener(Self::drop_files))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.open_settings_window(cx);
             }))

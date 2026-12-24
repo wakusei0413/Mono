@@ -108,6 +108,7 @@ fn test_state() -> (AppState, Arc<MockBackend>) {
     let settings = Settings::default();
     let state = AppState {
         headless: true,
+        opening: Default::default(),
         catalog: Default::default(),
         db,
         accounts: BTreeMap::new(),

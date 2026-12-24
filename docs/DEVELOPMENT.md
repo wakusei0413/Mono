@@ -23,6 +23,7 @@ for linker tips and developer shortcuts.
 | `Ctrl+←` / `Ctrl+→` | Previous / next track |
 | `Ctrl+L` | Toggle the lyrics page |
 | `Ctrl+F` | Focus search |
+| `Ctrl+O` | Open and play files |
 | `Alt+←` | Back |
 
 Windows installers and portable builds include the FFmpeg helpers. When running Mono from source, install [FFmpeg](https://ffmpeg.org/download.html) and put both `ffmpeg` and `ffprobe` on `PATH`, or place them in a directory called `ffmpeg` next to the Mono executable.

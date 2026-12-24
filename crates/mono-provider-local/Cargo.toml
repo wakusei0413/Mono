@@ -24,3 +24,5 @@ hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 mono-audio.workspace = true
 
+[dev-dependencies]
+tokio.workspace = true

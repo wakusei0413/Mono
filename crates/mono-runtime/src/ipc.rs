@@ -21,8 +21,19 @@ pub struct Host {
     ack: mpsc::Receiver<()>,
     pub handoff: std::cell::RefCell<Option<crate::Handoff>>,
     pub requests: mpsc::Receiver<Request>,
-    _runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     _guard: File,
+}
+
+impl Drop for Host {
+    /// Dropping a Tokio runtime joins its workers. If that happens while the
+    /// process is exiting, Windows has already killed them: the join panics or
+    /// never returns, and a stuck process keeps `runtime.lock` held.
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -170,7 +181,7 @@ impl Host {
             ack,
             handoff: Default::default(),
             requests,
-            _runtime: runtime,
+            runtime: Some(runtime),
             _guard: guard,
         })
     }

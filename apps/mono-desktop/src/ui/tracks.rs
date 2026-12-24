@@ -762,6 +762,19 @@ fn local_header_actions(
     let has_local_folders = !state.read(cx).local_folders.is_empty();
     if is_local_all {
         let app_pick = app.clone();
+        let state_open = state.clone();
+        local_actions.push(
+            Button::new("local-header-open")
+                .small()
+                .icon(lucide("folder-open"))
+                .label(t!("tracks.open_files"))
+                .tooltip(t!("tracks.open_files_hint"))
+                .outline()
+                .on_click(move |_, _, cx| {
+                    super::local_tools::open_files(state_open.clone(), cx);
+                })
+                .into_any_element(),
+        );
         if has_local_folders || !page.tracks.is_empty() {
             local_actions.push(
                 Button::new("local-header-add")

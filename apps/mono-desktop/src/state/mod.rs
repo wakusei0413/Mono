@@ -1,4 +1,5 @@
 //! Desktop lifecycle and event delivery only.
+mod file_types;
 mod updater;
 use gpui_kit::*;
 pub use mono_runtime::state::*;
@@ -7,6 +8,13 @@ pub struct AppState {
     model: mono_runtime::state::AppState,
     pub update: crate::updater::UpdateState,
     _io_wakeup: Task<()>,
+    /// Global hotkeys are released while the settings window records a new one,
+    /// otherwise the system would swallow the combinations Mono already owns.
+    pub hotkeys_suspended: bool,
+    /// Formats that still open in another app although Mono should be the default.
+    pub not_default_for: Vec<&'static str>,
+    /// Actions whose global hotkey could not be registered.
+    pub hotkeys_failed: Vec<crate::hotkeys::HotkeyAction>,
     _ticker: Task<()>,
     _update_checker: Task<()>,
 }
@@ -43,7 +51,7 @@ impl AppState {
         }
     }
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let incoming = crate::CONTROL.with(|slot| slot.get()?.handoff.take());
+        let incoming = crate::CONTROL.with_borrow(|host| host.as_ref()?.handoff.take());
         let mut events = Events::default();
         let mut model = mono_runtime::state::AppState::new(&mut events, incoming);
         let io_notify = Arc::new(tokio::sync::Notify::new());
@@ -51,6 +59,7 @@ impl AppState {
             let notify = io_notify.clone();
             model.set_io_waker(move || notify.notify_one());
         }
+        model.open_from_shell(crate::file_open::launch_paths(), &mut events);
         // Security software can hold a Run-key write until its prompt is answered
         // (30+ s), so never wait for it on the UI thread.
         let auto_start = model.settings.auto_start;
@@ -87,8 +96,8 @@ impl AppState {
                 if this
                     .update(cx, |this, cx| {
                         let mut events = Events::default();
-                        let request =
-                            crate::CONTROL.with(|slot| slot.get()?.requests.try_recv().ok());
+                        let request = crate::CONTROL
+                            .with_borrow(|host| host.as_ref()?.requests.try_recv().ok());
                         this.model.pump(request, &mut events);
                         Self::flush(events, cx);
                     })
@@ -135,6 +144,9 @@ impl AppState {
             model,
             update,
             _io_wakeup: io_wakeup,
+            hotkeys_suspended: false,
+            hotkeys_failed: Vec::new(),
+            not_default_for: Vec::new(),
             _ticker: ticker,
             _update_checker: update_checker,
         }
@@ -338,6 +350,7 @@ forward! {
     remove_local_folder(folder: PathBuf);
     scan_local_loudness();
     rescan_local();
+    open_files(paths: Vec<PathBuf>);
     rename_local_playlist(id: String, new_name: String) -> Result<()>;
     delete_local_playlist(id: String);
     adjust_lyric_offset(delta_ms: i64);
@@ -386,6 +399,8 @@ forward! {
     load_more_search(pid: ProviderId, keyword: String, kind: SearchKind);
     set_close_to_tray(enabled: bool);
     set_global_hotkeys(enabled: bool);
+    set_hotkey_binding(action: &str, binding: Option<String>);
+    reset_hotkey_bindings();
     set_audio_cache_mb(mb: u64);
     clear_audio_cache();
     set_quality(q: Quality);

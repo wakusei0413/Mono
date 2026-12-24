@@ -283,8 +283,11 @@ pub struct Settings {
     pub sidebar_toggled: BTreeSet<String>,
     /// Hide the window to the system tray when clicking close instead of exiting.
     pub close_to_tray: bool,
-    /// Register system-wide global media hotkeys (`Ctrl+Alt+...`).
+    /// Register system-wide global media hotkeys.
     pub global_hotkeys: bool,
+    /// User-changed global hotkeys (action key -> hotkey string, empty = cleared).
+    /// Actions without an entry use the frontend's default.
+    pub hotkey_bindings: BTreeMap<String, String>,
     /// Disk budget for cached audio streams in MiB (0 disables caching).
     pub audio_cache_mb: u64,
     /// UI language; `Auto` follows the system language.
@@ -295,6 +298,12 @@ pub struct Settings {
     pub auto_check_updates: bool,
     /// Launch Mono automatically at Windows sign-in (registry Run key).
     pub auto_start: bool,
+    /// Offer Mono in Explorer's "Open with" for the audio formats it plays.
+    pub file_associations: bool,
+    /// Make Mono the default player for those formats where Windows allows it.
+    pub default_player: bool,
+    /// The one-time takeover of the default player on first launch is done.
+    pub default_player_initialized: bool,
     /// Silently download background-detected updates and stage them for install.
     pub auto_update: bool,
     /// Show lyric translations on the full now-playing page.
@@ -342,11 +351,15 @@ impl Default for Settings {
             sidebar_toggled: BTreeSet::new(),
             close_to_tray: true,
             global_hotkeys: true,
+            hotkey_bindings: BTreeMap::new(),
             audio_cache_mb: DEFAULT_CACHE_LIMIT_MB,
             language: crate::preferences::Language::Auto,
             update_channel: crate::preferences::UpdateChannel::default(),
             auto_check_updates: true,
             auto_start: true,
+            file_associations: true,
+            default_player: true,
+            default_player_initialized: false,
             auto_update: true,
             show_lyric_translation: true,
             show_lyric_romaji: true,

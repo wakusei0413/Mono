@@ -173,7 +173,13 @@ pub fn init_velopack() {
         });
 
     #[cfg(target_os = "windows")]
-    let mut app = builder.set_app_user_model_id(AUMID);
+    let mut app = builder
+        .set_app_user_model_id(AUMID)
+        .on_before_uninstall_fast_callback(|_| {
+            if let Err(e) = crate::file_open::set_registered(false) {
+                log::warn!("file associations: {e}");
+            }
+        });
     #[cfg(not(target_os = "windows"))]
     let mut app = builder;
 
