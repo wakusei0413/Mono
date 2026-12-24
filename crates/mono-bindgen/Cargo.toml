@@ -1,0 +1,10 @@
+[package]
+name = "mono-bindgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Generates the Kotlin (later Swift) bindings from a compiled mono-ffi library."
+
+[dependencies]
+uniffi = { version = "0.33", features = ["cli"] }

@@ -26,7 +26,14 @@ fn main() {
     } else {
         dsp.flag("-std=c++17").flag("-O3");
     }
+    if target_os == "android" {
+        // Link the C++ runtime statically: the APK then needs no libc++_shared.so.
+        dsp.cpp_link_stdlib("c++_static");
+    }
     dsp.compile("mono_dsp");
+    if target_os == "android" {
+        println!("cargo:rustc-link-lib=c++abi");
+    }
 
     let mut ff = cc::Build::new();
     ff.file("native/ffmpeg_bridge.c")

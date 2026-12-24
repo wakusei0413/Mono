@@ -20,6 +20,7 @@ use rust_i18n::t;
 use crate::state::{AppEvent, AppState};
 
 use super::CloseAccounts;
+use super::account_transfer::open_transfer_dialog;
 use super::login::open_login_dialog;
 use super::widgets::{lucide, mono_logo, provider_icon, sz, thumb};
 
@@ -529,6 +530,20 @@ impl AccountsWindow {
                             .label(t!("settings.switch_profile"))
                             .on_click(move |_, _, cx| {
                                 state.update(cx, |s, cx| s.switch_profile(id, &target, cx));
+                            }),
+                    );
+                }
+
+                if active && !expired && !restoring && mono_runtime::transfer::is_supported(id) {
+                    let state = self.state.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("transfer-{key}")))
+                            .small()
+                            .outline()
+                            .icon(lucide("smartphone"))
+                            .label(t!("accounts.transfer"))
+                            .on_click(move |_, window, cx| {
+                                open_transfer_dialog(state.clone(), id, window, cx)
                             }),
                     );
                 }

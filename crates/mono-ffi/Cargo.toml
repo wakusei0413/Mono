@@ -1,0 +1,27 @@
+[package]
+name = "mono-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "UniFFI bindings of the Mono core for the native mobile apps."
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "mono_ffi"
+
+[dependencies]
+mono-audio.workspace = true
+mono-contract.workspace = true
+mono-core.workspace = true
+mono-fx.workspace = true
+mono-runtime.workspace = true
+log.workspace = true
+qrcode = { version = "0.14", default-features = false }
+tokio.workspace = true
+uniffi = "0.33"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = { version = "0.15", default-features = false }
+jni = "0.21"
+ndk-context = "0.1"

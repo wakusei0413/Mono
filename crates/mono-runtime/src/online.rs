@@ -1,6 +1,6 @@
 use crate::Command;
 use anyhow::{Context, Result, bail};
-use mono_core::{MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey};
+use mono_core::{MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey, storage};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -11,7 +11,7 @@ pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
         return None;
     }
     Some(match id {
-        ProviderId::NetEase => Arc::new(mono_provider_netease::NetEaseProvider::new()),
+        ProviderId::NetEase => Arc::new(netease()),
         ProviderId::QqMusic => Arc::new(mono_provider_qqmusic::QqMusicProvider::new()),
         ProviderId::YouTubeMusic => Arc::new(mono_provider_ytmusic::YouTubeMusicProvider::new()),
         ProviderId::Spotify => Arc::new(mono_provider_spotify::SpotifyProvider::new()),
@@ -19,6 +19,25 @@ pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
         ProviderId::Bilibili => Arc::new(mono_provider_bilibili::BilibiliProvider::new()),
         ProviderId::Local => return None,
     })
+}
+
+/// NetEase takes a device id it never saw for a new device and asks for a
+/// verification sooner, so keep the first one instead of a random one per start.
+fn netease() -> mono_provider_netease::NetEaseProvider {
+    const FILE: &str = "netease-device.json";
+    let provider = mono_provider_netease::NetEaseProvider::new();
+    if cfg!(test) {
+        return provider;
+    }
+    if let Some(device) = storage::load::<String>(FILE) {
+        provider.import_session(&device);
+    } else if let Some(device) = provider.export_session() {
+        // A fresh client holds nothing but its device cookies.
+        if let Err(e) = storage::save(FILE, &device) {
+            log::warn!("cannot save the NetEase device id: {e}");
+        }
+    }
+    provider
 }
 
 pub fn provider(key: &str) -> Result<ProviderId> {

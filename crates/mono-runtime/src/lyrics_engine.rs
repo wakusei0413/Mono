@@ -44,6 +44,24 @@ pub const INTERLUDE_MIN_SEC: f64 = 7.0;
 pub const INTERLUDE_HEIGHT: f32 = 40.0;
 pub const LINE_SPACING_IPAD: f32 = 42.0;
 
+/// Whether there is anything to show besides "instrumental, please enjoy".
+pub fn has_lyric_content<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
+    lines.any(|line| {
+        let text = line.trim_matches(|c: char| c.is_whitespace() || "。.!！~～".contains(c));
+        if text.starts_with("纯音乐") || text.starts_with("純音樂") {
+            let label: String = text
+                .chars()
+                .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '，'))
+                .collect();
+            return !matches!(
+                label.as_str(),
+                "纯音乐请欣赏" | "純音樂請欣賞" | "纯音乐" | "純音樂"
+            );
+        }
+        !text.is_empty()
+    })
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Script detection & optical density helpers
 // ─────────────────────────────────────────────────────────────────────────────
@@ -247,6 +265,41 @@ pub fn eval_distance_scale(
             2 => 0.78,
             3 => 0.73,
             _ => 0.70,
+        }
+    }
+}
+
+/// How closely the lines are stacked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LineStack {
+    /// Desktop: a wide stage where the lines around the sung one step back.
+    #[default]
+    Wide,
+    /// Phone: a tight column of lines of nearly the same size.
+    Compact,
+}
+
+impl LineStack {
+    fn spacing(self, viewport_h: f32) -> f32 {
+        match self {
+            Self::Wide => LINE_SPACING_IPAD * (viewport_h / 720.0).clamp(0.92, 1.55),
+            Self::Compact => 26.0,
+        }
+    }
+
+    fn scale(self, dist: usize, is_sel: bool, is_hov: bool, user_scrolling: bool) -> f32 {
+        match self {
+            Self::Wide => eval_distance_scale(dist, is_sel, is_hov, user_scrolling),
+            Self::Compact if is_sel => 1.0,
+            Self::Compact => 0.95,
+        }
+    }
+
+    /// Where the sung line rests.
+    fn anchor_y(self, viewport_h: f32) -> f32 {
+        match self {
+            Self::Wide => (viewport_h * 0.31).clamp(68.0, 380.0),
+            Self::Compact => (viewport_h * 0.24).clamp(68.0, 380.0),
         }
     }
 }
@@ -736,6 +789,7 @@ pub struct LyricsAnimator {
     pub user_scroll_until: Option<Instant>,
     pub pressed_line: Option<usize>,
     pub hovered_line: Option<usize>,
+    pub stack: LineStack,
     interlude_latched: Option<Option<usize>>,
     layout_initialized: bool,
     heights_backfilled: bool,
@@ -762,6 +816,7 @@ impl Default for LyricsAnimator {
             user_scroll_until: None,
             pressed_line: None,
             hovered_line: None,
+            stack: LineStack::default(),
             interlude_latched: None,
             layout_initialized: false,
             heights_backfilled: false,
@@ -904,8 +959,7 @@ impl LyricsAnimator {
             self.last_viewport_h.max(400.0)
         };
         let anchor_idx = self.last_anchor_idx.min(n - 1);
-        let vp_scale = (eff_vp_h / 720.0).clamp(0.92, 1.55);
-        let dyn_line_spacing = LINE_SPACING_IPAD * vp_scale;
+        let dyn_line_spacing = self.stack.spacing(eff_vp_h);
 
         self.rel_y_scratch.clear();
         self.rel_y_scratch.reserve(n);
@@ -917,14 +971,14 @@ impl LyricsAnimator {
             self.rel_y_scratch.push(cursor);
             let dist = i.abs_diff(anchor_idx);
             let is_sel = self.primary_active_idx == Some(i) || self.secondary_active_idx == Some(i);
-            let row_s = eval_distance_scale(dist, is_sel, self.hovered_line == Some(i), false);
+            let row_s = self.stack.scale(dist, is_sel, self.hovered_line == Some(i), false);
             cursor += self.line_states[i].measured_height * row_s
                 + dyn_line_spacing * (0.62 + 0.38 * row_s);
             if self.interlude.after_line_idx == Some(i) && self.interlude_height_spring.value > 0.5 {
                 cursor += self.interlude_height_spring.value;
             }
         }
-        let selected_screen_y = (eff_vp_h * 0.31).clamp(68.0, 380.0);
+        let selected_screen_y = self.stack.anchor_y(eff_vp_h);
         let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
         for i in 0..n {
             let desired_y = selected_screen_y + (self.rel_y_scratch[i] - anchor_rel);
@@ -1224,8 +1278,7 @@ impl LyricsAnimator {
         self.last_anchor_idx = anchor_idx;
         self.last_viewport_h = viewport_h;
 
-        let vp_scale = (viewport_h / 720.0).clamp(0.92, 1.55);
-        let dyn_line_spacing = LINE_SPACING_IPAD * vp_scale;
+        let dyn_line_spacing = self.stack.spacing(viewport_h);
 
         let user_scrolling = self.user_scroll_until.is_some();
 
@@ -1242,7 +1295,7 @@ impl LyricsAnimator {
             let is_sel =
                 !interlude_vis && (active_1 == Some(i) || active_2 == Some(i) || bg_active);
             let dist = i.abs_diff(anchor_idx);
-            let row_s = eval_distance_scale(dist, is_sel, self.hovered_line == Some(i), user_scrolling);
+            let row_s = self.stack.scale(dist, is_sel, self.hovered_line == Some(i), user_scrolling);
             cursor += self.line_states[i].measured_height * row_s
                 + dyn_line_spacing * (0.62 + 0.38 * row_s);
             if interlude_after == Some(i) && self.interlude_height_spring.value > 0.5 {
@@ -1250,7 +1303,7 @@ impl LyricsAnimator {
             }
         }
 
-        let selected_screen_y = (viewport_h * 0.31).clamp(68.0, 380.0);
+        let selected_screen_y = self.stack.anchor_y(viewport_h);
         let anchor_rel = self.rel_y_scratch.get(anchor_idx).copied().unwrap_or(0.0);
 
         for i in 0..lyrics.lines.len() {
@@ -1299,7 +1352,7 @@ impl LyricsAnimator {
             let blend_target = if is_sel { 1.0 } else { 0.0 };
             let dist = i.abs_diff(anchor_idx);
             let is_hov = self.hovered_line == Some(i);
-            let scale_target = eval_distance_scale(dist, is_sel, is_hov, user_scrolling);
+            let scale_target = self.stack.scale(dist, is_sel, is_hov, user_scrolling);
             let target_sigma = if is_sel || is_hov || user_scrolling || reduce_motion {
                 0.0
             } else {

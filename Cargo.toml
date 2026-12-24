@@ -5,6 +5,8 @@ members = [
     "crates/mono-contract",
     "crates/mono-fx",
     "crates/mono-runtime",
+    "crates/mono-ffi",
+    "crates/mono-bindgen",
     "crates/mono-core",
     "crates/mono-audio",
     "crates/mono-provider-netease",
@@ -67,6 +69,13 @@ incremental = true
 [profile.dev.package."*"]
 opt-level = 2
 debug = 0
+
+# Phone builds: optimized, but quick to link (scripts in apps/mono-android).
+[profile.android]
+inherits = "release"
+lto = false
+incremental = true
+strip = "debuginfo"
 
 [profile.release]
 opt-level = 3

@@ -377,6 +377,11 @@ pub trait MusicProvider: Send + Sync {
     fn session_health(&self) -> Option<&SessionHealth> {
         None
     }
+    /// The platform's own page where the user has to prove they are human
+    /// before the last rejected request works. Returned once per rejection.
+    fn take_verification_url(&self) -> Option<String> {
+        None
+    }
     /// Silently renew the session if the platform supports it (e.g. QQ
     /// Music's `refresh_key`). Called periodically while signed in. Returns
     /// [`SessionExpired`] when the session can no longer be renewed.

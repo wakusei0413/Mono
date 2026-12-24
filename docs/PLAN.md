@@ -32,10 +32,10 @@
 ```text
 ┌──────────────────────────────────┐   ┌──────────────────────────────────────────┐
 │  桌面端 UI：mono-desktop          │   │  移动端 UI：mono-mobile                   │
-│  · 技术栈：纯 GPUI (Rust)         │   │  · 首选：React Native (新架构 Fabric+JSI) │
-│  · 极致几十 MB 内存 + 原生 GPU    │   │    + Reanimated (UI线程120Hz) + FlashList │
-│  · VSync 物理平滑鼠标滚轮         │   │    + react-native-skia (流光Shader)       │
-│  · theme.toml 样式/动效热加载     │   │  · 备选：Kotlin Jetpack Compose (Android) │
+│  · 技术栈：纯 GPUI (Rust)         │   │  · 原生界面，每个平台各写一套             │
+│  · 极致几十 MB 内存 + 原生 GPU    │   │  · Android：Kotlin + Jetpack Compose      │
+│  · VSync 物理平滑鼠标滚轮         │   │  · iOS（之后）：Swift + SwiftUI           │
+│  · theme.toml 样式/动效热加载     │   │  · 不用跨端框架：滚动和动效性能优先       │
 └────────────────┬─────────────────┘   └────────────────────┬─────────────────────┘
                  │ Cargo 直接依赖                            │ Mozilla UniFFI (自动生成绑定)
                  └────────────────────┬─────────────────────┘
@@ -159,7 +159,7 @@ mono/
 │   │   ├── src/
 │   │   ├── examples/preview.rs  # 单组件极速预览入口
 │   │   └── theme.toml           # 视觉与物理滚动实时调参文件
-│   └── mono-mobile/             # 移动端（React Native 新架构 / 或 Kotlin Compose）
+│   └── mono-android/            # Android 客户端（Kotlin + Jetpack Compose）
 └── docs/                        # 协议文档与设计规范
 ```
 
@@ -194,7 +194,7 @@ mono/
 - **目标**：复用 `mono-core`，实现手机与电脑无缝联动。
 - **交付物**：
   1. 通过 `mono-ffi`（UniFFI）将 `mono-core` 编译为 Android `.so` 动态库并生成绑定；
-  2. 搭建 `mono-mobile`（React Native 新架构 + Reanimated + FlashList + Skia，或 Jetpack Compose）；
+  2. 搭建 `mono-android`（Kotlin + Jetpack Compose），iOS 之后用 SwiftUI；
   3. 适配移动端核心能力：后台前台服务保活、锁屏通知栏 MediaSession、蓝牙线控、120Hz 触控手势与流光歌词；
   4. 登录 Mono 主账号，验证「电脑已登网易云 → 手机登录 Mono 瞬间免扫码同步全部歌单与播放进度」。
 

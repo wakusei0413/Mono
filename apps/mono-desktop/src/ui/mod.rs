@@ -1,3 +1,4 @@
+mod account_transfer;
 mod accounts;
 mod audio_controls;
 mod charts;
@@ -9,7 +10,6 @@ mod home;
 mod local_tools;
 mod login;
 mod lyrics;
-mod lyrics_engine;
 mod lyrics_stage;
 pub(crate) mod motion;
 mod player_bar;
@@ -28,6 +28,7 @@ mod track_properties;
 mod tracks;
 pub mod widgets;
 
+use mono_runtime::lyrics_engine;
 use std::cell::Cell;
 use std::rc::Rc;
 

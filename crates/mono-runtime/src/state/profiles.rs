@@ -30,6 +30,15 @@ impl AppState {
         self.verify_login(id, p, Some(uid.to_string()), cx);
     }
 
+    /// The current account as a [`crate::transfer`] payload for another device.
+    pub fn export_account(&self, id: ProviderId) -> Option<String> {
+        let client = &self.accounts.get(&id)?.provider;
+        if !crate::transfer::is_supported(id) || !client.is_logged_in() {
+            return None;
+        }
+        Some(crate::transfer::encode(id, &client.export_session()?))
+    }
+
     pub(super) fn save_profile(
         &mut self,
         id: ProviderId,

@@ -31,6 +31,7 @@ gpui_kit::assets::icon_assets!(
         Music,
         CirclePlay,
         QrCode,
+        Smartphone,
         Trash,
         HardDrive,
         Folder,

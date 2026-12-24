@@ -53,8 +53,9 @@ pub fn load_request(
 pub use mono_contract;
 pub use mono_contract::CONTRACT_VERSION;
 pub mod ipc;
+pub mod lyrics_engine;
 pub mod preferences;
-mod runtime;
+pub mod runtime;
 pub mod state;
 rust_i18n::i18n!("locales", fallback = "en");
 pub mod matching;
@@ -66,6 +67,7 @@ pub fn restart_on_previous(position: Duration) -> bool {
 pub mod insights;
 pub mod listening;
 pub mod online;
+pub mod transfer;
 use anyhow::{Result, bail, ensure};
 use mono_audio::{LoadRequest, PlaybackState, Status};
 use mono_core::{Album, PlayQueue, ProviderId, StreamSource, Track, TrackKey};

@@ -77,6 +77,8 @@ pub struct NetEaseProvider {
     /// Logged-in user id, cached by `current_user` (needed by some endpoints).
     user_id: Mutex<Option<String>>,
     health: SessionHealth,
+    /// Set by a `-462` answer, see [`MusicProvider::take_verification_url`].
+    verification_url: Mutex<Option<String>>,
 }
 
 impl Default for NetEaseProvider {
@@ -103,6 +105,7 @@ impl NetEaseProvider {
             cookies: Mutex::new(cookies),
             user_id: Mutex::new(None),
             health: SessionHealth::default(),
+            verification_url: Mutex::new(None),
         }
     }
 
@@ -185,6 +188,9 @@ impl NetEaseProvider {
         let v: Value = serde_json::from_str(&text).with_context(|| {
             format!("NetEase returned non-JSON ({status}): {}", truncate(&text))
         })?;
+        if let Some(url) = verification_url(&v) {
+            *self.verification_url.lock() = Some(url);
+        }
         Ok(v)
     }
 
@@ -396,6 +402,19 @@ fn truncate(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
+/// The verification page of a `-462` answer; only NetEase's own HTTPS pages.
+fn verification_url(v: &Value) -> Option<String> {
+    if v["code"].as_i64() != Some(-462) {
+        return None;
+    }
+    let url = v["data"]["url"].as_str()?;
+    let host = url
+        .strip_prefix("https://")?
+        .split(['/', '?', '#'])
+        .next()?;
+    (host == "music.163.com" || host.ends_with(".music.163.com")).then(|| url.to_string())
+}
+
 /// Maps a sign-in / SMS response code to a user-facing error.
 fn login_result(v: &Value) -> Result<()> {
     let Some(code) = v["code"].as_i64() else {
@@ -484,6 +503,10 @@ impl MusicProvider for NetEaseProvider {
 
     fn session_health(&self) -> Option<&SessionHealth> {
         Some(&self.health)
+    }
+
+    fn take_verification_url(&self) -> Option<String> {
+        self.verification_url.lock().take()
     }
 
     /// Renew the login cookie (`MUSIC_U` comes back via `Set-Cookie`).
@@ -1406,6 +1429,15 @@ mod tests {
         assert!(is_api_code(&err, &[-460, -462]));
         assert!(!is_api_code(&err, &[502]));
 
+        let page = "https://st.music.163.com/encrypt-pages?verifyId=1";
+        let answer = |url: &str| json!({ "code": -462, "data": { "url": url } });
+        assert_eq!(verification_url(&answer(page)).as_deref(), Some(page));
+        assert_eq!(
+            verification_url(&answer("https://evil.com/.music.163.com")),
+            None
+        );
+        assert_eq!(verification_url(&answer("http://st.music.163.com/x")), None);
+        assert_eq!(verification_url(&json!({ "code": 200 })), None);
         let fuzzy = anyhow!("timeout after -46ms, gateway 502");
         assert!(!is_api_code(&fuzzy, &[-460, -462]));
         assert!(!is_api_code(&fuzzy, &[502]));

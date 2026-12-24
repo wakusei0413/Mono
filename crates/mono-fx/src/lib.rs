@@ -21,11 +21,11 @@ pub mod palette;
 
 pub use backdrop::{GpuBackdropOutput, WGSL_SOURCE, render_ambient_wave, render_backdrop};
 pub use crystal::{
-    CRYSTAL_OVERSCAN, CRYSTAL_WGSL_SOURCE, CrystalRenderParams, render_crystal_cover,
+    CRYSTAL_OVERSCAN, CRYSTAL_WGSL_SOURCE, CrystalRenderParams, cover_tint, render_crystal_cover,
 };
 pub use engine::{is_available, is_ready, set_device_generation};
 pub use lyrics_fx::{LYRICS_WGSL_SOURCE, LyricsGpuParams, render_lyrics_line};
 pub use palette::{
-    BackdropPalette, Oklab, oklab_to_linear_rgb, oklab_to_srgb_f32, render_mesh_bgra_cpu,
+    BackdropPalette, Oklab, extract_palette_from_bgra, oklab_to_linear_rgb, oklab_to_srgb_f32, render_mesh_bgra_cpu,
     srgb_u8_to_oklab,
 };

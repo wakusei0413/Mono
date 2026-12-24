@@ -1,9 +1,13 @@
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
+use rodio::OutputStream;
+#[cfg(not(target_os = "android"))]
+use rodio::OutputStreamBuilder;
 use rodio::cpal::SampleFormat;
+#[cfg(not(target_os = "android"))]
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::mixer::Mixer;
-use rodio::{OutputStream, OutputStreamBuilder};
 
 use crate::seamless::TrackAudioMeta;
 use crate::{AudioSignalPath, OutputMode};
@@ -83,6 +87,9 @@ impl ActiveOutput {
     /// (e.g. DAC unplugged or WASAPI exclusive session invalidated).
     pub(crate) fn is_dead(&self) -> bool {
         match self {
+            #[cfg(target_os = "android")]
+            ActiveOutput::Shared(_) => android::stream_lost(),
+            #[cfg(not(target_os = "android"))]
             ActiveOutput::Shared(_) => false,
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => !s.is_alive(),
@@ -99,6 +106,29 @@ impl ActiveOutput {
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             ActiveOutput::Asio(_) => Some("ASIO output thread exited unexpectedly".into()),
         }
+    }
+}
+
+/// AAudio closes a stream for good when the route changes (headphones, a
+/// Bluetooth device…). Remember it so the engine reopens the output.
+#[cfg(target_os = "android")]
+mod android {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static LOST: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn stream_lost() -> bool {
+        LOST.load(Ordering::Acquire)
+    }
+
+    pub(super) fn open() -> Result<rodio::OutputStream, rodio::StreamError> {
+        LOST.store(false, Ordering::Release);
+        rodio::OutputStreamBuilder::from_default_device()?
+            .with_error_callback(|e| {
+                log::warn!("audio stream error: {e}");
+                LOST.store(true, Ordering::Release);
+            })
+            .open_stream()
     }
 }
 
@@ -124,6 +154,16 @@ fn sample_format_label(fmt: SampleFormat) -> &'static str {
     }
 }
 
+/// Android routes audio itself, so there is only the default output.
+#[cfg(target_os = "android")]
+fn open_shared_stream(_wanted: Option<&str>) -> Result<(ActiveOutput, Option<String>), String> {
+    let mut stream = android::open().map_err(|e| e.to_string())?;
+    stream.log_on_drop(false);
+    let name = crate::default_output_device_name();
+    Ok((ActiveOutput::Shared(stream), name))
+}
+
+#[cfg(not(target_os = "android"))]
 fn open_shared_stream(wanted: Option<&str>) -> Result<(ActiveOutput, Option<String>), String> {
     let host = rodio::cpal::default_host();
     if let Some(target) = wanted
