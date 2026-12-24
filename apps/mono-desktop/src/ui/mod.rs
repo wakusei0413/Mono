@@ -400,7 +400,7 @@ impl MonoApp {
             cx.observe_window_activation(window, |this, window, cx| {
                 #[cfg(windows)]
                 if let Some(pad) = &this.system.touchpad {
-                    pad.activate(window.is_window_active());
+                    pad.activate(window.is_window_active(), cx);
                 }
                 if window.is_window_active() {
                     let glass = glass_enabled();
@@ -578,9 +578,15 @@ impl MonoApp {
         // in the tray, where nobody would see what is left to confirm.
         if !launched_at_boot {
             cx.defer_in(window, |this, window, cx| {
-                if this.state.update(cx, |s, cx| s.init_file_types(cx)) {
-                    this.ask_to_confirm_default_player(window, cx);
-                }
+                let ready = this.state.update(cx, |s, cx| s.init_file_types(cx));
+                cx.spawn_in(window, async move |this, cx| {
+                    if ready.await {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.ask_to_confirm_default_player(window, cx);
+                        });
+                    }
+                })
+                .detach();
             });
         }
 
@@ -1139,7 +1145,9 @@ impl MonoApp {
         }
         // Dev-only frame pacing. `record()` only reads a monotonic clock, so
         // this never adds a frame or a timer of its own.
-        if let Some(s) = self.perf.frame_stats.record() {
+        if self.perf.perf_hud
+            && let Some(s) = self.perf.frame_stats.record()
+        {
             log::info!(
                 "frame pacing: n={} avg={:.2}ms p50={:.2} p95={:.2} p99={:.2} max={:.2} >16.7ms={} >8.3ms={} >4.2ms={}",
                 s.count,

@@ -1,5 +1,7 @@
 use super::MonoApp;
 use gpui_kit::{Context, Task, Window};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use windows::Foundation::TypedEventHandler;
@@ -34,6 +36,7 @@ pub(super) struct PlaybackSwipe {
     controller: Controller,
     swipe: Arc<Mutex<Swipe>>,
     tokens: [i64; 3],
+    wanted: Rc<Cell<bool>>,
     _task: Task<()>,
 }
 
@@ -105,33 +108,44 @@ impl PlaybackSwipe {
             controller,
             swipe,
             tokens,
+            wanted: Default::default(),
             _task: task,
         };
-        pad.activate(window.is_window_active());
+        pad.activate(window.is_window_active(), cx);
         Ok(pad)
     }
 
-    pub(super) fn activate(&self, active: bool) {
+    /// The WinRT call pumps window messages while it waits. Run it from a task,
+    /// where GPUI doesn't hold its `App` borrow; otherwise those messages
+    /// re-enter the window procedure and frames or input are dropped.
+    pub(super) fn activate(&self, active: bool, cx: &mut Context<MonoApp>) {
         if let Ok(mut swipe) = self.swipe.lock() {
             *swipe = Swipe::default();
         }
-        match self
-            .controller
-            .SetEnabled(active)
-            .and_then(|_| self.controller.Enabled())
-        {
-            Ok(enabled) if enabled == active => {
-                log::info!("Playback touchpad gestures enabled={enabled}")
-            }
-            Ok(enabled) => log::warn!("Touchpad enabled={enabled}, expected {active}"),
-            Err(err) => log::warn!("Could not update touchpad gestures: {err}"),
+        self.wanted.set(active);
+        let (controller, wanted) = (self.controller.clone(), self.wanted.clone());
+        cx.spawn(async move |_, _| set_enabled(&controller, wanted.get()))
+            .detach();
+    }
+}
+
+fn set_enabled(controller: &Controller, active: bool) {
+    match controller
+        .SetEnabled(active)
+        .and_then(|_| controller.Enabled())
+    {
+        Ok(enabled) if enabled == active => {
+            log::debug!("Playback touchpad gestures enabled={enabled}")
         }
+        Ok(enabled) => log::warn!("Touchpad enabled={enabled}, expected {active}"),
+        Err(err) => log::warn!("Could not update touchpad gestures: {err}"),
     }
 }
 
 impl Drop for PlaybackSwipe {
     fn drop(&mut self) {
-        self.activate(false);
+        self.wanted.set(false);
+        set_enabled(&self.controller, false);
         let [pressed, moved, released] = self.tokens;
         let _ = self.controller.RemovePointerPressed(pressed);
         let _ = self.controller.RemovePointerMoved(moved);

@@ -18,8 +18,8 @@ use rust_i18n::t;
 use super::matching::{SUBSTITUTE_ORDER, find_substitute};
 use super::{
     AppEvent, AppState, CommentView, Load, LoadKind, LocalTakeoverInfo, NowTab,
-    PLAYBACK_SAVE_INTERVAL, PREFETCH_REMAINING, PrefetchedStream, QueuedNextTrack, RADIO_RETRY,
-    RESUME_DONE_PERCENT, RESUME_MIN_MS, RadioSession, Route, SleepTimer,
+    PLAYBACK_SAVE_INTERVAL, PREFETCH_REMAINING, PREFETCH_RETRY, PrefetchedStream, QueuedNextTrack,
+    RADIO_RETRY, RESUME_DONE_PERCENT, RESUME_MIN_MS, RadioSession, Route, SleepTimer,
 };
 
 #[cfg(test)]
@@ -664,6 +664,7 @@ impl AppState {
     pub(super) fn clear_prefetch(&mut self) {
         self.playback.prefetched = None;
         self.playback.prefetching = None;
+        self.playback.prefetch_hold = None;
         self.playback.queued_next = None;
         for b in &self.playback.backends {
             b.cancel_prefetch();
@@ -1192,7 +1193,7 @@ impl AppState {
         }
     }
 
-    fn maybe_prefetch_next(&mut self, cx: &mut Events) {
+    pub(super) fn maybe_prefetch_next(&mut self, cx: &mut Events) {
         if self.status.state != PlaybackState::Playing
             || self.playback.active_backend != BackendKind::Engine
             || self.sleep == SleepTimer::AfterTrack
@@ -1224,6 +1225,12 @@ impl AppState {
         }
         let quality = self.settings.quality;
         let key = (next.key.clone(), quality);
+        if let Some((held, retry_at)) = &self.playback.prefetch_hold
+            && *held == key
+            && retry_at.is_none_or(|t| t > Instant::now())
+        {
+            return;
+        }
 
         // Fast path A: online track eligible for local lossless auto-takeover.
         if let Some((local_source, takeover)) = self.try_local_takeover(&next) {
@@ -1252,6 +1259,9 @@ impl AppState {
                     this.playback.prefetching = None;
                     if let Ok(PlaybackRoute::Stream(info)) = res {
                         this.queue_next_into_engine(next_track, info, None, None);
+                    } else {
+                        this.playback.prefetch_hold =
+                            Some((key, Some(Instant::now() + PREFETCH_RETRY)));
                     }
                 },
             );
@@ -1314,12 +1324,21 @@ impl AppState {
                     return;
                 }
                 this.playback.prefetching = None;
-                let Ok(PlaybackRoute::Stream(info)) = res else {
-                    return;
+                let info = match res {
+                    Ok(PlaybackRoute::Stream(info)) if !info.trial => info,
+                    // Previews and official players can't be pre-loaded: the
+                    // track is resolved (or substituted) when its turn comes.
+                    Ok(_) => {
+                        this.playback.prefetch_hold = Some((key, None));
+                        return;
+                    }
+                    Err(e) => {
+                        log::debug!("prefetch of {} failed: {e}", next.name);
+                        this.playback.prefetch_hold =
+                            Some((key, Some(Instant::now() + PREFETCH_RETRY)));
+                        return;
+                    }
                 };
-                if info.trial {
-                    return;
-                }
                 let dur_ms = if next_dur > 0 {
                     next_dur
                 } else {

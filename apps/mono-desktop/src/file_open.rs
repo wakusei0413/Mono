@@ -82,6 +82,9 @@ pub use unsupported::*;
 /// protected by the system: only the user can change it, in Windows settings.
 #[cfg(windows)]
 mod registry {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use rust_i18n::t;
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
     use windows::Win32::System::Registry::{
@@ -138,14 +141,26 @@ mod registry {
         .then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
     }
 
-    fn notify_shell() {
-        unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    /// Set by every registry write that changed something.
+    static CHANGED: AtomicBool = AtomicBool::new(false);
+
+    /// Run one registration step at a time. Explorer rebuilds its icons when it
+    /// is told about new associations, so only tell it when there are any.
+    fn apply(step: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let result = step();
+        if CHANGED.swap(false, Ordering::Relaxed) {
+            unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+        }
+        result
     }
 
     /// Register Mono and make it the per-user default of every format,
     /// remembering the previous defaults.
     pub fn claim_defaults() -> Result<(), String> {
-        let result = register().and_then(|()| {
+        apply(|| {
+            register()?;
             for ext in mono_provider_local::openable_extensions() {
                 let key = class_key(ext);
                 let current = get(&key, "").unwrap_or_default();
@@ -155,16 +170,12 @@ mod registry {
                 }
             }
             Ok(())
-        });
-        notify_shell();
-        result
+        })
     }
 
     /// Give the formats back to the apps that had them before.
     pub fn release_defaults() -> Result<(), String> {
-        let result = restore_defaults();
-        notify_shell();
-        result
+        apply(restore_defaults)
     }
 
     fn restore_defaults() -> Result<(), String> {
@@ -205,6 +216,9 @@ mod registry {
     }
 
     fn check(err: WIN32_ERROR) -> Result<(), String> {
+        if err.is_ok() {
+            CHANGED.store(true, Ordering::Relaxed);
+        }
         if err.is_ok() || err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
             Ok(())
         } else {
@@ -213,6 +227,9 @@ mod registry {
     }
 
     fn set(key: &str, name: &str, value: &str) -> Result<(), String> {
+        if get(key, name).as_deref() == Some(value) {
+            return Ok(());
+        }
         let data: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
         check(unsafe {
             RegSetKeyValueW(
@@ -237,9 +254,7 @@ mod registry {
     }
 
     pub fn set_registered(enabled: bool) -> Result<(), String> {
-        let result = if enabled { register() } else { unregister() };
-        notify_shell();
-        result
+        apply(if enabled { register } else { unregister })
     }
 
     fn register() -> Result<(), String> {
@@ -302,6 +317,9 @@ mod registry {
                 set(r"Software\Classes\.mp3", "", "Other.Player")?;
                 set(&class_key("flac"), "", "Other.Player")?;
                 claim_defaults()?;
+                CHANGED.store(false, Ordering::Relaxed);
+                register()?;
+                assert!(!CHANGED.load(Ordering::Relaxed), "unchanged entries were rewritten");
                 claim_defaults()?; // Must not forget the original defaults.
                 let claimed = ["mp3", "flac", "wav"].map(|e| get(&class_key(e), ""));
                 // Another player takes FLAC over afterwards.

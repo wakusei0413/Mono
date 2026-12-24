@@ -1,12 +1,13 @@
 //! Track comments, comment likes, and posting. Overlay/tab state lives in `navigation`.
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use super::Events;
 use mono_core::{Capability, Track};
 use rust_i18n::t;
 
-use super::{AppEvent, AppState, Load, NowTab};
+use super::{AppEvent, AppState, COMMENTS_RETRY, Load, NowTab};
 
 impl AppState {
     pub(super) fn load_track_social(&mut self, token: u64, track: &Track, cx: &mut Events) {
@@ -14,6 +15,7 @@ impl AppState {
             return;
         };
         self.like_count = None;
+        self.housekeeping.comments_retry_at = None;
         let caps = p.capabilities();
         if caps.has(Capability::LikeCount) {
             let id = track.id().to_string();
@@ -56,7 +58,14 @@ impl AppState {
         else {
             return;
         };
-        if self.comments_loading_more || !page.has_more {
+        // The page asks again on every redraw while it is scrolled to the end.
+        if self.comments_loading_more
+            || !page.has_more
+            || self
+                .housekeeping
+                .comments_retry_at
+                .is_some_and(|t| t > Instant::now())
+        {
             return;
         }
         let Some(p) = self.provider(track.key.provider) else {
@@ -76,6 +85,7 @@ impl AppState {
                 }
                 match (res, &mut this.comments) {
                     (Ok(more), Load::Ready(page)) => {
+                        let before = page.comments.len();
                         let mut seen: HashSet<String> =
                             page.comments.iter().map(|c| c.id.clone()).collect();
                         for c in more.comments {
@@ -84,11 +94,16 @@ impl AppState {
                             }
                         }
                         page.total = page.total.max(page.comments.len() as u64);
-                        page.has_more = more.has_more;
+                        // Nothing new: the same offset would return the same page.
+                        page.has_more = more.has_more && page.comments.len() > before;
                     }
-                    (Err(e), _) => cx.emit(AppEvent::Error(
-                        t!("state.comments_load_failed", error = e).into_owned(),
-                    )),
+                    (Err(e), _) => {
+                        this.housekeeping.comments_retry_at =
+                            Some(Instant::now() + COMMENTS_RETRY);
+                        cx.emit(AppEvent::Error(
+                            t!("state.comments_load_failed", error = e).into_owned(),
+                        ));
+                    }
                     _ => {}
                 }
             },

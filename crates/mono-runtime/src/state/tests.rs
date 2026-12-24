@@ -9,14 +9,17 @@ use mono_audio::{
     AudioCache, LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Status,
 };
 use mono_core::db::SavedPosition;
+use anyhow::{Result, bail};
 use mono_core::{
-    Album, BackendKind, Database, PlayQueue, ProviderId, Track, TrackKey, now_ms,
+    Album, BackendKind, Capabilities, CommentPage, Database, MusicProvider, PlayQueue,
+    PlaybackRoute, Playlist, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
+    StreamSource, Track, TrackKey, now_ms,
 };
 use mono_provider_local::LocalProvider;
 
 use super::stores::{ChartStore, PageStore, PlaybackRuntime, SearchStore, SessionHousekeeping};
 use super::{
-    AppEvent, AppState, ArtistTab, CommentView, Events, Load, NowTab, PlaylistTab, Route,
+    Account, AppEvent, AppState, ArtistTab, CommentView, Events, Load, NowTab, PlaylistTab, Route,
     Settings, SleepTimer, sanitize_speed, sanitize_volume,
 };
 use crate::progress::{RESUME_WINDOW_MS, reached_end};
@@ -392,4 +395,116 @@ fn sanitize_volume_and_speed_handle_non_finite_and_bounds() {
     assert_eq!(sanitize_speed(99.0), mono_audio::MAX_SPEED);
     assert_eq!(sanitize_speed(f32::NAN), 1.0);
     assert_eq!(sanitize_speed(f32::NEG_INFINITY), 1.0);
+}
+
+/// Platform whose next-track streams are previews or errors, and whose later
+/// comment pages fail. Counts how often it is asked.
+struct FlakyProvider {
+    trial: bool,
+    streams: AtomicUsize,
+    comments: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl MusicProvider for FlakyProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::NetEase
+    }
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            requires_login: false,
+            login_methods: &[],
+            features: Capabilities::NONE,
+        }
+    }
+    async fn search(&self, _: &str, _: SearchKind, _: u32, _: u32) -> Result<SearchPage> {
+        bail!("unused")
+    }
+    async fn playlist(&self, _: &str) -> Result<Playlist> {
+        bail!("unused")
+    }
+    async fn stream(&self, _: &str, _: Quality) -> Result<PlaybackRoute> {
+        self.streams.fetch_add(1, Ordering::SeqCst);
+        if !self.trial {
+            bail!("risk control");
+        }
+        Ok(PlaybackRoute::Stream(StreamSource {
+            trial: true,
+            ..Default::default()
+        }))
+    }
+    async fn comments(&self, _: &str, _: u32, _: u32) -> Result<CommentPage> {
+        self.comments.fetch_add(1, Ordering::SeqCst);
+        bail!("offline")
+    }
+}
+
+fn flaky_state(trial: bool) -> (AppState, Arc<FlakyProvider>, std::sync::mpsc::Receiver<()>) {
+    let (mut state, _) = test_state();
+    let provider = Arc::new(FlakyProvider {
+        trial,
+        streams: AtomicUsize::new(0),
+        comments: AtomicUsize::new(0),
+    });
+    state
+        .accounts
+        .insert(ProviderId::NetEase, Account::new(provider.clone()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.set_io_waker(move || {
+        let _ = tx.send(());
+    });
+    state.queue.replace(
+        vec![sample_track("t1", 120_000), sample_track("t2", 120_000)],
+        0,
+    );
+    state.status.state = PlaybackState::Playing;
+    state.status.duration = Duration::from_secs(120);
+    state.status.position = Duration::from_secs(110);
+    (state, provider, rx)
+}
+
+#[test]
+fn next_track_that_cannot_be_preloaded_is_not_requested_every_tick() {
+    for trial in [false, true] {
+        let (mut state, provider, done) = flaky_state(trial);
+        let calls = || provider.streams.load(Ordering::SeqCst);
+        let mut cx = Events::default();
+
+        state.maybe_prefetch_next(&mut cx);
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.pump(None, &mut cx);
+        for _ in 0..20 {
+            state.maybe_prefetch_next(&mut cx);
+        }
+        assert!(state.pending.borrow().is_empty(), "trial={trial}");
+        assert_eq!(calls(), 1, "trial={trial}");
+
+        // An error is worth another try later, a preview is not.
+        let (_, retry_at) = state.playback.prefetch_hold.as_mut().unwrap();
+        assert_eq!(retry_at.is_none(), trial);
+        if let Some(at) = retry_at {
+            *at = Instant::now();
+            state.maybe_prefetch_next(&mut cx);
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(calls(), 2);
+        }
+    }
+}
+
+#[test]
+fn failed_comment_page_is_not_requested_every_redraw() {
+    let (mut state, provider, done) = flaky_state(false);
+    state.comments = Load::Ready(CommentPage {
+        has_more: true,
+        ..Default::default()
+    });
+    let mut cx = Events::default();
+    state.load_more_comments(&mut cx);
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    state.pump(None, &mut cx);
+    for _ in 0..20 {
+        state.load_more_comments(&mut cx);
+    }
+    assert!(state.pending.borrow().is_empty());
+    assert_eq!(provider.comments.load(Ordering::SeqCst), 1);
 }

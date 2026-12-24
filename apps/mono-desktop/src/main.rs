@@ -41,6 +41,28 @@ thread_local! {
     static CONTROL: std::cell::RefCell<Option<mono_runtime::ipc::Host>> = const { std::cell::RefCell::new(None) };
 }
 
+/// There is no window yet, so without this a failed start looks like nothing
+/// happened at all.
+fn show_startup_error(error: &anyhow::Error) {
+    i18n::init_from_settings();
+    let text = rust_i18n::t!("state.start_failed", error = format!("{error:#}"));
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+        };
+        use windows::core::{HSTRING, w};
+        MessageBoxW(
+            None,
+            &HSTRING::from(text.as_ref()),
+            w!("Mono"),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
+        );
+    }
+    #[cfg(not(windows))]
+    eprintln!("{text}");
+}
+
 fn main() {
     logging::init();
     if let Err(errors) = mono_contract::verify_release_parity(&contract::DesktopPlatform) {
@@ -61,6 +83,9 @@ fn main() {
         Ok(host) => CONTROL.set(Some(host)),
         Err(e) => {
             log::error!("Cannot start Mono runtime: {e:#}");
+            if !autostart::launched_at_boot() {
+                show_startup_error(&e);
+            }
             return;
         }
     }
