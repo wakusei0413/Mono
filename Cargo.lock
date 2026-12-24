@@ -5516,6 +5516,7 @@ name = "mono-runtime"
 version = "0.1.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "log",
  "mono-audio",
  "mono-contract",

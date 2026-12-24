@@ -62,19 +62,32 @@ impl AppState {
     /// over the formats once, on first launch. Later launches never fight
     /// another player for them. Returns `true` when Windows left formats that
     /// the user has to confirm.
-    pub fn init_file_types(&mut self, cx: &mut Context<Self>) -> bool {
-        if !file_open::MANAGED_AT_STARTUP {
-            return false;
+    ///
+    /// Security software can hold registry writes until its prompt is answered,
+    /// so this never runs on the UI thread.
+    pub fn init_file_types(&mut self, cx: &mut Context<Self>) -> Task<bool> {
+        if !file_open::MANAGED_AT_STARTUP || !self.settings.file_associations {
+            return Task::ready(false);
         }
-        let first = !self.settings.default_player_initialized;
-        if first && self.settings.default_player && self.settings.file_associations {
-            self.set_default_player(true, cx);
-            return !self.not_default_for.is_empty();
-        }
-        if self.settings.file_associations {
-            self.apply_file_types(file_open::set_registered(true), cx);
-        }
-        false
+        let claim = !self.settings.default_player_initialized && self.settings.default_player;
+        let write = cx.background_executor().spawn(async move {
+            if claim {
+                file_open::claim_defaults()
+            } else {
+                file_open::set_registered(true)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            this.update(cx, |this, cx| {
+                if !this.apply_file_types(result, cx) || !claim {
+                    return false;
+                }
+                this.file_types_changed(cx);
+                !this.not_default_for.is_empty()
+            })
+            .unwrap_or(false)
+        })
     }
 
     /// Re-read which formats Windows opens elsewhere.

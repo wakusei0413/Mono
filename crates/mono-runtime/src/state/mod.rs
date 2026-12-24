@@ -67,6 +67,11 @@ const SLEEP_FADE: Duration = Duration::from_secs(15);
 
 /// Wait before asking a station again after an empty or failed batch.
 const RADIO_RETRY: Duration = Duration::from_secs(30);
+/// Wait before resolving the upcoming track again after it failed. The player
+/// ticks every 100 ms, so without this one bad track floods its platform.
+const PREFETCH_RETRY: Duration = Duration::from_secs(30);
+/// Wait before the comments page may ask for its next page again after a failure.
+const COMMENTS_RETRY: Duration = Duration::from_secs(10);
 
 /// How often provider session flags are checked.
 const SESSION_CHECK_INTERVAL: Duration = Duration::from_secs(2);

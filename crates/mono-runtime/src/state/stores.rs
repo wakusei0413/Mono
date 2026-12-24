@@ -26,6 +26,9 @@ pub(super) struct PlaybackRuntime {
     pub(super) prefetched: Option<PrefetchedStream>,
     /// Upcoming `(track, quality)` whose `stream()` call is currently in flight.
     pub(super) prefetching: Option<(TrackKey, Quality)>,
+    /// Upcoming track that could not be pre-loaded, and when to try again
+    /// (`None` = not before it is actually played).
+    pub(super) prefetch_hold: Option<((TrackKey, Quality), Option<Instant>)>,
     /// Next track already pre-loaded into the audio engine for gapless/crossfade handoff.
     pub(super) queued_next: Option<QueuedNextTrack>,
     /// Substitute track metadata/id kept for stream refresh and quality switching.
@@ -69,6 +72,7 @@ impl PlaybackRuntime {
             stream_refreshed: false,
             prefetched: None,
             prefetching: None,
+            prefetch_hold: None,
             queued_next: None,
             current_substitute_track: None,
             bypass_local_takeover: None,
@@ -161,6 +165,7 @@ pub(super) struct SessionHousekeeping {
     pub(super) last_keep: SystemTime,
     pub(super) radio_fetching: bool,
     pub(super) radio_retry_at: Option<Instant>,
+    pub(super) comments_retry_at: Option<Instant>,
     pub(super) sleep_fading: bool,
     pub(super) sleep_shown_sec: u64,
 }
@@ -173,6 +178,7 @@ impl Default for SessionHousekeeping {
             last_keep: SystemTime::now(),
             radio_fetching: false,
             radio_retry_at: None,
+            comments_retry_at: None,
             sleep_fading: false,
             sleep_shown_sec: 0,
         }
