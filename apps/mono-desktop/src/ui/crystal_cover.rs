@@ -101,19 +101,34 @@ impl Quat {
     #[inline]
     fn from_x(angle: f32) -> Self {
         let (s, c) = (angle * 0.5).sin_cos();
-        Self { x: s, y: 0.0, z: 0.0, w: c }
+        Self {
+            x: s,
+            y: 0.0,
+            z: 0.0,
+            w: c,
+        }
     }
 
     #[inline]
     fn from_y(angle: f32) -> Self {
         let (s, c) = (angle * 0.5).sin_cos();
-        Self { x: 0.0, y: s, z: 0.0, w: c }
+        Self {
+            x: 0.0,
+            y: s,
+            z: 0.0,
+            w: c,
+        }
     }
 
     #[inline]
     fn from_z(angle: f32) -> Self {
         let (s, c) = (angle * 0.5).sin_cos();
-        Self { x: 0.0, y: 0.0, z: s, w: c }
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: s,
+            w: c,
+        }
     }
 
     #[inline]
@@ -661,7 +676,9 @@ impl CrystalCoverView {
                 self.bounce_vel += acc * sub_dt;
                 self.bounce_y += self.bounce_vel * sub_dt;
             }
-            if self.bounce_y.abs() < 0.0003 && self.bounce_vel.abs() < 0.001 && target_buoyancy == 0.0
+            if self.bounce_y.abs() < 0.0003
+                && self.bounce_vel.abs() < 0.001
+                && target_buoyancy == 0.0
             {
                 self.bounce_y = 0.0;
                 self.bounce_vel = 0.0;
@@ -779,9 +796,8 @@ impl Render for CrystalCoverView {
         };
         let throttled = min_interval
             .is_some_and(|interval| self.last_submit.is_some_and(|t| t.elapsed() < interval))
-            || min_cooldown.is_some_and(|cooldown| {
-                self.last_complete.is_some_and(|t| t.elapsed() < cooldown)
-            });
+            || min_cooldown
+                .is_some_and(|cooldown| self.last_complete.is_some_and(|t| t.elapsed() < cooldown));
         // Use a single wakeup timer instead of RAF only while pacing an unfocused window.
         let active_motion = window.is_window_active()
             || urgent_submit
@@ -870,8 +886,7 @@ impl Render for CrystalCoverView {
                 self.drag_offset[1] - self.hover_pos[1] * pos_gaze_scale,
             ];
             let levitate_y = (self.music_clock * 0.95).sin() * 0.015 * self.music_blend;
-            let total_bounce_y =
-                ((self.bounce_y + levitate_y) * bounce_yield).clamp(-0.024, 0.058);
+            let total_bounce_y = ((self.bounce_y + levitate_y) * bounce_yield).clamp(-0.024, 0.058);
 
             let content_mode = match self.spec.content {
                 CrystalContent::Cover if cover_img.is_some() => 0,
@@ -888,7 +903,11 @@ impl Render for CrystalCoverView {
             };
 
             let render_params = CrystalRenderParams {
-                overscan: if self.spec.face_front { crate::gpu_fx::CRYSTAL_OVERSCAN } else { 1.0 },
+                overscan: if self.spec.face_front {
+                    crate::gpu_fx::CRYSTAL_OVERSCAN
+                } else {
+                    1.0
+                },
                 rot: final_rot,
                 round_shape: self.spec.round_shape,
                 content_mode,
@@ -929,7 +948,10 @@ impl Render for CrystalCoverView {
                     Some((cover_key, w, h, img.as_bytes(0)?))
                 });
                 let bgra = gpu_fx::render_crystal_cover(
-                    render_px, render_px, &render_params, cover_slice,
+                    render_px,
+                    render_px,
+                    &render_params,
+                    cover_slice,
                 )?;
                 let image = RgbaImage::from_raw(render_px, render_px, bgra)?;
                 Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
@@ -961,7 +983,8 @@ impl Render for CrystalCoverView {
                         cx.notify();
                     }
                 });
-            }).detach();
+            })
+            .detach();
         }
 
         if needs_frame {

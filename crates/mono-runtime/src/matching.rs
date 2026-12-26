@@ -78,9 +78,6 @@ pub fn pick_lyric_fallback<'a>(target: &Track, candidates: &'a [Track]) -> Optio
     })
 }
 
-/// Platforms tried, in order, for a track its own platform can't play.
-pub const SUBSTITUTE_ORDER: [ProviderId; 2] = [ProviderId::NetEase, ProviderId::Bilibili];
-
 /// The same recording of `target` on one of `providers`, with a full-length
 /// stream: same title, artist, version and duration (within 5 s).
 pub async fn find_substitute(
@@ -129,7 +126,8 @@ pub async fn find_substitute(
                 return None;
             }
             let step_budget = CALL_TIMEOUT.min(deadline - now);
-            let Ok(result) = tokio::time::timeout(step_budget, provider.stream(cand.id(), quality)).await
+            let Ok(result) =
+                tokio::time::timeout(step_budget, provider.stream(cand.id(), quality)).await
             else {
                 log::debug!("substitute on {}: stream timed out", pid.name());
                 continue;
@@ -258,7 +256,7 @@ mod tests {
     fn track(id: &str, name: &str, artist: &str, duration_ms: u64) -> Track {
         Track {
             key: TrackKey {
-                provider: ProviderId::NetEase,
+                provider: ProviderId::from_static("netease"),
                 id: id.into(),
             },
             name: name.into(),

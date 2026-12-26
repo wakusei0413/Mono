@@ -1,0 +1,30 @@
+{
+  "expo": {
+    "name": "Mono",
+    "slug": "mono-mobile",
+    "scheme": "mono-rn",
+    "version": "0.1.2",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#1c1d21",
+    "android": {
+      "package": "com.mono.mobile.rn",
+      "allowBackup": false,
+      "adaptiveIcon": {
+        "backgroundColor": "#1c1d21",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      "expo-image",
+      "expo-status-bar",
+      "./plugins/long-paths",
+      "./plugins/memory",
+      "./plugins/same-app",
+      "./plugins/variants",
+      ["expo-build-properties", { "android": { "minSdkVersion": 26, "kotlinVersion": "2.4.20", "buildArchs": ["arm64-v8a"], "usesCleartextTraffic": true } }]
+    ]
+  }
+}

@@ -88,8 +88,8 @@ mod registry {
     use rust_i18n::t;
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
     use windows::Win32::System::Registry::{
-        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW,
-        RegGetValueW, RegSetKeyValueW,
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW,
+        RegSetKeyValueW,
     };
     use windows::Win32::UI::Shell::{
         ASSOCF_NONE, ASSOCSTR_PROGID, AssocQueryStringW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
@@ -309,7 +309,9 @@ mod registry {
                 RegCreateKeyW(HKEY_CURRENT_USER, &HSTRING::from(&scratch), &mut root)
                     .ok()
                     .unwrap();
-                RegOverridePredefKey(HKEY_CURRENT_USER, Some(root)).ok().unwrap();
+                RegOverridePredefKey(HKEY_CURRENT_USER, Some(root))
+                    .ok()
+                    .unwrap();
             }
             let mp3 = open_with_key("mp3");
             let run = || {
@@ -319,7 +321,10 @@ mod registry {
                 claim_defaults()?;
                 CHANGED.store(false, Ordering::Relaxed);
                 register()?;
-                assert!(!CHANGED.load(Ordering::Relaxed), "unchanged entries were rewritten");
+                assert!(
+                    !CHANGED.load(Ordering::Relaxed),
+                    "unchanged entries were rewritten"
+                );
                 claim_defaults()?; // Must not forget the original defaults.
                 let claimed = ["mp3", "flac", "wav"].map(|e| get(&class_key(e), ""));
                 // Another player takes FLAC over afterwards.
@@ -350,7 +355,10 @@ mod registry {
             remove_tree(&scratch).unwrap();
 
             let (command, added, claimed) = result.unwrap();
-            assert_eq!(claimed, [const { Some(PROG_ID) }; 3].map(|v| v.map(str::to_owned)));
+            assert_eq!(
+                claimed,
+                [const { Some(PROG_ID) }; 3].map(|v| v.map(str::to_owned))
+            );
             assert!(command.unwrap().ends_with("\" \"%1\""));
             assert!(added);
             assert_eq!(left, (None, None, None, None));

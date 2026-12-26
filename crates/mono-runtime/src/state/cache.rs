@@ -18,12 +18,12 @@ impl AppState {
         if self.pages.entries.len() <= MAX_CACHED_PAGES {
             return;
         }
-        let keep_daily = (self.route == Route::Home).then(|| Route::Daily(self.primary()));
+        let keep_daily = self.shown_dailies();
         let mut candidates: Vec<(Route, Instant)> = self
             .pages
             .entries
             .keys()
-            .filter(|r| **r != self.route && !keep_daily.as_ref().is_some_and(|d| d == *r))
+            .filter(|r| **r != self.route && !keep_daily.contains(r))
             .map(|r| {
                 let ts = self
                     .pages
@@ -57,7 +57,12 @@ impl AppState {
             .results
             .keys()
             .filter(|(_, kw, _)| active_kw.as_deref() != Some(kw.as_str()))
-            .take(self.search.results.len().saturating_sub(MAX_CACHED_SEARCHES))
+            .take(
+                self.search
+                    .results
+                    .len()
+                    .saturating_sub(MAX_CACHED_SEARCHES),
+            )
             .cloned()
             .collect();
         for key in to_remove {
@@ -127,23 +132,23 @@ impl AppState {
         self.pages.entries.retain(|r, _| {
             !matches!(
                 r,
-                Route::Playlist(ProviderId::Local, _)
-                    | Route::Album(ProviderId::Local, _)
-                    | Route::Artist(ProviderId::Local, _)
+                Route::Playlist(ProviderId::LOCAL, _)
+                    | Route::Album(ProviderId::LOCAL, _)
+                    | Route::Artist(ProviderId::LOCAL, _)
             )
         });
         self.search
             .results
-            .retain(|(pid, _, _), _| *pid != ProviderId::Local);
+            .retain(|(pid, _, _), _| *pid != ProviderId::LOCAL);
         self.pages
             .artist_albums
-            .retain(|(pid, _), _| *pid != ProviderId::Local);
+            .retain(|(pid, _), _| *pid != ProviderId::LOCAL);
         let cur = self.route.clone();
         if matches!(
             cur,
-            Route::Playlist(ProviderId::Local, _)
-                | Route::Album(ProviderId::Local, _)
-                | Route::Artist(ProviderId::Local, _)
+            Route::Playlist(ProviderId::LOCAL, _)
+                | Route::Album(ProviderId::LOCAL, _)
+                | Route::Artist(ProviderId::LOCAL, _)
         ) {
             self.ensure_loaded(&cur, true, cx);
         }

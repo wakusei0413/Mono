@@ -37,6 +37,9 @@ pub(crate) struct Stage {
     lyrics: Option<Arc<PreparedLyrics>>,
     animator: LyricsAnimator,
     reveal: f32,
+    viewport: f32,
+    /// Lines change places at once.
+    pub reduce_motion: bool,
 }
 
 impl Default for Stage {
@@ -47,14 +50,25 @@ impl Default for Stage {
             lyrics: None,
             animator,
             reveal: 0.0,
+            viewport: 0.0,
+            reduce_motion: false,
         }
     }
 }
 
 impl Stage {
-    /// The finger moved the lines down by `dy` dp.
+    /// The finger moved the lines down by `dy` dp. Neither the first nor the
+    /// last line can leave the place of the sung one.
     pub fn scroll(&mut self, dy: f32) {
-        self.animator.on_user_wheel(dy, false);
+        let animator = &mut self.animator;
+        animator.on_user_wheel(dy, false);
+        let rest = animator.stack.anchor_y(self.viewport);
+        if let [first, .., last] = animator.line_states.as_slice() {
+            let top = (first.y_spring.target - rest).min(0.0);
+            let bottom = (last.y_spring.target - rest).max(0.0);
+            animator.user_scroll_offset = animator.user_scroll_offset.clamp(top, bottom);
+            animator.user_scroll_target = animator.user_scroll_offset;
+        }
     }
 
     pub fn press(&mut self, line: Option<usize>) {
@@ -89,20 +103,22 @@ impl Stage {
         {
             self.reveal = 0.0;
         }
+        self.viewport = viewport;
+        let reduce_motion = self.reduce_motion;
         let animator = &mut self.animator;
         animator.bind("track", &lyrics);
         for (state, height) in animator.line_states.iter_mut().zip(heights) {
             state.measured_height = *height;
         }
         if animator.needs_initial_height_snap() {
-            animator.step(&lyrics, position_sec, viewport, 0.0, false);
+            animator.step(&lyrics, position_sec, viewport, 0.0, reduce_motion);
             animator.snap_y_layout_to_measured_heights(viewport);
         }
-        animator.step(&lyrics, position_sec, viewport, dt, false);
+        animator.step(&lyrics, position_sec, viewport, dt, reduce_motion);
         self.reveal = (self.reveal + dt / LYRICS_REVEAL_DURATION_SEC).min(1.0);
 
         let (_, reveal_blur, reveal_alpha, reveal_dy) =
-            eval_lyrics_reveal_params(self.reveal, false);
+            eval_lyrics_reveal_params(self.reveal, reduce_motion);
         let scrolling = animator.is_user_scrolling();
         let scroll = animator.user_scroll_offset;
         let sweep_at = position_sec + SWEEP_HEADSTART_SEC;
@@ -170,11 +186,11 @@ impl Stage {
                 } else {
                     state.blur_spring.value
                 },
-                false,
+                reduce_motion,
                 false,
                 scrolling,
             );
-            let (sharp, sigma) = apply_reveal_extra_blur(sharp, sigma, reveal_blur, false);
+            let (sharp, sigma) = apply_reveal_extra_blur(sharp, sigma, reveal_blur, reduce_motion);
             let mut rest = if scrolling {
                 0.68
             } else {
@@ -233,8 +249,12 @@ mod tests {
     use super::*;
     use mono_core::Lyrics;
 
+    /// The tests share [`CURRENT`].
+    static TURN: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_frame_describes_every_line_and_word() {
+        let _turn = TURN.lock().unwrap();
         let lyrics = Lyrics::from_yrc("[1000,2000](1000,1000,0)Hello (2000,1000,0)world", None);
         let prepared = Arc::new(PreparedLyrics::from_core(&lyrics));
         let words = prepared.lines[0].units.len();
@@ -253,5 +273,30 @@ mod tests {
         assert!(line[4] > 0.95 && line[5] < 0.45);
         let progress = &line[LINE_FLOATS..];
         assert!(progress[0] > 0.3 && progress[words - 1] < 0.5);
+    }
+
+    #[test]
+    fn a_finger_cannot_lose_the_lyrics() {
+        let _turn = TURN.lock().unwrap();
+        let text: String = (1..30)
+            .map(|s| format!("[00:{s:02}.00]line {s}\n"))
+            .collect();
+        let prepared = Arc::new(PreparedLyrics::from_core(&Lyrics::from_lrc(&text, None)));
+        let heights = vec![40.0; prepared.lines.len()];
+        *CURRENT.lock().unwrap() = Some(prepared);
+        let mut stage = Stage::default();
+        let mut out = Vec::new();
+        stage.frame(10.0, 0.0, 600.0, &heights, &mut out).unwrap();
+        let shown = |out: &[f32]| {
+            out[HEAD_FLOATS..]
+                .chunks(LINE_FLOATS)
+                .filter(|line| line[0] > 0.0)
+                .count()
+        };
+        for dy in [9_000.0, -9_000.0] {
+            stage.scroll(dy);
+            stage.frame(10.0, 1.0 / 60.0, 600.0, &heights, &mut out);
+            assert!(shown(&out) > 0, "lines are still on screen after {dy}");
+        }
     }
 }

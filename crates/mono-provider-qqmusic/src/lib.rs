@@ -9,6 +9,10 @@ mod qrc;
 pub mod sign;
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// The platform's key and its `plugin.json`.
+pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("qqmusic");
+pub const MANIFEST: &str = include_str!("../plugin.json");
+
 use rust_i18n::t;
 
 use std::collections::HashMap;
@@ -623,10 +627,43 @@ fn stream_headers() -> Vec<(String, String)> {
     ]
 }
 
+impl QqMusicProvider {
+    /// One page of the recommended playlists.
+    async fn recommended_playlists(&self, page: u32) -> Result<Vec<PlaylistSummary>> {
+        const SIZE: u32 = 30;
+        let v = self
+            .musicu_raw(
+                "music.playlist.PlaylistSquare",
+                "GetRecommendFeed",
+                json!({ "From": page.saturating_mul(SIZE), "Size": SIZE }),
+            )
+            .await?;
+        Ok(v["data"]["List"]
+            .as_array()
+            .or_else(|| v["data"]["v_item"].as_array())
+            .or_else(|| v["data"]["list"].as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let obj = if item["Playlist"]["basic"].is_object() {
+                            &item["Playlist"]["basic"]
+                        } else if item["basic"].is_object() {
+                            &item["basic"]
+                        } else {
+                            item
+                        };
+                        parse::playlist_summary(obj)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+}
+
 #[async_trait]
 impl MusicProvider for QqMusicProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::QqMusic
+        crate::ID
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -787,39 +824,7 @@ impl MusicProvider for QqMusicProvider {
                 subtitle: t!("home.daily_subtitle").into_owned(),
             });
         }
-        let v = self
-            .musicu_raw(
-                "music.playlist.PlaylistSquare",
-                "GetRecommendFeed",
-                json!({
-                    "From": 0,
-                    "Size": 30,
-                }),
-            )
-            .await;
-
-        let mut items: Vec<PlaylistSummary> = match v {
-            Ok(v) => v["data"]["List"]
-                .as_array()
-                .or_else(|| v["data"]["v_item"].as_array())
-                .or_else(|| v["data"]["list"].as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            let obj = if item["Playlist"]["basic"].is_object() {
-                                &item["Playlist"]["basic"]
-                            } else if item["basic"].is_object() {
-                                &item["basic"]
-                            } else {
-                                item
-                            };
-                            parse::playlist_summary(obj)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
+        let mut items = self.recommended_playlists(0).await.unwrap_or_default();
 
         // Fallback to playlist plaza hot list if RecommendFeed returns empty.
         if items.is_empty()
@@ -846,6 +851,15 @@ impl MusicProvider for QqMusicProvider {
             items,
         });
         Ok(sections)
+    }
+
+    async fn home_more(&self, page: u32) -> Result<Vec<HomeSection>> {
+        // The first page is the one `home` shows.
+        let items = self.recommended_playlists(page.saturating_add(1)).await?;
+        Ok(vec![HomeSection::PlaylistGrid {
+            title: t!("home.recommended_playlists").into_owned(),
+            items,
+        }])
     }
 
     async fn charts(&self) -> Result<Vec<ChartSummary>> {

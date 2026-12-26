@@ -623,4 +623,3 @@ pub fn hue_diff(a: f32, b: f32) -> f32 {
     }
     d
 }
-

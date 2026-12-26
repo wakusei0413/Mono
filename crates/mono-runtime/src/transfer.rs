@@ -7,9 +7,9 @@ use mono_core::ProviderId;
 
 const PREFIX: &str = "mono-account:1:";
 
-/// Platforms the mobile app can take over.
+/// Platforms the mobile app can take over: it offers the same ones.
 pub fn is_supported(id: ProviderId) -> bool {
-    id == ProviderId::NetEase
+    crate::online::platforms().contains(&id)
 }
 
 pub fn encode(id: ProviderId, session: &str) -> String {
@@ -30,8 +30,16 @@ mod tests {
     #[test]
     fn round_trip() {
         let session = r#"{"MUSIC_U":"a:b"}"#;
-        let payload = encode(ProviderId::NetEase, session);
-        assert_eq!(decode(&payload), Some((ProviderId::NetEase, session)));
+        let payload = encode(ProviderId::from_static("netease"), session);
+        assert_eq!(
+            decode(&payload),
+            Some((ProviderId::from_static("netease"), session))
+        );
+        let payload = encode(ProviderId::from_static("bilibili"), session);
+        assert_eq!(
+            decode(&payload),
+            Some((ProviderId::from_static("bilibili"), session))
+        );
     }
 
     #[test]

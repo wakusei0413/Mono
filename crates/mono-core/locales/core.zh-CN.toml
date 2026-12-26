@@ -1,29 +1,5 @@
 _version = 1
 
-[provider.netease]
-name = "网易云音乐"
-description = "扫码登录，同步播放列表、每日推荐与我喜欢的"
-
-[provider.qqmusic]
-name = "QQ 音乐"
-description = "QQ 音乐账号与播放列表"
-
-[provider.ytmusic]
-name = "YouTube Music"
-description = "网页登录 Google 账号，同步播放列表与推荐（国内访问需开启代理）"
-
-[provider.spotify]
-name = "Spotify"
-description = "浏览器 OAuth 登录；Premium 原生音频流，免费账号自动匹配其他音源"
-
-[provider.applemusic]
-name = "Apple Music"
-description = "合规 MusicKit API 同步资料库、歌单、推荐与逐字歌词；播放自动匹配其他音源或官方试听"
-
-[provider.bilibili]
-name = "哔哩哔哩"
-description = "把哔哩哔哩当作音频平台：收听音乐、播客与分P视频，支持字幕与章节"
-
 [provider.local]
 name = "本地音乐"
 description = "本机文件夹中的音乐，支持无损格式"
@@ -64,6 +40,7 @@ browser_cookie = "在浏览器登录%{provider}后粘贴请求头或 Cookie"
 oauth = "在浏览器中登录%{provider}"
 
 [unsupported]
+plugin = "此功能"
 chapters = "章节"
 radio = "电台"
 charts = "排行榜"

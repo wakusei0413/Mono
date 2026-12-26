@@ -145,6 +145,12 @@ pub struct BackdropController {
     flow_wakeup: Option<Task<()>>,
 }
 
+impl Default for BackdropController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BackdropController {
     pub fn new() -> Self {
         Self::with_frost(false)
@@ -182,7 +188,7 @@ impl BackdropController {
         image_cache: &Entity<LruImageCache>,
         window: &mut Window,
         cx: &mut Context<V>,
-        apply: fn(&mut V) -> &mut BackdropController,
+        apply: impl Fn(&mut V) -> &mut BackdropController + 'static,
     ) {
         self.drain_retired(Some(window), cx);
         self.wanted_key = cover_url.map(str::to_string);

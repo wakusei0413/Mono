@@ -151,11 +151,7 @@ impl PlayQueue {
             self.replace(vec![track], 0);
             return;
         };
-        if self
-            .tracks
-            .get(cur_idx)
-            .is_some_and(|t| t.key == track.key)
-        {
+        if self.tracks.get(cur_idx).is_some_and(|t| t.key == track.key) {
             return;
         }
         // If already in the queue, move its order slot right after `cur_pos`.
@@ -343,7 +339,7 @@ mod tests {
     use crate::{Album, ProviderId, TrackKey};
 
     fn t(id: &str) -> Track {
-        on(ProviderId::NetEase, id)
+        on(ProviderId::from_static("netease"), id)
     }
 
     fn on(provider: ProviderId, id: &str) -> Track {
@@ -409,16 +405,16 @@ mod tests {
         q.replace(
             vec![
                 t("a"),
-                on(ProviderId::QqMusic, "q1"),
+                on(ProviderId::from_static("qqmusic"), "q1"),
                 t("b"),
-                on(ProviderId::Spotify, "s1"),
+                on(ProviderId::from_static("spotify"), "s1"),
             ],
             1,
         );
         assert_eq!(q.len(), 4);
         assert_eq!(q.current().unwrap().id(), "q1");
         assert_eq!(q.advance(false).unwrap().id(), "b");
-        assert_eq!(q.play_next(on(ProviderId::YouTubeMusic, "y1")), 3);
+        assert_eq!(q.play_next(on(ProviderId::from_static("ytmusic"), "y1")), 3);
         assert_eq!(q.current().unwrap().id(), "y1");
         assert_eq!(q.peek_next(false).unwrap().id(), "s1");
     }

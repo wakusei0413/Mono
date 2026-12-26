@@ -362,7 +362,7 @@ impl MonoApp {
                                 menu = menu.separator();
                                 for &pid in &many {
                                     let app = app.clone();
-                                    let label = if pid == ProviderId::Local {
+                                    let label = if pid == ProviderId::LOCAL {
                                         t!("library.local_playlist").into_owned()
                                     } else {
                                         pid.name().to_string()
@@ -591,13 +591,14 @@ mod tests {
     use super::{ProviderId, locate};
     #[test]
     fn merged_grid_addresses_large_collections_and_partial_rows() {
-        use ProviderId::{Bilibili, NetEase};
-        let groups = [(NetEase, 3), (Bilibili, 100_000)];
+        let id = |key| ProviderId::from_key(key).unwrap();
+        let (netease, bilibili) = (id("netease"), id("bilibili"));
+        let groups = [(netease, 3), (bilibili, 100_000)];
         assert_eq!(locate(&[], 0), None);
-        assert_eq!(locate(&groups, 2), Some((NetEase, 2)));
-        assert_eq!(locate(&groups, 3), Some((Bilibili, 0)));
-        assert_eq!(locate(&groups, 100_002), Some((Bilibili, 99_999)));
+        assert_eq!(locate(&groups, 2), Some((netease, 2)));
+        assert_eq!(locate(&groups, 3), Some((bilibili, 0)));
+        assert_eq!(locate(&groups, 100_002), Some((bilibili, 99_999)));
         assert_eq!(locate(&groups, 100_003), None);
-        assert_eq!(locate(&groups[1..], 0), Some((Bilibili, 0)));
+        assert_eq!(locate(&groups[1..], 0), Some((bilibili, 0)));
     }
 }

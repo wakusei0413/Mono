@@ -1,6 +1,7 @@
 //! Asset source: Mono's own icons + the subset of Lucide icons we use + the
 //! gpui-kit default component icons.
 
+use mono_core::ProviderId;
 use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
@@ -71,30 +72,6 @@ gpui_kit::assets::icon_assets!(
 
 const OWN: &[(&str, &[u8])] = &[
     (
-        "brands/neteasecloudmusic.svg",
-        include_bytes!("../assets/brands/neteasecloudmusic.svg"),
-    ),
-    (
-        "brands/qqmusic.svg",
-        include_bytes!("../assets/brands/qqmusic.svg"),
-    ),
-    (
-        "brands/youtubemusic.svg",
-        include_bytes!("../assets/brands/youtubemusic.svg"),
-    ),
-    (
-        "brands/spotify.svg",
-        include_bytes!("../assets/brands/spotify.svg"),
-    ),
-    (
-        "brands/applemusic.svg",
-        include_bytes!("../assets/brands/applemusic.svg"),
-    ),
-    (
-        "brands/bilibili.svg",
-        include_bytes!("../assets/brands/bilibili.svg"),
-    ),
-    (
         "icons/heart-fill.svg",
         include_bytes!("../assets/icons/heart-fill.svg"),
     ),
@@ -121,9 +98,17 @@ pub struct Assets;
 
 #[test]
 fn provider_panel_icons_are_available() {
-    for name in ["users", "settings", "house", "plus", "trash", "ellipsis", "log-out"] {
+    for name in [
+        "users", "settings", "house", "plus", "trash", "ellipsis", "log-out",
+    ] {
         let path = format!("icons/{name}.svg");
-        assert!(Assets.load(&path).unwrap().is_some_and(|data| !data.is_empty()), "missing {path}");
+        assert!(
+            Assets
+                .load(&path)
+                .unwrap()
+                .is_some_and(|data| !data.is_empty()),
+            "missing {path}"
+        );
     }
 }
 
@@ -131,6 +116,14 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if let Some((_, bytes)) = OWN.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(bytes)));
+        }
+        // `platforms/<key>.svg`: the logo from the platform's `plugin.json`.
+        if let Some(key) = path
+            .strip_prefix("platforms/")
+            .and_then(|p| p.strip_suffix(".svg"))
+        {
+            let platform = ProviderId::from_key(key).and_then(ProviderId::platform);
+            return Ok(platform.map(|p| p.icon.as_bytes().into()));
         }
         if let Some(found) = LucideIcons.load(path)? {
             return Ok(Some(found));

@@ -12,6 +12,11 @@ mod client;
 pub mod parse;
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// The platform's key and its `plugin.json`.
+pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("bilibili");
+pub const MANIFEST: &str = include_str!("../plugin.json");
+mono_plugin::export_provider!(crate::BilibiliProvider::new(), "../plugin.json");
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -167,7 +172,12 @@ impl BilibiliProvider {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|p| (u64_of(&p["cid"]), u64_of(&p["duration"]).saturating_mul(1000)))
+            .map(|p| {
+                (
+                    u64_of(&p["cid"]),
+                    u64_of(&p["duration"]).saturating_mul(1000),
+                )
+            })
             .collect();
         let info = VideoInfo {
             aid: u64_of(&data["aid"]),
@@ -587,7 +597,7 @@ fn deadline_ms(url: &str) -> Option<u64> {
 #[async_trait]
 impl MusicProvider for BilibiliProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::Bilibili
+        crate::ID
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -786,6 +796,14 @@ impl MusicProvider for BilibiliProvider {
             return Err(e);
         }
         Ok(sections)
+    }
+
+    /// The recommendation feed, a new batch on every call.
+    async fn home_more(&self, _page: u32) -> Result<Vec<HomeSection>> {
+        Ok(vec![HomeSection::TrackGrid {
+            title: t!("home.recommended").into_owned(),
+            items: self.radio(None).await?,
+        }])
     }
 
     async fn charts(&self) -> Result<Vec<ChartSummary>> {

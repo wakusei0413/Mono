@@ -130,14 +130,14 @@ impl Command {
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Search(id, q, n) => ensure!(
-                *id != ProviderId::Local
+                *id != ProviderId::LOCAL
                     && !q.trim().is_empty()
                     && q.len() <= 1024
                     && (1..=50).contains(n),
                 "expected online provider, query and limit 1..50"
             ),
             Self::Online(k) => ensure!(
-                k.provider != ProviderId::Local
+                k.provider != ProviderId::LOCAL
                     && !k.id.trim().is_empty()
                     && k.id.len() <= 512
                     && !k.id.contains(char::is_control),
@@ -178,7 +178,7 @@ pub fn files(paths: Vec<PathBuf>) -> Vec<Track> {
         .into_iter()
         .map(|path| Track {
             key: TrackKey {
-                provider: ProviderId::Local,
+                provider: ProviderId::LOCAL,
                 id: format!("file:{}", path.display()),
             },
             name: path
@@ -200,7 +200,7 @@ pub fn files(paths: Vec<PathBuf>) -> Vec<Track> {
 }
 
 pub fn file_source(track: &Track) -> Option<StreamSource> {
-    if track.key.provider != ProviderId::Local {
+    if track.key.provider != ProviderId::LOCAL {
         return None;
     }
     let path = track.id().strip_prefix("file:")?;

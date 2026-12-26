@@ -62,9 +62,21 @@ pub fn set_window_icons(hwnd: windows::Win32::Foundation::HWND) {
     for (kind, size) in [(ICON_BIG, 48), (ICON_SMALL, 24)] {
         // Shared resource handles stay valid after the window finishes opening.
         unsafe {
-            match LoadImageW(Some(module.into()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_SHARED) {
+            match LoadImageW(
+                Some(module.into()),
+                PCWSTR(1 as _),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_SHARED,
+            ) {
                 Ok(icon) => {
-                    let _ = PostMessageW(Some(hwnd), WM_SETICON, WPARAM(kind as usize), LPARAM(icon.0 as isize));
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_SETICON,
+                        WPARAM(kind as usize),
+                        LPARAM(icon.0 as isize),
+                    );
                 }
                 Err(err) => log::warn!("loading Mono window icon: {err}"),
             }

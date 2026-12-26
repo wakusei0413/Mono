@@ -6,7 +6,7 @@
 
 use mono_core::{
     Album, AlbumSummary, Artist, ArtistSummary, Chapter, Comment, LyricLine, Lyrics,
-    PlaylistSummary, ProviderId, Track, TrackKey, UserProfile,
+    PlaylistSummary, Track, TrackKey, UserProfile,
 };
 use serde_json::Value;
 
@@ -159,7 +159,7 @@ pub fn video(v: &Value) -> Option<Track> {
     };
     Some(Track {
         key: TrackKey {
-            provider: ProviderId::Bilibili,
+            provider: crate::ID,
             id: bvid,
         },
         name: title,
@@ -224,7 +224,7 @@ pub fn video_parts(view: &Value) -> Vec<Track> {
             let part = p["part"].as_str().unwrap_or_default().trim().to_string();
             Track {
                 key: TrackKey {
-                    provider: ProviderId::Bilibili,
+                    provider: crate::ID,
                     id: track_id(bvid, u64_of(&p["cid"]), i == 0),
                 },
                 name: if multi && !part.is_empty() {

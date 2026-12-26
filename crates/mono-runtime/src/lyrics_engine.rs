@@ -83,7 +83,9 @@ pub fn is_cjk_char(ch: char) -> bool {
 pub fn contains_rtl_chars(s: &str) -> bool {
     s.chars().any(|c| {
         let u = c as u32;
-        (0x0590..=0x08FF).contains(&u) || (0xFB1D..=0xFDFF).contains(&u) || (0xFE70..=0xFEFF).contains(&u)
+        (0x0590..=0x08FF).contains(&u)
+            || (0xFB1D..=0xFDFF).contains(&u)
+            || (0xFE70..=0xFEFF).contains(&u)
     })
 }
 
@@ -217,8 +219,7 @@ impl Spring1D {
         let steps = ((dt_sec / max_h).ceil() as usize).clamp(1, 128);
         let h = dt_sec / (steps as f32);
         for _ in 0..steps {
-            let force =
-                -self.stiffness * (self.value - self.target) - self.damping * self.velocity;
+            let force = -self.stiffness * (self.value - self.target) - self.damping * self.velocity;
             self.velocity = (self.velocity + force * inv_m * h).clamp(-20_000.0, 20_000.0);
             self.value += self.velocity * h;
         }
@@ -246,12 +247,7 @@ impl Spring1D {
 /// Refined depth-of-field scale hierarchy by line distance from the active anchor.
 /// Keeps distant lines legible and well-proportioned while giving the active line clear authority.
 #[inline]
-pub fn eval_distance_scale(
-    dist: usize,
-    is_sel: bool,
-    is_hov: bool,
-    user_scrolling: bool,
-) -> f32 {
+pub fn eval_distance_scale(dist: usize, is_sel: bool, is_hov: bool, user_scrolling: bool) -> f32 {
     if is_sel {
         1.00
     } else if is_hov {
@@ -296,7 +292,7 @@ impl LineStack {
     }
 
     /// Where the sung line rests.
-    fn anchor_y(self, viewport_h: f32) -> f32 {
+    pub fn anchor_y(self, viewport_h: f32) -> f32 {
         match self {
             Self::Wide => (viewport_h * 0.31).clamp(68.0, 380.0),
             Self::Compact => (viewport_h * 0.24).clamp(68.0, 380.0),
@@ -418,7 +414,8 @@ pub struct LyricCharUnit {
 impl LyricCharUnit {
     #[inline]
     pub fn effective_word_dur_sec(&self) -> f64 {
-        self.word_dur_sec.max((self.end_sec - self.start_sec).max(0.0))
+        self.word_dur_sec
+            .max((self.end_sec - self.start_sec).max(0.0))
     }
 
     #[inline]
@@ -971,10 +968,13 @@ impl LyricsAnimator {
             self.rel_y_scratch.push(cursor);
             let dist = i.abs_diff(anchor_idx);
             let is_sel = self.primary_active_idx == Some(i) || self.secondary_active_idx == Some(i);
-            let row_s = self.stack.scale(dist, is_sel, self.hovered_line == Some(i), false);
+            let row_s = self
+                .stack
+                .scale(dist, is_sel, self.hovered_line == Some(i), false);
             cursor += self.line_states[i].measured_height * row_s
                 + dyn_line_spacing * (0.62 + 0.38 * row_s);
-            if self.interlude.after_line_idx == Some(i) && self.interlude_height_spring.value > 0.5 {
+            if self.interlude.after_line_idx == Some(i) && self.interlude_height_spring.value > 0.5
+            {
                 cursor += self.interlude_height_spring.value;
             }
         }
@@ -1194,10 +1194,8 @@ impl LyricsAnimator {
                         .get(i + 2)
                         .is_some_and(|l3| t_line >= l3.vocal_start_sec);
                     if third_entered {
-                        let bg_hold_end = line
-                            .bg_range
-                            .map(|(_, be)| be)
-                            .unwrap_or(f64::NEG_INFINITY);
+                        let bg_hold_end =
+                            line.bg_range.map(|(_, be)| be).unwrap_or(f64::NEG_INFINITY);
                         (line_end - MAX_END_TIME_OFFSET_SEC)
                             .max(ns)
                             .max(bg_hold_end)
@@ -1295,7 +1293,9 @@ impl LyricsAnimator {
             let is_sel =
                 !interlude_vis && (active_1 == Some(i) || active_2 == Some(i) || bg_active);
             let dist = i.abs_diff(anchor_idx);
-            let row_s = self.stack.scale(dist, is_sel, self.hovered_line == Some(i), user_scrolling);
+            let row_s =
+                self.stack
+                    .scale(dist, is_sel, self.hovered_line == Some(i), user_scrolling);
             cursor += self.line_states[i].measured_height * row_s
                 + dyn_line_spacing * (0.62 + 0.38 * row_s);
             if interlude_after == Some(i) && self.interlude_height_spring.value > 0.5 {
@@ -1368,7 +1368,11 @@ impl LyricsAnimator {
             if !self.layout_initialized || reduce_motion {
                 st.active_blend.snap(blend_target);
                 st.scale_spring.snap(scale_target);
-                st.press_spring.snap(if self.pressed_line == Some(i) { 0.95 } else { 1.0 });
+                st.press_spring.snap(if self.pressed_line == Some(i) {
+                    0.95
+                } else {
+                    1.0
+                });
                 st.blur_spring.snap(target_sigma);
             } else {
                 st.active_blend.target = blend_target;

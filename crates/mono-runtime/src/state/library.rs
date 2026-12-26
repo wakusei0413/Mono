@@ -31,7 +31,7 @@ impl AppState {
                 async move { p2.saved_albums().await },
                 move |this, res, _| {
                     if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
-                        if id != ProviderId::Local {
+                        if id != ProviderId::LOCAL {
                             let _ = this.db.save_collection(id, "saved_albums", &list);
                         }
                         a.saved_albums = list;
@@ -46,7 +46,7 @@ impl AppState {
                 async move { p.followed_artists().await },
                 move |this, res, _| {
                     if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
-                        if id != ProviderId::Local {
+                        if id != ProviderId::LOCAL {
                             let _ = this.db.save_collection(id, "followed_artists", &list);
                         }
                         a.followed_artists = list;
@@ -72,7 +72,7 @@ impl AppState {
             async move { p.user_playlists(&uid).await },
             move |this, res, _| {
                 if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&id)) {
-                    if id != ProviderId::Local {
+                    if id != ProviderId::LOCAL {
                         let _ = this.db.save_collection(id, "playlists", &list);
                     }
                     a.playlists = list;
@@ -214,7 +214,7 @@ impl AppState {
         let Some(account) = self.accounts.get(&pid) else {
             return Vec::new();
         };
-        if pid == ProviderId::Local {
+        if pid == ProviderId::LOCAL {
             return account
                 .playlists
                 .iter()
@@ -228,7 +228,8 @@ impl AppState {
         let (mine, _) = account.split_playlists();
         mine.into_iter()
             .filter(|p| {
-                !(pid == ProviderId::NetEase && p.id == mono_provider_netease::CLOUD_PLAYLIST_ID)
+                !pid.platform()
+                    .is_some_and(|platform| platform.fixed_playlists.contains(&p.id))
             })
             .cloned()
             .collect()
@@ -394,7 +395,7 @@ impl AppState {
             ));
             return false;
         }
-        if pid == ProviderId::Local {
+        if pid == ProviderId::LOCAL {
             match self.local.create_playlist(&name) {
                 Ok(pl) => {
                     self.sync_local_account(cx);
@@ -470,7 +471,7 @@ impl AppState {
             ));
             return;
         }
-        if pid == ProviderId::Local {
+        if pid == ProviderId::LOCAL {
             self.add_track_to_local_playlist(&playlist_id, track.id(), cx);
             return;
         }
@@ -522,7 +523,7 @@ impl AppState {
         if !self.provider_caps(pid).has(Capability::PlaylistWrite) {
             return;
         }
-        if pid == ProviderId::Local {
+        if pid == ProviderId::LOCAL {
             self.remove_track_from_local_playlist(&playlist_id, &track_id, cx);
             return;
         }
@@ -620,7 +621,7 @@ impl AppState {
             async move { p.liked_track_ids(&uid).await },
             move |this, res, _| {
                 if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&id)) {
-                    if id != ProviderId::Local {
+                    if id != ProviderId::LOCAL {
                         let _ = this.db.save_collection(id, "liked", &ids);
                     }
                     a.liked = ids.into_iter().collect();
@@ -632,7 +633,7 @@ impl AppState {
     // ---------------------------------------------------------------- library
 
     /// Platforms shown on the merged library pages: signed-in accounts
-    /// (primary first) and the local library, filtered by `cap`.
+    /// (the lead platform first) and the local library, filtered by `cap`.
     pub fn library_providers(&self, cap: Capability) -> Vec<ProviderId> {
         let primary = self.primary();
         let mut out: Vec<ProviderId> = self
@@ -642,8 +643,8 @@ impl AppState {
             .filter(|id| self.provider_caps(*id).has(cap))
             .collect();
         out.sort_by_key(|id| *id != primary);
-        if self.provider_caps(ProviderId::Local).has(cap) {
-            out.push(ProviderId::Local);
+        if self.provider_caps(ProviderId::LOCAL).has(cap) {
+            out.push(ProviderId::LOCAL);
         }
         out
     }
@@ -663,7 +664,7 @@ impl AppState {
             let before = created;
             for (index, p) in a.playlists.iter().enumerate().filter(|(_, p)| !p.is_liked) {
                 let mine =
-                    pid == ProviderId::Local || p.creator.as_ref().map(|c| c.id.as_str()) == uid;
+                    pid == ProviderId::LOCAL || p.creator.as_ref().map(|c| c.id.as_str()) == uid;
                 if mine {
                     created += 1;
                 } else {
@@ -673,7 +674,7 @@ impl AppState {
                     out.push((pid, index));
                 }
             }
-            if pid == ProviderId::Local && created == before {
+            if pid == ProviderId::LOCAL && created == before {
                 local_fallback = true;
                 created += self.local_playlists.len();
                 if tab == PlaylistTab::Created {
@@ -690,7 +691,7 @@ impl AppState {
         index: usize,
         local_fallback: bool,
     ) -> Option<PlaylistSummary> {
-        if pid == ProviderId::Local && local_fallback {
+        if pid == ProviderId::LOCAL && local_fallback {
             let p = self.local_playlists.get(index)?;
             Some(PlaylistSummary {
                 id: p.id.clone(),
@@ -796,11 +797,11 @@ impl AppState {
             async move { p.set_liked(&id, like).await },
             move |this, res, cx| match res {
                 Ok(()) => {
-                    if pid == ProviderId::Bilibili {
-                        // Persist the "Mono" folder id when created on first like.
+                    if pid != ProviderId::LOCAL {
+                        // Bilibili's "Mono" folder is created on the first like.
                         this.persist_session(pid);
                     }
-                    if pid != ProviderId::Local
+                    if pid != ProviderId::LOCAL
                         && let Some(a) = this.accounts.get(&pid)
                     {
                         let liked: Vec<String> = a.liked.iter().cloned().collect();

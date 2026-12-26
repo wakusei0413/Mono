@@ -23,6 +23,8 @@ pub struct TrackItem {
     pub cover_url: Option<String>,
     pub duration_ms: u64,
     pub vip: bool,
+    /// Names the song in the liked set.
+    pub like_key: String,
 }
 
 impl From<&Track> for TrackItem {
@@ -46,6 +48,11 @@ impl From<&Track> for TrackItem {
             cover_url: t.album.cover_url.clone(),
             duration_ms: t.duration_ms,
             vip: t.vip,
+            like_key: format!(
+                "{}:{}",
+                t.key.provider.key(),
+                t.key.provider.like_key(&t.key.id)
+            ),
         }
     }
 }
@@ -120,6 +127,47 @@ pub struct UserItem {
     pub avatar_url: Option<String>,
 }
 
+/// An account saved for a platform; one can switch to it without signing in.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ProfileItem {
+    pub id: String,
+    pub nickname: String,
+    pub avatar_url: Option<String>,
+    pub active: bool,
+}
+
+/// A platform of the app.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct AccountItem {
+    /// Platform key, e.g. `netease`.
+    pub provider: String,
+    /// Its name in the current language.
+    pub name: String,
+    /// `None` when signed out.
+    pub user: Option<UserItem>,
+    pub profiles: Vec<ProfileItem>,
+    /// The platform rejected the saved session: ask to sign in again.
+    pub expired: bool,
+    pub has_daily: bool,
+    pub has_radio: bool,
+    pub has_saved_albums: bool,
+    pub login: LoginOptions,
+    /// The logo as a one-coloured SVG.
+    pub icon: String,
+    /// A track's web page; `{id}` is its id and `{key}` its like key.
+    pub track_url: Option<String>,
+    /// Package of the platform's own app.
+    pub app: Option<String>,
+}
+
+/// How one can sign in besides taking an account over from a computer.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct LoginOptions {
+    pub sms: bool,
+    pub password: bool,
+    pub qr: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum PlayState {
     Idle,
@@ -135,7 +183,11 @@ pub struct PlayerState {
     pub track: Option<TrackItem>,
     pub state: PlayState,
     pub position_ms: u64,
+    /// While playing: the position only advances after this, when the sound arrives.
+    pub starts_in_ms: u32,
     pub duration_ms: u64,
+    /// How fast the position advances.
+    pub speed: f32,
     pub repeat_mode: RepeatMode,
     pub queue_index: u32,
     pub queue_len: u32,
@@ -151,6 +203,7 @@ impl PlayerState {
     pub(crate) fn of(app: &AppState) -> Self {
         let status = &app.status;
         let track = app.current_track();
+        let playhead = app.playhead();
         let duration_ms = match status.duration.as_millis() as u64 {
             0 => track.map_or(0, |t| t.duration_ms),
             ms => ms,
@@ -165,8 +218,10 @@ impl PlayerState {
                 PlaybackState::Ended => PlayState::Ended,
                 PlaybackState::Error(_) => PlayState::Failed,
             },
-            position_ms: status.position.as_millis() as u64,
+            position_ms: playhead.position.as_millis() as u64,
+            starts_in_ms: playhead.starts_in.as_millis() as u32,
             duration_ms,
+            speed: app.settings.speed,
             repeat_mode: app.settings.mode.into(),
             queue_index: app.queue.current_index().unwrap_or(0) as u32,
             queue_len: app.queue.len() as u32,
@@ -180,15 +235,18 @@ impl PlayerState {
 
     /// Whether anything but steady progress since `sent` changed.
     pub(crate) fn differs_from(&self, sent: &Self, elapsed: Duration, drift_ms: i64) -> bool {
-        let mut expected = sent.position_ms as i64;
+        // Where an uninterrupted voice would be, also before it starts.
+        let line = |p: &Self| p.position_ms as i64 - (p.starts_in_ms as f32 * p.speed) as i64;
+        let mut expected = line(sent);
         if sent.state == PlayState::Playing {
-            expected += elapsed.as_millis() as i64;
+            expected += elapsed.mul_f32(sent.speed).as_millis() as i64;
         }
-        if (self.position_ms as i64 - expected).abs() > drift_ms {
+        if (line(self) - expected).abs() > drift_ms {
             return true;
         }
         let same_position = Self {
             position_ms: sent.position_ms,
+            starts_in_ms: sent.starts_in_ms,
             ..self.clone()
         };
         same_position != *sent

@@ -31,7 +31,10 @@ fn design_tokens_match_runtime_theme_defaults() {
         theme.lyric_scroll_stiffness,
         shared.motion.lyric_scroll_stiffness
     );
-    assert_eq!(theme.scroll_smoothness, shared.motion.scroll_smoothness_secs);
+    assert_eq!(
+        theme.scroll_smoothness,
+        shared.motion.scroll_smoothness_secs
+    );
     assert_eq!(
         theme.scroll_wheel_distance,
         shared.motion.scroll_wheel_distance
@@ -69,13 +72,13 @@ fn contract_enums_have_unique_entries_and_round_trip_json() {
 fn all_routes_map_to_expected_screen_ids() {
     let mapped = vec![
         Route::Home.screen_id(),
-        Route::Daily(ProviderId::NetEase).screen_id(),
-        Route::Radio(ProviderId::NetEase).screen_id(),
-        Route::Playlist(ProviderId::NetEase, "1".into()).screen_id(),
+        Route::Daily(ProviderId::from_static("netease")).screen_id(),
+        Route::Radio(ProviderId::from_static("netease")).screen_id(),
+        Route::Playlist(ProviderId::from_static("netease"), "1".into()).screen_id(),
         Route::Charts.screen_id(),
         Route::Search("mono".into()).screen_id(),
-        Route::Album(ProviderId::NetEase, "2".into()).screen_id(),
-        Route::Artist(ProviderId::NetEase, "3".into()).screen_id(),
+        Route::Album(ProviderId::from_static("netease"), "2".into()).screen_id(),
+        Route::Artist(ProviderId::from_static("netease"), "3".into()).screen_id(),
         Route::Playlists.screen_id(),
         Route::SavedAlbums.screen_id(),
         Route::FollowedArtists.screen_id(),
@@ -94,7 +97,7 @@ fn all_app_events_convert_to_serializable_core_effects() {
         AppEvent::Error("boom".into()),
         AppEvent::Navigated,
         AppEvent::LanguageChanged,
-        AppEvent::SessionExpired(ProviderId::NetEase),
+        AppEvent::SessionExpired(ProviderId::from_static("netease")),
         AppEvent::QuitForUpdate,
     ];
     for ev in events {
@@ -146,9 +149,9 @@ fn release_parity_gate_rejects_drift() {
 
         fn capability_status(&self, capability: PlatformCapability) -> CapabilitySupport {
             match capability {
-                PlatformCapability::SystemTray => {
-                    CapabilitySupport::NotApplicable { reason: "   ".into() }
-                }
+                PlatformCapability::SystemTray => CapabilitySupport::NotApplicable {
+                    reason: "   ".into(),
+                },
                 PlatformCapability::GlobalHotkeys
                 | PlatformCapability::DesktopLyricsOverlay
                 | PlatformCapability::MiniPlayerWindow
@@ -163,5 +166,9 @@ fn release_parity_gate_rejects_drift() {
     }
 
     let errs = verify_release_parity(&DriftedPlatform).expect_err("drift must fail gate");
-    assert_eq!(errs.len(), 3, "expected version + feature + cap errors: {errs:?}");
+    assert_eq!(
+        errs.len(),
+        3,
+        "expected version + feature + cap errors: {errs:?}"
+    );
 }

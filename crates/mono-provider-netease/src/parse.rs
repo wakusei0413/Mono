@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use mono_core::{
-    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, PlaylistSummary, ProviderId,
-    RankTrend, Track, TrackKey, UserProfile,
+    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, PlaylistSummary, RankTrend,
+    Track, TrackKey, UserProfile,
 };
 use rust_i18n::t;
 use serde_json::Value;
@@ -53,7 +53,7 @@ pub fn track(v: &Value) -> Option<Track> {
         .or_else(|| v["tns"].as_array().and_then(|a| a.first()).and_then(s));
     Some(Track {
         key: TrackKey {
-            provider: ProviderId::NetEase,
+            provider: crate::ID,
             id,
         },
         name: s(&v["name"]).unwrap_or_default(),
@@ -82,7 +82,7 @@ pub fn cloud_track(v: &Value) -> Option<Track> {
         let id = id(&v["songId"])?;
         Some(Track {
             key: TrackKey {
-                provider: ProviderId::NetEase,
+                provider: crate::ID,
                 id,
             },
             name: s(&v["songName"]).unwrap_or_default(),

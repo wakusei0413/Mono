@@ -69,7 +69,7 @@ impl MonoApp {
             let active_pid = if platforms.contains(&s.chart_provider) {
                 s.chart_provider
             } else {
-                platforms.first().copied().unwrap_or(ProviderId::NetEase)
+                platforms.first().copied().unwrap_or(s.chart_provider)
             };
             let list_load = s.chart_list(active_pid);
             let active_chart_id = s.selected_chart_id(active_pid);

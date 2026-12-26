@@ -294,10 +294,7 @@ impl ChoiceButton {
         self
     }
 
-    fn on_click(
-        mut self,
-        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> Self {
+    fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.button = self.button.on_click(handler);
         self
     }
@@ -519,7 +516,7 @@ impl MonoApp {
         cx: &mut Context<Self>,
     ) {
         let state = self.state.clone();
-        let title = if provider == ProviderId::Local {
+        let title = if provider == ProviderId::LOCAL {
             t!("settings.new_local_playlist").into_owned()
         } else {
             t!("settings.new_provider_playlist", provider = provider.name()).into_owned()
@@ -2420,18 +2417,15 @@ impl SettingsWindow {
                             .overflow_hidden()
                             .items_center()
                             .child(
-                                div()
-                                    .w_full()
-                                    .h(sz(half_h))
-                                    .flex()
-                                    .items_end()
-                                    .child(div().w_full().bg(bar_color).with_spring(
+                                div().w_full().h(sz(half_h)).flex().items_end().child(
+                                    div().w_full().bg(bar_color).with_spring(
                                         SharedString::from(format!("eq-bar-pos-{idx}")),
                                         SpringAnimation::new(SPRING_SILK)
                                             .to(pos_h)
                                             .with_epsilon(0.15),
                                         |bar, h| bar.h(sz(h.max(0.))),
-                                    )),
+                                    ),
+                                ),
                             )
                             .child(
                                 div()
@@ -2440,18 +2434,15 @@ impl SettingsWindow {
                                     .bg(theme.muted_foreground.opacity(0.5)),
                             )
                             .child(
-                                div()
-                                    .w_full()
-                                    .h(sz(half_h))
-                                    .flex()
-                                    .items_start()
-                                    .child(div().w_full().bg(bar_color).with_spring(
+                                div().w_full().h(sz(half_h)).flex().items_start().child(
+                                    div().w_full().bg(bar_color).with_spring(
                                         SharedString::from(format!("eq-bar-neg-{idx}")),
                                         SpringAnimation::new(SPRING_SILK)
                                             .to(neg_h)
                                             .with_epsilon(0.15),
                                         |bar, h| bar.h(sz(h.max(0.))),
-                                    )),
+                                    ),
+                                ),
                             ),
                     )
                     .child(
@@ -2610,7 +2601,7 @@ impl SettingsWindow {
     fn render_sources_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.clone();
         let s = self.state.read(cx);
-        let id = ProviderId::Local;
+        let id = ProviderId::LOCAL;
         let local_folders = s.local_folders.clone();
         let local_count = s.local_track_count;
         let local_scanning = s.local_scanning;

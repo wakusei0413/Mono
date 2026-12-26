@@ -11,6 +11,7 @@ use std::fmt;
 use anyhow::Result;
 use async_trait::async_trait;
 use rust_i18n::t;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     AlbumSummary, ArtistSummary, Chapter, Chart, ChartSummary, Comment, CommentPage, HomeSection,
@@ -175,7 +176,7 @@ pub enum Capability {
 }
 
 /// A set of [`Capability`] values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Capabilities(u32);
 
 impl Capabilities {
@@ -197,7 +198,7 @@ impl Capabilities {
 }
 
 /// What a platform offers, and how users sign in to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ProviderCapabilities {
     /// Whether the platform uses account sign-in (false for local files).
     pub requires_login: bool,
@@ -226,7 +227,7 @@ impl Default for ProviderCapabilities {
 // ---------------------------------------------------------------- login
 
 /// Which app's scanner a QR code is meant for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QrVariant {
     /// The platform's own app.
     App,
@@ -234,7 +235,7 @@ pub enum QrVariant {
     WeChat,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LoginMethod {
     /// Scan a QR code with a phone app.
     Qr(QrVariant),
@@ -281,7 +282,7 @@ impl LoginMethod {
 }
 
 /// How a QR code is delivered to the UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QrImage {
     /// Text/URL to be encoded into a QR matrix locally.
     Text(String),
@@ -290,7 +291,7 @@ pub enum QrImage {
 }
 
 /// A sign-in attempt in progress, returned by [`MusicProvider::login_start`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoginChallenge {
     Qr {
         /// Provider-defined handle for polling.
@@ -319,7 +320,7 @@ pub enum LoginChallenge {
 }
 
 /// What the user typed for [`LoginMethod::Password`] / [`LoginMethod::SmsCode`].
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Credentials {
     Password {
         /// Phone number or email.
@@ -344,7 +345,7 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LoginStatus {
     Waiting,
     Scanned { nickname: Option<String> },
@@ -373,6 +374,13 @@ pub trait MusicProvider: Send + Sync {
         false
     }
     fn logout(&self) {}
+    /// What makes the platform recognize this device, without the account.
+    /// The app keeps it for good and hands it to every new client through
+    /// [`Self::import_session`], so signing in again doesn't look like a new
+    /// device.
+    fn device(&self) -> Option<String> {
+        None
+    }
     /// The provider's session-expiry flag, if it detects expiry.
     fn session_health(&self) -> Option<&SessionHealth> {
         None
@@ -437,6 +445,13 @@ pub trait MusicProvider: Send + Sync {
 
     /// [`Capability::Home`]
     async fn home(&self) -> Result<Vec<HomeSection>> {
+        unsupported("unsupported.home")
+    }
+    /// Further recommendations for the endless home page, a new batch for
+    /// each `page` (from 0). Platforms without a paged source leave this out;
+    /// the app then keeps going with songs similar to the ones shown.
+    /// [`Capability::Home`]
+    async fn home_more(&self, _page: u32) -> Result<Vec<HomeSection>> {
         unsupported("unsupported.home")
     }
     /// Official song popularity / heat charts offered by this platform.

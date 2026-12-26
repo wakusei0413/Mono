@@ -482,6 +482,12 @@ jobs:
               $installArgs += @("--component", $comp)
             }
           }
+          $targetsLine = Select-String -Path rust-toolchain.toml -Pattern '^targets\s*=\s*\[(.*)\]' | Select-Object -First 1
+          if ($targetsLine) {
+            foreach ($match in [regex]::Matches($targetsLine.Matches.Groups[1].Value, '"([^"]+)"')) {
+              $installArgs += @("--target", $match.Groups[1].Value)
+            }
+          }
 
           rustup @installArgs
           if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed with exit code $LASTEXITCODE" }

@@ -1,103 +1,8 @@
 use std::borrow::Cow;
 
+use crate::ProviderId;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
-
-/// Identifies which music platform an item came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum ProviderId {
-    NetEase,
-    QqMusic,
-    YouTubeMusic,
-    Spotify,
-    AppleMusic,
-    Bilibili,
-    Local,
-}
-
-impl ProviderId {
-    /// Sources enabled in this build. Keep ALL for persisted IDs and metadata.
-    pub const ENABLED: [Self; 3] = [Self::NetEase, Self::Bilibili, Self::Local];
-
-    pub fn enabled(self) -> bool {
-        Self::ENABLED.contains(&self)
-    }
-
-    pub fn from_enabled_key(key: &str) -> Option<Self> {
-        Self::from_key(key).filter(|id| id.enabled())
-    }
-
-    /// Every platform Mono plans to support, in display order.
-    pub const ALL: [ProviderId; 7] = [
-        ProviderId::NetEase,
-        ProviderId::QqMusic,
-        ProviderId::YouTubeMusic,
-        ProviderId::Spotify,
-        ProviderId::AppleMusic,
-        ProviderId::Bilibili,
-        ProviderId::Local,
-    ];
-
-    /// Stable machine key, used for file names and dev routes.
-    pub fn key(self) -> &'static str {
-        match self {
-            ProviderId::NetEase => "netease",
-            ProviderId::QqMusic => "qqmusic",
-            ProviderId::YouTubeMusic => "ytmusic",
-            ProviderId::Spotify => "spotify",
-            ProviderId::AppleMusic => "applemusic",
-            ProviderId::Bilibili => "bilibili",
-            ProviderId::Local => "local",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.key() == key)
-    }
-
-    pub fn name(self) -> Cow<'static, str> {
-        match self {
-            ProviderId::NetEase => t!("provider.netease.name"),
-            ProviderId::QqMusic => t!("provider.qqmusic.name"),
-            ProviderId::YouTubeMusic => t!("provider.ytmusic.name"),
-            ProviderId::Spotify => t!("provider.spotify.name"),
-            ProviderId::AppleMusic => t!("provider.applemusic.name"),
-            ProviderId::Bilibili => t!("provider.bilibili.name"),
-            ProviderId::Local => t!("provider.local.name"),
-        }
-    }
-
-    pub fn description(self) -> Cow<'static, str> {
-        match self {
-            ProviderId::NetEase => t!("provider.netease.description"),
-            ProviderId::QqMusic => t!("provider.qqmusic.description"),
-            ProviderId::YouTubeMusic => t!("provider.ytmusic.description"),
-            ProviderId::Spotify => t!("provider.spotify.description"),
-            ProviderId::AppleMusic => t!("provider.applemusic.description"),
-            ProviderId::Bilibili => t!("provider.bilibili.description"),
-            ProviderId::Local => t!("provider.local.description"),
-        }
-    }
-
-    /// Audio is played by the platform's own official player (DRM), so Mono
-    /// has no say in the quality.
-    pub fn official_player(self) -> bool {
-        false
-    }
-
-    /// Brand-ish accent used for badges, as `0xRRGGBB`.
-    pub fn color(self) -> u32 {
-        match self {
-            ProviderId::NetEase => 0xe60026,
-            ProviderId::QqMusic => 0x31c27c,
-            ProviderId::YouTubeMusic => 0xff0000,
-            ProviderId::Spotify => 0x1db954,
-            ProviderId::AppleMusic => 0xfa2d48,
-            ProviderId::Bilibili => 0x00a1d6,
-            ProviderId::Local => 0x6b7280,
-        }
-    }
-}
 
 /// Globally unique track identity across providers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -218,7 +123,7 @@ impl SearchKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchResults {
     Tracks(Vec<Track>),
     Playlists(Vec<PlaylistSummary>),
@@ -238,7 +143,7 @@ impl SearchResults {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchPage {
     /// Total matches on the server (may exceed what was returned).
     pub total: u64,
@@ -275,7 +180,7 @@ pub struct Comment {
     pub reply_to: Option<(String, String)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CommentPage {
     pub total: u64,
     /// Highlighted ("精彩") comments; only on the first page.
@@ -601,11 +506,22 @@ pub struct DelegatedPlayback {
 }
 
 /// Current unix time in milliseconds.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// In a plugin the clock comes from the host.
+#[cfg(target_arch = "wasm32")]
+pub fn now_ms() -> u64 {
+    #[link(wasm_import_module = "mono")]
+    unsafe extern "C" {
+        safe fn now_ms() -> u64;
+    }
+    now_ms()
 }
 
 /// Human-friendly play count, e.g. `3280万`, `27.4亿`.

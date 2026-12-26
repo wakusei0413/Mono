@@ -178,10 +178,7 @@ fn run_with_timeout(mut command: Command, timeout: Duration) -> io::Result<Outpu
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "ffprobe timed out",
-                ));
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "ffprobe timed out"));
             }
             None => std::thread::sleep(Duration::from_millis(15)),
         }

@@ -494,7 +494,7 @@ impl PlaylistPickerView {
         let is_empty = self.name_input.read(cx).value().trim().is_empty();
         let heading = if hybrid {
             t!("settings.new_hybrid_playlist").into_owned()
-        } else if pid == ProviderId::Local {
+        } else if pid == ProviderId::LOCAL {
             t!("settings.new_local_playlist").into_owned()
         } else {
             t!("settings.new_provider_playlist", provider = pid.name()).into_owned()

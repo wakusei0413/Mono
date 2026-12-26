@@ -206,14 +206,9 @@ impl AppState {
                 }
             }
             let _done_guard = DoneGuard(done_writer);
-            crate::updater::download_blocking(
-                pref,
-                installed_channel.as_deref(),
-                &info,
-                move |p| {
-                    pct_writer.store(p, Ordering::Relaxed);
-                },
-            )
+            crate::updater::download_blocking(pref, installed_channel.as_deref(), &info, move |p| {
+                pct_writer.store(p, Ordering::Relaxed);
+            })
         });
 
         let pct_reader = pct_atomic;
@@ -317,9 +312,9 @@ impl AppState {
         };
         cx.notify();
 
-        let stage_task = cx.background_executor().spawn(async move {
-            crate::updater::stage_apply_and_restart(&asset, false, true)
-        });
+        let stage_task = cx
+            .background_executor()
+            .spawn(async move { crate::updater::stage_apply_and_restart(&asset, false, true) });
         cx.spawn(async move |this, cx| {
             let res = stage_task.await;
             let _ = this.update(cx, |this, cx| match res {

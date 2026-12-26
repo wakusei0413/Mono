@@ -28,8 +28,10 @@ mod track_properties;
 mod tracks;
 pub mod widgets;
 
+use mono_core::ProviderId;
 use mono_runtime::lyrics_engine;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[allow(unused_imports)]
@@ -43,12 +45,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
+#[cfg(target_os = "windows")]
+use self::system::win32_hwnd;
 use self::system::{
     SystemIntegration, glass_enabled, hide_window_to_tray, is_window_hidden, set_glass,
     show_window_from_tray, sync_dwm_dark_mode, trim_process_working_set,
 };
-#[cfg(target_os = "windows")]
-use self::system::win32_hwnd;
 use crate::state::{AppEvent, AppState, Route};
 
 actions!(
@@ -202,8 +204,9 @@ pub struct MonoApp {
     charts_list: charts::ChartsListState,
     /// Home element under the pointer (drives its hover spring).
     home_hover: Option<SharedString>,
-    /// Ambient backdrop of the home hero, tinted by today's lead cover.
-    home_backdrop: crate::backdrop::BackdropController,
+    /// Ambient backdrop of each platform's home hero, tinted by today's lead
+    /// cover.
+    home_backdrops: BTreeMap<ProviderId, crate::backdrop::BackdropController>,
     track_list: tracks::TrackListState,
     library_grid: Option<collection::LibraryGrid>,
     search_list: search::SearchListState,
@@ -235,8 +238,15 @@ impl MonoApp {
         let (search, comment_input, progress, volume) =
             Self::init_sliders_and_inputs(&state, window, cx);
         let (system, launched_at_boot) = Self::init_system_integrations(&state, window, cx);
-        let subscriptions =
-            Self::init_subscriptions(&state, &search, &comment_input, &progress, &volume, window, cx);
+        let subscriptions = Self::init_subscriptions(
+            &state,
+            &search,
+            &comment_input,
+            &progress,
+            &volume,
+            window,
+            cx,
+        );
 
         let glass = glass_enabled();
         if glass {
@@ -257,7 +267,7 @@ impl MonoApp {
             home_scroll: ScrollHandle::new(),
             charts_list: charts::ChartsListState::default(),
             home_hover: None,
-            home_backdrop: crate::backdrop::BackdropController::new(),
+            home_backdrops: BTreeMap::new(),
             track_list: tracks::TrackListState::default(),
             library_grid: None,
             search_list: search::SearchListState::default(),
@@ -695,7 +705,9 @@ impl MonoApp {
         self.image_cache
             .update(cx, |cache, cx| cache.trim_background(&[], Some(window), cx));
         self.backdrop.trim_background(Some(window), cx);
-        self.home_backdrop.trim_background(Some(window), cx);
+        for backdrop in self.home_backdrops.values_mut() {
+            backdrop.trim_background(Some(window), cx);
+        }
         self.perf.last_prefetched_covers = (None, None, 0, 0);
         self.state.update(cx, |s, _| s.trim_memory());
         trim_process_working_set();
@@ -740,11 +752,7 @@ impl MonoApp {
             let _ = app_weak.update(cx, |this, cx| this.open_accounts_window(cx));
         });
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                None,
-                size(px(1020.), px(740.)),
-                cx,
-            )),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1020.), px(740.)), cx)),
             window_min_size: Some(size(px(760.), px(560.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("Mono - {}", t!("settings.title")).into()),
@@ -1105,7 +1113,11 @@ impl MonoApp {
         }
     }
 
-    fn sync_frame_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FrameRenderState {
+    fn sync_frame_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FrameRenderState {
         #[cfg(windows)]
         {
             let generation = gpui_windows::gpu_device_generation();

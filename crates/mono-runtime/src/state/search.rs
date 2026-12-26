@@ -39,8 +39,8 @@ impl AppState {
                 list.push(pid);
             }
         }
-        if primary != ProviderId::Local && self.accounts.contains_key(&ProviderId::Local) {
-            list.push(ProviderId::Local);
+        if primary != ProviderId::LOCAL && self.accounts.contains_key(&ProviderId::LOCAL) {
+            list.push(ProviderId::LOCAL);
         }
         list
     }
@@ -183,13 +183,7 @@ impl AppState {
         self.search.results.insert(key.clone(), Load::Loading);
         self.search.loading_more.remove(&key);
         self.search.exhausted.remove(&key);
-        let limit = if pid == ProviderId::Bilibili {
-            50
-        } else if kind == SearchKind::Tracks {
-            100
-        } else {
-            60
-        };
+        let limit = page_limit(pid, kind);
         let slots = self.search.slots.clone();
         let epoch = self.search.epoch;
         self.io(
@@ -199,7 +193,8 @@ impl AppState {
                 tokio::time::timeout(
                     std::time::Duration::from_secs(20),
                     p.search(&keyword, kind, 0, limit),
-                ).await?
+                )
+                .await?
             },
             move |this, res, cx| {
                 if this.search.epoch != epoch {
@@ -281,13 +276,7 @@ impl AppState {
             self.search.loading_more.remove(&key);
             return;
         };
-        let limit = if pid == ProviderId::Bilibili {
-            50
-        } else if kind == SearchKind::Tracks {
-            100
-        } else {
-            60
-        };
+        let limit = page_limit(pid, kind);
         let slots = self.search.slots.clone();
         let epoch = self.search.epoch;
         cx.notify();
@@ -358,4 +347,11 @@ impl AppState {
             },
         );
     }
+}
+
+/// How many results to ask for at once.
+fn page_limit(pid: ProviderId, kind: SearchKind) -> u32 {
+    let wanted = if kind == SearchKind::Tracks { 100 } else { 60 };
+    let most = pid.platform().and_then(|p| p.search_limit);
+    most.map_or(wanted, |most| most.min(wanted))
 }

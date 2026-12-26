@@ -2,13 +2,14 @@
 //! and response-code checking.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use md5::{Digest, Md5};
 use mono_core::SessionHealth;
+use mono_plugin::http::{Http, Request, Response};
+use mono_plugin::time::{Moment, sleep};
 use parking_lot::Mutex;
-use reqwest::header::{self, HeaderMap};
 use rust_i18n::t;
 use serde_json::Value;
 
@@ -43,8 +44,6 @@ const KEPT_COOKIES: [&str; 9] = [
 const WBI_TTL: Duration = Duration::from_secs(60 * 60);
 /// Cooldown preventing concurrent callers from repeatedly refreshing keys/buvid.
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
-/// Maximum size of a JSON API response body we will buffer into memory.
-const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum size of a subtitle JSON document we will buffer into memory.
 const MAX_SUBTITLE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -84,28 +83,20 @@ impl std::fmt::Debug for BilibiliApiError {
 impl std::error::Error for BilibiliApiError {}
 
 pub struct Client {
-    http: reqwest::Client,
+    http: Http,
     cookies: Mutex<BTreeMap<String, String>>,
-    buvid_fetched_at: Mutex<Option<Instant>>,
+    buvid_fetched_at: Mutex<Option<Moment>>,
     buvid_lock: tokio::sync::Mutex<()>,
     /// `(mixin key, fetched at)`.
-    wbi: Mutex<Option<(String, Instant)>>,
+    wbi: Mutex<Option<(String, Moment)>>,
     wbi_lock: tokio::sync::Mutex<()>,
     pub health: SessionHealth,
 }
 
 impl Client {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .gzip(true)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build()
-            .expect("http client");
         Self {
-            http,
+            http: Http::new(),
             cookies: Mutex::new(BTreeMap::new()),
             buvid_fetched_at: Mutex::new(None),
             buvid_lock: tokio::sync::Mutex::new(()),
@@ -156,9 +147,8 @@ impl Client {
             .join("; ")
     }
 
-    pub fn absorb_cookies(&self, headers: &HeaderMap) {
-        for value in headers.get_all(header::SET_COOKIE) {
-            let Ok(s) = value.to_str() else { continue };
+    pub fn absorb_cookies(&self, resp: &Response) {
+        for s in resp.header_all("set-cookie") {
             let Some((k, v)) = s.split(';').next().and_then(|kv| kv.split_once('=')) else {
                 continue;
             };
@@ -207,14 +197,11 @@ impl Client {
         {
             return Ok(());
         }
-        let resp = self
-            .http
-            .get(url)
-            .header(header::USER_AGENT, UA)
-            .header(header::REFERER, REFERER)
-            .send()
-            .await?;
-        let v = self.read_json(resp).await?;
+        let request = Request::get(url)
+            .header("user-agent", UA)
+            .header("referer", REFERER);
+        let resp = self.http.send(request).await?;
+        let v = self.read_json(resp)?;
         let Some(b3) = v["data"]["b_3"].as_str().filter(|s| !s.is_empty()) else {
             bail!("bilibili: missing buvid3 in finger/spi response");
         };
@@ -232,7 +219,7 @@ impl Client {
         }
         c.insert("b_nut".into(), (mono_core::now_ms() / 1000).to_string());
         drop(c);
-        *self.buvid_fetched_at.lock() = Some(Instant::now());
+        *self.buvid_fetched_at.lock() = Some(Moment::now());
         Ok(())
     }
 
@@ -266,7 +253,7 @@ impl Client {
             bail!("bilibili: missing wbi keys");
         }
         let key = mixin_key(&format!("{img}{sub}"));
-        *self.wbi.lock() = Some((key.clone(), Instant::now()));
+        *self.wbi.lock() = Some((key.clone(), Moment::now()));
         Ok(key)
     }
 
@@ -279,33 +266,23 @@ impl Client {
         } else {
             format!("{url}?{query}")
         };
-        let resp = self
-            .http
-            .get(&full)
-            .header(header::USER_AGENT, UA)
-            .header(header::REFERER, REFERER)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::COOKIE, self.cookie_header())
-            .send()
-            .await?;
-        self.read_json(resp).await
+        let request = Request::get(full)
+            .header("user-agent", UA)
+            .header("referer", REFERER)
+            .header("origin", ORIGIN)
+            .header("cookie", self.cookie_header());
+        let resp = self.http.send(request).await?;
+        self.read_json(resp)
     }
 
-    pub async fn read_json(&self, resp: reqwest::Response) -> Result<Value> {
-        self.absorb_cookies(resp.headers());
-        let status = resp.status();
-        let retry_after = resp
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let bytes = read_body_limited(resp, MAX_JSON_BYTES).await?;
-        let text = String::from_utf8_lossy(&bytes);
-        ensure_http_success(status, retry_after.as_deref(), &text)?;
-        serde_json::from_str(&text).with_context(|| {
+    pub fn read_json(&self, resp: Response) -> Result<Value> {
+        self.absorb_cookies(&resp);
+        ensure_http_success(&resp)?;
+        serde_json::from_slice(&resp.body).with_context(|| {
             format!(
-                "Bilibili returned non-JSON ({status}): {}",
-                truncate(&text)
+                "Bilibili returned non-JSON ({}): {}",
+                resp.status,
+                truncate(&resp.text())
             )
         })
     }
@@ -327,7 +304,7 @@ impl Client {
                     attempt + 1,
                     RISK_RETRY_DELAYS.len()
                 );
-                tokio::time::sleep(*delay).await;
+                sleep(*delay).await;
                 if attempt == 0 {
                     let _ = self.refresh_buvid().await;
                 }
@@ -383,7 +360,7 @@ impl Client {
                     risk_attempt + 1,
                     RISK_RETRY_DELAYS.len()
                 );
-                tokio::time::sleep(RISK_RETRY_DELAYS[risk_attempt]).await;
+                sleep(RISK_RETRY_DELAYS[risk_attempt]).await;
                 if risk_attempt == 0 {
                     let _ = self.refresh_buvid().await;
                 } else {
@@ -406,18 +383,14 @@ impl Client {
         }
         let mut body: Vec<(&str, String)> = form.to_vec();
         body.push(("csrf", csrf));
-        let resp = self
-            .http
-            .post(url)
-            .header(header::USER_AGENT, UA)
-            .header(header::REFERER, REFERER)
-            .header(header::ORIGIN, ORIGIN)
-            .header(header::COOKIE, self.cookie_header())
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(encode_query(&body))
-            .send()
-            .await?;
-        let v = self.read_json(resp).await?;
+        let request = Request::post(url, encode_query(&body))
+            .header("user-agent", UA)
+            .header("referer", REFERER)
+            .header("origin", ORIGIN)
+            .header("cookie", self.cookie_header())
+            .header("content-type", "application/x-www-form-urlencoded");
+        let resp = self.http.send(request).await?;
+        let v = self.read_json(resp)?;
         self.check(&v, url)?;
         Ok(v)
     }
@@ -425,26 +398,17 @@ impl Client {
     /// Fetch any JSON document (subtitle files live on a CDN without `code`).
     pub async fn get_json_plain(&self, url: &str) -> Result<Value> {
         validate_subtitle_url(url)?;
-        let resp = self
-            .http
-            .get(url)
-            .header(header::USER_AGENT, UA)
-            .header(header::REFERER, REFERER)
-            .send()
-            .await?;
-        let status = resp.status();
-        let retry_after = resp
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let bytes = read_body_limited(resp, MAX_SUBTITLE_BYTES).await?;
-        let text = String::from_utf8_lossy(&bytes);
-        ensure_http_success(status, retry_after.as_deref(), &text)?;
-        serde_json::from_str(&text).with_context(|| {
+        let request = Request::get(url)
+            .header("user-agent", UA)
+            .header("referer", REFERER)
+            .limit(MAX_SUBTITLE_BYTES);
+        let resp = self.http.send(request).await?;
+        ensure_http_success(&resp)?;
+        serde_json::from_slice(&resp.body).with_context(|| {
             format!(
-                "Bilibili subtitle returned non-JSON ({status}): {}",
-                truncate(&text)
+                "Bilibili subtitle returned non-JSON ({}): {}",
+                resp.status,
+                truncate(&resp.text())
             )
         })
     }
@@ -492,43 +456,24 @@ fn truncate(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
-fn ensure_http_success(
-    status: reqwest::StatusCode,
-    retry_after: Option<&str>,
-    body: &str,
-) -> Result<()> {
-    if status.is_success() {
+fn ensure_http_success(resp: &Response) -> Result<()> {
+    if resp.ok() {
         return Ok(());
     }
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        && let Some(ra) = retry_after
+    let (status, body) = (resp.status, resp.text());
+    if status == 429
+        && let Some(ra) = resp.header("retry-after")
     {
         bail!(
             "Bilibili HTTP error ({status}, retry-after: {ra}): {}",
-            truncate(body)
+            truncate(&body)
         );
     }
-    bail!("Bilibili HTTP error ({status}): {}", truncate(body));
-}
-
-async fn read_body_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        bail!("Bilibili response too large ({len} bytes, limit {max_bytes})");
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("Bilibili response exceeded {max_bytes} bytes limit");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+    bail!("Bilibili HTTP error ({status}): {}", truncate(&body));
 }
 
 pub(crate) fn validate_subtitle_url(raw: &str) -> Result<()> {
-    let parsed = reqwest::Url::parse(raw).context("invalid Bilibili subtitle URL")?;
+    let parsed = url::Url::parse(raw).context("invalid Bilibili subtitle URL")?;
     if parsed.scheme() != "https" {
         bail!("Bilibili subtitle URL must use https");
     }
@@ -646,7 +591,10 @@ mod tests {
     #[test]
     fn check_requires_integer_code_and_returns_typed_error() {
         let c = Client::new();
-        assert!(c.check(&serde_json::json!({}), "https://api.bilibili.com/x").is_err());
+        assert!(
+            c.check(&serde_json::json!({}), "https://api.bilibili.com/x")
+                .is_err()
+        );
         assert!(
             c.check(
                 &serde_json::json!({ "code": "0" }),
@@ -673,20 +621,13 @@ mod tests {
     #[test]
     fn cookies_clear_and_validate() {
         let c = Client::new();
-        let mut h = HeaderMap::new();
-        h.insert(
-            header::SET_COOKIE,
-            header::HeaderValue::from_static("SESSDATA=ok; Path=/"),
-        );
-        c.absorb_cookies(&h);
+        let set = |cookie: &str| Response {
+            headers: vec![("set-cookie".into(), cookie.into())],
+            ..Default::default()
+        };
+        c.absorb_cookies(&set("SESSDATA=ok; Path=/"));
         assert!(c.is_logged_in());
-
-        let mut del = HeaderMap::new();
-        del.insert(
-            header::SET_COOKIE,
-            header::HeaderValue::from_static("SESSDATA=deleted; Path=/"),
-        );
-        c.absorb_cookies(&del);
+        c.absorb_cookies(&set("SESSDATA=deleted; Path=/"));
         assert!(!c.is_logged_in());
 
         let mut empty = BTreeMap::new();
@@ -714,7 +655,10 @@ mod tests {
             "https://user:pass@aisubtitle.hdslb.com/sub.json",
             "file:///etc/passwd",
         ] {
-            assert!(validate_subtitle_url(bad).is_err(), "expected err for {bad}");
+            assert!(
+                validate_subtitle_url(bad).is_err(),
+                "expected err for {bad}"
+            );
         }
     }
 
@@ -757,7 +701,9 @@ mod tests {
         for _ in 0..4 {
             let c = c.clone();
             let u = url.clone();
-            tasks.push(tokio::spawn(async move { c.refresh_buvid_from(&u, false).await }));
+            tasks.push(tokio::spawn(async move {
+                c.refresh_buvid_from(&u, false).await
+            }));
         }
         for t in tasks {
             t.await.unwrap().unwrap();
@@ -803,13 +749,8 @@ mod tests {
             let _ = sock.write_all(head.as_bytes()).await;
             let _ = sock.write_all(&body).await;
         });
-        let resp = c
-            .http
-            .get(format!("http://{big_addr}/big"))
-            .send()
-            .await
-            .unwrap();
-        assert!(read_body_limited(resp, 128).await.is_err());
+        let request = Request::get(format!("http://{big_addr}/big")).limit(128);
+        assert!(c.http.send(request).await.is_err());
 
         // Non-2xx JSON body must fail.
         let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -826,13 +767,9 @@ mod tests {
             let _ = sock.write_all(head.as_bytes()).await;
             let _ = sock.write_all(body).await;
         });
-        let resp = c
-            .http
-            .get(format!("http://{err_addr}/429"))
-            .send()
-            .await
-            .unwrap();
-        let err = c.read_json(resp).await.unwrap_err().to_string();
+        let request = Request::get(format!("http://{err_addr}/429"));
+        let resp = c.http.send(request).await.unwrap();
+        let err = c.read_json(resp).unwrap_err().to_string();
         assert!(err.contains("429") && err.contains("retry-after: 3"));
     }
 }

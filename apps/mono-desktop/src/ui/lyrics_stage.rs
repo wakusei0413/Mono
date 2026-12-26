@@ -160,7 +160,6 @@ struct SharpCacheKey {
     show_rm: bool,
 }
 
-
 pub struct LyricsStage {
     font_system: FontSystem,
     swash: SwashCache,
@@ -258,9 +257,7 @@ impl LyricsStage {
     /// Best Apple Music-style font family installed on this system.
     #[allow(dead_code)]
     pub fn primary_font_family(&self) -> Option<&str> {
-        self.cjk_family
-            .as_deref()
-            .or(self.latin_family.as_deref())
+        self.cjk_family.as_deref().or(self.latin_family.as_deref())
     }
 
     pub fn clear_cache(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
@@ -475,7 +472,11 @@ impl LyricsStage {
                 Some(prev) if prev != ch_cjk && !ch.is_whitespace() => {
                     spans.push((
                         &text[span_start..idx],
-                        if prev { cjk_attrs.clone() } else { latin_attrs.clone() },
+                        if prev {
+                            cjk_attrs.clone()
+                        } else {
+                            latin_attrs.clone()
+                        },
                     ));
                     span_start = idx;
                     cur_is_cjk = Some(ch_cjk);
@@ -709,7 +710,8 @@ impl LyricsStage {
                 retired.push(old);
             }
         }
-        self.blur_cache.insert(cache_key, (arc.clone(), dip_w, dip_h));
+        self.blur_cache
+            .insert(cache_key, (arc.clone(), dip_w, dip_h));
         self.blur_order.push(cache_key);
         Some((arc, dip_w, dip_h, true))
     }
@@ -837,9 +839,8 @@ impl LyricsStage {
         };
 
         // Pack remaining secondary text (un-synced bg + romaji + translation) into 1 crisp texture.
-        let has_sub = (bg_sec.is_some() && line.bg_units.is_empty())
-            || rm_sec.is_some()
-            || tr_sec.is_some();
+        let has_sub =
+            (bg_sec.is_some() && line.bg_units.is_empty()) || rm_sec.is_some() || tr_sec.is_some();
         let sub_tex = if has_sub {
             let pad_px = SHARP_PAD_DIP * crisp_scale;
             let w = ((vocal_max_w * crisp_scale + pad_px * 2.0).ceil() as u32).clamp(16, 4096);
@@ -1210,7 +1211,9 @@ fn blit_section_alpha(
                 let ux = dx as usize;
                 let uy = dy as usize;
                 *bounds = Some(match *bounds {
-                    Some((x0, y0, x1, y1)) => (x0.min(ux), y0.min(uy), x1.max(ux + 1), y1.max(uy + 1)),
+                    Some((x0, y0, x1, y1)) => {
+                        (x0.min(ux), y0.min(uy), x1.max(ux + 1), y1.max(uy + 1))
+                    }
                     None => (ux, uy, ux + 1, uy + 1),
                 });
             }

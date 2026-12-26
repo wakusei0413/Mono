@@ -15,6 +15,7 @@ mono-audio.workspace = true
 mono-contract.workspace = true
 mono-core.workspace = true
 mono-fx.workspace = true
+mono-provider-local.workspace = true
 mono-runtime.workspace = true
 log.workspace = true
 qrcode = { version = "0.14", default-features = false }

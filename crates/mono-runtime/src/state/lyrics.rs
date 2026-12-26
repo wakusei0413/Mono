@@ -100,7 +100,7 @@ impl AppState {
                 },
             );
         }
-        if track.key.provider != ProviderId::Local
+        if track.key.provider != ProviderId::LOCAL
             && let Some(cached) = self.db.load_lyrics(track.key.provider, track.id())
             && !cached.lyrics.is_empty()
         {
@@ -115,6 +115,7 @@ impl AppState {
             return;
         }
         let id = track.id().to_string();
+        let platform = track.key.provider.platform();
         let track_for_upgrade = track.clone();
         self.io(
             cx,
@@ -125,16 +126,11 @@ impl AppState {
                 }
                 match res {
                     Ok(l) => {
-                        if l.is_empty()
-                            && matches!(
-                                track_for_upgrade.key.provider,
-                                ProviderId::Bilibili | ProviderId::Spotify | ProviderId::AppleMusic
-                            )
-                        {
+                        if l.is_empty() && platform.is_some_and(|p| p.borrows_lyrics) {
                             this.load_fallback_lyrics(token, track_for_upgrade, cx);
                             return;
                         }
-                        if !l.is_empty() && track_for_upgrade.key.provider != ProviderId::Local {
+                        if !l.is_empty() && track_for_upgrade.key.provider != ProviderId::LOCAL {
                             let _ = this.db.save_lyrics(
                                 track_for_upgrade.key.provider,
                                 track_for_upgrade.id(),
@@ -143,17 +139,14 @@ impl AppState {
                         }
                         let should_upgrade = !l.has_word_timing()
                             && l.lines.len() >= 3
-                            && track_for_upgrade.key.provider != ProviderId::Bilibili;
+                            && !platform.is_some_and(|p| p.lyrics_are_subtitles);
                         this.set_lyrics(l.clone());
                         if should_upgrade {
                             this.maybe_upgrade_word_lyrics(token, track_for_upgrade, l, cx);
                         }
                     }
                     Err(e) if is_unsupported(&e) => {
-                        if matches!(
-                            track_for_upgrade.key.provider,
-                            ProviderId::Spotify | ProviderId::AppleMusic
-                        ) {
+                        if platform.is_some_and(|p| p.borrows_lyrics) {
                             this.load_fallback_lyrics(token, track_for_upgrade, cx);
                         } else {
                             this.set_lyrics(Lyrics::default());
@@ -173,8 +166,7 @@ impl AppState {
     /// that has them and only accept a confident match (same title, and the
     /// same artist or a duration within two seconds).
     fn load_fallback_lyrics(&mut self, token: u64, track: Track, cx: &mut Events) {
-        let candidates: Vec<Arc<dyn MusicProvider>> = [ProviderId::QqMusic, ProviderId::NetEase]
-            .into_iter()
+        let candidates: Vec<Arc<dyn MusicProvider>> = lyrics_lenders()
             .filter(|pid| *pid != track.key.provider)
             .filter_map(|pid| self.provider(pid))
             .filter(|p| p.capabilities().has(Capability::Lyrics))
@@ -215,7 +207,7 @@ impl AppState {
                     return;
                 }
                 let lyrics = res.unwrap_or_default();
-                if !lyrics.is_empty() && track_provider != ProviderId::Local {
+                if !lyrics.is_empty() && track_provider != ProviderId::LOCAL {
                     let _ = this.db.save_lyrics(track_provider, &track_id, &lyrics);
                 }
                 this.set_lyrics(lyrics);
@@ -235,7 +227,7 @@ impl AppState {
         cx: &mut Events,
     ) {
         let mut candidates: Vec<Arc<dyn MusicProvider>> = Vec::new();
-        for pid in [ProviderId::QqMusic, ProviderId::NetEase] {
+        for pid in lyrics_lenders() {
             if pid == track.key.provider {
                 continue;
             }
@@ -295,7 +287,7 @@ impl AppState {
                         "upgraded lyrics to word-by-word ({} lines)",
                         upgraded.lines.len()
                     );
-                    if track_provider != ProviderId::Local {
+                    if track_provider != ProviderId::LOCAL {
                         let _ = this.db.save_lyrics(track_provider, &track_id, &upgraded);
                     }
                     this.set_lyrics(upgraded);
@@ -304,6 +296,12 @@ impl AppState {
             },
         );
     }
+}
+
+/// Platforms whose lyrics may be used for the same song on another one.
+fn lyrics_lenders() -> impl Iterator<Item = ProviderId> {
+    let all = crate::online::platforms().into_iter();
+    all.filter(|id| id.platform().is_some_and(|p| p.lends_lyrics))
 }
 
 // Prefer explicit labels, then find repeated three-line phrases.

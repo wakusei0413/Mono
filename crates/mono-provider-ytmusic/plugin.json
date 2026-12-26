@@ -1,0 +1,13 @@
+{
+  "id": "ytmusic",
+  "name": {
+    "zh-CN": "YouTube Music",
+    "en": "YouTube Music"
+  },
+  "description": {
+    "zh-CN": "网页登录 Google 账号，同步播放列表与推荐（国内访问需开启代理）",
+    "en": "Sign in with Google on the web to sync playlists and recommendations (a proxy may be needed in mainland China)"
+  },
+  "color": "#ff0000",
+  "icon": "<svg viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'><path fill='currentColor' fill-rule='evenodd' d='M12 0C5.373 0 0 5.373 0 12s5.373 12 12 12 12-5.373 12-12S18.627 0 12 0zm0 4.8a7.2 7.2 0 1 0 0 14.4 7.2 7.2 0 0 0 0-14.4zm0 1.2a6 6 0 1 1 0 12 6 6 0 0 1 0-12zm-2.2 2.8v6.4L15.6 12 9.8 8.8z'/></svg>"
+}

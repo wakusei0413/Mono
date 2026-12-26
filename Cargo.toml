@@ -8,6 +8,8 @@ members = [
     "crates/mono-ffi",
     "crates/mono-bindgen",
     "crates/mono-core",
+    "crates/mono-plugin",
+    "crates/mono-plugin-host",
     "crates/mono-audio",
     "crates/mono-provider-netease",
     "crates/mono-provider-qqmusic",
@@ -22,7 +24,7 @@ default-members = ["apps/mono-desktop"]
 
 [workspace.package]
 license = "MPL-2.0"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 
@@ -31,6 +33,8 @@ mono-contract = { path = "crates/mono-contract" }
 mono-fx = { path = "crates/mono-fx" }
 mono-runtime = { path = "crates/mono-runtime" }
 mono-core = { path = "crates/mono-core" }
+mono-plugin = { path = "crates/mono-plugin" }
+mono-plugin-host = { path = "crates/mono-plugin-host" }
 mono-audio = { path = "crates/mono-audio" }
 mono-provider-netease = { path = "crates/mono-provider-netease" }
 mono-provider-qqmusic = { path = "crates/mono-provider-qqmusic" }
@@ -70,12 +74,21 @@ incremental = true
 opt-level = 2
 debug = 0
 
-# Phone builds: optimized, but quick to link (scripts in apps/mono-android).
+# Phone builds: optimized, but quick to link (called by apps/mono-mobile/modules/mono-native).
 [profile.android]
 inherits = "release"
 lto = false
 incremental = true
 strip = "debuginfo"
+
+# Platform plugins (WebAssembly), built by crates/mono-plugin-host/build.rs.
+[profile.plugin]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
 
 [profile.release]
 opt-level = 3

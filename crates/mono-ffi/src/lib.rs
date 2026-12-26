@@ -16,11 +16,14 @@ mod models;
 mod pages;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
-use mono_core::{MusicProvider, PlayMode, ProviderId, SearchResults, Track};
+use mono_audio::OutputMode;
+use mono_core::{MusicProvider, PlayMode, PlayQueue, ProviderId, SearchKind, SearchResults, Track};
+use mono_runtime::preferences::Language;
 use mono_runtime::state::{AppEvent, AppState, Events, Route, SleepTimer};
 
 pub use login::{LoginState, QrCode};
@@ -33,8 +36,9 @@ uniffi::setup_scaffolding!();
 const ACTIVE_TICK: Duration = Duration::from_millis(100);
 /// Poll interval while nothing plays; finished I/O wakes the thread earlier.
 const IDLE_TICK: Duration = Duration::from_millis(1000);
-/// Position error (against steady playback) that is worth reporting.
-const POSITION_DRIFT_MS: i64 = 400;
+/// Position error (against steady playback) that is worth reporting: the
+/// lyrics would visibly miss the voice.
+const POSITION_DRIFT_MS: i64 = 20;
 
 type Job = Box<dyn FnOnce(&mut Session, &mut Events) + Send>;
 
@@ -55,7 +59,7 @@ pub trait CoreListener: Send + Sync {
     fn on_page(&self, page: PageState);
     fn on_home(&self, home: HomeState);
     fn on_library(&self, library: LibraryState);
-    /// Ids of every liked song.
+    /// The `like_key` of every liked song.
     fn on_liked(&self, ids: Vec<String>);
     fn on_charts(&self, charts: ChartsState);
     fn on_search(&self, search: SearchState);
@@ -63,19 +67,27 @@ pub trait CoreListener: Send + Sync {
     fn on_suggestions(&self, keyword: String, items: Vec<String>);
     fn on_queue(&self, tracks: Vec<TrackItem>, index: u32);
     fn on_lyrics(&self, lyrics: LyricsState);
+    /// Of the current song, in order; most have none.
+    fn on_chapters(&self, chapters: Vec<ChapterItem>);
     fn on_comments(&self, comments: CommentsState);
     fn on_settings(&self, settings: SettingsState);
-    /// The signed-in NetEase account, `None` when signed out.
-    fn on_account(&self, user: Option<UserItem>);
+    /// Every platform of the app, and the key of the one that fills the home,
+    /// charts and library pages.
+    fn on_accounts(&self, accounts: Vec<AccountItem>, source: String);
     fn on_login(&self, state: LoginState);
-    /// NetEase rejected the saved session: ask to sign in again.
-    fn on_session_expired(&self);
+    fn on_local(&self, local: LocalState);
     fn on_message(&self, text: String, is_error: bool);
 }
 
 #[uniffi::export(with_foreign)]
 pub trait CacheSizeListener: Send + Sync {
     fn on_cache_size(&self, bytes: u64);
+}
+
+#[uniffi::export(with_foreign)]
+pub trait FileDetailsListener: Send + Sync {
+    /// `None` when the file is not in the library.
+    fn on_details(&self, details: Option<FileDetails>);
 }
 
 #[derive(uniffi::Object)]
@@ -106,9 +118,54 @@ impl MonoCore {
         self.run(move |s, cx| s.open(route, cx));
     }
 
+    /// The next batch of the home feed.
+    pub fn load_more_home(&self) {
+        self.run(|s, cx| s.app.load_more_home(cx));
+    }
+
     /// Reload the open page from the server.
     pub fn refresh(&self) {
         self.run(|s, cx| s.app.refresh(cx));
+    }
+
+    /// Show the charts of another platform.
+    pub fn set_chart_source(&self, provider: String) {
+        self.run(move |s, cx| {
+            let pid = provider_of(&provider);
+            s.charts_of = Some(pid);
+            s.app.select_chart_provider(pid, cx);
+            s.publish_pages();
+        });
+    }
+
+    /// Search one platform, or all of them.
+    pub fn set_search_source(&self, provider: Option<String>) {
+        self.run(move |s, cx| match provider {
+            Some(provider) => s.app.set_search_provider(provider_of(&provider), cx),
+            None => s.app.set_search_all(cx),
+        });
+    }
+
+    /// Queue the results of the platform that `track` is from and start with it.
+    pub fn play_search_result(&self, keyword: String, track: TrackItem) {
+        self.run(move |s, cx| {
+            let pid = provider_of(&track.provider);
+            let page = s.app.search_result_for(pid, &keyword, SearchKind::Tracks);
+            if let Some(SearchResults::Tracks(tracks)) = page.ready().map(|p| &p.results)
+                && let Some(start) = tracks.iter().position(|t| t.id() == track.id)
+            {
+                s.app.play_list(tracks, start, cx);
+            }
+        });
+    }
+
+    pub fn load_more_page(&self, route: PageRoute) {
+        self.run(move |s, cx| {
+            if let PageRoute::Artist { provider, id } = route {
+                s.app
+                    .load_more_artist_tracks(provider_of(&provider), id, cx);
+            }
+        });
     }
 
     pub fn set_search_tab(&self, tab: SearchTab) {
@@ -117,9 +174,12 @@ impl MonoCore {
 
     pub fn load_more_search(&self) {
         self.run(|s, cx| {
-            if let Route::Search(keyword) = s.app.route.clone() {
+            if let Route::Search(keyword) = s.app.route.clone()
+                && !s.app.searching_all()
+            {
                 let kind = s.app.search_kind;
-                s.app.load_more_search(SOURCE, keyword, kind, cx);
+                let source = s.app.search_provider;
+                s.app.load_more_search(source, keyword, kind, cx);
             }
         });
     }
@@ -145,6 +205,19 @@ impl MonoCore {
             if let Some(start) = start {
                 s.app.play_list(&tracks, start, cx);
             }
+        });
+    }
+
+    /// Queue the songs of a loaded page in another order: `order` lists their
+    /// places on the page, `start` is a place in `order`.
+    pub fn play_page_in_order(&self, route: PageRoute, order: Vec<u32>, start: u32) {
+        self.run(move |s, cx| {
+            let tracks = s.tracks_of(&route);
+            let sorted: Vec<Track> = order
+                .iter()
+                .filter_map(|at| tracks.get(*at as usize).cloned())
+                .collect();
+            s.app.play_list(&sorted, start as usize, cx);
         });
     }
 
@@ -188,8 +261,28 @@ impl MonoCore {
         self.run(move |s, cx| s.app.remove_from_queue(index as usize, cx));
     }
 
+    pub fn move_in_queue(&self, from: u32, to: u32) {
+        self.run(move |s, cx| s.app.move_in_queue(from as usize, to as usize, cx));
+    }
+
     pub fn clear_queue(&self) {
-        self.run(|s, cx| s.app.clear_queue(cx));
+        self.run(|s, cx| {
+            s.cleared = Some((
+                s.app.queue.clone(),
+                s.app.playhead().position,
+                s.app.is_playing(),
+            ));
+            s.app.clear_queue(cx);
+        });
+    }
+
+    /// Bring back what `clear_queue` dropped last.
+    pub fn undo_clear_queue(&self) {
+        self.run(|s, cx| {
+            if let Some((queue, at, playing)) = s.cleared.take() {
+                s.app.restore_queue(queue, at, playing, cx);
+            }
+        });
     }
 
     pub fn toggle_like(&self, track: TrackItem) {
@@ -207,22 +300,67 @@ impl MonoCore {
 
     pub fn add_to_playlist(&self, playlist_id: String, track: TrackItem) {
         self.run(move |s, cx| {
+            let track = Track::from(track);
             s.app
-                .add_track_to_playlist(SOURCE, playlist_id, track.into(), cx)
+                .add_track_to_playlist(track.key.provider, playlist_id, track, cx)
         });
     }
 
-    pub fn remove_from_playlist(&self, playlist_id: String, track_id: String) {
+    pub fn remove_from_playlist(&self, provider: String, playlist_id: String, track_id: String) {
         self.run(move |s, cx| {
             s.app
-                .remove_track_from_playlist(SOURCE, playlist_id, track_id, cx)
+                .remove_track_from_playlist(provider_of(&provider), playlist_id, track_id, cx)
         });
     }
 
-    pub fn create_playlist(&self, name: String, track: Option<TrackItem>) {
+    pub fn create_playlist(&self, provider: String, name: String, track: Option<TrackItem>) {
         self.run(move |s, cx| {
             s.app
-                .create_playlist(SOURCE, name, track.map(Track::from), cx);
+                .create_playlist(provider_of(&provider), name, track.map(Track::from), cx);
+        });
+    }
+
+    /// Create a playlist of Mono itself, which can mix platforms.
+    pub fn create_hybrid(&self, name: String, track: Option<TrackItem>) {
+        self.run(move |s, cx| {
+            s.app
+                .create_hybrid_playlist(name, track.map(Track::from), cx);
+        });
+    }
+
+    pub fn add_to_hybrid(&self, id: String, track: TrackItem) {
+        self.run(move |s, cx| s.app.add_track_to_hybrid_playlist(id, track.into(), cx));
+    }
+
+    pub fn remove_from_hybrid(&self, id: String, track: TrackItem) {
+        self.run(move |s, cx| {
+            s.app
+                .remove_track_from_hybrid_playlist(id, Track::from(track).key, cx)
+        });
+    }
+
+    /// Rename an `editable` page.
+    pub fn rename_playlist(&self, route: PageRoute, name: String) {
+        self.run(move |s, cx| match route {
+            PageRoute::Hybrid { id } => s.app.rename_hybrid_playlist(id, name, cx),
+            PageRoute::Playlist { id, .. } => {
+                if let Err(e) = s.app.rename_local_playlist(id, name, cx) {
+                    s.listener.on_message(e.to_string(), true);
+                }
+            }
+            _ => {}
+        });
+    }
+
+    /// Delete an `editable` page, which the app has left already.
+    pub fn delete_playlist(&self, route: PageRoute) {
+        self.run(move |s, cx| {
+            s.forget(&route);
+            match route {
+                PageRoute::Hybrid { id } => s.app.delete_hybrid_playlist(id, cx),
+                PageRoute::Playlist { id, .. } => s.app.delete_local_playlist(id, cx),
+                _ => {}
+            }
         });
     }
 
@@ -260,8 +398,143 @@ impl MonoCore {
         self.run(move |s, cx| s.app.set_quality(quality.into(), cx));
     }
 
+    pub fn set_motion(&self, on: bool) {
+        self.run(move |s, cx| s.app.set_motion(on, cx));
+    }
+
+    pub fn set_visual_effects(&self, on: bool) {
+        self.run(move |s, cx| s.app.set_visual_effects(on, cx));
+    }
+
     pub fn set_autoplay(&self, on: bool) {
         self.run(move |s, cx| s.app.set_autoplay(on, cx));
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        self.steer(move |s, cx| s.app.set_speed(speed, cx));
+    }
+
+    pub fn set_crossfade_ms(&self, ms: u32) {
+        self.run(move |s, cx| s.app.set_crossfade_ms(ms, cx));
+    }
+
+    pub fn set_loudness(&self, loudness: Loudness) {
+        self.run(move |s, cx| s.app.set_replay_gain_mode(loudness.into(), cx));
+    }
+
+    pub fn set_eq_enabled(&self, on: bool) {
+        self.run(move |s, cx| s.app.set_eq_enabled(on, cx));
+    }
+
+    pub fn set_eq_preamp(&self, db: f32) {
+        self.run(move |s, cx| s.app.set_eq_preamp(db, cx));
+    }
+
+    pub fn set_eq_band(&self, index: u32, db: f32) {
+        self.run(move |s, cx| s.app.set_eq_band_gain(index as usize, db, cx));
+    }
+
+    /// One of [`eq_presets`], turned on.
+    pub fn apply_eq_preset(&self, id: String) {
+        self.run(move |s, cx| {
+            s.app.apply_eq_preset(&id, cx);
+            s.app.set_eq_enabled(true, cx);
+        });
+    }
+
+    /// Take over a headphone correction of AutoEQ or Equalizer APO.
+    pub fn import_eq(&self, text: String) {
+        self.run(move |s, cx| {
+            if let Err(e) = s.app.import_autoeq(&text, cx) {
+                s.listener.on_message(e, true);
+            }
+        });
+    }
+
+    /// Remember an equalizer for every output and switch with it.
+    pub fn set_eq_per_device(&self, on: bool) {
+        self.run(move |s, cx| s.app.set_auto_switch_device_eq(on, cx));
+    }
+
+    /// The device that plays music now, as the system calls it.
+    pub fn set_output_name(&self, name: Option<String>) {
+        self.run(move |s, cx| s.app.set_output_name(name, cx));
+    }
+
+    pub fn set_prefer_local(&self, on: bool) {
+        self.run(move |s, cx| s.app.set_prefer_local_lossless(on, cx));
+    }
+
+    /// Leave the file on the phone that plays instead of the online song.
+    pub fn play_online(&self) {
+        self.run(|s, cx| s.app.play_original_online_stream(cx));
+    }
+
+    /// `auto`, `zh-CN` or `en`.
+    pub fn set_language(&self, key: String) {
+        self.run(move |s, cx| {
+            if let Some(language) = Language::ALL.into_iter().find(|l| l.key() == key) {
+                s.app.set_language(language, cx);
+            }
+        });
+    }
+
+    /// Hand a USB DAC to Mono alone, at each track's own sample rate.
+    pub fn set_exclusive(&self, on: bool) {
+        self.run(move |s, _| s.set_exclusive(on));
+    }
+
+    /// A USB DAC was plugged in or is gone.
+    pub fn outputs_changed(&self) {
+        self.run(|s, _| {
+            if s.app.settings.output_mode.is_exclusive() {
+                s.set_exclusive(true);
+            }
+        });
+    }
+
+    /// Switch to another saved account of a platform.
+    pub fn switch_profile(&self, provider: String, id: String) {
+        self.run(move |s, cx| s.app.switch_profile(provider_of(&provider), &id, cx));
+    }
+
+    /// Forget a saved account; the active one is signed out.
+    pub fn remove_profile(&self, provider: String, id: String) {
+        self.run(move |s, cx| s.app.remove_profile(provider_of(&provider), &id, cx));
+    }
+
+    /// The folders on the phone whose music belongs to the library.
+    pub fn set_local_folders(&self, folders: Vec<String>) {
+        self.run(move |s, _| {
+            let wanted: Vec<PathBuf> = folders.into_iter().map(PathBuf::from).collect();
+            // The page shows the outcome; the announcements are for the desktop.
+            let mut quiet = Events::default();
+            for old in s.app.local_folders.clone() {
+                if !wanted.contains(&old) {
+                    s.app.remove_local_folder(old, &mut quiet);
+                }
+            }
+            let known = s.app.local_folders.clone();
+            let new = wanted.into_iter().filter(|f| !known.contains(f)).collect();
+            s.app.add_local_folders(new, &mut quiet);
+            s.rescan = true;
+        });
+    }
+
+    /// Measure the songs whose files do not tell how loud they are.
+    pub fn scan_loudness(&self) {
+        self.run(|s, cx| s.app.scan_local_loudness(cx));
+    }
+
+    /// What is known about a song file, sent to `listener`.
+    pub fn read_file_details(&self, track_id: String, listener: Arc<dyn FileDetailsListener>) {
+        self.run(move |s, _| {
+            listener.on_details(s.app.local_track_details(&track_id).map(FileDetails::from))
+        });
+    }
+
+    pub fn rescan_local(&self) {
+        self.run(|s, _| s.rescan = true);
     }
 
     /// Stop the music after `minutes`; 0 turns the timer off.
@@ -293,11 +566,11 @@ impl MonoCore {
     }
 
     pub fn play(&self) {
-        self.run(|s, cx| s.app.play(cx));
+        self.steer(|s, cx| s.app.play(cx));
     }
 
     pub fn pause(&self) {
-        self.run(|s, cx| s.app.pause(cx));
+        self.steer(|s, cx| s.app.pause(cx));
     }
 
     pub fn next(&self) {
@@ -309,7 +582,7 @@ impl MonoCore {
     }
 
     pub fn seek(&self, position_ms: u64) {
-        self.run(move |s, cx| s.app.seek(Duration::from_millis(position_ms), cx));
+        self.steer(move |s, cx| s.app.seek(Duration::from_millis(position_ms), cx));
     }
 
     pub fn set_repeat_mode(&self, mode: RepeatMode) {
@@ -322,11 +595,18 @@ impl MonoCore {
     }
 }
 
-pub(crate) const SOURCE: ProviderId = ProviderId::NetEase;
-
 impl MonoCore {
     fn run(&self, job: impl FnOnce(&mut Session, &mut Events) + Send + 'static) {
         let _ = self.tx.send(Message::Run(Box::new(job)));
+    }
+
+    /// The app already shows the outcome: answer with the real state, even if
+    /// that is the one sent last.
+    fn steer(&self, job: impl FnOnce(&mut Session, &mut Events) + Send + 'static) {
+        self.run(move |s, cx| {
+            job(s, cx);
+            s.sent_player = None;
+        });
     }
 }
 
@@ -340,8 +620,14 @@ struct Session {
     app: AppState,
     listener: Arc<dyn CoreListener>,
     sent_player: Option<(PlayerState, Instant)>,
+    /// The queue cleared last, its position and whether it was playing.
+    cleared: Option<(PlayQueue, Duration, bool)>,
     sent: pages::Sent,
-    sent_user: Option<UserItem>,
+    sent_accounts: Option<(Vec<AccountItem>, ProviderId)>,
+    /// The platform chosen on the charts page; the lead platform otherwise.
+    charts_of: Option<ProviderId>,
+    /// The folders changed or may have: look again once the running scan is done.
+    rescan: bool,
     tx: Sender<Message>,
     login: login::Login,
     /// `verify_login` runs; its error or the new account ends the sign-in.
@@ -363,8 +649,11 @@ fn run(rx: mpsc::Receiver<Message>, waker: Sender<Message>, listener: Arc<dyn Co
             app,
             listener,
             sent_player: None,
+            cleared: None,
             sent: Default::default(),
-            sent_user: None,
+            sent_accounts: None,
+            charts_of: None,
+            rescan: false,
             tx,
             login: Default::default(),
             verifying: None,
@@ -383,6 +672,10 @@ fn run(rx: mpsc::Receiver<Message>, waker: Sender<Message>, listener: Arc<dyn Co
                 Ok(Message::Quit) | Err(RecvTimeoutError::Disconnected) => break,
             }
             session.app.pump(None, &mut cx);
+            if session.rescan && !session.app.local_scanning {
+                session.rescan = false;
+                session.app.rescan_local(&mut cx);
+            }
             session.publish(cx);
         }
         session.app.prepare_for_quit();
@@ -394,6 +687,16 @@ fn run(rx: mpsc::Receiver<Message>, waker: Sender<Message>, listener: Arc<dyn Co
 }
 
 impl Session {
+    fn set_exclusive(&mut self, on: bool) {
+        let mode = if on {
+            OutputMode::WasapiExclusive
+        } else {
+            OutputMode::Shared
+        };
+        // What it announces is about Windows; the settings show the real state.
+        self.app.set_output_mode(mode, &mut Events::default());
+    }
+
     fn publish(&mut self, events: Events) {
         for event in events.messages {
             match event {
@@ -409,10 +712,7 @@ impl Session {
                     Some(client) => self.set_login(login::failed(client.as_ref(), error)),
                     None => self.listener.on_message(error, true),
                 },
-                AppEvent::SessionExpired(id) => {
-                    log::warn!("{} session expired", id.key());
-                    self.listener.on_session_expired();
-                }
+                AppEvent::SessionExpired(id) => log::warn!("{} session expired", id.key()),
                 // The app navigates by itself and has no updater yet.
                 AppEvent::Navigated | AppEvent::LanguageChanged | AppEvent::QuitForUpdate => {}
             }
@@ -421,16 +721,20 @@ impl Session {
             self.publish_account();
             self.publish_player();
             self.publish_pages();
+        } else {
+            // The output opens in its own time and tells nobody.
+            self.publish_settings();
         }
     }
 
     fn publish_account(&mut self) {
-        let user = UserItem::of(&self.app);
-        if user == self.sent_user {
+        let now = (self.accounts(), self.app.primary());
+        if self.sent_accounts.as_ref() == Some(&now) {
             return;
         }
-        self.listener.on_account(user.clone());
-        self.sent_user = user;
+        self.listener
+            .on_accounts(now.0.clone(), now.1.key().to_string());
+        self.sent_accounts = Some(now);
         self.reload_search();
     }
 
@@ -438,21 +742,19 @@ impl Session {
     fn reload_search(&mut self) {
         if let Route::Search(keyword) = self.app.route.clone() {
             let kind = self.app.search_kind;
-            self.app
-                .load_search_from(SOURCE, keyword, kind, false, &mut Events::default());
+            for pid in self.searched() {
+                self.app.load_search_from(
+                    pid,
+                    keyword.clone(),
+                    kind,
+                    false,
+                    &mut Events::default(),
+                );
+            }
         }
     }
 
     fn tracks_of(&self, route: &PageRoute) -> Vec<Track> {
-        if let PageRoute::Search { keyword } = route {
-            let page = self
-                .app
-                .search_result_for(SOURCE, keyword, mono_core::SearchKind::Tracks);
-            return match page.ready().map(|p| &p.results) {
-                Some(SearchResults::Tracks(tracks)) => tracks.clone(),
-                _ => Vec::new(),
-            };
-        }
         self.shown_page(route)
             .map(|(_, page)| page.tracks.to_vec())
             .unwrap_or_default()
@@ -469,6 +771,18 @@ impl Session {
         self.listener.on_player(now.clone());
         self.sent_player = Some((now, at));
     }
+}
+
+/// Each text in pinyin: in full, a line break, then its initials.
+#[uniffi::export]
+pub fn pinyin(texts: Vec<String>) -> Vec<String> {
+    texts
+        .iter()
+        .map(|text| {
+            let (full, initials) = mono_core::pinyin_keys(text);
+            format!("{full}\n{initials}")
+        })
+        .collect()
 }
 
 /// `url` resized by the platform's image CDN to about `px` physical pixels.
@@ -541,7 +855,9 @@ mod tests {
             track: None,
             state: PlayState::Playing,
             position_ms: 1_000,
+            starts_in_ms: 0,
             duration_ms: 60_000,
+            speed: 1.0,
             repeat_mode: RepeatMode::All,
             queue_index: 0,
             queue_len: 1,
@@ -552,6 +868,18 @@ mod tests {
         let mut now = sent.clone();
         now.position_ms = 6_100;
         assert!(!now.differs_from(&sent, Duration::from_secs(5), 400));
+        // Sound that is still on its way is no news once its start was reported.
+        let mut waiting = sent.clone();
+        waiting.starts_in_ms = 300;
+        now.position_ms = 5_800;
+        assert!(!now.differs_from(&waiting, Duration::from_millis(5_100), 20));
+        assert!(now.differs_from(&sent, Duration::from_millis(5_100), 20));
+        // Faster playback is steady too.
+        let mut fast = sent.clone();
+        fast.speed = 1.5;
+        let mut later = fast.clone();
+        later.position_ms = 7_000;
+        assert!(!later.differs_from(&fast, Duration::from_secs(4), 20));
         now.position_ms = 30_000;
         assert!(now.differs_from(&sent, Duration::from_secs(5), 400));
         let mut paused = sent.clone();

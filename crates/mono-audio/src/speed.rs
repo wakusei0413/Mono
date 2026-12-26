@@ -144,8 +144,10 @@ impl Clock {
     }
 
     fn set_position(&self, d: Duration) {
-        self.pos_us
-            .store(d.as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        self.pos_us.store(
+            d.as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
     }
 }
 

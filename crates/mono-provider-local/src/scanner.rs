@@ -291,7 +291,7 @@ pub(crate) fn scan_files(
             results.push(ScannedTrack {
                 track: Track {
                     key: TrackKey {
-                        provider: ProviderId::Local,
+                        provider: ProviderId::LOCAL,
                         id,
                     },
                     name: ct.title,
@@ -673,7 +673,7 @@ fn scan_single_file(
     Some(ScannedTrack {
         track: Track {
             key: TrackKey {
-                provider: ProviderId::Local,
+                provider: ProviderId::LOCAL,
                 id: track_id(path, None),
             },
             name,

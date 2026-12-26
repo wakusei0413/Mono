@@ -525,7 +525,6 @@ impl LazySlot {
     }
 
     /// Override the viewport overscan margin.
-    #[allow(dead_code)]
     pub fn overscan(mut self, overscan: Pixels) -> Self {
         self.overscan = overscan;
         self

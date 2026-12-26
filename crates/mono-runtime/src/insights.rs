@@ -25,6 +25,7 @@ fn track(t: &Track) -> Value {
 }
 
 fn provider(key: &str) -> Result<ProviderId> {
+    crate::online::init();
     ProviderId::from_enabled_key(key).context("unknown provider; use local or a key from providers")
 }
 
@@ -95,7 +96,7 @@ pub(crate) fn read_db(
                     .context("unknown hybrid playlist")?;
                 data["updated_at_ms"] = json!(list.updated_at_ms);
                 items.extend(list.tracks.iter().map(track));
-            } else if provider(key)? == ProviderId::Local {
+            } else if provider(key)? == ProviderId::LOCAL {
                 let list = db
                     .local_playlists()
                     .into_iter()
@@ -116,12 +117,12 @@ pub(crate) fn read_db(
         }
         _ => {
             let mut sources = Vec::new();
-            for p in ProviderId::ENABLED
+            for p in ProviderId::all_enabled()
                 .into_iter()
                 .filter(|p| filter.is_none_or(|f| f == *p))
             {
                 let key = p.key();
-                if p == ProviderId::Local {
+                if p == ProviderId::LOCAL {
                     match query {
                         Query::Likes => items.extend(local_tracks(db, db.local_liked_ids())),
                         Query::Playlists => {
@@ -160,7 +161,7 @@ pub(crate) fn read_db(
                         let mut matched_like_keys = HashSet::new();
                         if let Some((page, _)) = cached {
                             for t in page.tracks {
-                                let lk = like_match_key(p, t.id());
+                                let lk = p.like_key(t.id());
                                 if t.key.provider == p
                                     && remaining.as_ref().is_none_or(|ids| ids.contains(lk))
                                 {
@@ -177,9 +178,7 @@ pub(crate) fn read_db(
                             if !ids.is_empty() {
                                 let mut known = HashMap::new();
                                 for (t, _, _) in db.history_entries(Some(p))? {
-                                    known
-                                        .entry(like_match_key(p, t.id()).to_owned())
-                                        .or_insert(t);
+                                    known.entry(p.like_key(t.id()).to_owned()).or_insert(t);
                                 }
                                 let mut ids: Vec<_> = ids.into_iter().collect();
                                 ids.sort();
@@ -220,14 +219,6 @@ pub(crate) fn read_db(
     Ok(data)
 }
 
-fn like_match_key(provider: ProviderId, track_id: &str) -> &str {
-    if provider == ProviderId::Bilibili {
-        track_id.split(':').next().unwrap_or(track_id)
-    } else {
-        track_id
-    }
-}
-
 fn local_tracks(db: &Database, ids: Vec<String>) -> Vec<Value> {
     if ids.is_empty() {
         return Vec::new();
@@ -264,13 +255,17 @@ mod tests {
             creator: None,
             is_liked: true,
         }];
-        db.save_collection(ProviderId::Bilibili, "playlists", &playlists)
+        db.save_collection(ProviderId::from_static("bilibili"), "playlists", &playlists)
             .unwrap();
-        db.save_collection(ProviderId::Bilibili, "liked", &vec!["BV1xx411c7mD"])
-            .unwrap();
+        db.save_collection(
+            ProviderId::from_static("bilibili"),
+            "liked",
+            &vec!["BV1xx411c7mD"],
+        )
+        .unwrap();
         let track = Track {
             key: TrackKey {
-                provider: ProviderId::Bilibili,
+                provider: ProviderId::from_static("bilibili"),
                 id: "BV1xx411c7mD:12345".into(),
             },
             name: "Part 1".into(),
@@ -289,12 +284,19 @@ mod tests {
         };
         db.save_page(
             "playlist:bilibili:mono",
-            ProviderId::Bilibili,
+            ProviderId::from_static("bilibili"),
             &serde_json::json!({"tracks": [track]}),
         )
         .unwrap();
 
-        let data = read_db(&db, Query::Likes, Some(ProviderId::Bilibili), 20, 0).unwrap();
+        let data = read_db(
+            &db,
+            Query::Likes,
+            Some(ProviderId::from_static("bilibili")),
+            20,
+            0,
+        )
+        .unwrap();
         assert_eq!(data["total"], 1);
         assert_eq!(data["tracks"][0]["ref"], "bilibili:BV1xx411c7mD:12345");
         assert_eq!(data["tracks"][0]["name"], "Part 1");
@@ -304,11 +306,15 @@ mod tests {
     #[test]
     fn bilibili_outside_playlist_like_falls_back_to_history_bvid() {
         let db = Database::open_in_memory().unwrap();
-        db.save_collection(ProviderId::Bilibili, "liked", &vec!["BV1xx411c7mD"])
-            .unwrap();
+        db.save_collection(
+            ProviderId::from_static("bilibili"),
+            "liked",
+            &vec!["BV1xx411c7mD"],
+        )
+        .unwrap();
         let track = Track {
             key: TrackKey {
-                provider: ProviderId::Bilibili,
+                provider: ProviderId::from_static("bilibili"),
                 id: "BV1xx411c7mD:67890".into(),
             },
             name: "Part 2".into(),
@@ -327,7 +333,14 @@ mod tests {
         };
         db.record_play(&track).unwrap();
 
-        let data = read_db(&db, Query::Likes, Some(ProviderId::Bilibili), 20, 0).unwrap();
+        let data = read_db(
+            &db,
+            Query::Likes,
+            Some(ProviderId::from_static("bilibili")),
+            20,
+            0,
+        )
+        .unwrap();
         assert_eq!(data["total"], 1);
         assert_eq!(data["sources"][0]["outside_playlist"], 1);
         assert_eq!(data["tracks"][0]["ref"], "bilibili:BV1xx411c7mD:67890");

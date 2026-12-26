@@ -561,8 +561,8 @@ impl MonoApp {
 mod tests {
     use gpui_kit::RenderImage;
 
-    use super::layout::LyricsLayout;
     use super::has_lyric_content;
+    use super::layout::LyricsLayout;
     use super::sweep::{SweepMaskParams, sweep_mask};
 
     #[test]

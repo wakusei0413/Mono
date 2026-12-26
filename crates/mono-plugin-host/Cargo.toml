@@ -1,0 +1,28 @@
+[package]
+name = "mono-plugin-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Runs Mono's WebAssembly platform plugins as normal music providers."
+
+[dependencies]
+mono-core.workspace = true
+mono-plugin.workspace = true
+anyhow.workspace = true
+async-trait = "0.1"
+log.workspace = true
+parking_lot.workspace = true
+rust-i18n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+# 48 is the long-term support release (maintained until August 2028).
+wasmtime = { version = "48.0.12", default-features = false, features = ["std", "anyhow", "runtime", "cranelift", "parallel-compilation", "pulley"] }
+
+[dev-dependencies]
+mono-provider-bilibili.workspace = true
+mono-provider-netease.workspace = true
+env_logger.workspace = true
+wat = "1"

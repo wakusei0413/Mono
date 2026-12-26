@@ -1,0 +1,413 @@
+package com.mono.mobile.rn
+
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.text.format.DateFormat
+import android.text.format.DateUtils
+import android.text.format.Formatter
+import androidx.compose.ui.graphics.Color
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
+import com.mono.mobile.Language
+import com.mono.mobile.LocalMusic
+import com.mono.mobile.Mono
+import com.mono.mobile.MonoPlayer
+import com.mono.mobile.PlaybackService
+import com.mono.mobile.core.AudioQuality
+import com.mono.mobile.core.LoadStatus
+import com.mono.mobile.core.Loudness
+import com.mono.mobile.core.PageRoute
+import com.mono.mobile.core.PageState
+import com.mono.mobile.core.SearchTab
+import com.mono.mobile.core.coverUrl
+import com.mono.mobile.core.eqPresets
+import com.mono.mobile.core.pinyin
+import com.mono.mobile.ui.Appearance
+import com.mono.mobile.ui.Posters
+import com.mono.mobile.ui.WallpaperColors
+import expo.modules.kotlin.Promise
+import expo.modules.kotlin.exception.Exceptions
+import expo.modules.kotlin.functions.Coroutine
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * The core for JavaScript: every state by its name, and every command through `call`.
+ * It carries no screens' logic, so that most changes to the app need no new build.
+ */
+class MonoModule : Module() {
+    private lateinit var mono: MonoPlayer
+    private lateinit var states: Map<String, Flow<Any?>>
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Being connected is what keeps [PlaybackService] running while the app is open. */
+    private var controller: ListenableFuture<MediaController>? = null
+
+    /** Colors and appearance; the wallpaper can change while the app is away. */
+    private val look = MutableStateFlow<Map<String, Any?>>(emptyMap())
+
+    /** Waits for the platform's verification page to be completed. */
+    private var verifying: Promise? = null
+
+    private val context: Context get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+
+    override fun definition() = ModuleDefinition {
+        Name("Mono")
+        Events("state", "message")
+
+        // JavaScript asks for this once it listens; every flow then starts with its current value.
+        AsyncFunction("start") {
+            Mono.start(context)
+            look()
+            mono = Mono.player
+            states = states()
+            connect()
+            scope.cancel()
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            states.forEach { (name, flow) ->
+                scope.launch { flow.collect { sendEvent("state", mapOf("name" to name, "value" to it)) } }
+            }
+            scope.launch { mono.messages.collect { sendEvent("message", mapOf("text" to it.text, "isError" to it.isError)) } }
+            Unit
+        }.runOnQueue(expo.modules.kotlin.functions.Queues.MAIN)
+
+        // As text, since Expo's own conversion refuses the nulls inside of records.
+        Function("call") { name: String, args: String -> call(name, fromJson(JSONArray(args)) as List<*>) }
+        Function("coverUrl") { url: String, px: Int -> coverUrl(url, px.toUInt()) }
+
+        // Asked for before the first frame, so that the app never starts in the wrong colors.
+        Function("look") { look() }
+        Function("setAppearance") { name: String ->
+            Appearance.choose(context, Appearance.valueOf(name))
+            look()
+        }
+        Function("setWallpaperColors") { on: Boolean ->
+            WallpaperColors.choose(context, on)
+            look()
+        }
+        // The page with this cover is about to open.
+        Function("prepare") { url: String, round: Boolean, crystalDp: Double? ->
+            appContext.mainQueue.launch {
+                Posters.backdrop(context, url)
+                if (crystalDp == null) return@launch
+                val px = (crystalDp * context.resources.displayMetrics.density).roundToInt()
+                Posters.crystal(context, url, round, false, px)
+            }
+            Unit
+        }
+        Function("eqPresets") { plain(eqPresets()) }
+        Function("relativeTime") { ms: Double ->
+            DateUtils.getRelativeTimeSpanString(ms.toLong(), System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS).toString()
+        }
+        Function("fileSize") { bytes: Double -> Formatter.formatShortFileSize(context, bytes.toLong()) }
+        // Read before the first text is drawn; another choice needs the interface to start again.
+        Function("language") { mapOf("chosen" to Language.chosen(context), "chinese" to Language.isChinese(context)) }
+        Function("setLanguage") { key: String ->
+            Language.choose(context, key)
+            Mono.player.core.setLanguage(key)
+        }
+        Function("pinyin") { texts: List<String> -> pinyin(texts) }
+        AsyncFunction("fileDetails") { id: String, promise: Promise -> mono.readFileDetails(id) { promise.resolve(it?.let(::plain)) } }
+        Function("today") {
+            val locale = Locale.getDefault()
+            LocalDate.now().format(DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, "MMMd EEE"), locale))
+        }
+        Function("version") { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
+        AsyncFunction("cacheSize") { promise: Promise -> mono.readCacheSize { promise.resolve(it.toDouble()) } }
+        AsyncFunction("musicFolders") Coroutine { -> LocalMusic.folders(context).map { mapOf("path" to it.path, "songs" to it.songs) } }
+
+        // Signing in stays native: camera, web page and passwords never pass through JavaScript.
+        Function("signIn") { provider: String -> screen(ScreenActivity.SIGN_IN, provider, null) }
+        AsyncFunction("verify") { url: String, promise: Promise ->
+            verifying?.resolve(false)
+            verifying = promise
+            screen(ScreenActivity.VERIFY, url, VERIFIED)
+        }
+
+        OnActivityResult { _, (code, result, _) ->
+            if (code != VERIFIED) return@OnActivityResult
+            verifying?.resolve(result == Activity.RESULT_OK)
+            verifying = null
+        }
+
+        OnActivityEntersForeground {
+            look()
+            connect()
+        }
+        OnActivityEntersBackground {
+            controller?.let(MediaController::releaseFuture)
+            controller = null
+            if (::mono.isInitialized) mono.core.save()
+        }
+        OnDestroy { scope.cancel() }
+
+        View(CrystalView::class) {
+            Events("onReady")
+            Prop("url") { view: CrystalView, url: String? -> view.url = url }
+            Prop("playing") { view: CrystalView, on: Boolean -> view.playing = on }
+            Prop("page") { view: CrystalView, on: Boolean -> view.page = on }
+            Prop("round") { view: CrystalView, on: Boolean -> view.round = on }
+            Prop("heart") { view: CrystalView, on: Boolean -> view.heart = on }
+            Prop("upright") { view: CrystalView, on: Boolean -> view.upright = on }
+            Prop("turn") { view: CrystalView, part: Float? -> view.turn = part ?: 1f }
+            Prop("active") { view: CrystalView, on: Boolean -> view.active = on }
+            OnViewDidUpdateProps { view: CrystalView -> view.update() }
+        }
+        View(BackdropView::class) {
+            Prop("url") { view: BackdropView, url: String? -> view.url = url }
+            Prop("active") { view: BackdropView, on: Boolean -> view.active = on }
+            Prop("still") { view: BackdropView, on: Boolean -> view.still = on }
+            OnViewDidUpdateProps { view: BackdropView -> view.update() }
+        }
+        View(LyricsView::class) {
+            Prop("active") { view: LyricsView, on: Boolean -> view.active = on }
+        }
+
+        // Material's own components, in the size JavaScript gives them.
+        View(SeekBarView::class) {
+            Events("onDrag")
+            Prop("active") { view: SeekBarView, on: Boolean -> view.active = on }
+            Prop("motion") { view: SeekBarView, on: Boolean -> view.motion = on }
+            Prop("label") { view: SeekBarView, text: String -> view.label = text }
+        }
+        View(FadersView::class) {
+            Events("onGain")
+            Prop("dark") { view: FadersView, on: Boolean -> view.dark = on }
+            Prop("vertical") { view: FadersView, on: Boolean -> view.vertical = on }
+            Prop("values") { view: FadersView, values: List<Double> -> view.values = values }
+            Prop("labels") { view: FadersView, labels: List<String> -> view.labels = labels }
+        }
+        View(SwitchView::class) {
+            Prop("dark") { view: SwitchView, on: Boolean -> view.dark = on }
+            Prop("on") { view: SwitchView, on: Boolean -> view.on = on }
+            Prop("icon") { view: SwitchView, svg: String? -> view.icon = svg }
+        }
+        View(ConnectedView::class) {
+            Events("onChoose")
+            Prop("dark") { view: ConnectedView, on: Boolean -> view.dark = on }
+            Prop("choices") { view: ConnectedView, choices: List<ChoiceRecord> -> view.choices = choices }
+            Prop("selected") { view: ConnectedView, at: Int -> view.selected = at }
+            Prop("fill") { view: ConnectedView, on: Boolean -> view.fill = on }
+        }
+        View(ButtonView::class) {
+            Events("onTap")
+            Prop("dark") { view: ButtonView, on: Boolean -> view.dark = on }
+            Prop("kind") { view: ButtonView, kind: String -> view.kind = ButtonKind.valueOf(kind) }
+            Prop("text") { view: ButtonView, text: String -> view.text = text }
+            Prop("icon") { view: ButtonView, svg: String? -> view.icon = svg }
+            Prop("usable") { view: ButtonView, on: Boolean -> view.enabledNow = on }
+            Prop("tint") { view: ButtonView, color: Int? -> view.color = color?.let(::Color) ?: Color.Unspecified }
+            Prop("fill") { view: ButtonView, color: Int? -> view.fill = color?.let(::Color) ?: Color.Unspecified }
+        }
+        View(PlayButtonView::class) {
+            Prop("play") { view: PlayButtonView, svg: String -> view.play = svg }
+            Prop("pause") { view: PlayButtonView, svg: String -> view.pause = svg }
+            Prop("label") { view: PlayButtonView, text: String -> view.label = text }
+            Prop("iconSize") { view: PlayButtonView, dp: Double -> view.iconSize = dp }
+            Prop("tint") { view: PlayButtonView, color: Int -> view.color = Color(color) }
+            Prop("fill") { view: PlayButtonView, color: Int -> view.fill = Color(color) }
+        }
+        View(NavBarView::class) {
+            Events("onTab")
+            Prop("dark") { view: NavBarView, value: Boolean -> view.dark = value }
+            Prop("tabs") { view: NavBarView, value: List<TabRecord> -> view.tabs = value }
+            Prop("selected") { view: NavBarView, value: Int -> view.selected = value }
+        }
+        View(SnackbarView::class) {
+            Events("onAction")
+            Prop("dark") { view: SnackbarView, value: Boolean -> view.dark = value }
+            Prop("text") { view: SnackbarView, value: String -> view.text = value }
+            Prop("action") { view: SnackbarView, value: String? -> view.action = value }
+        }
+        View(DialogView::class) {
+            Events("onAnswer")
+            Prop("dark") { view: DialogView, value: Boolean -> view.dark = value }
+            Prop("title") { view: DialogView, value: String -> view.title = value }
+            Prop("detail") { view: DialogView, value: String? -> view.detail = value }
+            Prop("label") { view: DialogView, value: String? -> view.label = value }
+            Prop("initial") { view: DialogView, value: String -> view.initial = value }
+            Prop("lines") { view: DialogView, value: Int -> view.lines = value }
+            Prop("action") { view: DialogView, value: String -> view.action = value }
+            Prop("cancel") { view: DialogView, value: String -> view.cancel = value }
+        }
+        View(OptionsView::class) {
+            Events("onPick", "onClosed")
+            Prop("dark") { view: OptionsView, value: Boolean -> view.dark = value }
+            Prop("title") { view: OptionsView, value: String -> view.title = value }
+            Prop("options") { view: OptionsView, value: List<OptionRecord> -> view.options = value }
+            Prop("selected") { view: OptionsView, value: Int -> view.selected = value }
+            Prop("check") { view: OptionsView, value: String -> view.check = value }
+        }
+        View(MenuView::class) {
+            Events("onPick", "onClosed")
+            Prop("dark") { view: MenuView, value: Boolean -> view.dark = value }
+            Prop("title") { view: MenuView, value: String? -> view.title = value }
+            Prop("groups") { view: MenuView, value: List<List<MenuItemRecord>> -> view.groups = value }
+        }
+        View(ActionsView::class) {
+            Events("onTap")
+            Prop("dark") { view: ActionsView, on: Boolean -> view.dark = on }
+            Prop("items") { view: ActionsView, items: List<ActionRecord> -> view.items = items }
+            Prop("fill") { view: ActionsView, color: Int -> view.fill = Color(color) }
+            Prop("tint") { view: ActionsView, color: Int -> view.tint = Color(color) }
+        }
+        View(SpinnerView::class) {
+            Prop("dark") { view: SpinnerView, on: Boolean -> view.dark = on }
+        }
+    }
+
+    private fun look(): Map<String, Any?> = lookOf(context).also { look.value = it }
+
+    private fun screen(kind: String, argument: String, request: Int?) {
+        val activity = appContext.currentActivity ?: throw Exceptions.MissingActivity()
+        val intent = Intent(activity, ScreenActivity::class.java).putExtra(kind, argument)
+        if (request == null) activity.startActivity(intent) else activity.startActivityForResult(intent, request)
+    }
+
+    /** A page can hold thousands of songs, so only those that changed cross over. */
+    private fun changedPages(): Flow<Any?> = flow {
+        var sent = emptyMap<PageRoute, PageState>()
+        mono.pages.collect { now ->
+            val changed = now.filter { (route, page) -> sent[route] !== page }.values
+            sent = now
+            if (changed.isNotEmpty()) emit(plain(changed))
+        }
+    }
+
+    private fun connect() {
+        if (controller != null || !::mono.isInitialized) return
+        val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
+        controller = MediaController.Builder(context, token).buildAsync()
+    }
+
+    private fun states(): Map<String, Flow<Any?>> = mapOf(
+        // `at` lets JavaScript advance the position by itself between two events.
+        "player" to mono.playback.map { playback ->
+            (plain(playback.player) as Map<*, *>) + mapOf(
+                "positionMs" to playback.positionMs().toDouble(),
+                "at" to System.currentTimeMillis().toDouble(),
+            )
+        },
+        // Not records of the core: the release build renames the fields of these.
+        "queue" to mono.queue.map { mapOf("tracks" to plain(it.tracks), "index" to it.index) },
+        "liked" to mono.liked.map(::plain),
+        "home" to mono.home.map(::plain),
+        "libraries" to mono.libraries.map { all -> all.mapValues { plain(it.value) } },
+        "pages" to changedPages(),
+        "search" to mono.search.map(::plain),
+        "chapters" to mono.chapters.map(::plain),
+        "comments" to mono.comments.map(::plain),
+        "settings" to mono.settings.map(::plain),
+        "accounts" to mono.platforms.map { plain(it.accounts) },
+        "source" to mono.platforms.map { it.source?.provider },
+        "charts" to mono.charts.map(::plain),
+        "suggestions" to mono.suggestions.map { mapOf("keyword" to it.keyword, "items" to it.items) },
+        "local" to mono.local.map(::plain),
+        "lyricOffset" to mono.lyrics.map { it.offsetMs.toDouble() },
+        // Unknown while they load.
+        "hasLyrics" to mono.lyrics.map { if (it.status == LoadStatus.Loading) null else it.lines.isNotEmpty() },
+        "look" to look,
+    )
+
+    private fun call(name: String, args: List<Any?>) {
+        val core = Mono.player.core
+        fun text(at: Int) = args[at] as String
+        fun number(at: Int) = (args[at] as Number).toDouble()
+        fun map(at: Int) = args[at] as Map<*, *>
+        when (name) {
+            "togglePlay" -> mono.togglePlay()
+            "play" -> mono.play()
+            "pause" -> mono.pause()
+            "next" -> core.next()
+            "previous" -> core.previous()
+            "seek" -> mono.seek(number(0).toLong())
+            "cycleRepeatMode" -> mono.cycleRepeatMode()
+            "open" -> core.open(route(map(0)))
+            "refresh" -> core.refresh()
+            "loadMoreHome" -> core.loadMoreHome()
+            "loadMorePage" -> core.loadMorePage(route(map(0)))
+            "setSearchTab" -> core.setSearchTab(SearchTab.valueOf(text(0)))
+            "setSearchSource" -> core.setSearchSource(args[0] as String?)
+            "loadMoreSearch" -> core.loadMoreSearch()
+            "playPage" -> core.playPage(route(map(0)), args.getOrNull(1) as String?)
+            "playPageInOrder" -> core.playPageInOrder(route(map(0)), (args[1] as List<*>).map { (it as Number).toInt().toUInt() }, number(2).toInt().toUInt())
+            "setChartSource" -> core.setChartSource(text(0))
+            "shufflePage" -> core.shufflePage(route(map(0)))
+            "playSearchResult" -> core.playSearchResult(text(0), track(map(1)))
+            "playTracks" -> core.playTracks((args[0] as List<*>).map { track(it as Map<*, *>) }, number(1).toInt().toUInt())
+            "playNext" -> core.playNext(track(map(0)))
+            "playSimilar" -> core.playSimilar(track(map(0)))
+            "playQueueIndex" -> core.playQueueIndex(number(0).toInt().toUInt())
+            "removeFromQueue" -> core.removeFromQueue(number(0).toInt().toUInt())
+            "moveInQueue" -> core.moveInQueue(number(0).toInt().toUInt(), number(1).toInt().toUInt())
+            "clearQueue" -> core.clearQueue()
+            "undoClearQueue" -> core.undoClearQueue()
+            "toggleLike" -> core.toggleLike(track(map(0)))
+            "toggleCollect" -> core.toggleCollect(route(map(0)))
+            "loadMoreComments" -> core.loadMoreComments()
+            "toggleCommentLike" -> core.toggleCommentLike(text(0))
+            "toggleTranslation" -> core.toggleTranslation()
+            "toggleRomaji" -> core.toggleRomaji()
+            "adjustLyricOffset" -> core.adjustLyricOffset(number(0).toLong())
+            "setQuality" -> core.setQuality(AudioQuality.valueOf(text(0)))
+            "setSpeed" -> core.setSpeed(number(0).toFloat())
+            "setSleepMinutes" -> core.setSleepMinutes(number(0).toInt().toUInt())
+            "sleepAfterTrack" -> core.sleepAfterTrack()
+            "suggest" -> core.suggest(text(0))
+            "playWhenReady" -> core.playWhenReady(route(map(0)))
+            "postComment" -> core.postComment(text(0))
+            "addToPlaylist" -> core.addToPlaylist(text(0), track(map(1)))
+            "removeFromPlaylist" -> core.removeFromPlaylist(text(0), text(1), text(2))
+            "createPlaylist" -> core.createPlaylist(text(0), text(1), (args.getOrNull(2) as Map<*, *>?)?.let(::track))
+            "createHybrid" -> core.createHybrid(text(0), (args.getOrNull(1) as Map<*, *>?)?.let(::track))
+            "addToHybrid" -> core.addToHybrid(text(0), track(map(1)))
+            "removeFromHybrid" -> core.removeFromHybrid(text(0), track(map(1)))
+            "renamePlaylist" -> core.renamePlaylist(route(map(0)), text(1))
+            "deletePlaylist" -> core.deletePlaylist(route(map(0)))
+            "importEq" -> core.importEq(text(0))
+            "setEqPerDevice" -> core.setEqPerDevice(args[0] as Boolean)
+            "setPreferLocal" -> core.setPreferLocal(args[0] as Boolean)
+            "playOnline" -> core.playOnline()
+            "scanLoudness" -> core.scanLoudness()
+            "clearRecent" -> core.clearRecent()
+            "setMotion" -> core.setMotion(args[0] as Boolean)
+            "setVisualEffects" -> core.setVisualEffects(args[0] as Boolean)
+            "setAutoplay" -> core.setAutoplay(args[0] as Boolean)
+            "setCrossfadeMs" -> core.setCrossfadeMs(number(0).toInt().toUInt())
+            "setLoudness" -> core.setLoudness(Loudness.valueOf(text(0)))
+            "setEqEnabled" -> core.setEqEnabled(args[0] as Boolean)
+            "setEqPreamp" -> core.setEqPreamp(number(0).toFloat())
+            "setEqBand" -> core.setEqBand(number(0).toInt().toUInt(), number(1).toFloat())
+            "applyEqPreset" -> core.applyEqPreset(text(0))
+            "setExclusive" -> core.setExclusive(args[0] as Boolean)
+            "switchProfile" -> core.switchProfile(text(0), text(1))
+            "removeProfile" -> core.removeProfile(text(0), text(1))
+            "setLocalFolders" -> core.setLocalFolders((args[0] as List<*>).map { it as String })
+            "rescanLocal" -> core.rescanLocal()
+            "setCacheLimitMb" -> core.setCacheLimitMb(number(0).toLong().toULong())
+            "clearCache" -> core.clearCache()
+            else -> throw IllegalArgumentException("Unknown command $name")
+        }
+    }
+
+    private companion object {
+        const val VERIFIED = 0x4d6f
+    }
+}

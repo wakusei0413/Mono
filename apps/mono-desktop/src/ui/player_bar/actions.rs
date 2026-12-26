@@ -30,14 +30,9 @@ pub(super) struct ActionsProps<'a> {
 }
 
 /// Right section: calm timestamp, minimal audio capsule, cohesive pill volume bar.
-pub(super) fn render_actions(
-    props: ActionsProps<'_>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Div {
+pub(super) fn render_actions(props: ActionsProps<'_>, window: &mut Window, cx: &mut App) -> Div {
     let pal = props.palette;
-    let volume_active =
-        props.volume_focus.is_focused(window) || props.motion.is_hovered("volume");
+    let volume_active = props.volume_focus.is_focused(window) || props.motion.is_hovered("volume");
     let volume_target = if volume_active { 1.0 } else { 0.0 };
     let volume_icon = match props.volume {
         v if v <= 0.001 => lucide("volume-x"),
@@ -66,7 +61,11 @@ pub(super) fn render_actions(
                         .child(format_duration(props.pos_ms)),
                 )
                 .child(div().text_color(pal.muted.opacity(0.5)).child("/"))
-                .child(div().text_color(pal.muted).child(format_duration(props.dur_ms))),
+                .child(
+                    div()
+                        .text_color(pal.muted)
+                        .child(format_duration(props.dur_ms)),
+                ),
         )
         .child(audio_controls(
             props.app,

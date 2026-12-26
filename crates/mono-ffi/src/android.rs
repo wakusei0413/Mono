@@ -13,7 +13,7 @@ use crate::lyrics::Stage;
 /// `com.mono.mobile.NativeContext.init(context)`, called once before the core opens.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_mono_mobile_NativeContext_init(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     context: JObject,
 ) {
@@ -38,7 +38,76 @@ pub extern "system" fn Java_com_mono_mobile_NativeContext_init(
             );
         }
         std::mem::forget(context);
+        dac::install(&mut env);
     });
+}
+
+// ------------------------------------------------------------------ USB DAC
+
+/// `com.mono.mobile.UsbDac`, called from the audio thread.
+mod dac {
+    use std::sync::OnceLock;
+
+    use jni::objects::{GlobalRef, JClass, JIntArray, JValue};
+    use jni::{JNIEnv, JavaVM};
+    use mono_audio::usb_dac::{self, DacFormat};
+
+    /// Found while Java calls: later threads only see the system's classes.
+    static CLASS: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
+
+    pub fn install(env: &mut JNIEnv) {
+        let class = env
+            .find_class("com/mono/mobile/UsbDac")
+            .and_then(|c| env.new_global_ref(c));
+        match (env.get_java_vm(), class) {
+            (Ok(vm), Ok(class)) => {
+                let _ = CLASS.set((vm, class));
+                usb_dac::install(claim, release);
+            }
+            _ => {
+                let _ = env.exception_clear();
+                log::error!("UsbDac is missing");
+            }
+        }
+    }
+
+    fn call<T>(run: impl FnOnce(&mut JNIEnv, &JClass) -> jni::errors::Result<T>) -> Option<T> {
+        let (vm, class) = CLASS.get()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        let result = run(&mut env, <&JClass>::from(class.as_obj()));
+        if let Err(e) = &result {
+            log::warn!("UsbDac: {e}");
+            let _ = env.exception_clear();
+        }
+        result.ok()
+    }
+
+    fn claim(rate: u32) -> Result<DacFormat, String> {
+        // Device id, sample rate and encoding, or one code when there is none.
+        let answer = call(|env, class| {
+            let array: JIntArray = env
+                .call_static_method(class, "claim", "(I)[I", &[JValue::Int(rate as i32)])?
+                .l()?
+                .into();
+            let mut out = vec![0i32; env.get_array_length(&array)? as usize];
+            env.get_int_array_region(&array, 0, &mut out)?;
+            Ok(out)
+        });
+        let format = match answer.as_deref() {
+            Some(&[device, rate, encoding]) => DacFormat::new(device, rate as u32, encoding),
+            Some([1]) => return Err(usb_dac::NO_DAC.into()),
+            Some([2]) => return Err(usb_dac::OLD_SYSTEM.into()),
+            _ => None,
+        };
+        format.ok_or_else(|| usb_dac::UNSUPPORTED.into())
+    }
+
+    fn release() {
+        call(|env, class| {
+            env.call_static_method(class, "release", "()V", &[])
+                .map(drop)
+        });
+    }
 }
 
 // ------------------------------------------------------------- crystal cover
@@ -204,10 +273,12 @@ pub extern "system" fn Java_com_mono_mobile_Crystal_render(
     handle: i64,
     bitmap: JObject,
     playing: bool,
+    upright: bool,
+    turn: f32,
 ) -> i32 {
     let (moving, (params, cover)) = {
         let mut crystal = unsafe { crystal(handle) }.lock().unwrap();
-        (crystal.step(playing), crystal.frame())
+        (crystal.step(playing, upright, turn), crystal.frame())
     };
     let drawn = with_pixels(&env, &bitmap, |w, h, stride, pixels| {
         let cover = cover
@@ -389,6 +460,7 @@ pub extern "system" fn Java_com_mono_mobile_LyricsStage_frame(
     viewport: f32,
     heights: JFloatArray,
     out: JFloatArray,
+    reduce_motion: bool,
 ) -> i32 {
     let lines = env.get_array_length(&heights).unwrap_or(0) as usize;
     let mut line_heights = vec![0.0; lines];
@@ -399,9 +471,9 @@ pub extern "system" fn Java_com_mono_mobile_LyricsStage_frame(
         return -1;
     }
     let mut frame = Vec::new();
-    let Some(moving) =
-        unsafe { stage(handle) }.frame(position_sec, dt, viewport, &line_heights, &mut frame)
-    else {
+    let stage = unsafe { stage(handle) };
+    stage.reduce_motion = reduce_motion;
+    let Some(moving) = stage.frame(position_sec, dt, viewport, &line_heights, &mut frame) else {
         return -1;
     };
     if env.get_array_length(&out).ok() != Some(frame.len() as i32)

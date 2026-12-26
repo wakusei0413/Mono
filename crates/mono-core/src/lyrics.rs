@@ -703,8 +703,8 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
         let is_duet_secondary = match agent {
             Some(ag) if !ag.trim().is_empty() => {
                 let ag = ag.trim();
-                let is_explicit_v2 = matches!(ag, "v2" | "v1000" | "voice2" | "agent2")
-                    || ag.ends_with("2");
+                let is_explicit_v2 =
+                    matches!(ag, "v2" | "v1000" | "voice2" | "agent2") || ag.ends_with("2");
                 if primary_agent.is_none() && !is_explicit_v2 {
                     primary_agent = Some(ag.to_string());
                     false

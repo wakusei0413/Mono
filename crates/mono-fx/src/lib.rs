@@ -26,6 +26,6 @@ pub use crystal::{
 pub use engine::{is_available, is_ready, set_device_generation};
 pub use lyrics_fx::{LYRICS_WGSL_SOURCE, LyricsGpuParams, render_lyrics_line};
 pub use palette::{
-    BackdropPalette, Oklab, extract_palette_from_bgra, oklab_to_linear_rgb, oklab_to_srgb_f32, render_mesh_bgra_cpu,
-    srgb_u8_to_oklab,
+    BackdropPalette, Oklab, extract_palette_from_bgra, oklab_to_linear_rgb, oklab_to_srgb_f32,
+    render_mesh_bgra_cpu, srgb_u8_to_oklab,
 };

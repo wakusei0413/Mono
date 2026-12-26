@@ -1,48 +1,146 @@
 use crate::Command;
 use anyhow::{Context, Result, bail};
-use mono_core::{MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey, storage};
+use mono_core::{
+    MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey, platform::register,
+    storage,
+};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
-pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
-    if !id.enabled() {
-        return None;
-    }
-    Some(match id {
-        ProviderId::NetEase => Arc::new(netease()),
-        ProviderId::QqMusic => Arc::new(mono_provider_qqmusic::QqMusicProvider::new()),
-        ProviderId::YouTubeMusic => Arc::new(mono_provider_ytmusic::YouTubeMusicProvider::new()),
-        ProviderId::Spotify => Arc::new(mono_provider_spotify::SpotifyProvider::new()),
-        ProviderId::AppleMusic => Arc::new(mono_provider_applemusic::AppleMusicProvider::new()),
-        ProviderId::Bilibili => Arc::new(mono_provider_bilibili::BilibiliProvider::new()),
-        ProviderId::Local => return None,
-    })
+/// A platform that is compiled into the app instead of being a plugin.
+struct BuiltIn {
+    manifest: &'static str,
+    new: fn() -> Arc<dyn MusicProvider>,
+    /// Off: the code is there, but the platform isn't offered yet.
+    enabled: bool,
 }
 
-/// NetEase takes a device id it never saw for a new device and asks for a
-/// verification sooner, so keep the first one instead of a random one per start.
-fn netease() -> mono_provider_netease::NetEaseProvider {
-    const FILE: &str = "netease-device.json";
-    let provider = mono_provider_netease::NetEaseProvider::new();
-    if cfg!(test) {
-        return provider;
-    }
-    if let Some(device) = storage::load::<String>(FILE) {
-        provider.import_session(&device);
-    } else if let Some(device) = provider.export_session() {
-        // A fresh client holds nothing but its device cookies.
-        if let Err(e) = storage::save(FILE, &device) {
-            log::warn!("cannot save the NetEase device id: {e}");
+const BUILT_IN: [BuiltIn; 4] = [
+    BuiltIn {
+        manifest: mono_provider_qqmusic::MANIFEST,
+        new: || Arc::new(mono_provider_qqmusic::QqMusicProvider::new()),
+        enabled: false,
+    },
+    BuiltIn {
+        manifest: mono_provider_ytmusic::MANIFEST,
+        new: || Arc::new(mono_provider_ytmusic::YouTubeMusicProvider::new()),
+        enabled: false,
+    },
+    BuiltIn {
+        manifest: mono_provider_spotify::MANIFEST,
+        new: || Arc::new(mono_provider_spotify::SpotifyProvider::new()),
+        enabled: false,
+    },
+    BuiltIn {
+        manifest: mono_provider_applemusic::MANIFEST,
+        new: || Arc::new(mono_provider_applemusic::AppleMusicProvider::new()),
+        enabled: false,
+    },
+];
+
+type New = fn() -> Arc<dyn MusicProvider>;
+
+/// The built-in platforms by id, after making all platforms known. Everything
+/// that asks for the available platforms has to come through here first.
+fn built_in() -> &'static [(ProviderId, New)] {
+    static KNOWN: LazyLock<Vec<(ProviderId, New)>> = LazyLock::new(|| {
+        let mut known = Vec::new();
+        for platform in &BUILT_IN {
+            let manifest = serde_json::from_str(platform.manifest).expect("a valid plugin.json");
+            let id = register(manifest, platform.enabled).expect("a new platform");
+            known.push((id, platform.new));
         }
+        for platform in mono_plugin_host::platforms() {
+            if register(platform.clone(), true).is_none() {
+                log::error!("there already is a platform {:?}", platform.id);
+            }
+        }
+        known
+    });
+    &KNOWN
+}
+
+/// Make the platforms known ([`ProviderId::all_enabled`]).
+pub fn init() {
+    built_in();
+}
+
+/// The online platforms of this app, in display order.
+pub fn platforms() -> Vec<ProviderId> {
+    init();
+    let mut all = ProviderId::all_enabled();
+    all.retain(|id| *id != ProviderId::LOCAL);
+    all
+}
+
+/// The platform to start with: the first with a home page.
+pub fn default_platform() -> ProviderId {
+    platforms().first().copied().unwrap_or(ProviderId::LOCAL)
+}
+
+/// A new client, `None` for local files, platforms that aren't offered and
+/// plugins that don't start (which is logged).
+pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
+    let built_in = built_in();
+    if id == ProviderId::LOCAL || !id.enabled() {
+        return None;
     }
-    provider
+    let client: Arc<dyn MusicProvider> = match built_in.iter().find(|(known, _)| *known == id) {
+        Some((_, new)) => new(),
+        None => match mono_plugin_host::open(id.key()) {
+            Ok(plugin) => Arc::new(plugin),
+            Err(e) => {
+                log::error!("the {} plugin does not start: {e:#}", id.key());
+                return None;
+            }
+        },
+    };
+    if !cfg!(test) {
+        keep_device(id, &*client);
+    }
+    Some(client)
+}
+
+fn device_file(id: ProviderId) -> String {
+    format!("{}-device.json", id.key())
+}
+
+/// A platform takes a device it never saw for a new one and asks for a
+/// verification sooner, so all clients stay on the first one.
+fn keep_device(id: ProviderId, client: &dyn MusicProvider) {
+    if client.device().is_none() {
+        return;
+    }
+    match storage::load::<String>(&device_file(id)) {
+        Some(device) => client.import_session(&device),
+        None => save_device(id, client),
+    }
+}
+
+fn save_device(id: ProviderId, client: &dyn MusicProvider) {
+    if let Some(device) = client.device()
+        && let Err(e) = storage::save(&device_file(id), &device)
+    {
+        log::warn!("cannot save the {} device: {e}", id.key());
+    }
+}
+
+/// Keep using the device an account was signed in on: a session taken over from
+/// a computer stays on that computer for the platform, also after signing in
+/// again.
+pub fn adopt_device(id: ProviderId, session: &str) {
+    if let Some(client) = client(id) {
+        client.import_session(session);
+        save_device(id, &*client);
+    }
 }
 
 pub fn provider(key: &str) -> Result<ProviderId> {
+    init();
     ProviderId::from_enabled_key(key)
-        .filter(|id| *id != ProviderId::Local)
+        .filter(|id| *id != ProviderId::LOCAL)
         .context("unknown online provider; run providers")
 }
 
@@ -106,9 +204,5 @@ impl Catalog {
     }
 }
 pub fn keys() -> Vec<&'static str> {
-    ProviderId::ENABLED
-        .into_iter()
-        .filter(|id| *id != ProviderId::Local)
-        .map(ProviderId::key)
-        .collect()
+    platforms().into_iter().map(ProviderId::key).collect()
 }

@@ -19,7 +19,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{Capability, ProviderId, Track, format_duration};
 use mono_provider_local::LOCAL_ALL_ID;
-use pinyin::ToPinyin as _;
 use rust_i18n::t;
 
 use super::MonoApp;
@@ -219,33 +218,13 @@ fn track_matches_query(track: &Track, query: &str) -> bool {
         }
         let (full, initials) = pinyin_cache.get_or_insert_with(|| {
             let combined = format!("{} {} {}", track.name, artist_names, track.album.name);
-            to_pinyin_keys(&combined)
+            mono_core::pinyin_keys(&combined)
         });
         if !full.contains(tok.as_str()) && !initials.contains(tok.as_str()) {
             return false;
         }
     }
     true
-}
-
-fn to_pinyin_keys(text: &str) -> (String, String) {
-    let mut full = String::with_capacity(text.len() * 2);
-    let mut initials = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if let Some(py) = ch.to_pinyin() {
-            let plain = py.plain();
-            full.push_str(plain);
-            if let Some(first) = plain.chars().next() {
-                initials.push(first);
-            }
-        } else if !ch.is_whitespace() {
-            for lc in ch.to_lowercase() {
-                full.push(lc);
-                initials.push(lc);
-            }
-        }
-    }
-    (full, initials)
 }
 
 fn filter_and_sort_tracks(
@@ -309,19 +288,20 @@ impl MonoApp {
         // Editable user-owned playlist (Mono hybrid, Local custom, or NetEase / QQ own non-liked playlist).
         let editable_pl: Option<EditablePlaylist> = match &route {
             Route::HybridPlaylist(id) => Some(EditablePlaylist::Hybrid(id.clone())),
-            Route::Playlist(ProviderId::Local, id)
+            Route::Playlist(ProviderId::LOCAL, id)
                 if mono_runtime::state::AppState::is_custom_local_playlist(id)
                     && !s
                         .local_playlists
                         .iter()
                         .any(|p| p.id == *id && p.query.is_some()) =>
             {
-                Some(EditablePlaylist::Provider(ProviderId::Local, id.clone()))
+                Some(EditablePlaylist::Provider(ProviderId::LOCAL, id.clone()))
             }
             Route::Playlist(pid, id)
-                if *pid != ProviderId::Local
-                    && !(*pid == ProviderId::NetEase
-                        && id == mono_provider_netease::CLOUD_PLAYLIST_ID)
+                if *pid != ProviderId::LOCAL
+                    && !pid
+                        .platform()
+                        .is_some_and(|p| p.fixed_playlists.contains(id))
                     && s.provider_caps(*pid).has(Capability::PlaylistWrite)
                     && s.account(*pid).is_some_and(|a| {
                         a.owns_playlist(id) && a.liked_playlist().is_none_or(|l| l.id != *id)
@@ -340,7 +320,7 @@ impl MonoApp {
             _ => None,
         };
         let is_local_all =
-            matches!(&route, Route::Playlist(ProviderId::Local, id) if id == LOCAL_ALL_ID);
+            matches!(&route, Route::Playlist(ProviderId::LOCAL, id) if id == LOCAL_ALL_ID);
         let local_view = if is_local_all && !s.local_folders.is_empty() {
             self.track_list.local_view
         } else {
@@ -757,7 +737,7 @@ fn local_header_actions(
     // Local music header actions: folder picker / rescan on "全部歌曲", rename / delete on custom local playlists.
     let mut local_actions: Vec<AnyElement> = Vec::new();
     let is_local_all =
-        matches!(route, Route::Playlist(ProviderId::Local, id) if id == LOCAL_ALL_ID);
+        matches!(route, Route::Playlist(ProviderId::LOCAL, id) if id == LOCAL_ALL_ID);
     let local_scanning = state.read(cx).local_scanning;
     let has_local_folders = !state.read(cx).local_folders.is_empty();
     if is_local_all {
@@ -894,7 +874,7 @@ fn local_header_actions(
                 })
                 .into_any_element(),
         );
-    } else if let Route::Playlist(ProviderId::Local, id) = route
+    } else if let Route::Playlist(ProviderId::LOCAL, id) = route
         && mono_runtime::state::AppState::is_custom_local_playlist(id)
     {
         let export_state = state.clone();
@@ -1044,7 +1024,7 @@ fn header(
     });
 
     let is_local_all =
-        matches!(route, Route::Playlist(ProviderId::Local, id) if id == LOCAL_ALL_ID);
+        matches!(route, Route::Playlist(ProviderId::LOCAL, id) if id == LOCAL_ALL_ID);
     let local_scanning = state.read(cx).local_scanning;
     let has_local_folders = !state.read(cx).local_folders.is_empty();
     let mut local_actions = local_header_actions(app, state, route, page, cx);
@@ -1739,7 +1719,7 @@ fn build_track_menu(
                 }),
         );
     }
-    if pid == ProviderId::Local {
+    if pid == ProviderId::LOCAL {
         let editor = app.clone();
         let tag_id = track.id().to_owned();
         menu = menu.item(
@@ -1851,7 +1831,7 @@ pub(super) fn song_row(
         _ => theme.muted_foreground,
     };
     let ranked = layout.rank.is_some();
-    let compact = ranked || pid == ProviderId::Local;
+    let compact = ranked || pid == ProviderId::LOCAL;
     let row_height = if compact {
         RANKED_ROW_HEIGHT
     } else {
@@ -1969,7 +1949,7 @@ pub(super) fn song_row(
                                                 .when(is_current, |d| d.text_color(accent))
                                                 .child(track.name.clone()),
                                         )
-                                        .when(pid == ProviderId::Local, |d| {
+                                        .when(pid == ProviderId::LOCAL, |d| {
                                             d.when_some(s.local_format(track.id()), |d, format| {
                                                 d.child(
                                                     div()
@@ -2120,7 +2100,7 @@ mod tests {
     fn make_track(id: &str, name: &str, artist: &str, album: &str, duration_ms: u64) -> Track {
         Track {
             key: TrackKey {
-                provider: ProviderId::NetEase,
+                provider: ProviderId::from_static("netease"),
                 id: id.into(),
             },
             name: name.into(),

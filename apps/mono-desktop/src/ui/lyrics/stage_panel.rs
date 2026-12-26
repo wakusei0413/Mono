@@ -183,7 +183,10 @@ fn build_line_hit_target(spec: LineHitSpec<'_>, cx: &Context<MonoApp>) -> AnyEle
                 })
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     view_down.update(cx, |this, cx| {
-                        this.lyrics_overlay.scroll.animator.set_pressed_line(Some(i));
+                        this.lyrics_overlay
+                            .scroll
+                            .animator
+                            .set_pressed_line(Some(i));
                         cx.notify();
                     });
                 })
@@ -228,7 +231,12 @@ fn render_lyrics_stage(
     // Ensure low-res `cosmic-text` layouts exist & backfill exact logical DIP heights.
     let mut retired = std::mem::take(&mut app.lyrics_overlay.scroll.retired_imgs);
     let heights: Vec<f32> = {
-        let stage = app.lyrics_overlay.scroll.stage.as_mut().expect("checked stage.is_some()");
+        let stage = app
+            .lyrics_overlay
+            .scroll
+            .stage
+            .as_mut()
+            .expect("checked stage.is_some()");
         stage.ensure_layouts(
             &prep,
             ctx.theme_font.as_ref(),
@@ -247,11 +255,21 @@ fn render_lyrics_stage(
         }
     }
 
-    if app.lyrics_overlay.scroll.animator.needs_initial_height_snap() {
-        app.lyrics_overlay.scroll
-            .animator
-            .step(&prep, ctx.playhead_sec, ctx.stage_h, 0.0, ctx.reduce_motion);
-        app.lyrics_overlay.scroll
+    if app
+        .lyrics_overlay
+        .scroll
+        .animator
+        .needs_initial_height_snap()
+    {
+        app.lyrics_overlay.scroll.animator.step(
+            &prep,
+            ctx.playhead_sec,
+            ctx.stage_h,
+            0.0,
+            ctx.reduce_motion,
+        );
+        app.lyrics_overlay
+            .scroll
             .animator
             .snap_y_layout_to_measured_heights(ctx.stage_h);
     }
@@ -300,7 +318,9 @@ fn render_lyrics_stage(
         let st = app.lyrics_overlay.scroll.animator.line_states[i].clone();
         let line = &prep.lines[i];
         // Share one physical baseline across the row, including all word masks.
-        let screen_y = ctx.grid.snap(st.y_spring.value - scroll_off + reveal_slide_dy);
+        let screen_y = ctx
+            .grid
+            .snap(st.y_spring.value - scroll_off + reveal_slide_dy);
         let total_h = st.measured_height;
         if screen_y + total_h < -96.0 || screen_y > ctx.stage_h + 96.0 {
             continue;
@@ -327,8 +347,8 @@ fn render_lyrics_stage(
         let is_hov = app.lyrics_overlay.scroll.hovered_line == Some(i);
         let preview = i == preview_idx && preview_alpha > 0.0;
         let is_selected = st.active_blend.target > 0.5;
-        let is_bg_live =
-            !app.lyrics_overlay.scroll.animator.interlude.visible && line.is_bg_active_at(line_t_sweep);
+        let is_bg_live = !app.lyrics_overlay.scroll.animator.interlude.visible
+            && line.is_bg_active_at(line_t_sweep);
         let (base_vec, base_sigma) = eval_lyric_line_render_blur(
             line.has_word_sync,
             !line.bg_units.is_empty(),
@@ -340,12 +360,8 @@ fn render_lyrics_stage(
             is_hov,
             user_scrolling,
         );
-        let (use_vector_layer, render_sigma) = apply_reveal_extra_blur(
-            base_vec,
-            base_sigma,
-            reveal_extra_blur,
-            ctx.reduce_motion,
-        );
+        let (use_vector_layer, render_sigma) =
+            apply_reveal_extra_blur(base_vec, base_sigma, reveal_extra_blur, ctx.reduce_motion);
         let dist = i.abs_diff(anchor_idx);
         let inactive_base_alpha: f32 = if is_hov {
             0.94
@@ -376,8 +392,7 @@ fn render_lyrics_stage(
         let hit_h = (total_h * combined_scale).max(24.0);
         let sung_a =
             (inactive_base_alpha + (0.99 - inactive_base_alpha) * active_w) * line_vis_alpha;
-        let up_a =
-            (inactive_base_alpha + (0.40 - inactive_base_alpha) * active_w) * line_vis_alpha;
+        let up_a = (inactive_base_alpha + (0.40 - inactive_base_alpha) * active_w) * line_vis_alpha;
 
         // All visuals are painted in a single stationary stage-space layer (origin 0,0),
         // completely bypassing per-line Taffy layout rounding during spring scroll!

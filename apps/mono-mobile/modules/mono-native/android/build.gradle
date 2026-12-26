@@ -1,0 +1,75 @@
+buildscript {
+  repositories { mavenCentral() }
+  dependencies {
+    classpath "org.jetbrains.kotlin.plugin.compose:org.jetbrains.kotlin.plugin.compose.gradle.plugin:${rootProject["kotlinVersion"]}"
+  }
+}
+
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+
+group = 'com.mono.mobile'
+version = '0.1.2'
+
+def repo = file('../../../../..').canonicalFile
+def cargoTarget = System.getenv('CARGO_TARGET_DIR') ? file(System.getenv('CARGO_TARGET_DIR')) : new File(repo, 'target')
+def rustLibs = layout.buildDirectory.dir('rust/jniLibs').get().asFile
+def rustBindings = layout.buildDirectory.dir('rust/kotlin').get().asFile
+def rustNdk = '28.2.13676358'
+
+android {
+  namespace 'com.mono.mobile'
+  defaultConfig {
+    minSdk 26
+    consumerProguardFiles 'proguard-rules.pro'
+  }
+  buildFeatures { compose true }
+  androidResources { ignoreAssetsPatterns.addAll(['!mono-mini', '!mono-sleeve', '!mono-studies']) }
+  sourceSets {
+    main {
+      java.srcDirs += [rustBindings]
+      assets.srcDirs += [new File(repo, 'design')]
+      jniLibs.srcDirs += [rustLibs]
+    }
+  }
+}
+
+kotlin.compilerOptions.optIn.add('androidx.compose.material3.ExperimentalMaterial3ExpressiveApi')
+
+dependencies {
+  implementation platform('androidx.compose:compose-bom:2026.09.00')
+  implementation 'androidx.compose.material3:material3:1.5.0'
+  implementation 'androidx.compose.ui:ui'
+  implementation 'androidx.activity:activity-compose:1.13.1'
+  implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.11.1'
+  implementation 'androidx.media3:media3-session:1.11.2'
+  implementation 'io.coil-kt.coil3:coil-compose:3.6.3'
+  implementation 'io.coil-kt.coil3:coil-network-okhttp:3.6.3'
+  implementation 'com.caverock:androidsvg-aar:1.4'
+  implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+  implementation 'net.java.dev.jna:jna:5.19.1@aar'
+}
+
+def buildRust = tasks.register('buildRust', Exec) {
+  description = 'Compile crates/mono-ffi for the phone (cargo decides what is stale).'
+  workingDir = repo
+  environment 'ANDROID_NDK_HOME', new File(android.sdkDirectory, "ndk/$rustNdk").path
+  commandLine 'cargo', 'ndk', '-t', 'arm64-v8a', '-P', '26', '-o', rustLibs.path, 'build', '-p', 'mono-ffi', '--lib', '--profile', 'android'
+  outputs.upToDateWhen { false }
+  outputs.dir rustLibs
+}
+
+def generateBindings = tasks.register('generateBindings', Exec) {
+  description = 'Generate the Kotlin API of crates/mono-ffi.'
+  dependsOn buildRust
+  def library = new File(cargoTarget, 'aarch64-linux-android/android/libmono_ffi.so')
+  inputs.file library
+  outputs.dir rustBindings
+  workingDir = repo
+  commandLine 'cargo', 'run', '-q', '-p', 'mono-bindgen', '--', 'generate', '--library', library.path, '--language', 'kotlin', '--no-format', '--out-dir', rustBindings.path
+}
+
+tasks.named('preBuild') { dependsOn generateBindings }

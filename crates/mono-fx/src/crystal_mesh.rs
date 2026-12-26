@@ -197,13 +197,7 @@ fn contour_normals(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
         .collect()
 }
 
-fn push_outward_tri(
-    vertices: &[CrystalVertex],
-    indices: &mut Vec<u32>,
-    a: u32,
-    b: u32,
-    c: u32,
-) {
+fn push_outward_tri(vertices: &[CrystalVertex], indices: &mut Vec<u32>, a: u32, b: u32, c: u32) {
     let va = vertices[a as usize];
     let vb = vertices[b as usize];
     let vc = vertices[c as usize];
@@ -225,7 +219,8 @@ pub fn build_crystal_mesh(round_shape: bool) -> CrystalMeshData {
     // Cross-section profile rings from front center -> front bevel -> side wall -> back bevel -> back center.
     let dome_rings = 12usize;
     let bevel_rings = 12usize;
-    let mut rings: Vec<Vec<CrystalVertex>> = Vec::with_capacity(dome_rings * 2 + bevel_rings * 2 + 2);
+    let mut rings: Vec<Vec<CrystalVertex>> =
+        Vec::with_capacity(dome_rings * 2 + bevel_rings * 2 + 2);
 
     // Front dome (from inner ring s ~ 0.14 out to contour edge s = 1.0).
     for ri in 1..=dome_rings {
@@ -262,7 +257,10 @@ pub fn build_crystal_mesh(round_shape: bool) -> CrystalMeshData {
         let mut ring = Vec::with_capacity(segs);
         for (i, &[cx, cy]) in contour.iter().enumerate() {
             let [nx, ny] = c_norms[i];
-            ring.push(project_to_surface([cx + nx * BEVEL, cy + ny * BEVEL, 0.0], round_shape));
+            ring.push(project_to_surface(
+                [cx + nx * BEVEL, cy + ny * BEVEL, 0.0],
+                round_shape,
+            ));
         }
         rings.push(ring);
     }
@@ -316,7 +314,13 @@ pub fn build_crystal_mesh(round_shape: bool) -> CrystalMeshData {
     // Front cap fan.
     for i in 0..segs {
         let next = (i + 1) % segs;
-        push_outward_tri(&vertices, &mut indices, front_pole_idx, i as u32, next as u32);
+        push_outward_tri(
+            &vertices,
+            &mut indices,
+            front_pole_idx,
+            i as u32,
+            next as u32,
+        );
     }
 
     // Intermediate quad strips.

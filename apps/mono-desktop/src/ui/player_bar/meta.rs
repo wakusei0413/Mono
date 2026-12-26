@@ -3,7 +3,9 @@ use std::cell::Cell;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{ProviderId, Track};
@@ -12,7 +14,9 @@ use rust_i18n::t;
 use super::super::MonoApp;
 use super::super::lyrics::{BarCoverCell, measure_bar};
 use super::super::motion::{SPRING_GLIDE, duration, out_quint};
-use super::super::widgets::{BAR_COVER, album_link, blend, cover_image, cover_radius, lucide, own_icon, sz, zoom_inset};
+use super::super::widgets::{
+    BAR_COVER, album_link, blend, cover_image, cover_radius, lucide, own_icon, sz, zoom_inset,
+};
 use super::{ActionPillSpec, BarMotion, BarPalette, action_pill, wire_hover};
 use crate::assets::own;
 use crate::state::{AppState, NowTab, Route};
@@ -247,7 +251,10 @@ fn render_substitute_badge(
                 let details = details.clone();
                 let label = title.clone();
                 window.open_dialog(cx, move |dialog, _, _| {
-                    dialog.title(label.clone()).w(sz(380.)).child(details.clone())
+                    dialog
+                        .title(label.clone())
+                        .w(sz(380.))
+                        .child(details.clone())
                 });
             })
             .flex_none()
@@ -268,11 +275,7 @@ fn render_more_menu(props: &MetaProps<'_>, track: &Track) -> impl IntoElement {
     let state_more = props.state.clone();
     let pid = t_more.key.provider;
     let has_album = !t_more.album.id.is_empty();
-    let first_artist = t_more
-        .artists
-        .first()
-        .filter(|a| !a.id.is_empty())
-        .cloned();
+    let first_artist = t_more.artists.first().filter(|a| !a.id.is_empty()).cloned();
     let has_takeover = props.has_takeover;
     let official = props.official;
 
@@ -293,9 +296,7 @@ fn render_more_menu(props: &MetaProps<'_>, track: &Track) -> impl IntoElement {
                         .icon(lucide("list-music"))
                         .on_click(move |_, window, cx| {
                             let track = track.clone();
-                            app.update(cx, |this, cx| {
-                                this.open_add_to_playlist(track, window, cx)
-                            });
+                            app.update(cx, |this, cx| this.open_add_to_playlist(track, window, cx));
                         }),
                 );
             }
@@ -463,12 +464,14 @@ pub(super) fn render_meta(props: MetaProps<'_>, cx: &App) -> Div {
     if let Some(track) = props.track {
         let source_badge = render_substitute_badge(track, props.substitute, pal);
         let actions = render_left_actions(&props, track);
-        base.when(pal.p < 1.0, |this| this.child(render_cover(&props, track, cx)))
-            .when(!props.show_lyrics, |this| {
-                this.child(render_track_info(&props, track))
-            })
-            .children(source_badge)
-            .child(actions)
+        base.when(pal.p < 1.0, |this| {
+            this.child(render_cover(&props, track, cx))
+        })
+        .when(!props.show_lyrics, |this| {
+            this.child(render_track_info(&props, track))
+        })
+        .children(source_badge)
+        .child(actions)
     } else {
         base.child(div().size(sz(BAR_COVER))).child(
             v_flex()

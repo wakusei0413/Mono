@@ -53,7 +53,7 @@ fn run() -> Result<Value> {
         }
         ["providers"] => return Ok(json!({"ok":true,"data":mono_runtime::online::keys()})),
         ["search", query, options @ ..] => {
-            let mut key = "netease";
+            let mut key = mono_runtime::online::default_platform().key();
             let mut limit = 10;
             for pair in options.chunks(2) {
                 match pair {

@@ -7,6 +7,11 @@ pub mod crypto;
 mod parse;
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// The platform's key and its `plugin.json`.
+pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("netease");
+pub const MANIFEST: &str = include_str!("../plugin.json");
+mono_plugin::export_provider!(NetEaseProvider::new(), "../plugin.json");
+
 use rust_i18n::t;
 
 use std::collections::BTreeMap;
@@ -20,13 +25,16 @@ use mono_core::{
     ProviderId, QrImage, QrVariant, Quality, SearchKind, SearchPage, SearchResults, SessionExpired,
     SessionHealth, StreamSource, Track, UserProfile, now_ms, unsupported,
 };
+use mono_plugin::http::{Http, Request, Response};
 use parking_lot::Mutex;
-use reqwest::header::{self, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
-const WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
+/// Every request comes from the same Windows desktop client, on phones too: an
+/// account that seems to hop between a browser and an app on one device id is
+/// what NetEase asks to verify again.
 const PC_UA: &str = "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/91.0.4472.164 NeteaseMusicDesktop/3.0.18.203152";
 const PC_APPVER: &str = "3.0.18.203152";
+const PC_OSVER: &str = "Microsoft-Windows-10-Professional-build-19045-64bit";
 
 /// Synthetic playlist ID representing the signed-in user's NetEase Cloud Disk.
 pub const CLOUD_PLAYLIST_ID: &str = "netease-cloud-disk";
@@ -38,6 +46,8 @@ const LOGIN_METHODS: &[LoginMethod] = &[
 ];
 /// Cookies that make up a signed-in session.
 const SESSION_COOKIES: [&str; 4] = ["MUSIC_U", "__csrf", "MUSIC_R_T", "MUSIC_A_T"];
+/// Cookies NetEase knows the device by.
+const DEVICE_COOKIES: [&str; 2] = ["_ntes_nuid", "NMTID"];
 /// Cookies accepted from server responses and persisted sessions.
 const ALLOWED_COOKIES: [&str; 6] = [
     "MUSIC_U",
@@ -72,7 +82,7 @@ const FEATURES: Capabilities = Capabilities::of(&[
 ]);
 
 pub struct NetEaseProvider {
-    http: reqwest::Client,
+    http: Http,
     cookies: Mutex<BTreeMap<String, String>>,
     /// Logged-in user id, cached by `current_user` (needed by some endpoints).
     user_id: Mutex<Option<String>>,
@@ -89,19 +99,11 @@ impl Default for NetEaseProvider {
 
 impl NetEaseProvider {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .gzip(true)
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(20))
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("http client");
         let mut cookies = BTreeMap::new();
         cookies.insert("_ntes_nuid".into(), crypto::random_hex(32));
         cookies.insert("NMTID".into(), crypto::random_hex(16));
         Self {
-            http,
+            http: Http::new(),
             cookies: Mutex::new(cookies),
             user_id: Mutex::new(None),
             health: SessionHealth::default(),
@@ -127,12 +129,16 @@ impl NetEaseProvider {
         parts.join("; ")
     }
 
-    fn absorb_cookies(&self, headers: &HeaderMap) {
-        for value in headers.get_all(header::SET_COOKIE) {
-            if let Ok(s) = value.to_str() {
-                self.absorb_cookie_str(s);
-            }
-        }
+    /// Cookies of the desktop client's built-in pages, which use weapi.
+    fn page_cookies(&self) -> String {
+        let device_id = self.cookie("_ntes_nuid").unwrap_or_default();
+        self.cookie_header(&[
+            ("os", "pc"),
+            ("osver", PC_OSVER),
+            ("appver", PC_APPVER),
+            ("channel", "netease"),
+            ("deviceId", &device_id),
+        ])
     }
 
     /// Accepts both a single `Set-Cookie` value and the `cookie` string that
@@ -164,19 +170,27 @@ impl NetEaseProvider {
         }
     }
 
-    async fn read_json(&self, resp: reqwest::Response) -> Result<Value> {
-        self.absorb_cookies(resp.headers());
-        let status = resp.status();
-        let retry_after = resp
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let bytes = read_body_limited(resp, MAX_JSON_BYTES).await?;
-        let text = String::from_utf8_lossy(&bytes);
-        if !status.is_success() {
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                && let Some(ra) = retry_after
+    async fn send(&self, mut request: Request, cookie: String) -> Result<Value> {
+        let headers = [
+            ("user-agent", PC_UA.into()),
+            ("referer", "https://music.163.com".into()),
+            ("cookie", cookie),
+        ];
+        let headers = headers.map(|(name, value)| (name.to_string(), value));
+        request.headers.splice(0..0, headers);
+        let request = request.limit(MAX_JSON_BYTES);
+        self.read_json(self.http.send(request).await?)
+    }
+
+    fn read_json(&self, resp: Response) -> Result<Value> {
+        for cookie in resp.header_all("set-cookie") {
+            self.absorb_cookie_str(cookie);
+        }
+        let status = resp.status;
+        let text = resp.text();
+        if !resp.ok() {
+            if status == 429
+                && let Some(ra) = resp.header("retry-after")
             {
                 bail!(
                     "NetEase HTTP error ({status}, retry-after: {ra}): {}",
@@ -220,18 +234,12 @@ impl NetEaseProvider {
             map.insert("csrf_token".into(), Value::String(csrf.clone()));
         }
         let (params, enc_sec_key) = crypto::weapi(&data.to_string());
-        let url = format!("https://music.163.com/weapi{path}");
-        let resp = self
-            .http
-            .post(url)
-            .query(&[("csrf_token", csrf.as_str())])
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://music.163.com")
-            .header(header::COOKIE, self.cookie_header(&[("os", "pc")]))
-            .form(&[("params", params), ("encSecKey", enc_sec_key)])
-            .send()
-            .await?;
-        self.read_json(resp).await
+        let request = Request::form(
+            format!("https://music.163.com/weapi{path}"),
+            &[("params", &params), ("encSecKey", &enc_sec_key)],
+        )
+        .query(&[("csrf_token", &csrf)]);
+        self.send(request, self.page_cookies()).await
     }
 
     /// POST an eapi request. `path` is the API path without prefix, e.g.
@@ -245,21 +253,14 @@ impl NetEaseProvider {
     async fn eapi_unchecked(&self, path: &str, mut data: Value) -> Result<Value> {
         let csrf = self.csrf();
         let device_id = self.cookie("_ntes_nuid").unwrap_or_default();
-        let request_id = format!(
-            "{}_{:04}",
-            chrono::Utc::now().timestamp_millis(),
-            rand::random::<u16>() % 1000
-        );
+        let request_id = format!("{}_{:04}", now_ms(), mono_plugin::random::below(1000));
         let mut head: Vec<(&str, String)> = vec![
-            (
-                "osver",
-                "Microsoft-Windows-10-Professional-build-19045-64bit".into(),
-            ),
+            ("osver", PC_OSVER.into()),
             ("deviceId", device_id),
             ("os", "pc".into()),
             ("appver", PC_APPVER.into()),
             ("versioncode", "140".into()),
-            ("buildver", chrono::Utc::now().timestamp().to_string()),
+            ("buildver", (now_ms() / 1000).to_string()),
             ("resolution", "1920x1080".into()),
             ("__csrf", csrf),
             ("channel", "netease".into()),
@@ -283,16 +284,9 @@ impl NetEaseProvider {
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("; ");
-        let resp = self
-            .http
-            .post(format!("https://interface.music.163.com/eapi{path}"))
-            .header(header::USER_AGENT, PC_UA)
-            .header(header::REFERER, "https://music.163.com")
-            .header(header::COOKIE, HeaderValue::from_str(&cookie)?)
-            .form(&[("params", params)])
-            .send()
-            .await?;
-        self.read_json(resp).await
+        let url = format!("https://interface.music.163.com/eapi{path}");
+        self.send(Request::form(url, &[("params", &params)]), cookie)
+            .await
     }
 
     /// Raw weapi call, for probing endpoints in examples/tests.
@@ -329,6 +323,16 @@ impl NetEaseProvider {
             return self.weapi_unchecked(path, data).await;
         }
         Ok(v)
+    }
+
+    /// The signed-in user. A plugin that was started again has to ask.
+    async fn own_id(&self) -> Option<String> {
+        let known = self.user_id.lock().clone();
+        if known.is_some() {
+            return known;
+        }
+        let user = self.current_user().await.ok().flatten();
+        user.map(|user| user.id)
     }
 
     async fn song_details(&self, ids: &[String]) -> Result<Vec<Track>> {
@@ -380,22 +384,6 @@ fn require_numeric_id<'a>(id: &'a str, label: &str) -> Result<&'a str> {
 fn json_id_list(id: &str, label: &str) -> Result<String> {
     let id = require_numeric_id(id, label)?;
     Ok(serde_json::to_string(&[id])?)
-}
-
-async fn read_body_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
-    if let Some(len) = resp.content_length()
-        && len > max_bytes as u64
-    {
-        bail!("NetEase response too large ({len} bytes, limit {max_bytes})");
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("NetEase response exceeded {max_bytes} bytes limit");
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
 }
 
 fn truncate(s: &str) -> String {
@@ -471,7 +459,7 @@ fn check_code(v: &Value, path: &str) -> Result<()> {
 #[async_trait]
 impl MusicProvider for NetEaseProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::NetEase
+        crate::ID
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -495,6 +483,12 @@ impl MusicProvider for NetEaseProvider {
                 }
             }
         }
+    }
+
+    fn device(&self) -> Option<String> {
+        let mut cookies = self.cookies.lock().clone();
+        cookies.retain(|name, _| DEVICE_COOKIES.contains(&name.as_str()));
+        serde_json::to_string(&cookies).ok()
     }
 
     fn is_logged_in(&self) -> bool {
@@ -706,6 +700,24 @@ impl MusicProvider for NetEaseProvider {
         Ok(sections)
     }
 
+    /// The playlist square, hottest first: thousands of pages.
+    async fn home_more(&self, page: u32) -> Result<Vec<HomeSection>> {
+        const SIZE: u32 = 30;
+        let v = self
+            .weapi(
+                "/playlist/list",
+                json!({
+                    "cat": "全部", "order": "hot", "total": true,
+                    "limit": SIZE, "offset": page.saturating_mul(SIZE),
+                }),
+            )
+            .await?;
+        Ok(vec![HomeSection::PlaylistGrid {
+            title: t!("home.recommended_playlists").into_owned(),
+            items: parse::playlists(&v["playlists"]),
+        }])
+    }
+
     async fn charts(&self) -> Result<Vec<ChartSummary>> {
         /// Official flagship charts in display order (热歌榜 first).
         const PREFERRED: &[&str] = &[
@@ -825,7 +837,7 @@ impl MusicProvider for NetEaseProvider {
         let mut list = parse::playlists(&v["playlist"]);
 
         // Include the signed-in user's Cloud Disk as a virtual playlist when non-empty.
-        if self.user_id.lock().as_deref() == Some(user_id)
+        if self.own_id().await.as_deref() == Some(user_id)
             && let Ok(cv) = self
                 .weapi("/v1/cloud/get", json!({ "limit": 1, "offset": 0 }))
                 .await
@@ -880,7 +892,7 @@ impl MusicProvider for NetEaseProvider {
                     break;
                 }
             }
-            let uid = self.user_id.lock().clone();
+            let uid = self.own_id().await;
             let summary = PlaylistSummary {
                 id: CLOUD_PLAYLIST_ID.to_string(),
                 name: t!("home.cloud_disk").into_owned(),
@@ -1135,22 +1147,14 @@ impl MusicProvider for NetEaseProvider {
             }
         }
 
-        let resp = self
-            .http
-            .get("https://music.163.com/api/song/lyric")
-            .query(&[
-                ("id", track_id),
-                ("lv", "-1"),
-                ("tv", "-1"),
-                ("rv", "-1"),
-                ("kv", "-1"),
-            ])
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://music.163.com")
-            .header(header::COOKIE, self.cookie_header(&[("os", "pc")]))
-            .send()
-            .await?;
-        let v = self.read_json(resp).await?;
+        let request = Request::get("https://music.163.com/api/song/lyric").query(&[
+            ("id", track_id),
+            ("lv", "-1"),
+            ("tv", "-1"),
+            ("rv", "-1"),
+            ("kv", "-1"),
+        ]);
+        let v = self.send(request, self.page_cookies()).await?;
         let lrc = v["lrc"]["lyric"].as_str().unwrap_or_default();
         let tr = v["tlyric"]["lyric"]
             .as_str()
@@ -1176,15 +1180,10 @@ impl MusicProvider for NetEaseProvider {
         let track_id = require_numeric_id(track_id, "track")?;
         // weapi `/radio/like` is rejected by risk control (-460); the desktop
         // client's eapi `/song/like` works and needs the user id.
-        let cached = self.user_id.lock().clone();
-        let uid = match cached {
-            Some(uid) => uid,
-            None => self
-                .current_user()
-                .await?
-                .map(|u| u.id)
-                .ok_or_else(|| anyhow!(t!("error.login_required_simple").into_owned()))?,
-        };
+        let uid = self
+            .own_id()
+            .await
+            .ok_or_else(|| anyhow!(t!("error.login_required_simple").into_owned()))?;
         self.eapi(
             "/song/like",
             json!({ "trackId": track_id, "userid": uid, "like": liked }),
@@ -1221,7 +1220,7 @@ impl MusicProvider for NetEaseProvider {
         }
         let id = parse::id(&v["id"])
             .ok_or_else(|| anyhow!(t!("error.create_playlist_no_id").into_owned()))?;
-        let uid = self.user_id.lock().clone();
+        let uid = self.own_id().await;
         Ok(PlaylistSummary {
             id,
             name: name.to_string(),
@@ -1398,25 +1397,6 @@ impl MusicProvider for NetEaseProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    async fn serve_once(status: &'static str, headers: &'static str, body: Vec<u8>) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut req = [0u8; 1024];
-            let _ = sock.read(&mut req).await;
-            let head = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
-                body.len()
-            );
-            let _ = sock.write_all(head.as_bytes()).await;
-            let _ = sock.write_all(&body).await;
-        });
-        format!("http://{addr}/test")
-    }
 
     #[test]
     fn check_code_requires_integer_and_uses_typed_error() {
@@ -1464,6 +1444,17 @@ mod tests {
     }
 
     #[test]
+    fn web_calls_carry_the_desktop_identity() {
+        let provider = NetEaseProvider::new();
+        provider.import_session(r#"{"_ntes_nuid":"abc123"}"#);
+        let cookies = provider.page_cookies();
+        for part in ["os=pc", "deviceId=abc123", "appver=3.0.18.203152"] {
+            assert!(cookies.split("; ").any(|c| c == part), "{part}: {cookies}");
+        }
+        assert!(PC_UA.contains(PC_APPVER));
+    }
+
+    #[test]
     fn cookies_clear_and_import_are_validated() {
         let p = NetEaseProvider::new();
         p.absorb_cookie_str("MUSIC_U=abc123; Path=/");
@@ -1483,25 +1474,27 @@ mod tests {
         assert!(p.cookie("MUSIC_R_T").is_none());
     }
 
-    #[tokio::test]
-    async fn read_json_rejects_http_error_and_oversized_body() {
+    #[test]
+    fn read_json_rejects_http_errors_and_keeps_cookies() {
         let p = NetEaseProvider::new();
-        let url_500 = serve_once("500 Internal Server Error", "", b"{}".to_vec()).await;
-        let resp = p.http.get(&url_500).send().await.unwrap();
-        assert!(p.read_json(resp).await.is_err());
-
-        let url_429 = serve_once(
-            "429 Too Many Requests",
-            "Retry-After: 5\r\n",
-            b"{}".to_vec(),
-        )
-        .await;
-        let resp = p.http.get(&url_429).send().await.unwrap();
-        let err = p.read_json(resp).await.unwrap_err().to_string();
+        let answer = |status, header: (&str, &str)| Response {
+            status,
+            headers: vec![(header.0.into(), header.1.into())],
+            body: b"{}".to_vec(),
+        };
+        assert!(p.read_json(answer(500, ("x", ""))).is_err());
+        let err = p.read_json(answer(429, ("retry-after", "5"))).unwrap_err();
+        let err = err.to_string();
         assert!(err.contains("429") && err.contains("retry-after: 5"));
+        let signed_in = answer(200, ("set-cookie", "MUSIC_U=abc; Path=/"));
+        assert!(p.read_json(signed_in).is_ok());
+        assert!(p.is_logged_in());
+    }
 
-        let url_big = serve_once("200 OK", "", vec![b'a'; 1024]).await;
-        let resp = p.http.get(&url_big).send().await.unwrap();
-        assert!(read_body_limited(resp, 128).await.is_err());
+    #[test]
+    fn the_device_is_told_without_the_account() {
+        let p = NetEaseProvider::new();
+        p.import_session(r#"{"_ntes_nuid":"a","NMTID":"b","MUSIC_U":"secret"}"#);
+        assert_eq!(p.device().unwrap(), r#"{"NMTID":"b","_ntes_nuid":"a"}"#);
     }
 }

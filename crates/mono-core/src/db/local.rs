@@ -215,15 +215,14 @@ impl Database {
 
     pub fn local_liked_ids(&self) -> Vec<String> {
         let conn = self.conn.lock();
-        let mut stmt = match conn
-            .prepare("SELECT track_id FROM local_liked ORDER BY liked_at_ms DESC")
-        {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("sqlite local_liked_ids prepare failed: {e}");
-                return Vec::new();
-            }
-        };
+        let mut stmt =
+            match conn.prepare("SELECT track_id FROM local_liked ORDER BY liked_at_ms DESC") {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("sqlite local_liked_ids prepare failed: {e}");
+                    return Vec::new();
+                }
+            };
         let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
             Ok(r) => r,
             Err(e) => {

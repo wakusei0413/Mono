@@ -230,9 +230,12 @@ fn resolve_audio_file(dir: &Path, filename: &str) -> Option<PathBuf> {
     let rel = Path::new(filename);
     // Reject absolute paths, drive prefixes, and parent-dir traversal.
     if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir))
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir
+            )
+        })
     {
         return None;
     }

@@ -191,52 +191,47 @@ pub fn report(args: &[&str]) -> Result<Value> {
     while let Some(flag) = iter.next() {
         match flag {
             "--all" => {
-                ensure!(*view == "likes", "--all is only supported for listening likes");
+                ensure!(
+                    *view == "likes",
+                    "--all is only supported for listening likes"
+                );
                 ensure!(!all, "duplicate --all option");
                 all = true;
             }
             "--days" => {
-                let n = iter
-                    .next()
-                    .context("missing value for --days")?;
+                let n = iter.next().context("missing value for --days")?;
                 days = Some(n.parse::<u64>()?);
             }
             "--from-ms" => {
-                let n = iter
-                    .next()
-                    .context("missing value for --from-ms")?;
+                let n = iter.next().context("missing value for --from-ms")?;
                 from = Some(n.parse::<u64>()?);
             }
             "--to-ms" => {
-                let n = iter
-                    .next()
-                    .context("missing value for --to-ms")?;
+                let n = iter.next().context("missing value for --to-ms")?;
                 to = Some(n.parse::<u64>()?);
             }
             "--provider" => {
-                let p = iter
-                    .next()
-                    .context("missing value for --provider")?;
-                provider = Some(ProviderId::from_enabled_key(p).context("unknown provider")?);
+                let p = iter.next().context("missing value for --provider")?;
+                provider = Some(
+                    {
+                        crate::online::init();
+                        ProviderId::from_enabled_key(p)
+                    }
+                    .context("unknown provider")?,
+                );
             }
             "--limit" => {
-                let n = iter
-                    .next()
-                    .context("missing value for --limit")?;
+                let n = iter.next().context("missing value for --limit")?;
                 limit = n.parse()?;
                 saw_limit = true;
             }
             "--offset" => {
-                let n = iter
-                    .next()
-                    .context("missing value for --offset")?;
+                let n = iter.next().context("missing value for --offset")?;
                 offset = n.parse()?;
                 saw_offset = true;
             }
             "--min-ms" => {
-                let n = iter
-                    .next()
-                    .context("missing value for --min-ms")?;
+                let n = iter.next().context("missing value for --min-ms")?;
                 min = n.parse()?;
             }
             _ => anyhow::bail!("invalid listening option; see --help"),
@@ -319,9 +314,7 @@ fn analyze(db: &Database, w: Window, view: &str, offset: usize, limit: usize) ->
                 .add(&e)
         };
         match view {
-            "events"
-                if totals.plays > offset as u64 && items.len() < limit =>
-            {
+            "events" if totals.plays > offset as u64 && items.len() < limit => {
                 let mut row = json!(e);
                 row["id"] = json!(id);
                 row["completed"] = json!(e.complete());
@@ -504,7 +497,7 @@ mod tests {
         let db = Database::open_in_memory()?;
         let t = Track {
             key: mono_core::TrackKey {
-                provider: ProviderId::NetEase,
+                provider: ProviderId::from_static("netease"),
                 id: "42".into(),
             },
             name: "example".into(),
@@ -547,7 +540,7 @@ mod tests {
                 Window {
                     start: 0,
                     end: now_ms() + 1,
-                    provider: Some(ProviderId::NetEase),
+                    provider: Some(ProviderId::from_static("netease")),
                     min,
                 },
                 "events",

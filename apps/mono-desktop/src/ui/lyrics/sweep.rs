@@ -124,10 +124,8 @@ pub(super) fn sweep_mask(
                 let (y0, y1, fy) = axis(0.5 + dy * inv * inv_h, sh);
                 let top_row = &pixels[y0 * sw_bytes..(y0 + 1) * sw_bytes];
                 let bot_row = &pixels[y1 * sw_bytes..(y1 + 1) * sw_bytes];
-                let top =
-                    top_row[x0_i] as f32 + (top_row[x1_i] as f32 - top_row[x0_i] as f32) * fx;
-                let bot =
-                    bot_row[x0_i] as f32 + (bot_row[x1_i] as f32 - bot_row[x0_i] as f32) * fx;
+                let top = top_row[x0_i] as f32 + (top_row[x1_i] as f32 - top_row[x0_i] as f32) * fx;
+                let bot = bot_row[x0_i] as f32 + (bot_row[x1_i] as f32 - bot_row[x0_i] as f32) * fx;
                 top + (bot - top) * fy
             };
             out_row[x * 4 + 3] = (cov * a).round() as u8;

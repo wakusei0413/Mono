@@ -835,7 +835,11 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// `R = height`, `G = dh/dx`, `B = dh/dy`, `A = 255`) from a band-limited linear mip buffer.
 /// Two gentle separable `[0.25, 0.5, 0.25]` passes turn sharp text/line edges into sculpted
 /// rounded-glass mounds for dramatic `RELIEF_AMP = 0.075` 7-step POM with zero barcode striping.
-fn bake_relief_from_linear(width: usize, height: usize, lin_pm: &[[f32; 4]]) -> (u32, u32, Vec<u8>) {
+fn bake_relief_from_linear(
+    width: usize,
+    height: usize,
+    lin_pm: &[[f32; 4]],
+) -> (u32, u32, Vec<u8>) {
     const ART_RADIUS: f32 = 0.635;
     const GRAD_RANGE: f32 = 0.55;
 
@@ -983,7 +987,11 @@ fn generate_cover_mips_and_relief(
 }
 
 #[cfg(test)]
-fn generate_cover_mips_bgra(width: u32, height: u32, level0_bgra: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+fn generate_cover_mips_bgra(
+    width: u32,
+    height: u32,
+    level0_bgra: &[u8],
+) -> Vec<(u32, u32, Vec<u8>)> {
     generate_cover_mips_and_relief(width, height, level0_bgra).0
 }
 
@@ -1309,9 +1317,8 @@ pub fn render_crystal_cover(
                 && let Ok(mapped) = slice.get_mapped_range()
             {
                 let ts: &[u64] = bytemuck::cast_slice(&mapped);
-                let to_ms = |a: u64, b: u64| {
-                    b.saturating_sub(a) as f64 * tm.period_ns as f64 / 1_000_000.0
-                };
+                let to_ms =
+                    |a: u64, b: u64| b.saturating_sub(a) as f64 * tm.period_ns as f64 / 1_000_000.0;
                 let pass_msaa_ms = to_ms(ts[0], ts[1]);
                 let floor_ms = to_ms(ts[6], ts[7]);
                 let pass_unpremul_ms = to_ms(ts[2], ts[3]);
@@ -1629,7 +1636,8 @@ mod tests {
             round_shape: true,
             ..edge_params
         };
-        let med = render_crystal_cover(256, 256, &med_params, Some((9002, cw, ch, &cover))).unwrap();
+        let med =
+            render_crystal_cover(256, 256, &med_params, Some((9002, cw, ch, &cover))).unwrap();
         assert_eq!(med[(128 * 256 + 128) * 4 + 3], 255);
     }
 }

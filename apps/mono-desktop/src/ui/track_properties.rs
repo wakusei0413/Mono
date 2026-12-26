@@ -1065,7 +1065,7 @@ impl MonoApp {
         } else {
             None
         };
-        let local_details = if track.key.provider == ProviderId::Local {
+        let local_details = if track.key.provider == ProviderId::LOCAL {
             s.local_track_details(track.id())
         } else {
             takeover

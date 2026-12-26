@@ -1,5 +1,4 @@
-//! What the Android app implements of the shared contract. Everything still
-//! `Pending` has to be done before the mobile version number moves past 0.1.1.
+//! What the Android app implements of the shared contract.
 
 use mono_contract::{
     CONTRACT_VERSION, CapabilitySupport, CoreFeature, FeatureStatus, PlatformCapability,
@@ -34,14 +33,15 @@ impl PlatformContract for AndroidPlatform {
             | CoreFeature::RecentHistory
             | CoreFeature::QueueManagement
             | CoreFeature::LyricsView
+            | CoreFeature::Settings
+            | CoreFeature::LocalLibrary
+            | CoreFeature::HybridPlaylist
             | CoreFeature::Comments => FeatureStatus::Implemented,
             CoreFeature::Search
             | CoreFeature::LibraryPlaylists
             | CoreFeature::LibraryAlbums
-            | CoreFeature::LibraryArtists => pending("only NetEase"),
-            CoreFeature::AccountsAndLogin => pending("only NetEase, one account"),
-            CoreFeature::Settings => pending("no appearance, equalizer or account settings"),
-            CoreFeature::HybridPlaylist | CoreFeature::LocalLibrary => pending("not started"),
+            | CoreFeature::LibraryArtists => pending("only NetEase and Bilibili"),
+            CoreFeature::AccountsAndLogin => pending("only NetEase and Bilibili"),
         }
     }
 
@@ -55,7 +55,8 @@ impl PlatformContract for AndroidPlatform {
             PlatformCapability::GlobalHotkeys => missing("media buttons go to the media session"),
             PlatformCapability::DesktopLyricsOverlay => missing("removed on every platform"),
             PlatformCapability::MiniPlayerWindow => missing("removed on every platform"),
-            PlatformCapability::ExclusiveAudioOutput => missing("AAudio shares the device"),
+            // To a USB DAC, from Android 14.
+            PlatformCapability::ExclusiveAudioOutput => CapabilitySupport::Supported,
             PlatformCapability::TvRemoteFocus => missing("this is the phone app"),
             PlatformCapability::WebViewLogin => missing("not implemented yet"),
             PlatformCapability::AutoUpdate => missing("not implemented yet"),

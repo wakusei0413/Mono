@@ -37,6 +37,9 @@ pub(super) struct PlaybackRuntime {
     pub(super) bypass_local_takeover: Option<TrackKey>,
     /// Last output device name seen by per-device EQ auto-switching.
     pub(super) last_eq_device: Option<String>,
+    /// What the platform calls the output in use, where the audio backend
+    /// only knows "default" (Android).
+    pub(super) output_name: Option<String>,
     /// Last time playback position was written to SQLite (throttles periodic saves).
     pub(super) last_playback_save: Instant,
     pub(super) listening: crate::listening::Recorder,
@@ -77,6 +80,7 @@ impl PlaybackRuntime {
             current_substitute_track: None,
             bypass_local_takeover: None,
             last_eq_device: initial_device,
+            output_name: None,
             last_playback_save: Instant::now(),
             listening: Default::default(),
             position_updated_at_ms,

@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mono_core::{
-    Credentials, LoginChallenge, LoginMethod, LoginStatus, MusicProvider, QrImage, QrVariant,
+    Credentials, LoginChallenge, LoginMethod, LoginStatus, MusicProvider, ProviderId, QrImage,
+    QrVariant,
 };
 use mono_runtime::state::{AppState, Events};
-use mono_runtime::{runtime, transfer};
+use mono_runtime::{online, runtime, transfer};
 
-use crate::{Message, MonoCore, SOURCE, Session, UserItem};
+use crate::pages::provider_of;
+use crate::{Message, MonoCore, Session, UserItem};
 
 const QR_POLL: Duration = Duration::from_secs(2);
 
@@ -75,10 +77,10 @@ impl Session {
         }
     }
 
-    fn new_attempt(&mut self) -> Option<(u64, Arc<dyn MusicProvider>)> {
+    fn new_attempt(&mut self, pid: ProviderId) -> Option<(u64, Arc<dyn MusicProvider>)> {
         self.login.attempt += 1;
-        if self.login.client.is_none() {
-            self.login.client = AppState::new_client(SOURCE);
+        if self.login.client.as_ref().is_none_or(|c| c.id() != pid) {
+            self.login.client = AppState::new_client(pid);
         }
         Some((self.login.attempt, self.login.client.clone()?))
     }
@@ -87,7 +89,7 @@ impl Session {
         self.login.client = None;
         self.set_login(LoginState::Verifying);
         self.verifying = Some(client.clone());
-        self.app.verify_login(SOURCE, client, None, cx);
+        self.app.verify_login(client.id(), client, None, cx);
     }
 }
 
@@ -115,9 +117,9 @@ impl MonoCore {
         });
     }
 
-    pub fn send_login_code(&self, phone: String, country_code: String) {
+    pub fn send_login_code(&self, provider: String, phone: String, country_code: String) {
         self.run(move |s, _| {
-            let Some((attempt, client)) = s.new_attempt() else {
+            let Some((attempt, client)) = s.new_attempt(provider_of(&provider)) else {
                 return;
             };
             s.set_login(LoginState::SendingCode);
@@ -136,26 +138,44 @@ impl MonoCore {
         });
     }
 
-    pub fn login_with_code(&self, phone: String, code: String, country_code: String) {
-        self.login_with(Credentials::SmsCode {
-            phone: phone.trim().to_string(),
-            code: code.trim().to_string(),
-            country_code: calling_code(&country_code),
-        });
+    pub fn login_with_code(
+        &self,
+        provider: String,
+        phone: String,
+        code: String,
+        country_code: String,
+    ) {
+        self.login_with(
+            provider,
+            Credentials::SmsCode {
+                phone: phone.trim().to_string(),
+                code: code.trim().to_string(),
+                country_code: calling_code(&country_code),
+            },
+        );
     }
 
-    pub fn login_with_password(&self, account: String, password: String, country_code: String) {
-        self.login_with(Credentials::Password {
-            account: account.trim().to_string(),
-            password,
-            country_code: calling_code(&country_code),
-        });
+    pub fn login_with_password(
+        &self,
+        provider: String,
+        account: String,
+        password: String,
+        country_code: String,
+    ) {
+        self.login_with(
+            provider,
+            Credentials::Password {
+                account: account.trim().to_string(),
+                password,
+                country_code: calling_code(&country_code),
+            },
+        );
     }
 
     /// Show a QR code and wait until it is confirmed in the platform's app.
-    pub fn login_with_qr(&self) {
-        self.run(|s, _| {
-            let Some((attempt, client)) = s.new_attempt() else {
+    pub fn login_with_qr(&self, provider: String) {
+        self.run(move |s, _| {
+            let Some((attempt, client)) = s.new_attempt(provider_of(&provider)) else {
                 return;
             };
             s.set_login(LoginState::LoadingQr);
@@ -217,14 +237,15 @@ impl MonoCore {
     /// Take over the account in a code shown by Mono on a computer. Returns
     /// `false` when the scanned text is something else.
     pub fn import_account(&self, payload: String) -> bool {
-        let Some((SOURCE, session)) = transfer::decode(&payload) else {
+        let Some((pid, session)) = transfer::decode(&payload) else {
             return false;
         };
         let session = session.to_string();
         self.run(move |s, cx| {
             // Always a fresh client: nothing of an earlier attempt may stay.
             s.login.client = None;
-            let Some((_, client)) = s.new_attempt() else {
+            online::adopt_device(pid, &session);
+            let Some((_, client)) = s.new_attempt(pid) else {
                 return;
             };
             client.import_session(&session);
@@ -233,21 +254,22 @@ impl MonoCore {
         true
     }
 
-    /// Sign the current account out and forget its session.
-    pub fn logout(&self) {
-        self.run(|s, cx| {
-            let user = s.app.account(SOURCE).and_then(|a| a.user.clone());
+    /// Sign the account of a platform out and forget its session.
+    pub fn logout(&self, provider: String) {
+        self.run(move |s, cx| {
+            let pid = provider_of(&provider);
+            let user = s.app.account(pid).and_then(|a| a.user.clone());
             if let Some(user) = user {
-                s.app.remove_profile(SOURCE, &user.id, cx);
+                s.app.remove_profile(pid, &user.id, cx);
             }
         });
     }
 }
 
 impl MonoCore {
-    fn login_with(&self, credentials: Credentials) {
+    fn login_with(&self, provider: String, credentials: Credentials) {
         self.run(move |s, _| {
-            let Some((attempt, client)) = s.new_attempt() else {
+            let Some((attempt, client)) = s.new_attempt(provider_of(&provider)) else {
                 return;
             };
             s.set_login(LoginState::Verifying);
@@ -281,8 +303,8 @@ fn calling_code(raw: &str) -> String {
 }
 
 impl UserItem {
-    pub(crate) fn of(app: &AppState) -> Option<Self> {
-        let user = app.account(SOURCE)?.user.as_ref()?;
+    pub(crate) fn of(app: &AppState, pid: ProviderId) -> Option<Self> {
+        let user = app.account(pid)?.user.as_ref()?;
         Some(Self {
             nickname: user.nickname.clone(),
             avatar_url: user.avatar_url.clone(),

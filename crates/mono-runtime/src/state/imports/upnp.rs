@@ -171,10 +171,9 @@ pub(super) async fn import(address: &str, dir: &Path) -> Result<usize> {
                 })
                 .await??;
             }
-            let len = tokio::task::spawn_blocking(move || -> Result<u64> {
-                Ok(file.metadata()?.len())
-            })
-            .await??;
+            let len =
+                tokio::task::spawn_blocking(move || -> Result<u64> { Ok(file.metadata()?.len()) })
+                    .await??;
             ensure!(len > 0, "Empty audio file");
             tokio::task::spawn_blocking(move || std::fs::rename(tmp, path)).await??;
             guard.disarm();

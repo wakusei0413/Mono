@@ -12,6 +12,10 @@ pub mod auth;
 mod innertube;
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// The platform's key and its `plugin.json`.
+pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("ytmusic");
+pub const MANIFEST: &str = include_str!("../plugin.json");
+
 use rust_i18n::t;
 
 mod lyrics;
@@ -191,7 +195,7 @@ impl YouTubeMusicProvider {
 #[async_trait]
 impl MusicProvider for YouTubeMusicProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::YouTubeMusic
+        crate::ID
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -1005,7 +1009,7 @@ fn parse_panel_video(item: &Value) -> Option<Track> {
     }
     Some(Track {
         key: mono_core::TrackKey {
-            provider: ProviderId::YouTubeMusic,
+            provider: crate::ID,
             id: id.to_string(),
         },
         name,

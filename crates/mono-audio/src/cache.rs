@@ -20,9 +20,7 @@ pub const DEFAULT_CACHE_LIMIT_MB: u64 = 512;
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn is_safe_cache_key(key: &str) -> bool {
-    !key.is_empty()
-        && !key.contains(['/', '\\', '\0', ':'])
-        && !key.contains("..")
+    !key.is_empty() && !key.contains(['/', '\\', '\0', ':']) && !key.contains("..")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,8 +317,8 @@ mod tests {
             decrypt: None,
             body_offset: 0,
         };
-        let k1 = cache_key(ProviderId::NetEase, "1", Quality::Higher);
-        let k2 = cache_key(ProviderId::NetEase, "2", Quality::Higher);
+        let k1 = cache_key(ProviderId::from_static("netease"), "1", Quality::Higher);
+        let k2 = cache_key(ProviderId::from_static("netease"), "2", Quality::Higher);
         cache
             .store_with(&k1, &meta, |f| {
                 f.write_all(&[1u8; 80])?;
