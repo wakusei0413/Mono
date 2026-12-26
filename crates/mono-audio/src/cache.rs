@@ -6,7 +6,6 @@
 //! disk usage exceeds the configured byte budget.
 
 use std::fs::{self, File};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -188,7 +187,8 @@ impl AudioCache {
         let tmp_bin = self.dir.join(format!("{key}.{pid}.{seq}.bin.tmp"));
         let written = match File::create(&tmp_bin).and_then(|mut f| {
             let n = writer(&mut f)?;
-            f.flush()?;
+            // Or a phone that loses power keeps the name, with zeros in the file.
+            f.sync_data()?;
             Ok(n)
         }) {
             Ok(n) => n,
