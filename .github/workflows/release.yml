@@ -606,6 +606,7 @@ jobs:
         working-directory: apps/mono-mobile
     env:
       NDK_VERSION: "28.2.13676358"
+      CMAKE_VERSION: "3.31.6"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -631,11 +632,11 @@ jobs:
           cache: npm
           cache-dependency-path: apps/mono-mobile/package-lock.json
 
-      - name: Install the Android NDK
+      - name: Install the Android NDK & CMake
         run: |
           set -euo pipefail
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" >/dev/null
 
       - name: Install the Rust toolchain from rust-toolchain.toml
         run: |
