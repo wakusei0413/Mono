@@ -16,9 +16,11 @@ import {
   NativeSpinner,
   NativeSwitch,
 } from '../native/material';
+import Animated, { FadeIn } from 'react-native-reanimated';
+import { useTurn } from '../hooks/useArrival';
 import { useCoreStore } from '../store/coreStore';
 import { LIFT, useTheme } from '../theme';
-import { svgOf, type IconName, type OwnIcon } from './Icon';
+import { Icon, svgOf, type IconName, type OwnIcon } from './Icon';
 
 export { NativeFaders as Faders, NativeSeekBar as SeekTrack } from '../native/material';
 
@@ -62,6 +64,18 @@ function Alone({ style, children }: { style?: StyleProp<ViewStyle>; children: Re
   );
 }
 
+/** A native control that fills its place. On a page that slides in it appears once the page stands. */
+function Late({ children }: { children: ReactNode }) {
+  const { ready, waited } = useTurn();
+  if (!ready) return null;
+  if (!waited) return children;
+  return (
+    <Animated.View entering={FadeIn.duration(140)} style={StyleSheet.absoluteFill}>
+      {children}
+    </Animated.View>
+  );
+}
+
 export function PillButton({
   icon,
   text,
@@ -89,17 +103,19 @@ export function PillButton({
       <Text numberOfLines={1} importantForAccessibility="no" style={styles.measure}>
         {text}
       </Text>
-      <NativeButton
-        style={StyleSheet.absoluteFill}
-        dark={theme.dark}
-        kind={filled ? 'Filled' : 'Tonal'}
-        text={text}
-        icon={svgOf(icon)}
-        usable={!disabled}
-        tint={argb(color)}
-        fill={argb(background)}
-        onTap={onPress}
-      />
+      <Late>
+        <NativeButton
+          style={StyleSheet.absoluteFill}
+          dark={theme.dark}
+          kind={filled ? 'Filled' : 'Tonal'}
+          text={text}
+          icon={svgOf(icon)}
+          usable={!disabled}
+          tint={argb(color)}
+          fill={argb(background)}
+          onTap={onPress}
+        />
+      </Late>
     </Alone>
   );
 }
@@ -121,15 +137,17 @@ export function TextButton({
       <Text numberOfLines={1} importantForAccessibility="no" style={styles.measure}>
         {text}
       </Text>
-      <NativeButton
-        style={StyleSheet.absoluteFill}
-        dark={theme.dark}
-        kind="Text"
-        text={text}
-        usable={!disabled}
-        tint={argb(color)}
-        onTap={onPress}
-      />
+      <Late>
+        <NativeButton
+          style={StyleSheet.absoluteFill}
+          dark={theme.dark}
+          kind="Text"
+          text={text}
+          usable={!disabled}
+          tint={argb(color)}
+          onTap={onPress}
+        />
+      </Late>
     </Alone>
   );
 }
@@ -171,17 +189,19 @@ export function Connected<T>({
             {label}
           </Text>
         ))}
-      <NativeConnected
-        style={StyleSheet.absoluteFill}
-        dark={theme.dark}
-        choices={shown}
-        selected={choices.findIndex(({ key }) => key === selected)}
-        fill={!!fill}
-        onChoose={({ nativeEvent: { at } }) => {
-          const choice = choices[at];
-          if (choice) onSelect(choice.key);
-        }}
-      />
+      <Late>
+        <NativeConnected
+          style={StyleSheet.absoluteFill}
+          dark={theme.dark}
+          choices={shown}
+          selected={choices.findIndex(({ key }) => key === selected)}
+          fill={!!fill}
+          onChoose={({ nativeEvent: { at } }) => {
+            const choice = choices[at];
+            if (choice) onSelect(choice.key);
+          }}
+        />
+      </Late>
     </Alone>
   );
 }
@@ -236,7 +256,11 @@ export function Spinner({ size = 32, style }: { size?: number; style?: StyleProp
   const dark = useTheme().dark;
   return (
     <View style={[styles.center, style]}>
-      <NativeSpinner style={{ width: size * 1.5, height: size * 1.5 }} dark={dark} />
+      <View style={{ width: size * 1.5, height: size * 1.5 }}>
+        <Late>
+          <NativeSpinner style={StyleSheet.absoluteFill} dark={dark} />
+        </Late>
+      </View>
     </View>
   );
 }
@@ -244,9 +268,25 @@ export function Spinner({ size = 32, style }: { size?: number; style?: StyleProp
 /** Round buttons of a bar; neighbours are joined into one group. */
 export function Actions({ items, onPress }: { items: { icon: OwnIcon; label: string }[]; onPress: (at: number) => void }) {
   const theme = useTheme();
-  const key = items.map(({ icon, label }) => `${icon}:${label}`).join('|');
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by serialized icon+label pairs
-  const shown = useMemo(() => items.map(({ icon, label }) => ({ icon: svgOf(icon), label })), [key]);
+  const { ready } = useTurn();
+  // By what they say: most callers make the list anew.
+  const key = JSON.stringify(items.map(({ icon, label }) => ({ icon, label })));
+  const shown = useMemo(
+    () => (JSON.parse(key) as { icon: OwnIcon; label: string }[]).map(({ icon, label }) => ({ icon: svgOf(icon), label })),
+    [key],
+  );
+  // Until the page stands: a way back has to be there from the start.
+  if (!ready) {
+    return (
+      <View style={[styles.waiting, { backgroundColor: theme.raised }]}>
+        {items.map(({ icon, label }, at) => (
+          <Pressable key={label} accessibilityRole="button" accessibilityLabel={label} onPress={() => onPress(at)} style={styles.waitingAction}>
+            <Icon name={icon} size={22} color={theme.foreground} />
+          </Pressable>
+        ))}
+      </View>
+    );
+  }
   return (
     <Alone style={{ width: items.length * 48 + (items.length - 1) * 2, height: 48, borderRadius: 24, boxShadow: LIFT }}>
       <NativeActions
@@ -308,6 +348,8 @@ export function SnackCard({ text, action, onAction }: { text: string; action?: s
 
 const styles = StyleSheet.create({
   center: { alignItems: 'center', justifyContent: 'center' },
+  waiting: { height: 48, borderRadius: 24, flexDirection: 'row', gap: 2, boxShadow: LIFT },
+  waitingAction: { width: 48, height: 48, alignItems: 'center', justifyContent: 'center' },
   pill: { height: 40, flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 17 },
   /** Takes the room of a native label, which draws the text itself. */
   measure: { opacity: 0, fontSize: 14, fontWeight: '500', letterSpacing: 0.1 },

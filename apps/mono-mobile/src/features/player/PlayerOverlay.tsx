@@ -1,6 +1,6 @@
 import { Image } from 'expo-image';
 import { StatusBar } from 'expo-status-bar';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { GestureDetector, usePanGesture, useTapGesture } from 'react-native-gesture-handler';
 import Animated, {
@@ -23,7 +23,7 @@ import { nav, subscribeCollapsePlayer, useNavStore } from '../../store/navStore'
 import { useTheme } from '../../theme';
 import { LOCAL, type Player as PlayerState, type Track } from '../../types/core';
 import { spring, tuning } from '../../tuning';
-import { computePlayerLayout, MINI_COVER, SONG_COVER, type ViewportSize } from './layout';
+import { computePlayerLayout, MINI_COVER, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
 import { LyricsPane } from './LyricsPane';
 import { EmptyMiniPlayer, MiniPlayer } from './MiniPlayer';
 import { PlayerCoverPane } from './PlayerCoverPane';
@@ -54,6 +54,42 @@ export function PlayerOverlay({
       {player && !keyboardOpen && <EmptyMiniPlayer miniTop={computePlayerLayout(size, insets).miniTop} />}
     </>
   );
+}
+
+// Outside of the component: as part of it they would be new with every render, and with them each
+// animation that uses them would be handed to the UI thread again.
+
+/** From the mini player to the page, and from there to the place above the lyrics. */
+function between(mini: number, full: number, top: number, at: number, turned: number) {
+  'worklet';
+  const to = full + (top - full) * turned;
+  return mini + (to - mini) * at;
+}
+
+/** Where the cover is on its way, for a view of `stageSize`. */
+function place({ from, inset, cover, coverTop, song }: PlayerLayout, stageSize: number, at: number, turned: number) {
+  'worklet';
+  const x = between(from.x + MINI_COVER / 2, inset + cover / 2, song.x + SONG_COVER / 2, at, turned);
+  const y = between(from.y + MINI_COVER / 2, coverTop + cover / 2, song.y + SONG_COVER / 2, at, turned);
+  return [{ translateX: x - stageSize / 2 }, { translateY: y - stageSize / 2 }, { scale: between(MINI_COVER, cover, SONG_COVER, at, turned) / cover }];
+}
+
+function through(value: number, over: number[]) {
+  'worklet';
+  const part = interpolate(value, over, [0, 1], Extrapolation.CLAMP);
+  return part * part * (3 - 2 * part);
+}
+
+/** How much of the crystal shows instead of the flat cover. */
+function mix(at: number, turned: number, there: number) {
+  'worklet';
+  return there * through(at, tuning.swap) * (1 - through(turned, tuning.swapAway));
+}
+
+/** How much of the texts and buttons shows. */
+function arrive(at: number) {
+  'worklet';
+  return interpolate(at, [tuning.contentFrom, 0.95], [0, 1], Extrapolation.CLAMP);
 }
 
 function LoadedPlayer({
@@ -132,7 +168,7 @@ function LoadedPlayer({
 
   // What is out of sight does not draw.
   useAnimatedReaction(
-    () => open.value > 0,
+    () => open.get() > 0,
     (on, before) => {
       if (on !== before) {
         if (!on) page.set(0);
@@ -141,7 +177,7 @@ function LoadedPlayer({
     },
   );
   useAnimatedReaction(
-    () => (page.value < 1 ? 1 : 0) + (page.value > 0 ? 2 : 0),
+    () => (page.get() < 1 ? 1 : 0) + (page.get() > 0 ? 2 : 0),
     (now, before) => {
       if (now !== before) scheduleOnRN(onSidesChange, { cover: (now & 1) > 0, lyrics: (now & 2) > 0 });
     },
@@ -157,12 +193,12 @@ function LoadedPlayer({
 
   const pull = (e: { changeY: number }) => {
     'worklet';
-    open.set(Math.min(1, Math.max(0, open.value - e.changeY / Math.max(1, height))));
+    open.set(Math.min(1, Math.max(0, open.get() - e.changeY / Math.max(1, height))));
   };
   const letGo = (e: { velocityY: number }) => {
     'worklet';
     const flick = Math.abs(e.velocityY) > tuning.flick;
-    settle(flick ? (e.velocityY < 0 ? 1 : 0) : open.value > 0.5 ? 1 : 0, -e.velocityY / Math.max(1, height));
+    settle(flick ? (e.velocityY < 0 ? 1 : 0) : open.get() > 0.5 ? 1 : 0, -e.velocityY / Math.max(1, height));
   };
 
   // Directional offsets keep downward pull on mini player and upward pull on cover page from stealing unintended drags.
@@ -182,12 +218,12 @@ function LoadedPlayer({
     failOffsetY: [-14, 14],
     onUpdate: (e) => {
       'worklet';
-      page.set(Math.min(1, Math.max(0, page.value - e.changeX / Math.max(1, width))));
+      page.set(Math.min(1, Math.max(0, page.get() - e.changeX / Math.max(1, width))));
     },
     onDeactivate: (e) => {
       'worklet';
       const flick = Math.abs(e.velocityX) > tuning.flick;
-      turn(flick ? (e.velocityX < 0 ? 1 : 0) : page.value > 0.5 ? 1 : 0, -e.velocityX / Math.max(1, width));
+      turn(flick ? (e.velocityX < 0 ? 1 : 0) : page.get() > 0.5 ? 1 : 0, -e.velocityX / Math.max(1, width));
     },
   });
   const tapCover = useTapGesture({
@@ -198,62 +234,38 @@ function LoadedPlayer({
     },
   });
 
-  const layout = computePlayerLayout(size, insets);
-  const { cover, inset, free, coverTop, metaTop, seekTop, miniTop, from, song, stage } = layout;
-
-  const between = (mini: number, full: number, top: number, at: number, turned: number) => {
-    'worklet';
-    const to = full + (top - full) * turned;
-    return mini + (to - mini) * at;
-  };
-  const place = (stageSize: number, at: number, turned: number) => {
-    'worklet';
-    const x = between(from.x + MINI_COVER / 2, inset + cover / 2, song.x + SONG_COVER / 2, at, turned);
-    const y = between(from.y + MINI_COVER / 2, coverTop + cover / 2, song.y + SONG_COVER / 2, at, turned);
-    return [{ translateX: x - stageSize / 2 }, { translateY: y - stageSize / 2 }, { scale: between(MINI_COVER, cover, SONG_COVER, at, turned) / cover }];
-  };
-  const through = (value: number, over: number[]) => {
-    'worklet';
-    const part = interpolate(value, over, [0, 1], Extrapolation.CLAMP);
-    return part * part * (3 - 2 * part);
-  };
-  const mix = (at: number, turned: number, there: number) => {
-    'worklet';
-    return there * through(at, tuning.swap) * (1 - through(turned, tuning.swapAway));
-  };
+  const layout = useMemo(() => computePlayerLayout(size, insets), [size, insets]);
+  const { cover, inset, free, coverTop, metaTop, seekTop, miniTop, stage } = layout;
 
   const unwind = useAnimatedProps(() => ({
-    turn: through(open.value, tuning.turn) * (1 - through(page.value, tuning.turnAway)),
+    turn: through(open.get(), tuning.turn) * (1 - through(page.get(), tuning.turnAway)),
   }));
   const flat = useAnimatedStyle(() => ({
-    opacity: open.value === 0 ? 0 : Math.min(1, (1 - mix(open.value, page.value, drawn.value)) / 0.3),
-    transform: place(cover, open.value, page.value),
-    borderRadius: (tuning.coverRadius * cover) / between(MINI_COVER, cover, SONG_COVER, open.value, page.value),
+    opacity: open.get() === 0 ? 0 : Math.min(1, (1 - mix(open.get(), page.get(), drawn.get())) / 0.3),
+    transform: place(layout, cover, open.get(), page.get()),
+    borderRadius: (tuning.coverRadius * cover) / between(MINI_COVER, cover, SONG_COVER, open.get(), page.get()),
   }));
   const solid = useAnimatedStyle(() => ({
-    opacity: mix(open.value, page.value, drawn.value),
-    transform: place(stage, open.value, page.value),
+    opacity: mix(open.get(), page.get(), drawn.get()),
+    transform: place(layout, stage, open.get(), page.get()),
   }));
   const sheet = useAnimatedStyle(() => ({
-    transform: [{ translateY: (1 - open.value) * height }],
-    borderTopLeftRadius: open.value < 1 ? 28 : 0,
-    borderTopRightRadius: open.value < 1 ? 28 : 0,
+    transform: [{ translateY: (1 - open.get()) * height }],
+    borderTopLeftRadius: open.get() < 1 ? 28 : 0,
+    borderTopRightRadius: open.get() < 1 ? 28 : 0,
   }));
-  const shade = useAnimatedStyle(() => ({ opacity: open.value * 0.7 }));
-  const arrive = (at: number) => {
-    'worklet';
-    return interpolate(at, [tuning.contentFrom, 0.95], [0, 1], Extrapolation.CLAMP);
-  };
+  const shade = useAnimatedStyle(() => ({ opacity: open.get() * 0.7 }));
   const first = useAnimatedStyle(() => ({
-    opacity: arrive(open.value) * interpolate(page.value, [0, 0.6], [1, 0], Extrapolation.CLAMP),
-    transform: [{ translateX: -page.value * width }, { translateY: (1 - open.value) * height }],
+    opacity: arrive(open.get()) * interpolate(page.get(), [0, 0.6], [1, 0], Extrapolation.CLAMP),
+    transform: [{ translateX: -page.get() * width }, { translateY: (1 - open.get()) * height }],
   }));
   const second = useAnimatedStyle(() => ({
-    opacity: arrive(open.value) * interpolate(page.value, [0.3, 0.9], [0, 1], Extrapolation.CLAMP),
-    transform: [{ translateX: (1 - page.value) * width }, { translateY: (1 - open.value) * height }],
+    opacity: arrive(open.get()) * interpolate(page.get(), [0.3, 0.9], [0, 1], Extrapolation.CLAMP),
+    transform: [{ translateX: (1 - page.get()) * width }, { translateY: (1 - open.get()) * height }],
   }));
-  const hidden = useAnimatedStyle(() => ({ opacity: open.value > 0 ? 0 : 1 }));
+  const hidden = useAnimatedStyle(() => ({ opacity: open.get() > 0 ? 0 : 1 }));
 
+  const outerGestures = useMemo(() => [swipe, down], [swipe, down]);
   const activeNow = visible && !settingsOpen;
   const openPlayer = useCallback(() => settle(1), [settle]);
   const collapsePlayer = useCallback(() => settle(0), [settle]);
@@ -328,7 +340,7 @@ function LoadedPlayer({
                   freeButtons={free * tuning.room.buttons}
                   visible={activeNow && sides.cover}
                   motion={motion}
-                  outerGestures={[swipe, down]}
+                  outerGestures={outerGestures}
                   onCollapse={collapsePlayer}
                   onComments={openComments}
                 />

@@ -3,6 +3,7 @@ import { native, prepareCover, type CoreCommandMap, type CoreCommandName } from 
 import { PAGE_CRYSTAL } from '../native/parts';
 import type { CoreStates, Page, Route, SearchState, SearchTab } from '../types/core';
 import { routeKey } from '../utils/route';
+import { share, shareSet } from '../utils/share';
 
 export const KEPT_PAGES = 30;
 
@@ -22,10 +23,15 @@ export const useCoreStore = create<CoreStoreState>()(() => ({
   searchCache: {},
 }));
 
-/** Transforms incoming FFI payloads into JS structures, keeping unchanged page identities. */
-function receiveState(name: string, value: unknown): Partial<CoreStoreState> {
+/**
+ * Transforms incoming FFI payloads into JS structures. The core sends a state as a whole; what did not
+ * change in it keeps its identity, so that only the rows that did are drawn again. `null` if nothing did.
+ */
+function receiveState(name: string, value: unknown): Partial<CoreStoreState> | null {
   if (name === 'liked') {
-    return { liked: new Set(value as string[]) };
+    const prev = useCoreStore.getState().liked;
+    const liked = shareSet(prev, value as string[]);
+    return liked === prev ? null : { liked };
   }
   if (name === 'pages') {
     const prev = useCoreStore.getState().pages;
@@ -33,24 +39,27 @@ function receiveState(name: string, value: unknown): Partial<CoreStoreState> {
     for (const page of value as Page[]) {
       const key = routeKey(page.route);
       pages.delete(key);
-      pages.set(key, page);
+      pages.set(key, share(prev.get(key), page));
     }
     if (pages.size <= KEPT_PAGES) return { pages };
     return { pages: new Map([...pages].slice(-KEPT_PAGES)) };
   }
   if (name === 'search') {
-    const next = value as SearchState | null;
-    if (!next) {
+    const prevCache = useCoreStore.getState().searchCache;
+    const sent = value as SearchState | null;
+    if (!sent) {
       return { search: null, searchCache: {} };
     }
-    const prevCache = useCoreStore.getState().searchCache;
+    const next = share(prevCache[sent.tab], sent);
     const compatible = Object.values(prevCache).every(
       (entry) => !entry || (entry.keyword === next.keyword && entry.source === next.source),
     );
     const searchCache = compatible ? { ...prevCache, [next.tab]: next } : { [next.tab]: next };
     return { search: next, searchCache };
   }
-  return { [name]: value } as Partial<CoreStoreState>;
+  const prev = useCoreStore.getState()[name as keyof CoreStoreState];
+  const next = share(prev, value);
+  return next === prev && next !== undefined ? null : ({ [name]: next } as Partial<CoreStoreState>);
 }
 
 type QueuedCommand = { name: CoreCommandName; args: unknown[] };
@@ -71,7 +80,8 @@ function flushWaiting() {
 function ensureBridgeListener(): boolean {
   if (bridgeSubscription) return false;
   bridgeSubscription = native.addListener('state', ({ name, value }) => {
-    useCoreStore.setState(receiveState(name, value));
+    const changed = receiveState(name, value);
+    if (changed) useCoreStore.setState(changed);
   });
   return true;
 }

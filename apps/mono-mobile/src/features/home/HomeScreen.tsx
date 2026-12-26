@@ -56,7 +56,15 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
   const items = home?.items ?? EMPTY_ITEMS;
   // Songs play on through the other songs of the wall.
   const tracks = useMemo(() => items.flatMap(({ track }) => track ?? []), [items]);
-  const trackIndexByRef = useMemo(() => new Map(tracks.map((track, idx) => [track, idx])), [tracks]);
+  // Read when a song is tapped: more songs must not draw those again that are there.
+  const latestTracks = useRef(tracks);
+  useEffect(() => {
+    latestTracks.current = tracks;
+  }, [tracks]);
+  const playFrom = useCallback((track: Track) => {
+    const songs = latestTracks.current;
+    core.playTracks(songs, Math.max(0, songs.indexOf(track)));
+  }, []);
   const homeDaily = home?.daily;
   const daily = useMemo(() => {
     if (homeDaily && homeDaily.length > 0) return homeDaily;
@@ -94,35 +102,11 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
   );
 
   const renderItem = useCallback(
-    ({ item: { provider, card, track } }: { item: HomeItem }) => (
-      <View style={{ alignItems: 'center', paddingBottom: 14 }}>
-        {card ? (
-          <Tile
-            width={tile}
-            title={card.title}
-            fixedTitleHeight={false}
-            cover={card.coverUrl}
-            playCount={card.playCount}
-            stack
-            brand={several ? brandIcon(provider) : undefined}
-            onPressIn={() => prepareCoverForPage(card.coverUrl)}
-            onPress={() => nav.open(card.route)}
-          />
-        ) : (
-          <Tile
-            width={tile}
-            title={track!.name}
-            detail={track!.artists}
-            cover={track!.coverUrl}
-            brand={several ? brandIcon(provider) : undefined}
-            onPress={() => core.playTracks(tracks, trackIndexByRef.get(track!) ?? 0)}
-            onLongPress={() => showTrackMenu(track!)}
-          />
-        )}
-      </View>
-    ),
-    [tile, several, tracks, trackIndexByRef],
+    ({ item }: { item: HomeItem }) => <HomeTile item={item} width={tile} brand={several} onPlay={playFrom} />,
+    [tile, several, playFrom],
   );
+  // A pile of covers and a single one are not made from each other.
+  const getItemType = useCallback((item: HomeItem) => (item.card ? 'list' : 'song'), []);
 
   const keyExtractor = useCallback(
     ({ provider, card, track }: HomeItem, index: number) =>
@@ -147,6 +131,7 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
         drawDistance={600}
         refreshControl={refresh}
         keyExtractor={keyExtractor}
+        getItemType={getItemType}
         contentContainerStyle={contentContainerStyle}
         onEndReachedThreshold={2}
         onEndReached={onEndReached}
@@ -159,6 +144,50 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
           <AccountButton />
         </TopBar>
       </View>
+    </View>
+  );
+});
+
+/** One playlist or song of the wall. */
+const HomeTile = memo(function HomeTile({
+  item: { provider, card, track },
+  width,
+  brand,
+  onPlay,
+}: {
+  item: HomeItem;
+  width: number;
+  brand: boolean;
+  onPlay: (track: Track) => void;
+}) {
+  const mark = brand ? brandIcon(provider) : undefined;
+  return (
+    <View style={styles.wallItem}>
+      {card ? (
+        <Tile
+          width={width}
+          title={card.title}
+          fixedTitleHeight={false}
+          cover={card.coverUrl}
+          playCount={card.playCount}
+          stack
+          brand={mark}
+          onPressIn={() => prepareCoverForPage(card.coverUrl)}
+          onPress={() => nav.open(card.route, false, card)}
+        />
+      ) : (
+        track && (
+          <Tile
+            width={width}
+            title={track.name}
+            detail={track.artists}
+            cover={track.coverUrl}
+            brand={mark}
+            onPress={() => onPlay(track)}
+            onLongPress={() => showTrackMenu(track)}
+          />
+        )
+      )}
     </View>
   );
 });
@@ -226,7 +255,7 @@ function Shelf({ title, cards }: { title: string; cards: Card[] }) {
         playCount={item.playCount}
         stack
         onPressIn={() => prepareCoverForPage(item.coverUrl)}
-        onPress={() => nav.open(item.route)}
+        onPress={() => nav.open(item.route, false, item)}
       />
     ),
     [],
@@ -286,6 +315,7 @@ function Failure({ provider, status, retry }: { provider: string; status: Status
 
 /** A platform's songs of today: the desktop's hero with a fanned deck of their covers. */
 function DailyCard({ provider, tracks, width, brand }: { provider: string; tracks: Track[]; width: number; brand: boolean }) {
+  'use no memo'; // Shows today's date, which the compiler would take for something that never changes.
   const name = useAccountName(provider);
   const first = tracks[0];
   const route = { type: 'Daily', provider } as const;
@@ -346,6 +376,7 @@ function Shortcut({ icon, text, onPress }: { icon: OwnIcon; text: string; onPres
 }
 
 const styles = StyleSheet.create({
+  wallItem: { alignItems: 'center', paddingBottom: 14 },
   shelfHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 16, paddingRight: 4 },
   heroSingle: { paddingHorizontal: 16 },
   heroScroll: { height: HERO_HEIGHT, flexGrow: 0 },

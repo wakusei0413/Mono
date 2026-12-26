@@ -1,13 +1,10 @@
 import { memo, useCallback, useEffect } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { PixelRatio, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureDetector, usePanGesture, useSimultaneousGestures, type PanGesture } from 'react-native-gesture-handler';
 import Animated, {
-  cancelAnimation,
-  Easing,
   useAnimatedStyle,
   useSharedValue,
   withSpring,
-  withTiming,
   type AnimatedStyle,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
@@ -17,7 +14,7 @@ import { core } from '../../store/coreStore';
 import { useTheme, type Theme } from '../../theme';
 import type { Player, Track } from '../../types/core';
 import { tuning } from '../../tuning';
-import { isActive, positionOf } from '../../utils/playback';
+import { isActive, positionOf, progressStep } from '../../utils/playback';
 import { MINI, MINI_COVER } from './layout';
 
 const look = (theme: Theme) => ({
@@ -94,7 +91,7 @@ export const MiniPlayer = memo(function MiniPlayer({
 
   const combined = useSimultaneousGestures(gesture, swipeTrack);
   const namesStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: shiftX.value }],
+    transform: [{ translateX: shiftX.get() }],
   }));
 
   return (
@@ -128,29 +125,25 @@ export const MiniPlayer = memo(function MiniPlayer({
   );
 });
 
+/**
+ * Moves a pixel at a time. An animation would draw every frame of a whole song for a line that
+ * moves a few pixels per second, and take that time from whatever is being scrolled.
+ */
 function MiniProgress({ player, width, color, visible }: { player: Player; width: number; color: string; visible: boolean }) {
   const progress = useSharedValue(0);
   const duration = player.durationMs;
   const playing = visible && player.state === 'PLAYING' && duration > 0;
 
   useEffect(() => {
-    cancelAnimation(progress);
-    if (duration <= 0) {
-      progress.set(0);
-      return;
-    }
-    const current = Math.min(1, Math.max(0, positionOf(player, Date.now()) / duration));
-    progress.set(current);
-    if (playing && current < 1) {
-      const rate = player.speed > 0 ? player.speed : 1;
-      const remainingMs = Math.max(0, ((1 - current) * duration) / rate);
-      progress.set(withTiming(1, { duration: remainingMs, easing: Easing.linear }));
-    }
-    return () => cancelAnimation(progress);
-  }, [player, duration, playing, progress]);
+    const move = () => progress.set(duration > 0 ? Math.min(1, Math.max(0, positionOf(player, Date.now()) / duration)) : 0);
+    move();
+    if (!playing) return;
+    const timer = setInterval(move, progressStep(duration / player.speed, PixelRatio.getPixelSizeForLayoutSize(width)));
+    return () => clearInterval(timer);
+  }, [player, duration, playing, progress, width]);
 
   const barStyle = useAnimatedStyle(() => ({
-    transform: [{ scaleX: progress.value }],
+    transform: [{ scaleX: progress.get() }],
   }));
 
   return <Animated.View style={[styles.progress, { width, backgroundColor: color }, barStyle]} />;

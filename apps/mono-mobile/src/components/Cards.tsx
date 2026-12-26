@@ -28,7 +28,7 @@ export const CardRow = memo(function CardRow({
     () => prepareCoverForPage(card.coverUrl, card.route.type === 'Artist'),
     [card.coverUrl, card.route.type],
   );
-  const handlePress = useCallback(() => (onPress ? onPress(card) : nav.open(card.route)), [onPress, card]);
+  const handlePress = useCallback(() => (onPress ? onPress(card) : nav.open(card.route, false, card)), [onPress, card]);
   return (
     <Pressable style={styles.card} android_ripple={theme.ripple} onPressIn={handlePressIn} onPress={handlePress}>
       <Cover url={card.coverUrl} size={48} radius={card.route.type === 'Artist' ? 24 : theme.controlRadius} />
@@ -67,7 +67,7 @@ export const CoverPair = memo(
             stack={card.route.type === 'Playlist'}
             brand={brandOf?.(card)}
             onPressIn={() => prepareCoverForPage(card.coverUrl, card.route.type === 'Artist')}
-            onPress={() => nav.open(card.route)}
+            onPress={() => nav.open(card.route, false, card)}
           />
         ))}
       </View>
@@ -85,7 +85,7 @@ export const Tile = memo(function Tile({
   stack,
   round,
   detail,
-  fixedTitleHeight = detail === undefined,
+  fixedTitleHeight,
   width,
   onPressIn,
   onPress,
@@ -109,6 +109,7 @@ export const Tile = memo(function Tile({
   onLongPress?: () => void;
 }) {
   const theme = useTheme();
+  const evenTitle = fixedTitleHeight ?? detail === undefined;
   const size = round ? width * 0.86 : width;
   const mark = brand && (
     // On the edge of a round picture, whose corners are cut off.
@@ -146,7 +147,7 @@ export const Tile = memo(function Tile({
         </View>
         {mark}
       </View>
-      <Text numberOfLines={round ? 1 : 2} style={[styles.tileTitle, round && styles.centered, { color: theme.foreground, height: fixedTitleHeight ? 34 : undefined }]}>
+      <Text numberOfLines={round ? 1 : 2} style={[styles.tileTitle, round && styles.centered, { color: theme.foreground, height: evenTitle ? 34 : undefined }]}>
         {title}
       </Text>
       {!!detail && (

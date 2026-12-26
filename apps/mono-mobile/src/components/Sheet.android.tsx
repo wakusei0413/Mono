@@ -74,8 +74,8 @@ export function Sheet({
   );
 
   const close = useCallback(() => {
-    if (closing.value) return;
-    if (tall.value <= 0) {
+    if (closing.get()) return;
+    if (tall.get() <= 0) {
       finishClose();
       return;
     }
@@ -91,20 +91,20 @@ export function Sheet({
     simultaneousWith: scroll,
     onUpdate: (e) => {
       'worklet';
-      if (closing.value) return;
-      if (top.value > 0 && pulled.value === 0) return;
-      const nextPulled = Math.max(0, pulled.value + e.changeY);
+      if (closing.get()) return;
+      if (top.get() > 0 && pulled.get() === 0) return;
+      const nextPulled = Math.max(0, pulled.get() + e.changeY);
       pulled.set(nextPulled);
-      if (tall.value > 0) shown.set(1 - Math.min(1, nextPulled / tall.value));
+      if (tall.get() > 0) shown.set(1 - Math.min(1, nextPulled / tall.get()));
     },
     onDeactivate: (e) => {
       'worklet';
-      if (closing.value || pulled.value === 0) {
+      if (closing.get() || pulled.get() === 0) {
         pulled.set(0);
         return;
       }
-      const h = tall.value;
-      const currentPulled = pulled.value;
+      const h = tall.get();
+      const currentPulled = pulled.get();
       pulled.set(0);
       if (h <= 0) return;
       const away = Math.abs(e.velocityY) > tuning.flick ? e.velocityY > 0 : currentPulled > h * 0.4;
@@ -112,14 +112,14 @@ export function Sheet({
     },
     onFinalize: () => {
       'worklet';
-      if (!closing.value && pulled.value !== 0) pulled.set(0);
+      if (!closing.get() && pulled.get() !== 0) pulled.set(0);
     },
   });
 
-  const scrim = useAnimatedStyle(() => ({ opacity: shown.value * 0.5 }));
+  const scrim = useAnimatedStyle(() => ({ opacity: shown.get() * 0.5 }));
   const slide = useAnimatedStyle(() => ({
-    opacity: tall.value > 0 ? 1 : 0,
-    transform: [{ translateY: (1 - shown.value) * tall.value }],
+    opacity: tall.get() > 0 ? 1 : 0,
+    transform: [{ translateY: (1 - shown.get()) * tall.get() }],
   }));
 
   const ctx = useMemo<Inside>(() => ({ close, pan, scroll, top }), [close, pan, scroll, top]);

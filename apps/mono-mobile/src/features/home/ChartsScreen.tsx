@@ -5,6 +5,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Tile } from '../../components/Cards';
 import { brandIcon, Connected, Loading } from '../../components/Primitives';
 import { BAR, TopBar } from '../../components/TopBar';
+import { Stage, useArrival } from '../../hooks/useArrival';
 import { useRefreshControl } from '../../hooks/useRefresh';
 import { t } from '../../i18n';
 import { core, prepareCoverForPage, useCoreStore, useSignInTo } from '../../store/coreStore';
@@ -16,6 +17,7 @@ const EMPTY_PLATFORMS: string[] = [];
 export const ChartsScreen = memo(function ChartsScreen({ bottom }: { bottom: number }) {
   const { width } = useWindowDimensions();
   const { top } = useSafeAreaInsets();
+  const arrived = useArrival() >= Stage.Rows;
   const charts = useCoreStore((s) => s.charts);
   const accounts = useCoreStore((s) => s.accounts);
   const platforms = charts?.platforms ?? EMPTY_PLATFORMS;
@@ -44,7 +46,7 @@ export const ChartsScreen = memo(function ChartsScreen({ bottom }: { bottom: num
           cover={item.coverUrl}
           playCount={item.playCount}
           onPressIn={() => prepareCoverForPage(item.coverUrl)}
-          onPress={() => nav.open(item.route, true)}
+          onPress={() => nav.open(item.route, true, item)}
         />
       </View>
     ),
@@ -69,7 +71,7 @@ export const ChartsScreen = memo(function ChartsScreen({ bottom }: { bottom: num
           choices={choices}
         />
       )}
-      {charts?.status.type !== 'Ready' ? (
+      {!arrived ? null : charts?.status.type !== 'Ready' ? (
         <Loading status={charts?.status} provider={signIn} retry={() => core.open({ type: 'Charts' })} />
       ) : (
         <FlashList

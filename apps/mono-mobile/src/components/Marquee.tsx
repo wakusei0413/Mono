@@ -44,7 +44,7 @@ export function Marquee({ text, style, running }: { text: string; style: StylePr
     };
   }, [long, running, span, text, x]);
 
-  const slide = useAnimatedStyle(() => ({ transform: [{ translateX: x.value }] }));
+  const slide = useAnimatedStyle(() => ({ transform: [{ translateX: x.get() }] }));
 
   return (
     <View style={styles.container} onLayout={(e) => setRoom(e.nativeEvent.layout.width)}>

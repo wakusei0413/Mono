@@ -1,4 +1,4 @@
-import { useEffect, useMemo, type ReactNode } from 'react';
+import { startTransition, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { StyleSheet, useWindowDimensions, View } from 'react-native';
 import Animated, { FadeInDown, FadeOut, useAnimatedStyle, useSharedValue, withDelay, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -7,6 +7,7 @@ import { ChartsScreen, HomeScreen } from '../features/home';
 import { LibraryScreen, MineScreen } from '../features/library';
 import { SearchScreen } from '../features/search';
 import { TrackPageScreen } from '../features/tracks';
+import { Arrival } from '../hooks/useArrival';
 import { pageMotion } from '../hooks/useOwnTouch';
 import { t } from '../i18n';
 import { Level, useBack } from '../store/backManager';
@@ -14,6 +15,7 @@ import { core } from '../store/coreStore';
 import { nav, routeOf, useNavStore, type Entry, type Tab } from '../store/navStore';
 import { useTheme } from '../theme';
 import { tuning } from '../tuning';
+import { whenIdle } from '../utils/idle';
 
 const TABS: { tab: Tab; icon: OwnIcon; filled: OwnIcon; label: string }[] = [
   { tab: 'Home', icon: 'house', filled: 'house_filled', label: t('home') },
@@ -22,12 +24,28 @@ const TABS: { tab: Tab; icon: OwnIcon; filled: OwnIcon; label: string }[] = [
   { tab: 'Mine', icon: 'user', filled: 'user_filled', label: t('mine') },
 ];
 
+/** Made ahead of the first tap on them, as that shows what the core has already loaded; the search is light and asks the network. */
+const AHEAD: Tab[] = ['Library', 'Mine'];
+/** By then the home page stands (ms). */
+const AHEAD_AFTER = 2500;
+
+/** Mounts the heavy tabs one after the other while nothing else is going on, in parts that a touch interrupts. */
+function useTabsAhead(): Tab[] {
+  const [ahead, setAhead] = useState(0);
+  useEffect(() => {
+    if (ahead >= AHEAD.length) return;
+    return whenIdle(() => startTransition(() => setAhead(ahead + 1)), ahead === 0 ? AHEAD_AFTER : 500);
+  }, [ahead]);
+  return AHEAD.slice(0, ahead);
+}
+
 /** The four tabs, each with its own pages above it, and the bar that switches them. */
 export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpen?: boolean; keyboardInset?: number }) {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
   const tab = useNavStore((s) => s.tab);
   const visitedTabs = useNavStore((s) => s.visitedTabs);
+  const ahead = useTabsAhead();
   const stacks = useNavStore((s) => s.stacks);
   const route = useNavStore(routeOf);
   const covered = useNavStore((s) => s.settings);
@@ -38,14 +56,18 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
 
   useBack(Level.Page, stacks[tab].length > 0 || tab !== 'Home', () => (stacks[tab].length ? nav.back() : nav.select('Home')));
 
-  const bottom = keyboardOpen ? keyboardInset + 16 : insets.bottom + tuning.nav + tuning.mini + 20;
+  const resting = insets.bottom + tuning.nav + tuning.mini + 20;
+  // Only what is in front makes room for the keyboard: the rest would lay out all its rows again, unseen.
+  const front = keyboardOpen ? keyboardInset + 16 : resting;
 
   return (
     // Isolated, or the `zIndex` of the tabs would lift them above the player and the sheets.
     <View style={{ flex: 1, backgroundColor: theme.sheet, isolation: 'isolate' }}>
-      {visitedTabs.map((name) => {
+      {TABS.map(({ tab: name }) => {
+        if (!visitedTabs.includes(name) && !ahead.includes(name)) return null;
         const stack = stacks[name];
         const shown = name === tab;
+        const bottom = shown && !stack.length ? front : resting;
         return (
           <TabView key={name} shown={shown}>
             <Screen covered={stack.length > 0} first>
@@ -61,7 +83,7 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
             </Screen>
             {stack.map((entry, at) => (
               <Screen key={entry.key} covered={at < stack.length - 1}>
-                <PageView entry={entry} bottom={bottom} front={shown && !covered && at === stack.length - 1} />
+                <PageView entry={entry} bottom={shown && at === stack.length - 1 ? front : resting} front={shown && !covered && at === stack.length - 1} />
               </Screen>
             ))}
           </TabView>
@@ -105,7 +127,7 @@ function TabView({ shown, children }: { shown: boolean; children: ReactNode }) {
   useEffect(() => {
     seen.set(shown ? withTiming(1, { duration: tuning.page.fade }) : 0);
   }, [shown, seen]);
-  const fade = useAnimatedStyle(() => ({ opacity: seen.value }));
+  const fade = useAnimatedStyle(() => ({ opacity: seen.get() }));
   return (
     <Animated.View
       pointerEvents={shown ? 'auto' : 'none'}
@@ -128,7 +150,7 @@ function Screen({ covered, first, children }: { covered: boolean; first?: boolea
     visibility.set(covered ? withDelay(400, withTiming(0, { duration: 0 })) : 1);
   }, [covered, visibility]);
 
-  const hiddenStyle = useAnimatedStyle(() => ({ opacity: visibility.value }));
+  const hiddenStyle = useAnimatedStyle(() => ({ opacity: visibility.get() }));
 
   return (
     <Animated.View
@@ -137,7 +159,7 @@ function Screen({ covered, first, children }: { covered: boolean; first?: boolea
       importantForAccessibility={covered ? 'no-hide-descendants' : 'auto'}
       style={StyleSheet.absoluteFill}
     >
-      <Animated.View style={[{ flex: 1, backgroundColor: theme.sheet }, hiddenStyle]}>{children}</Animated.View>
+      <Animated.View style={[{ flex: 1, backgroundColor: theme.sheet }, hiddenStyle]}>{first ? children : <Arrival>{children}</Arrival>}</Animated.View>
     </Animated.View>
   );
 }

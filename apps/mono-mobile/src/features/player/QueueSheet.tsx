@@ -66,6 +66,9 @@ type Drag = {
 };
 const DragContext = createContext<Drag | null>(null);
 
+type Queue = { tracks: Track[]; index: number };
+const NO_QUEUE: Queue = { tracks: [], index: 0 };
+
 export const showQueue = () => nav.present((closed) => <QueueSheet closed={closed} />);
 
 function QueueSheet({ closed }: { closed: () => void }) {
@@ -97,10 +100,10 @@ function ClearQueueButton() {
 
 function QueueList() {
   const insets = useSafeAreaInsets();
-  const queue = useCoreStore((s) => s.queue) ?? { tracks: [], index: 0 };
+  const queue = useCoreStore((s) => s.queue) ?? NO_QUEUE;
   // After a drop the new order shows at once; the core answers a moment later.
-  const [moved, setMoved] = useState<{ of: Track[]; tracks: Track[]; index: number } | null>(null);
-  const { tracks, index } = moved?.of === queue.tracks ? moved : queue;
+  const [moved, setMoved] = useState<(Queue & { of: Queue }) | null>(null);
+  const { tracks, index } = moved?.of === queue ? moved : queue;
   const entries = useMemo(() => buildQueueEntries(tracks), [tracks]);
 
   const { gesture, top } = useSheetList();
@@ -145,17 +148,17 @@ function QueueList() {
   // Auto-scroll smoothly only while dragging a row near the top or bottom edge of the queue.
   const autoScroll = useFrameCallback((frame) => {
     'worklet';
-    const dir = dragEdge.value;
-    if (dir === 0 || from.value < 0) return;
+    const dir = dragEdge.get();
+    if (dir === 0 || from.get() < 0) return;
     const dt = frame.timeSincePreviousFrame ?? 16;
-    const maxOffset = Math.max(0, count.value * ROW - listHeight.value);
-    const nextOffset = Math.min(maxOffset, Math.max(0, top.value + dir * AUTO_SCROLL_SPEED * dt));
-    if (nextOffset !== top.value) {
-      const delta = nextOffset - top.value;
+    const maxOffset = Math.max(0, count.get() * ROW - listHeight.get());
+    const nextOffset = Math.min(maxOffset, Math.max(0, top.get() + dir * AUTO_SCROLL_SPEED * dt));
+    if (nextOffset !== top.get()) {
+      const delta = nextOffset - top.get();
       top.set(nextOffset);
-      const nextY = y.value + delta;
+      const nextY = y.get() + delta;
       y.set(nextY);
-      to.set(Math.min(count.value - 1, Math.max(0, from.value + Math.round(nextY / ROW))));
+      to.set(Math.min(count.get() - 1, Math.max(0, from.get() + Math.round(nextY / ROW))));
       scrollTo(scrollRef, 0, nextOffset, false);
     }
   }, false);
@@ -192,7 +195,7 @@ function QueueList() {
               : b <= current.index && current.index < a
                 ? current.index + 1
                 : current.index;
-        setMoved({ of: current.queue.tracks, tracks: next, index: nextIndex });
+        setMoved({ of: current.queue, tracks: next, index: nextIndex });
         core.moveInQueue(a, b);
       },
     }),
@@ -264,18 +267,18 @@ function QueueCell({ index, children, style, ...rest }: { index: number; childre
   const { from, to, y } = useContext(DragContext)!;
   const wasShifted = useSharedValue(false);
   const place = useAnimatedStyle(() => {
-    const a = from.value;
-    const b = to.value;
+    const a = from.get();
+    const b = to.get();
     if (a < 0) {
-      if (wasShifted.value) wasShifted.set(false);
+      if (wasShifted.get()) wasShifted.set(false);
       return { zIndex: 0, transform: [{ translateY: 0 }] };
     }
     if (index === a) {
       wasShifted.set(true);
-      return { zIndex: 1, transform: [{ translateY: y.value }] };
+      return { zIndex: 1, transform: [{ translateY: y.get() }] };
     }
     const shift = a < index && index <= b ? -ROW : b <= index && index < a ? ROW : 0;
-    if (shift === 0 && !wasShifted.value) {
+    if (shift === 0 && !wasShifted.get()) {
       return { zIndex: 0, transform: [{ translateY: 0 }] };
     }
     wasShifted.set(shift !== 0);
@@ -302,27 +305,27 @@ const QueueRow = memo(function QueueRow({ track, at, current }: { track: Track; 
       from.set(at);
       to.set(at);
       y.set(0);
-      dragStartScrollY.set(listScrollY.value);
+      dragStartScrollY.set(listScrollY.get());
       dragEdge.set(0);
       scheduleOnRN(setAutoScroll, true);
     },
     onUpdate: (e) => {
       'worklet';
-      const scrollDelta = listScrollY.value - dragStartScrollY.value;
+      const scrollDelta = listScrollY.get() - dragStartScrollY.get();
       const offsetY = e.translationY + scrollDelta;
       y.set(offsetY);
-      to.set(Math.min(count.value - 1, Math.max(0, at + Math.round(offsetY / ROW))));
-      const rowScreenY = at * ROW + offsetY - listScrollY.value;
+      to.set(Math.min(count.get() - 1, Math.max(0, at + Math.round(offsetY / ROW))));
+      const rowScreenY = at * ROW + offsetY - listScrollY.get();
       if (rowScreenY < EDGE_ZONE) dragEdge.set(-1);
-      else if (rowScreenY + ROW > listHeight.value - EDGE_ZONE) dragEdge.set(1);
+      else if (rowScreenY + ROW > listHeight.get() - EDGE_ZONE) dragEdge.set(1);
       else dragEdge.set(0);
     },
     onDeactivate: () => {
       'worklet';
       dragEdge.set(0);
       scheduleOnRN(setAutoScroll, false);
-      if (from.value !== at) return;
-      const target = to.value;
+      if (from.get() !== at) return;
+      const target = to.get();
       // Row lives inside scrolling content, so slot `target` is always `(target - at) * ROW`.
       y.set(
         withTiming((target - at) * ROW, { duration: 120 }, () => {
@@ -346,7 +349,7 @@ const QueueRow = memo(function QueueRow({ track, at, current }: { track: Track; 
   const handlePlay = useCallback(() => core.playQueueIndex(at), [at]);
   const handleRemove = useCallback(() => core.removeFromQueue(at), [at]);
   const gripGesture = useSimultaneousGestures(ownTouch, pan);
-  const lifted = useAnimatedStyle(() => ({ opacity: from.value === at ? 1 : 0 }));
+  const lifted = useAnimatedStyle(() => ({ opacity: from.get() === at ? 1 : 0 }));
   return (
     <Pressable style={styles.row} android_ripple={theme.ripple} onPress={handlePlay}>
       {current && <View pointerEvents="none" style={[styles.playingBg, { backgroundColor: theme.playingBg }]} />}

@@ -4,15 +4,27 @@ import Svg, { parse, Path, SvgAst, type JsxAST } from 'react-native-svg';
 import icons from '../shared/icons.json';
 import { useCoreStore } from '../store/coreStore';
 import { HYBRID, LOCAL, type Account } from '../types/core';
+import { joined } from '../utils/icon';
 
 export type OwnIcon = keyof typeof icons;
 export type IconName = OwnIcon | `brand:${string}`;
+
+const drawings = new Map<OwnIcon, (typeof icons)[OwnIcon]>();
+
+function drawingOf(name: OwnIcon) {
+  let paths = drawings.get(name);
+  if (!paths) {
+    paths = joined(icons[name]);
+    drawings.set(name, paths);
+  }
+  return paths;
+}
 
 export const Icon = memo(function Icon({ name, size, color }: { name: IconName; size: number; color: string }) {
   if (name.startsWith('brand:')) return <BrandIcon provider={name.slice(6)} size={size} color={color} />;
   return (
     <Svg width={size} height={size} viewBox="0 0 24 24">
-      {icons[name as OwnIcon].map((path, at) => (
+      {drawingOf(name as OwnIcon).map((path, at) => (
         <Path
           key={at}
           d={path.d}
