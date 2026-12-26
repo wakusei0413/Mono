@@ -46,6 +46,11 @@ jobs:
     timeout-minutes: 5
     outputs:
       should_build: ${{ steps.gate.outputs.should_build }}
+      # Which halves of the project changed: only those are built.
+      desktop: ${{ steps.gate.outputs.desktop }}
+      phone: ${{ steps.gate.outputs.phone }}
+      # Asked for by hand or a stable release: everything is built, whatever changed.
+      everything: ${{ steps.gate.outputs.everything }}
     steps:
       - name: Decide whether to build
         id: gate
@@ -56,17 +61,23 @@ jobs:
         with:
           retries: 3
           script: |
+            const build = (desktop, phone, everything = false) => {
+              core.setOutput('should_build', String(desktop || phone));
+              core.setOutput('desktop', String(desktop));
+              core.setOutput('phone', String(phone));
+              core.setOutput('everything', String(everything));
+            };
             const isMainPush = context.eventName === 'push' && context.ref === 'refs/heads/main';
             const isSchedule = context.eventName === 'schedule';
             if (!isMainPush && !isSchedule) {
               core.info(`Explicit release event (${context.eventName} @ ${context.ref}); proceeding with release build.`);
-              core.setOutput('should_build', 'true');
+              build(true, true, true);
               return;
             }
 
             if (process.env.DISABLE_NIGHTLY === 'true') {
               core.info('Automatic nightly builds disabled via repository variable DISABLE_NIGHTLY=true; skipping.');
-              core.setOutput('should_build', 'false');
+              build(false, false);
               return;
             }
 
@@ -127,14 +138,14 @@ jobs:
                 core.info(
                   `Nightly ${latestNightly.tagName} was published ${elapsedMin}m ago (< ${minGapHours}h gap); skipping.`
                 );
-                core.setOutput('should_build', 'false');
+                build(false, false);
                 return;
               }
             }
 
             if (!latestRelease) {
               core.info('No previous published v* release found; proceeding with initial nightly build.');
-              core.setOutput('should_build', 'true');
+              build(true, true, true);
               return;
             }
 
@@ -147,7 +158,7 @@ jobs:
 
             if (comparison.ahead_by === 0) {
               core.info(`HEAD (${context.sha.slice(0, 7)}) is ${comparison.status} relative to ${baseTag}; skipping.`);
-              core.setOutput('should_build', 'false');
+              build(false, false);
               return;
             }
 
@@ -171,10 +182,14 @@ jobs:
                 filename === 'Cargo.toml' ||
                 filename === 'Cargo.lock' ||
                 filename === 'rust-toolchain.toml' ||
-                filename === '.github/workflows/release.yml' ||
                 filename.startsWith('.cargo/')
               );
             };
+
+            // Everything else is in both: the core, its dependencies, the design.
+            const isPhoneOnly = (filename) => filename.startsWith('apps/mono-mobile/');
+            const isDesktopOnly = (filename) =>
+              /^(apps\/mono-(desktop|cli)|compat|docs)\//.test(filename) || /^[A-Z_]+(\.md)?$/.test(filename);
 
             const changed = files.map((f) => f.filename).filter(isShippableFile);
             if (files.length >= 300 || changed.length > 0) {
@@ -185,10 +200,14 @@ jobs:
               if (changed.length > 30) {
                 core.info(`  ... and ${changed.length - 30} more`);
               }
-              core.setOutput('should_build', 'true');
+              const all = files.length >= 300;
+              const desktop = all || changed.some((f) => !isPhoneOnly(f));
+              const phone = all || changed.some((f) => !isDesktopOnly(f));
+              core.info(`Building: ${[desktop && 'desktop', phone && 'phone'].filter(Boolean).join(' and ')}`);
+              build(desktop, phone);
             } else {
               core.info(`No shippable changes since ${baseTag}; skipping nightly build.`);
-              core.setOutput('should_build', 'false');
+              build(false, false);
             }
 
   # Cross-compile static Windows FFmpeg helpers targeting msvcrt.dll (Windows 7 SP1 compatible)
@@ -196,7 +215,7 @@ jobs:
   build-ffmpeg:
     name: Build FFmpeg helpers (win-x64 msvcrt)
     needs: check
-    if: needs.check.outputs.should_build == 'true'
+    if: needs.check.outputs.desktop == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -280,6 +299,7 @@ jobs:
       app_version: ${{ steps.meta.outputs.app_version }}
       vpk_channel: ${{ steps.meta.outputs.vpk_channel }}
       phone_channel: ${{ steps.meta.outputs.phone_channel }}
+      phone: ${{ steps.phone.outputs.phone }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       release_name: ${{ steps.meta.outputs.release_name }}
     steps:
@@ -442,6 +462,28 @@ jobs:
           "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
           "release_name=$releaseName" >> $env:GITHUB_OUTPUT
 
+      # With the same native half as in the last release only the interface is new, which takes
+      # a minute instead of a build of the whole app.
+      - name: Decide what phones get
+        id: phone
+        env:
+          CHANGED: ${{ needs.check.outputs.phone }}
+          EVERYTHING: ${{ needs.check.outputs.everything }}
+          CHANNEL: ${{ steps.meta.outputs.phone_channel }}
+        run: |
+          set -euo pipefail
+          phone=app
+          if [[ "$CHANGED" != true ]]; then
+            phone=none
+          elif [[ "$EVERYTHING" != true ]] && git fetch --no-tags origin "refs/heads/updates-$CHANNEL"; then
+            last=$(git show "FETCH_HEAD:releases.$CHANNEL.json" | jq -r '.release | fromjson | .runtime')
+            now=$(node apps/mono-mobile/scripts/runtime.mjs)
+            echo "Native half: $last in the last release, $now here"
+            if [[ "$last" == "$now" ]]; then phone=interface; fi
+          fi
+          echo "Phones get: $phone"
+          echo "phone=$phone" >> "$GITHUB_OUTPUT"
+
       - name: Upload release notes
         uses: actions/upload-artifact@v7
         with:
@@ -453,7 +495,7 @@ jobs:
   build-windows:
     name: Build release (Windows x86_64)
     needs: [check, meta]
-    if: needs.check.outputs.should_build == 'true'
+    if: needs.check.outputs.desktop == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -597,7 +639,7 @@ jobs:
   build-android:
     name: Build release (Android arm64)
     needs: [check, meta]
-    if: needs.check.outputs.should_build == 'true'
+    if: needs.meta.outputs.phone == 'app'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     defaults:
@@ -716,12 +758,81 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  # Phones whose app is older get the one of the last release from this one, then this interface.
+  build-interface:
+    name: Build release (Android interface)
+    needs: [check, meta]
+    if: needs.meta.outputs.phone == 'interface'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/mono-mobile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Download release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: notes
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/mono-mobile/package-lock.json
+
+      - name: Install packages
+        run: npm ci --no-audit --no-fund
+
+      - name: Check & test the interface
+        run: |
+          set -euo pipefail
+          npm run check
+          npm run lint
+          npm test
+
+      - name: Download the app of the last release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHANNEL: ${{ needs.meta.outputs.phone_channel }}
+        run: |
+          set -euo pipefail
+          feed="releases.$CHANNEL.json"
+          mkdir -p "$RUNNER_TEMP/last"
+          git fetch --depth 1 --no-tags origin "refs/heads/updates-$CHANNEL"
+          git show "FETCH_HEAD:$feed" > "$RUNNER_TEMP/last/$feed"
+          version=$(jq -r '.release | fromjson | .version' "$RUNNER_TEMP/last/$feed")
+          file=$(jq -r '.release | fromjson | .app.file' "$RUNNER_TEMP/last/$feed")
+          gh release download "v$version" --pattern "$file" --dir "$RUNNER_TEMP/last"
+
+      - name: Bundle the interface and sign the feed
+        env:
+          MONO_REUSE: ${{ runner.temp }}/last
+          MONO_VERSION: ${{ needs.meta.outputs.app_version }}
+          MONO_UPDATE_KEY: ${{ secrets.MONO_UPDATE_KEY }}
+        run: node scripts/release.mjs "$GITHUB_WORKSPACE/notes/release-notes.md"
+
+      - name: Upload Android release
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-release
+          path: apps/mono-mobile/release
+          retention-days: 1
+          if-no-files-found: error
+
   # Run strict clippy + workspace tests + doc tests in `dev` profile (zero ThinLTO)
   # in parallel with `build-windows` and `build-ffmpeg`.
   test-windows:
     name: Clippy & test (Windows x86_64 dev)
     needs: check
-    if: needs.check.outputs.should_build == 'true'
+    if: needs.check.outputs.desktop == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
     steps:
@@ -875,14 +986,12 @@ jobs:
           cargo test --workspace --doc
           if ($LASTEXITCODE -ne 0) { throw "cargo doc-test failed with exit code $LASTEXITCODE" }
 
-  publish:
-    name: Pack & publish (Velopack)
-    needs: [check, meta, build-ffmpeg, build-windows, build-android, test-windows]
-    if: needs.check.outputs.should_build == 'true'
+  pack-windows:
+    name: Pack (Velopack)
+    needs: [check, meta, build-ffmpeg, build-windows]
+    if: needs.check.outputs.desktop == 'true'
     runs-on: windows-2025
     timeout-minutes: 15
-    permissions:
-      contents: write
     steps:
       - name: Checkout repository metadata
         uses: actions/checkout@v7
@@ -899,12 +1008,6 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: release-notes
-
-      - name: Download Android release
-        uses: actions/download-artifact@v8
-        with:
-          name: android-release
-          path: upload
 
       - name: Download FFmpeg distribution
         uses: actions/download-artifact@v8
@@ -1013,6 +1116,8 @@ jobs:
                 ($_.assets | Where-Object { $_.name -eq $feedAssetName })
               } | Select-Object -First 1
               $hasPreviousRelease = [bool]$matching
+              # vpk only looks through the newest few, and those can be for phones alone.
+              $vpkFindsIt = $hasPreviousRelease -and ($releases | Select-Object -First 10).tag_name -contains $matching.tag_name
               break
             } catch {
               if ($attempt -eq $maxAttempts) {
@@ -1024,7 +1129,10 @@ jobs:
             }
           }
 
-          if ($hasPreviousRelease) {
+          if ($hasPreviousRelease -and -not $vpkFindsIt) {
+            gh release download $matching.tag_name --repo $repo --pattern "*-full.nupkg" --pattern $feedAssetName --dir dist
+            if ($LASTEXITCODE -ne 0) { throw "Downloading $($matching.tag_name) failed with exit code $LASTEXITCODE" }
+          } elseif ($hasPreviousRelease) {
             $dlArgs = @(
               "download", "github",
               "--repoUrl", "https://github.com/$repo",
@@ -1082,17 +1190,58 @@ jobs:
           Get-ChildItem -Path dist -Filter "*-Portable.zip" | Copy-Item -Destination "upload/"
           Get-ChildItem -Path dist -Filter "Mono-$appVersion-*.nupkg" | Copy-Item -Destination "upload/"
 
-          $checksumLines = Get-ChildItem -Path upload -File |
-            Where-Object { $_.Extension -in ".exe", ".zip", ".nupkg", ".gz", ".json", ".apk" } |
-            Sort-Object Name |
-            ForEach-Object {
-              $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
-              "$hash  $($_.Name)"
-            }
-          $checksumLines | Out-File -FilePath "upload/SHA256SUMS.txt" -Encoding ascii
-
           Write-Host "Prepared release artifacts:"
           Get-ChildItem -Path upload | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-packages
+          path: upload
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [check, meta, pack-windows, build-android, build-interface, test-windows]
+    # What did not change was skipped; nothing may have failed.
+    if: ${{ !failure() && !cancelled() && needs.check.outputs.should_build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository metadata
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Download release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+
+      - name: Download Windows packages
+        if: needs.check.outputs.desktop == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-packages
+          path: upload
+
+      - name: Download Android release
+        if: needs.meta.outputs.phone != 'none'
+        uses: actions/download-artifact@v8
+        with:
+          name: android-release
+          path: upload
+
+      - name: Write checksums
+        working-directory: upload
+        run: |
+          set -euo pipefail
+          sums=$(sha256sum -- *)
+          echo "$sums" | tee SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
@@ -1115,6 +1264,8 @@ jobs:
           for CHANNEL in $CHANNELS; do
             branch="updates-$CHANNEL"
             file="releases.$CHANNEL.json"
+            # Nothing new for this platform.
+            [[ -f "upload/$file" ]] || continue
             blob=$(git hash-object -w "upload/$file")
             tree=$(printf '100644 blob %s\t%s\n' "$blob" "$file" | git mktree)
             for attempt in 1 2 3; do
