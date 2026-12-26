@@ -13,7 +13,7 @@ static BEGUN_AT_NS: AtomicI64 = AtomicI64::new(0);
 static HEARD_AT_NS: AtomicI64 = AtomicI64::new(0);
 
 /// More than this is a wrong timestamp, not a slow output.
-const MAX_DELAY_NS: i64 = 1_000_000_000;
+const MAX_DELAY_NS: i64 = 2_000_000_000;
 /// Filling a buffer for longer than this means that it waits for the network.
 const STALL_NS: i64 = 150_000_000;
 
@@ -146,6 +146,7 @@ pub(crate) fn begin() {
 #[cfg(target_os = "android")]
 pub(crate) fn end(heard_at_ns: i64) {
     HEARD_AT_NS.store(heard_at_ns, Ordering::Release);
+    crate::meter::rendered();
     ROUND.fetch_add(1, Ordering::AcqRel);
 }
 

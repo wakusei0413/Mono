@@ -1,6 +1,7 @@
 //! Bit-perfect output to a USB DAC on Android 14 and later: the system hands
 //! the device to one app and leaves its samples alone. Only Java can ask for
-//! that, so the app installs the two calls here ([`install`]).
+//! that, so the app installs the calls here ([`install`]), with one that tells
+//! where the music goes otherwise.
 
 use std::sync::OnceLock;
 
@@ -41,13 +42,24 @@ impl DacFormat {
 struct Hooks {
     claim: fn(u32) -> Result<DacFormat, String>,
     release: fn(),
+    wireless: fn(i32) -> bool,
 }
 
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 
 /// `claim` takes the DAC for a sample rate, or one near it that it supports.
-pub fn install(claim: fn(u32) -> Result<DacFormat, String>, release: fn()) {
-    let _ = HOOKS.set(Hooks { claim, release });
+/// `wireless` tells whether a device is a Bluetooth one, by its id; 0 is the
+/// one that music goes to.
+pub fn install(
+    claim: fn(u32) -> Result<DacFormat, String>,
+    release: fn(),
+    wireless: fn(i32) -> bool,
+) {
+    let _ = HOOKS.set(Hooks {
+        claim,
+        release,
+        wireless,
+    });
 }
 
 pub(crate) fn claim(sample_rate: u32) -> Result<DacFormat, String> {
@@ -61,6 +73,12 @@ pub(crate) fn release() {
     if let Some(hooks) = HOOKS.get() {
         (hooks.release)();
     }
+}
+
+/// Only Android's side can tell. `false` when it is not there.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn wireless(device: i32) -> bool {
+    HOOKS.get().is_some_and(|hooks| (hooks.wireless)(device))
 }
 
 /// The inverse of how the decoder turned integers into floats, so that a
