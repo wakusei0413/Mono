@@ -157,7 +157,7 @@ jobs:
                 filename === 'LICENSE' ||
                 filename === 'COPYRIGHT.md' ||
                 filename === 'THIRD_PARTY_NOTICES.md' ||
-                filename === 'apps/mono-desktop/assets/brands/README.md'
+                filename === 'docs/BRAND_ICONS.md'
               ) {
                 return true;
               }
@@ -979,7 +979,7 @@ jobs:
           Copy-Item "bundle/mono.exe" "stage/mono.exe"
           Copy-Item "bundle/mono-cli.exe" "stage/mono-cli.exe"
           Copy-Item -Path LICENSE, COPYRIGHT.md, THIRD_PARTY_NOTICES.md -Destination stage/
-          Copy-Item "apps/mono-desktop/assets/brands/README.md" "stage/BRAND_ICONS.md"
+          Copy-Item "docs/BRAND_ICONS.md" "stage/BRAND_ICONS.md"
           Copy-Item "compat/win7/gpui-pre-windows/LICENSE-APACHE" "stage/LICENSE-APACHE"
           Copy-Item "compat/win7/LICENSE-YY-THUNKS" "stage/LICENSE-YY-THUNKS"
           "Mono source code: https://github.com/$repo/tree/$commitSha" |
