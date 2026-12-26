@@ -10,6 +10,7 @@ use rodio::{Decoder, Source};
 use rust_i18n::t;
 
 use crate::cache::AudioCache;
+use crate::contain::{Contained, contain};
 use crate::engine::Command;
 use crate::seamless::TrackAudioMeta;
 use crate::stream::{CacheTarget, Shared, StreamReader};
@@ -90,7 +91,19 @@ pub(crate) fn local_file_path(url: &str) -> Option<PathBuf> {
     Some(PathBuf::from(url))
 }
 
+/// A decoder for `reader`, whose panics stay inside it (see [`crate::contain`]).
 pub(crate) fn open_source(
+    reader: AudioReader,
+    byte_len: Option<u64>,
+    format: Option<&str>,
+    decrypt: Option<StreamDecrypt>,
+    body_offset: u64,
+) -> Result<BoxedSource, String> {
+    contain(|| open_decoder(reader, byte_len, format, decrypt, body_offset))
+        .unwrap_or_else(|panic| Err(format!("decoder panicked: {panic}")))
+}
+
+fn open_decoder(
     mut reader: AudioReader,
     mut byte_len: Option<u64>,
     format: Option<&str>,
@@ -105,7 +118,7 @@ pub(crate) fn open_source(
     }
     if fmp4::is_fmp4(&mut reader) {
         return fmp4::Fmp4Source::new(reader)
-            .map(|s| Box::new(s) as BoxedSource)
+            .map(|s| Box::new(Contained::new(s)) as BoxedSource)
             .map_err(|e| e.to_string());
     }
     let mut b = Decoder::builder().with_data(reader).with_gapless(true);
@@ -118,7 +131,7 @@ pub(crate) fn open_source(
         b = b.with_hint(f);
     }
     b.build()
-        .map(|d| Box::new(d) as BoxedSource)
+        .map(|d| Box::new(Contained::new(d)) as BoxedSource)
         .map_err(|e| e.to_string())
 }
 
@@ -255,8 +268,15 @@ fn spawn_http_probe(
     if let Err(e) = std::thread::Builder::new()
         .name("mono-audio-probe".into())
         .spawn(move || {
-            let reader = AudioReader::Http(StreamReader::new(shared.clone()));
-            let byte_len = req.size.filter(|&l| l > 0).or_else(|| shared.total());
+            let mut reader = StreamReader::new(shared.clone());
+            let byte_len = req.size.filter(|&l| l > 0).or_else(|| {
+                // The first byte comes after the headers, which tell the length:
+                // without it decoders cannot seek, and some panic when they try.
+                let _ = reader.read(&mut [0]);
+                let _ = reader.seek(SeekFrom::Start(0));
+                shared.total()
+            });
+            let reader = AudioReader::Http(reader);
             match open_source(
                 reader,
                 byte_len,
@@ -379,5 +399,48 @@ pub(crate) fn spawn_probe(
             shared
         };
         spawn_http_probe(shared, req.clone(), generation, for_next, tx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One AAC frame (44.1 kHz, mono) with its ADTS header.
+    fn adts(frame: &[u8]) -> Vec<u8> {
+        let len = frame.len() + 7;
+        let mut out = vec![0xff, 0xf1, 0x50, 0x40 | (len >> 11) as u8, (len >> 3) as u8];
+        out.extend([(len << 5) as u8 | 0x1f, 0xfc]);
+        out.extend(frame);
+        out
+    }
+
+    #[test]
+    fn a_damaged_aac_frame_does_not_panic() {
+        let silence = adts(&[0, 0, 0, 7]);
+        // One band, whose sections are all zeros and thus never fill it.
+        let mut damaged = vec![0u8; 200];
+        damaged[3] = 0x80;
+        let damaged = adts(&damaged);
+        let mut file = silence.repeat(200);
+        file.extend(damaged.repeat(5));
+        file.extend(silence.repeat(200));
+        let path = std::env::temp_dir().join(format!("mono-damaged-{}.aac", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        let open = || {
+            let reader = AudioReader::File(BufReader::new(File::open(&path).unwrap()));
+            open_source(reader, Some(file.len() as u64), Some("aac"), None, 0).unwrap()
+        };
+        // Everything but the five frames is heard.
+        assert_eq!(open().count(), 400 * 1024);
+        // To the damage, again and again.
+        let mut source = open();
+        for frame in (198..207).cycle().take(50) {
+            let at = Duration::from_secs_f64(f64::from(frame) * 1024.0 / 44_100.0);
+            source.try_seek(at).unwrap();
+            assert_eq!(source.by_ref().take(20_000).count(), 20_000);
+        }
+        drop(source);
+        let _ = std::fs::remove_file(&path);
     }
 }

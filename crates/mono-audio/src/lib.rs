@@ -15,6 +15,7 @@
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod asio;
 pub mod cache;
+mod contain;
 mod decode;
 mod decrypt;
 mod engine;
