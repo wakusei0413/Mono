@@ -75,7 +75,7 @@ const ResultsList = memo(function ResultsList({
   Scroll: (props: ScrollViewProps) => React.JSX.Element;
 }) {
   const theme = useTheme();
-  const { keyword } = state;
+  const { keyword, sections: found } = state;
   const play = useCallback((track: Track) => core.playSearchResult(keyword, track), [keyword]);
   const openMenu = useCallback((track: Track) => showTrackMenu(track), []);
 
@@ -83,7 +83,7 @@ const ResultsList = memo(function ResultsList({
   const covers = state.tab === 'PLAYLISTS' || state.tab === 'ALBUMS';
 
   const items = useMemo((): ResultItem[] => {
-    const sections = only ? [only] : state.sections;
+    const sections = only ? [only] : found;
     // Nothing is shown below a platform that is still searching: results arriving later would push it down.
     const waiting = sections.findIndex(({ status }) => status.type === 'Loading');
     const visible = waiting < 0 ? sections : sections.slice(0, waiting + 1);
@@ -99,7 +99,7 @@ const ResultsList = memo(function ResultsList({
           : section.cards.map((card, at) => ({ card, key: `${section.provider}:card:${at}:${card.id}` }))),
       ];
     });
-  }, [only, state.sections, covers]);
+  }, [only, found, covers]);
 
   const contentContainerStyle = useMemo(() => ({ paddingTop: head, paddingBottom: bottom }), [head, bottom]);
   const keyExtractor = useCallback(
@@ -110,10 +110,12 @@ const ResultsList = memo(function ResultsList({
     (item: ResultItem) => ('kind' in item ? item.kind : 'track' in item ? 'track' : 'pair' in item ? 'pair' : 'card'),
     [],
   );
+  const loadingMore = !!only?.loadingMore;
+  const more = shown && !!only?.canLoadMore && !loadingMore;
   const onEndReached = useCallback(() => {
-    if (shown && only?.canLoadMore && !only.loadingMore) core.loadMoreSearch();
-  }, [shown, only?.canLoadMore, only?.loadingMore]);
-  const listFooter = useMemo(() => (only?.loadingMore ? <Spinner size={24} style={{ padding: 16 }} /> : null), [only?.loadingMore]);
+    if (more) core.loadMoreSearch();
+  }, [more]);
+  const listFooter = useMemo(() => (loadingMore ? <Spinner size={24} style={{ padding: 16 }} /> : null), [loadingMore]);
   const renderItem = useCallback(
     ({ item }: { item: ResultItem }) => {
       if ('track' in item) return <TrackRow track={item.track} onPlay={play} onMore={openMenu} />;

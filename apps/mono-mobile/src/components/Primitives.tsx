@@ -30,7 +30,7 @@ export function Press({
   children: ReactNode;
 }) {
   const scale = useSharedValue(1);
-  const motion = useAnimatedStyle(() => ({ transform: [{ scale: scale.value }] }));
+  const motion = useAnimatedStyle(() => ({ transform: [{ scale: scale.get() }] }));
   return (
     <Pressable
       onPress={onPress}

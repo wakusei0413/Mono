@@ -5,7 +5,9 @@ import { routeKey } from '../utils/route';
 
 export type Tab = 'Home' | 'Search' | 'Library' | 'Mine';
 /** A page above a tab's own screen; `ranked` numbers its songs. */
-export type Entry = { route: Route; ranked: boolean; key: number };
+export type Entry = { route: Route; ranked: boolean; key: number; preview?: Preview };
+/** What is known of a page before it is loaded, so that it can open with its head. */
+export type Preview = { title: string; coverUrl: string | null };
 /** A sheet or dialog above everything. */
 export type Layer = { key: number; render: (close: () => void) => ReactNode };
 export type Snack = { key: number; text: string; action?: { label?: string; run: () => void } };
@@ -106,7 +108,7 @@ export const nav = {
       stacks: { ...state.stacks, Library: [] },
     });
   },
-  open(route: Route, ranked = false) {
+  open(route: Route, ranked = false, preview?: Preview) {
     requestCollapsePlayer();
     const state = useNavStore.getState();
     const stack = state.stacks[state.tab];
@@ -117,7 +119,7 @@ export const nav = {
     }
     useNavStore.setState({
       settings: false,
-      stacks: { ...state.stacks, [state.tab]: [...stack, { route, ranked, key: ++keys }] },
+      stacks: { ...state.stacks, [state.tab]: [...stack, { route, ranked, key: ++keys, preview: preview && { title: preview.title, coverUrl: preview.coverUrl } }] },
     });
   },
   back() {

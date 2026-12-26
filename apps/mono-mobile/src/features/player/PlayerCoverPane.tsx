@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureDetector, type PanGesture } from 'react-native-gesture-handler';
 import { useShallow } from 'zustand/react/shallow';
@@ -22,7 +22,7 @@ import { showQueue } from './QueueSheet';
 
 const SEEK_HEIGHT = 30;
 
-export function PlayerCoverPane({
+export const PlayerCoverPane = memo(function PlayerCoverPane({
   player,
   track,
   insetTop,
@@ -73,7 +73,7 @@ export function PlayerCoverPane({
       </View>
     </>
   );
-}
+});
 
 /** Material's own slider with its wavy track. It follows the player natively; JavaScript only writes the times. */
 function SeekBar({
@@ -95,7 +95,6 @@ function SeekBar({
     })),
   );
   const [dragged, setDragged] = useState<{ key: string; ms: number } | null>(null);
-  const position = usePosition(player, visible);
   const own = useOwnTouch(outer);
   const trackKey = player.track ? `${player.track.provider}:${player.track.id}` : '';
   const draggedMs = visible && dragged?.key === trackKey ? dragged.ms : null;
@@ -114,7 +113,7 @@ function SeekBar({
         </View>
       </GestureDetector>
       <View style={styles.labels}>
-        <Text style={styles.label}>{time(draggedMs ?? position)}</Text>
+        <Elapsed player={player} visible={visible} dragged={draggedMs} />
         <Pressable style={styles.middle} hitSlop={8} onPress={showSound}>
           <Icon name="audio_lines" size={14} color="#ffffff99" />
           <Text style={styles.quality} numberOfLines={1}>
@@ -125,6 +124,12 @@ function SeekBar({
       </View>
     </View>
   );
+}
+
+/** Apart from the rest, as it is drawn again every second. */
+function Elapsed({ player, visible, dragged }: { player: Player; visible: boolean; dragged: number | null }) {
+  const position = usePosition(player, visible);
+  return <Text style={styles.label}>{time(dragged ?? position)}</Text>;
 }
 
 /** Tells when the music will stop. */

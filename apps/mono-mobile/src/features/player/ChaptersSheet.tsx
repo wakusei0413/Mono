@@ -13,7 +13,7 @@ import { time } from '../../utils/format';
 /** The part of a long video that plays now; leads to all of them. */
 export function ChapterBadge({ player, visible }: { player: Player; visible: boolean }) {
   const chapters = useCoreStore((s) => s.chapters);
-  const position = usePosition(player, visible);
+  const position = usePosition(player, visible && !!chapters?.length);
   if (!chapters?.length) return null;
   const now = chapters.findLast(({ startMs }) => startMs <= position) ?? chapters[0];
   return (

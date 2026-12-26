@@ -156,6 +156,34 @@ describe('coreStore', () => {
     cleanup();
   });
 
+  it('keeps the identity of what did not change and tells nobody when nothing did', async () => {
+    mocks.mockStart.mockResolvedValue(undefined);
+    const cleanup = initCoreBridge();
+    await Promise.resolve();
+    const track = { provider: 'netease', id: '1', name: 'A', artistList: [] } as unknown as Page['tracks'][number];
+    const page = (loadingMore: boolean) => ({ ...makePage('1'), tracks: [{ ...track }], loadingMore });
+    const key = routeKey(makePage('1').route);
+
+    emitState('pages', [page(false)]);
+    const before = useCoreStore.getState().pages.get(key)!;
+    emitState('pages', [page(true)]);
+    const after = useCoreStore.getState().pages.get(key)!;
+    expect(after.loadingMore).toBe(true);
+    expect(after.tracks).toBe(before.tracks);
+
+    emitState('queue', { tracks: [{ ...track }], index: 0 });
+    emitState('liked', ['a']);
+    const told = vi.fn();
+    const stop = useCoreStore.subscribe(told);
+    emitState('queue', { tracks: [{ ...track }], index: 0 });
+    emitState('liked', ['a']);
+    expect(told).not.toHaveBeenCalled();
+    emitState('hasLyrics', null);
+    expect(told).toHaveBeenCalledTimes(1);
+    stop();
+    cleanup();
+  });
+
   it('caches search results per tab and clears cache when keyword or source changes', async () => {
     mocks.mockStart.mockResolvedValue(undefined);
     const cleanup = initCoreBridge();

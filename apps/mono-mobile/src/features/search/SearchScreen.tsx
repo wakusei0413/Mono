@@ -36,14 +36,14 @@ const TITLE = 54;
 function useFollowed(header: SharedValue<number>, shown: boolean) {
   const { y, Scroll } = useCollapse();
   useAnimatedReaction(
-    () => y.value,
+    () => y.get(),
     (now, before) => {
       if (shown && before !== null && now !== before) header.set(now);
     },
     [shown],
   );
   useEffect(() => {
-    if (shown) header.set(withTiming(y.value, { duration: 160 }));
+    if (shown) header.set(withTiming(y.get(), { duration: 160 }));
   }, [shown, header, y]);
   return Scroll;
 }
@@ -150,10 +150,10 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
   );
 
   const rise = useAnimatedStyle(() => ({
-    transform: [{ translateY: -interpolate(y.value, [0, TITLE], [0, TITLE], Extrapolation.CLAMP) }],
+    transform: [{ translateY: -interpolate(y.get(), [0, TITLE], [0, TITLE], Extrapolation.CLAMP) }],
   }));
   const gone = useAnimatedStyle(() => ({
-    opacity: interpolate(y.value, [0, TITLE * 0.7], [1, 0], Extrapolation.CLAMP),
+    opacity: interpolate(y.get(), [0, TITLE * 0.7], [1, 0], Extrapolation.CLAMP),
   }));
 
   return (
@@ -232,7 +232,7 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
   );
 });
 
-function SearchTabPage({
+const SearchTabPage = memo(function SearchTabPage({
   header,
   shown,
   ...rest
@@ -247,7 +247,7 @@ function SearchTabPage({
 }) {
   const Scroll = useFollowed(header, shown);
   return <SearchResults {...rest} shown={shown} Scroll={Scroll} />;
-}
+});
 
 function SuggestionsPage({
   header,

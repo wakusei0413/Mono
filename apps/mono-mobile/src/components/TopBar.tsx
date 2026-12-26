@@ -79,7 +79,7 @@ export function TopBar({
   const scrolled = y ?? still;
 
   const ground = useAnimatedStyle(() => ({
-    opacity: under === undefined ? 1 : interpolate(scrolled.value, [under - BAR, under], [0, 1], Extrapolation.CLAMP),
+    opacity: under === undefined ? 1 : interpolate(scrolled.get(), [under - BAR, under], [0, 1], Extrapolation.CLAMP),
   }));
 
   const rest: Rest | null = large
@@ -91,7 +91,7 @@ export function TopBar({
   // Fallback header title before `under` text measurement arrives so users never see an empty bar when scrolled.
   const showFallback = under !== undefined && textWidth <= 0 && title.length > 0;
   const fallbackStyle = useAnimatedStyle(() => ({
-    opacity: under === undefined ? 1 : interpolate(scrolled.value, [under - BAR, under], [0, 1], Extrapolation.CLAMP),
+    opacity: under === undefined ? 1 : interpolate(scrolled.get(), [under - BAR, under], [0, 1], Extrapolation.CLAMP),
   }));
 
   return (
@@ -175,17 +175,17 @@ function Traveller({
   const height = CAPSULE / scale;
   const side = 16 / scale;
   const capsule = useAnimatedStyle(() => ({
-    opacity: interpolate(y.value, [travel - 24, travel], [0, 1], Extrapolation.CLAMP),
+    opacity: interpolate(y.get(), [travel - 24, travel], [0, 1], Extrapolation.CLAMP),
   }));
   const style = useAnimatedStyle(() => {
-    const x = interpolate(y.value, aside, [0, 1], Extrapolation.CLAMP);
+    const x = interpolate(y.get(), aside, [0, 1], Extrapolation.CLAMP);
     // Shrinks around its middle, for which both have to go together.
-    const near = width === undefined ? interpolate(y.value, [aside[0], travel], [0, 1], Extrapolation.CLAMP) : x;
+    const near = width === undefined ? interpolate(y.get(), [aside[0], travel], [0, 1], Extrapolation.CLAMP) : x;
     return {
       // With the page until it has arrived, and there it stays.
       transform: [
         { translateX: left + (endLeft - left) * x },
-        { translateY: Math.max(endTop, top - y.value) },
+        { translateY: Math.max(endTop, top - y.get()) },
         { scale: 1 - near * (1 - scale) },
       ],
       ...(shrinks ? { width: width + (endWidth - width) * x } : null),

@@ -1,5 +1,5 @@
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CardRow, CoverPair } from '../../components/Cards';
@@ -76,6 +76,8 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
     [groups],
   );
   const rows = rowsByTab[tab];
+  // Another tab starts with the rows in sight; those beyond them follow when there is time.
+  const settled = useDeferredValue(tab) === tab;
 
   const draw = useCallback(
     (item: Card | Pair) => ('pair' in item ? <CoverPair pair={item.pair} brandOf={brandOf} /> : <CardRow card={item} brand={brandOf?.(item)} />),
@@ -150,7 +152,7 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
           renderScrollComponent={Scroll}
           ref={list}
           data={rows}
-          drawDistance={600}
+          drawDistance={settled ? 600 : 60}
           refreshControl={refresh}
           getItemType={getItemType}
           keyExtractor={keyExtractor}
