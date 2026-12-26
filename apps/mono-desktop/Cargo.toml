@@ -42,7 +42,6 @@ url = "2"
 roxmltree = "0.21"
 velopack.workspace = true
 semver.workspace = true
-sha2 = "0.10"
 qrcode = { version = "0.14", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 souvlaki = "0.9"
@@ -76,4 +75,5 @@ webview2-com = "0.39"
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
-
+[dev-dependencies]
+sha2 = "0.10"

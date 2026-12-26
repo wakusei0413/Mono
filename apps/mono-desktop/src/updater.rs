@@ -5,10 +5,8 @@
 //! Windows/macOS system proxy (e.g. Clash / v2rayN) can check and download
 //! GitHub Releases seamlessly without extra proxy env vars.
 
-use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
@@ -21,15 +19,9 @@ use velopack::{
     VelopackAsset, VelopackAssetFeed,
 };
 
+use mono_runtime::updates;
+
 use crate::APP_VERSION;
-
-/// Default GitHub `owner/repo` hosting Mono's Velopack Releases.
-/// Override with `MONO_UPDATE_REPO=owner/repo` for fork testing.
-const DEFAULT_GITHUB_REPO: &str = "wakusei0413/Mono";
-
-/// Default AtomGit / GitCode mirror repository hosting code, tags, and release assets.
-/// Override with `MONO_MIRROR_REPO=owner/repo` (empty string disables mirror).
-const DEFAULT_GITCODE_MIRROR_REPO: &str = "wakusei0413/Mono";
 
 /// Explicit Windows AppUserModelID shared with `app_identity.rs` and `vpk pack --aumid`.
 pub const AUMID: &str = "Mono.Desktop";
@@ -121,14 +113,16 @@ fn channel_includes_prerelease(vpk_channel: &str) -> bool {
     track_from_channel(vpk_channel) == "nightly"
 }
 
+/// `MONO_UPDATE_REPO=owner/repo` tests the releases of a fork.
 pub fn github_repo() -> String {
     std::env::var("MONO_UPDATE_REPO")
         .ok()
         .map(|s| s.trim().trim_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string())
+        .unwrap_or_else(|| updates::GITHUB_REPO.to_string())
 }
 
+/// `MONO_MIRROR_REPO=owner/repo` replaces the mirror; empty turns it off.
 pub fn gitcode_mirror_repo(github_repo: &str) -> Option<String> {
     match std::env::var("MONO_MIRROR_REPO") {
         Ok(val) => {
@@ -139,9 +133,7 @@ pub fn gitcode_mirror_repo(github_repo: &str) -> Option<String> {
                 Some(trimmed.to_string())
             }
         }
-        Err(_) if github_repo == DEFAULT_GITHUB_REPO => {
-            Some(DEFAULT_GITCODE_MIRROR_REPO.to_string())
-        }
+        Err(_) if github_repo == updates::GITHUB_REPO => Some(updates::GITCODE_REPO.to_string()),
         Err(_) => None,
     }
 }
@@ -339,8 +331,7 @@ struct GhAsset {
 
 #[derive(Clone)]
 struct ReqwestGithubSource {
-    repo: String,
-    mirror_repo: Option<String>,
+    source: updates::Source,
     token: Option<String>,
     include_prerelease: bool,
     client: reqwest::Client,
@@ -348,20 +339,14 @@ struct ReqwestGithubSource {
 
 impl ReqwestGithubSource {
     fn new(repo: String, include_prerelease: bool) -> Result<Self, String> {
-        let mirror_repo = gitcode_mirror_repo(&repo);
+        let mirror = gitcode_mirror_repo(&repo);
         let token = std::env::var("MONO_UPDATE_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let client = reqwest::Client::builder()
-            .user_agent(format!("Mono/{APP_VERSION}"))
-            .connect_timeout(Duration::from_secs(5))
-            .read_timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("HTTP client init failed: {e}"))?;
+        let client = updates::client()?;
         Ok(Self {
-            repo,
-            mirror_repo,
+            source: updates::Source { repo, mirror },
             token,
             include_prerelease,
             client,
@@ -371,7 +356,7 @@ impl ReqwestGithubSource {
     async fn fetch_releases_async(&self) -> Result<Vec<GhRelease>, String> {
         let url = format!(
             "https://api.github.com/repos/{}/releases?per_page=20&page=1",
-            self.repo
+            self.source.repo
         );
         let mut req = self
             .client
@@ -433,23 +418,6 @@ impl ReqwestGithubSource {
         Ok(feed)
     }
 
-    async fn static_feed(
-        &self,
-        primary: &str,
-        cdn: &str,
-        mirror: Option<&str>,
-        channel: &str,
-    ) -> Result<(VelopackAssetFeed, bool), String> {
-        let mut sources: Vec<(String, bool)> = vec![(primary.to_string(), false)];
-        if self.repo == DEFAULT_GITHUB_REPO {
-            sources.push((cdn.to_string(), false));
-        }
-        if let Some(mirror_url) = mirror {
-            sources.push((mirror_url.to_string(), true));
-        }
-        self.race_feeds(&sources, channel).await
-    }
-
     async fn race_feeds(
         &self,
         sources: &[(String, bool)],
@@ -492,20 +460,8 @@ impl ReqwestGithubSource {
 
     async fn feed(&self, channel: &str) -> Result<(VelopackAssetFeed, bool), String> {
         let file = format!("releases.{channel}.json");
-        let repo = &self.repo;
-        let branch = format!("updates-{channel}");
-        let primary = if self.include_prerelease {
-            format!("https://raw.githubusercontent.com/{repo}/{branch}/{file}")
-        } else {
-            format!("https://github.com/{repo}/releases/latest/download/{file}")
-        };
-        let cdn = format!("https://cdn.jsdelivr.net/gh/{repo}@{branch}/{file}");
-        let mirror = self
-            .mirror_repo
-            .as_deref()
-            .map(|m| format!("https://gitcode.com/{m}/releases/download/feed-{channel}/{file}"));
         match self
-            .static_feed(&primary, &cdn, mirror.as_deref(), channel)
+            .race_feeds(&self.source.feed_urls(channel), channel)
             .await
         {
             Ok(result) => return Ok(result),
@@ -522,86 +478,6 @@ impl ReqwestGithubSource {
         Ok((feed, false))
     }
 
-    fn package_urls(&self, version: &str, file_name: &str) -> Vec<String> {
-        let github_url = format!(
-            "https://github.com/{}/releases/download/v{version}/{file_name}",
-            self.repo
-        );
-        let mut urls = Vec::with_capacity(3);
-        urls.push(github_url.clone());
-        if let Some(mirror) = self.mirror_repo.as_deref() {
-            urls.push(format!(
-                "https://gitcode.com/{mirror}/releases/download/v{version}/{file_name}"
-            ));
-        }
-        if self.repo == DEFAULT_GITHUB_REPO {
-            urls.push(format!("https://gh-proxy.com/{github_url}"));
-        }
-        urls
-    }
-
-    async fn download_file_async(
-        &self,
-        url: &str,
-        local_file: &Path,
-        progress_sender: Option<Sender<i16>>,
-        max_progress: Option<std::sync::Arc<std::sync::atomic::AtomicI16>>,
-        asset: &VelopackAsset,
-    ) -> Result<(), String> {
-        let req = self.client.get(url);
-        let mut hash = Sha256::new();
-        let mut resp = req
-            .send()
-            .await
-            .map_err(|e| format!("Download request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Download returned HTTP {}", resp.status().as_u16()));
-        }
-        let total = Some(asset.Size);
-        let mut file = File::create(local_file).map_err(|e| format!("Create file failed: {e}"))?;
-        let mut downloaded: u64 = 0;
-        let mut last_pct: i16 = -1;
-
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("Download stream interrupted: {e}"))?
-        {
-            if downloaded + chunk.len() as u64 > asset.Size {
-                return Err("Package exceeds declared size".into());
-            }
-            hash.update(&chunk);
-            file.write_all(&chunk)
-                .map_err(|e| format!("Write file failed: {e}"))?;
-            downloaded += chunk.len() as u64;
-            if let Some(total) = total.filter(|&t| t > 0) {
-                let pct = ((downloaded as f64 / total as f64) * 100.0)
-                    .floor()
-                    .clamp(0.0, 99.0) as i16;
-                if pct != last_pct {
-                    last_pct = pct;
-                    let emit = match max_progress {
-                        Some(ref best) => {
-                            best.fetch_max(pct, std::sync::atomic::Ordering::AcqRel) < pct
-                        }
-                        None => true,
-                    };
-                    if emit && let Some(ref tx) = progress_sender {
-                        let _ = tx.send(pct);
-                    }
-                }
-            }
-        }
-        if downloaded != asset.Size
-            || !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(&asset.SHA256)
-        {
-            return Err("Update package checksum or size mismatch".into());
-        }
-        file.flush()
-            .map_err(|e| format!("Flush file failed: {e}"))?;
-        Ok(())
-    }
-
     async fn download_from(
         &self,
         urls: &[String],
@@ -609,80 +485,17 @@ impl ReqwestGithubSource {
         progress: Option<Sender<i16>>,
         asset: &VelopackAsset,
     ) -> Result<(), String> {
-        if urls.is_empty() {
-            return Err("No package source".into());
-        }
-        struct PartGuard {
-            paths: Vec<std::path::PathBuf>,
-        }
-        impl Drop for PartGuard {
-            fn drop(&mut self) {
-                for p in &self.paths {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-
-        let part_paths: Vec<std::path::PathBuf> = (0..urls.len())
-            .map(|i| {
-                let mut name = path.file_name().unwrap_or_default().to_os_string();
-                name.push(format!(".part.{i}"));
-                path.with_file_name(name)
-            })
-            .collect();
-        let _guard = PartGuard {
-            paths: part_paths.clone(),
+        let package = updates::Package {
+            file: asset.FileName.clone(),
+            size: asset.Size,
+            sha256: asset.SHA256.clone(),
         };
-
-        // Race all candidate sources in parallel; first verified download wins.
-        let max_progress = std::sync::Arc::new(std::sync::atomic::AtomicI16::new(-1));
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, (url, part_path)) in urls.iter().zip(part_paths.iter()).enumerate() {
-            let source = self.clone();
-            let url = url.clone();
-            let part_path = part_path.clone();
-            let progress = progress.clone();
-            let max_progress = max_progress.clone();
-            let asset = asset.clone();
-            set.spawn(async move {
-                let res = source
-                    .download_file_async(&url, &part_path, progress, Some(max_progress), &asset)
-                    .await;
-                (idx, url, part_path, res)
-            });
-        }
-
-        let mut last = String::from("No package source");
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok((idx, url, part_path, Ok(()))) => {
-                    set.abort_all();
-                    // Wait briefly for aborted tasks to drop their file handles on Windows.
-                    while set.join_next().await.is_some() {}
-                    let _ = std::fs::remove_file(path);
-                    std::fs::rename(&part_path, path)
-                        .map_err(|e| format!("Move verified package failed: {e}"))?;
-                    log::info!(
-                        "updater: downloaded {} from source #{idx} ({url})",
-                        asset.FileName
-                    );
-                    if let Some(ref tx) = progress {
-                        let _ = tx.send(100);
-                    }
-                    return Ok(());
-                }
-                Ok((_, url, part_path, Err(e))) => {
-                    log::warn!("updater: {} failed from {url}: {e}", asset.FileName);
-                    last = e;
-                    let _ = std::fs::remove_file(&part_path);
-                }
-                Err(e) if !e.is_cancelled() => {
-                    last = e.to_string();
-                }
-                Err(_) => {}
-            }
-        }
-        Err(last)
+        let progress = progress.map(|tx| -> updates::Progress {
+            Arc::new(move |percent| {
+                let _ = tx.send(percent.into());
+            })
+        });
+        updates::download(&self.client, urls, path, &package, progress).await
     }
 
     /// Fallback check when Mono is running outside a Velopack installation.
@@ -708,11 +521,14 @@ impl ReqwestGithubSource {
             .filter(|a| a.Type.eq_ignore_ascii_case("full"))
             .filter_map(|a| {
                 let version = Version::parse(&a.Version).ok()?;
-                let url = match self.mirror_repo.as_deref() {
+                let url = match self.source.mirror.as_deref() {
                     Some(mirror) if from_mirror => {
                         format!("https://gitcode.com/{mirror}/releases/tag/v{version}")
                     }
-                    _ => format!("https://github.com/{}/releases/tag/v{version}", self.repo),
+                    _ => format!(
+                        "https://github.com/{}/releases/tag/v{version}",
+                        self.source.repo
+                    ),
                 };
                 Some((version, a.NotesMarkdown, url))
             })
@@ -752,7 +568,7 @@ impl UpdateSource for ReqwestGithubSource {
         progress_sender: Option<Sender<i16>>,
     ) -> Result<(), VpkError> {
         let handle = crate::runtime::handle();
-        let urls = self.package_urls(&asset.Version, &asset.FileName);
+        let urls = self.source.package_urls(&asset.Version, &asset.FileName);
         handle
             .block_on(self.download_from(&urls, local_file, progress_sender, asset))
             .map_err(VpkError::Other)
@@ -868,6 +684,8 @@ pub fn stage_apply_and_restart(
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest, Sha256};
+
     use super::*;
 
     async fn serve_delayed(status: u16, body: String, delay: Duration) -> String {
@@ -898,7 +716,7 @@ mod tests {
 
     #[tokio::test]
     async fn static_failover_and_verified_package_retry() {
-        let mut source = ReqwestGithubSource::new(DEFAULT_GITHUB_REPO.into(), false).unwrap();
+        let mut source = ReqwestGithubSource::new(updates::GITHUB_REPO.into(), false).unwrap();
         source.client = reqwest::Client::builder().no_proxy().build().unwrap();
         let channel = "win-x64-stable";
         let asset = VelopackAsset {
@@ -915,7 +733,10 @@ mod tests {
         let blocked_cdn = serve(429, String::new()).await;
         let backup = serve(200, body.clone()).await;
         let (feed, from_mirror) = source
-            .static_feed(&blocked, &blocked_cdn, Some(&backup), channel)
+            .race_feeds(
+                &[(blocked, false), (blocked_cdn, false), (backup, true)],
+                channel,
+            )
             .await
             .unwrap();
         assert!(from_mirror);
@@ -938,7 +759,7 @@ mod tests {
 
     #[tokio::test]
     async fn parallel_download_picks_fastest_verified_source_and_cleans_parts() {
-        let mut source = ReqwestGithubSource::new(DEFAULT_GITHUB_REPO.into(), false).unwrap();
+        let mut source = ReqwestGithubSource::new(updates::GITHUB_REPO.into(), false).unwrap();
         source.client = reqwest::Client::builder().no_proxy().build().unwrap();
         let asset = VelopackAsset {
             PackageId: "Mono".into(),
@@ -971,16 +792,6 @@ mod tests {
             assert!(!path.with_file_name(part_name).exists());
         }
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn package_urls_include_all_three_sources() {
-        let source = ReqwestGithubSource::new(DEFAULT_GITHUB_REPO.into(), false).unwrap();
-        let urls = source.package_urls("1.2.3", "Mono-1.2.3.nupkg");
-        assert_eq!(urls.len(), 3);
-        assert!(urls[0].starts_with("https://github.com/wakusei0413/Mono/"));
-        assert!(urls[1].starts_with("https://gitcode.com/wakusei0413/Mono/"));
-        assert!(urls[2].starts_with("https://gh-proxy.com/"));
     }
 
     #[test]

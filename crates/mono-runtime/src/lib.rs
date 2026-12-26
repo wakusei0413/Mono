@@ -68,6 +68,7 @@ pub mod insights;
 pub mod listening;
 pub mod online;
 pub mod transfer;
+pub mod updates;
 use anyhow::{Result, bail, ensure};
 use mono_audio::{LoadRequest, PlaybackState, Status};
 use mono_core::{Album, PlayQueue, ProviderId, StreamSource, Track, TrackKey};
