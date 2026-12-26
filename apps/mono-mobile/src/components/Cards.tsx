@@ -63,6 +63,7 @@ export const CoverPair = memo(
             detail={dots(card.trackCount > 0 && t('track_count', card.trackCount), card.subtitle)}
             cover={card.coverUrl}
             playCount={card.playCount}
+            stack={card.route.type === 'Playlist'}
             brand={brandOf?.(card)}
             onPressIn={() => prepareCoverForPage(card.coverUrl)}
             onPress={() => nav.open(card.route)}
@@ -80,6 +81,7 @@ export const Tile = memo(function Tile({
   cover,
   playCount,
   brand,
+  stack,
   detail,
   fixedTitleHeight = detail === undefined,
   width,
@@ -92,6 +94,8 @@ export const Tile = memo(function Tile({
   playCount?: string | null;
   /** Marks the platform in a mixed wall. */
   brand?: IconName;
+  /** A pile of covers instead of a single one: this holds songs and isn't one. */
+  stack?: boolean;
   /** A second line; when provided the tile sizes to its text unless `fixedTitleHeight` is set. */
   detail?: string;
   fixedTitleHeight?: boolean;
@@ -103,6 +107,12 @@ export const Tile = memo(function Tile({
   const theme = useTheme();
   return (
     <Pressable onPressIn={onPressIn} onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => [styles.tile, { width, opacity: pressed ? 0.7 : 1 }]}>
+      {stack && (
+        <View style={styles.stack}>
+          <View style={[styles.sheet, { width: width * 0.76, backgroundColor: `${theme.foreground}2e` }]} />
+          <View style={[styles.sheet, { width: width * 0.88, backgroundColor: `${theme.foreground}5c` }]} />
+        </View>
+      )}
       <View
         style={[
           styles.tileCover,
@@ -147,6 +157,8 @@ const styles = StyleSheet.create({
   line: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   pair: { flexDirection: 'row', gap: 12, paddingHorizontal: 16, paddingBottom: 14 },
   tile: { gap: 6 },
+  stack: { alignItems: 'center', gap: 2, marginBottom: -4 },
+  sheet: { height: 4, borderTopLeftRadius: 4, borderTopRightRadius: 4 },
   tileCover: { overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
   tileTitle: { fontSize: 13, lineHeight: 17 },
   tileDetail: { fontSize: 12, marginTop: -3 },
