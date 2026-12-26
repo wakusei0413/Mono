@@ -12,6 +12,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 /// The platform's key and its `plugin.json`.
 pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("qqmusic");
 pub const MANIFEST: &str = include_str!("../plugin.json");
+mono_plugin::export_provider!(QqMusicProvider::new(), "../plugin.json");
 
 use rust_i18n::t;
 
@@ -28,8 +29,11 @@ use mono_core::{
     ProviderId, QrVariant, Quality, SearchKind, SearchPage, SearchResults, SessionHealth,
     StreamSource, Track, UserProfile, now_ms, unsupported,
 };
+use mono_plugin::{
+    http::{Http, Request},
+    random,
+};
 use parking_lot::Mutex;
-use reqwest::header;
 use serde_json::{Value, json};
 
 use login::{PendingQr, QqSession};
@@ -63,6 +67,10 @@ const FEATURES: Capabilities = Capabilities::of(&[
     Capability::Charts,
 ]);
 
+pub(crate) fn now_secs() -> i64 {
+    (now_ms() / 1000) as i64
+}
+
 /// `data.code` of a comment write, which can fail even when `req_0.code` is 0.
 fn comment_write_code(v: &Value) -> i64 {
     v["data"]["code"]
@@ -81,7 +89,7 @@ struct TrackCacheEntry {
 }
 
 pub struct QqMusicProvider {
-    pub(crate) http: reqwest::Client,
+    pub(crate) http: Http,
     pub(crate) session: Mutex<QqSession>,
     pub(crate) pending_qr: Mutex<HashMap<String, PendingQr>>,
     /// Cached `songmid -> (numeric song_id, media_mid)` populated while parsing tracks.
@@ -103,19 +111,9 @@ impl Default for QqMusicProvider {
 
 impl QqMusicProvider {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .gzip(true)
-            .timeout(std::time::Duration::from_secs(20))
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("http client");
-        let guid = format!(
-            "{}",
-            (rand::random::<u64>() % 9_000_000_000) + 1_000_000_000
-        );
+        let guid = format!("{}", (random::number() % 9_000_000_000) + 1_000_000_000);
         Self {
-            http,
+            http: Http::new(),
             session: Mutex::new(QqSession::default()),
             pending_qr: Mutex::new(HashMap::new()),
             track_cache: Mutex::new(HashMap::new()),
@@ -278,7 +276,7 @@ impl QqMusicProvider {
     ) -> Result<Value> {
         let past_due_refreshable = {
             let s = self.session.lock();
-            let now = chrono::Utc::now().timestamp();
+            let now = now_secs();
             s.is_valid() && s.is_past_due(now) && s.can_refresh()
         };
         if past_due_refreshable && let Err(e) = self.refresh_if_needed().await {
@@ -333,20 +331,17 @@ impl QqMusicProvider {
         let url = format!("https://u.y.qq.com/cgi-bin/musics.fcg?sign={sig}");
         let cookie = self.session.lock().cookie_header();
 
-        let mut req = self
-            .http
-            .post(&url)
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://y.qq.com/")
-            .header(header::ORIGIN, "https://y.qq.com")
-            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-            .body(payload);
+        let mut req = Request::post(url, payload)
+            .header("user-agent", WEB_UA)
+            .header("referer", "https://y.qq.com/")
+            .header("origin", "https://y.qq.com")
+            .header("content-type", "application/json; charset=utf-8");
         if !cookie.is_empty() {
-            req = req.header(header::COOKIE, cookie);
+            req = req.header("cookie", cookie);
         }
-        let resp = req.send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
+        let resp = self.http.send(req).await?;
+        let status = resp.status;
+        let text = resp.text();
         let v: Value = serde_json::from_str(&text).with_context(|| {
             t!("error.non_json", status = status, body = truncate(&text)).into_owned()
         })?;
@@ -1109,15 +1104,12 @@ impl MusicProvider for QqMusicProvider {
                 "https://c6.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?hostuin={}&sin=0&size=200&format=json&inCharset=utf8&outCharset=utf-8",
                 s.uin_str()
             );
-            if let Ok(resp) = self
-                .http
-                .get(&url)
-                .header(header::USER_AGENT, WEB_UA)
-                .header(header::REFERER, "https://y.qq.com/")
-                .header(header::COOKIE, cookie)
-                .send()
-                .await
-                && let Ok(v) = resp.json::<Value>().await
+            let request = Request::get(url)
+                .header("user-agent", WEB_UA)
+                .header("referer", "https://y.qq.com/")
+                .header("cookie", cookie);
+            if let Ok(resp) = self.http.send(request).await
+                && let Ok(v) = resp.json()
                 && let Some(arr) = v["data"]["disslist"].as_array()
             {
                 for item in arr {
@@ -1136,15 +1128,12 @@ impl MusicProvider for QqMusicProvider {
             "https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?ct=20&cid=205360956&userid={}&reqtype=3&sin=0&ein=200&format=json",
             s.uin_str()
         );
-        if let Ok(resp) = self
-            .http
-            .get(&fav_url)
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://y.qq.com/")
-            .header(header::COOKIE, fav_cookie)
-            .send()
-            .await
-            && let Ok(v) = resp.json::<Value>().await
+        let request = Request::get(fav_url)
+            .header("user-agent", WEB_UA)
+            .header("referer", "https://y.qq.com/")
+            .header("cookie", fav_cookie);
+        if let Ok(resp) = self.http.send(request).await
+            && let Ok(v) = resp.json()
             && let Some(arr) = v["data"]["cdlist"].as_array()
         {
             for item in arr {

@@ -8,6 +8,13 @@ pub fn fill(bytes: &mut [u8]) {
     crate::guest::random(bytes);
 }
 
+/// 64 random bits.
+pub fn number() -> u64 {
+    let mut bytes = [0; 8];
+    fill(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
 /// A random number below `end`, which must not be 0.
 pub fn below(end: u32) -> u32 {
     let mut bytes = [0; 8];

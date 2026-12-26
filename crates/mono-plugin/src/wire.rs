@@ -13,6 +13,18 @@ pub const API_VERSION: u32 = 1;
 /// The wasm custom section that holds the [`Manifest`].
 pub const MANIFEST_SECTION: &str = "mono:plugin";
 
+/// What a plugin is for. Each kind has an interface of its own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    /// A music platform ([`mono_core::MusicProvider`]).
+    #[default]
+    Provider,
+    /// From a newer Mono; it is listed but can't run.
+    #[serde(other)]
+    Unknown,
+}
+
 /// `plugin.json`: what the host has to know before it runs the plugin, and
 /// how the platform presents itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +32,8 @@ pub struct Manifest {
     /// The [`API_VERSION`] it was written for.
     pub api: u32,
     pub version: String,
+    #[serde(default)]
+    pub kind: Kind,
     /// The only servers it may talk to; `*.example.com` includes subdomains
     /// (but not `example.com` itself).
     pub hosts: Vec<String>,
@@ -161,6 +175,8 @@ pub enum Outcome {
         headers: Vec<(String, String)>,
     },
     Slept,
+    /// Only for requests that set a timeout of their own.
+    TimedOut,
     Failed(String),
 }
 
@@ -194,6 +210,7 @@ mod tests {
         let m = Manifest {
             api: 1,
             version: "1".into(),
+            kind: Kind::Provider,
             hosts: vec!["api.example.com".into(), "*.cdn.com".into()],
             platform: Platform::default(),
         };

@@ -257,14 +257,22 @@ struct Registered {
 
 static PLATFORMS: RwLock<Vec<Registered>> = RwLock::new(Vec::new());
 
-/// Make a platform known, in display order. One that isn't `enabled` only
-/// lends its name to what the library still has of it. `None` when the key is
-/// malformed or taken.
+/// Make a platform known, in display order, or change what is known of it. One
+/// that isn't `enabled` only lends its name to what the library still has of
+/// it. `None` when the key is malformed or reserved.
 pub fn register(platform: Platform, enabled: bool) -> Option<ProviderId> {
     let id = ProviderId::from_key(&platform.id)?;
     let mut all = PLATFORMS.write();
-    if id == ProviderId::LOCAL || all.iter().any(|r| r.id == id) {
+    if id == ProviderId::LOCAL {
         return None;
+    }
+    if let Some(known) = all.iter_mut().find(|r| r.id == id) {
+        known.enabled = enabled;
+        // Descriptions live forever, so an unchanged one isn't kept again.
+        if *known.platform != platform {
+            known.platform = Box::leak(Box::new(platform));
+        }
+        return Some(id);
     }
     all.push(Registered {
         id,
@@ -272,6 +280,13 @@ pub fn register(platform: Platform, enabled: bool) -> Option<ProviderId> {
         enabled,
     });
     Some(id)
+}
+
+/// Stop offering a platform; its name stays known.
+pub fn disable(id: ProviderId) {
+    if let Some(known) = PLATFORMS.write().iter_mut().find(|r| r.id == id) {
+        known.enabled = false;
+    }
 }
 
 #[cfg(test)]
@@ -322,7 +337,13 @@ mod tests {
         assert_eq!(id.color(), 0x010203);
         assert_eq!(id.like_key("a:b"), "a");
         assert_eq!(id.track_url("a:b").unwrap(), "https://x.test/a?p=a:b");
-        assert!(register(serde_json::from_str(json).unwrap(), true).is_none());
+        let renamed = json.replace("Test", "New").replace("测试", "New");
+        register(serde_json::from_str(&renamed).unwrap(), false).unwrap();
+        assert!(id.name() == "New" && !id.enabled());
+        register(serde_json::from_str(json).unwrap(), true).unwrap();
+        disable(id);
+        assert!(!id.enabled() && id.platform().is_some());
+        assert!(register(Platform::default(), true).is_none());
         assert_eq!(ProviderId::from_key("nobody").unwrap().name(), "nobody");
     }
 }

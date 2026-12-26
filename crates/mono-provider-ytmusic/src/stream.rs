@@ -13,7 +13,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use mono_core::{Quality, StreamSource};
-use reqwest::header;
+use mono_plugin::http::Request;
 use rust_i18n::t;
 use serde_json::{Value, json};
 
@@ -294,11 +294,8 @@ async fn fetch_player(
         _ => "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
     };
 
-    let mut req = it
-        .http
-        .post(url)
-        .header(header::USER_AGENT, client.user_agent())
-        .header(header::CONTENT_TYPE, "application/json")
+    let mut req = Request::json(url, &body)
+        .header("user-agent", client.user_agent())
         .header("X-YouTube-Client-Name", client.client_name_header())
         .header("X-YouTube-Client-Version", client.client_version());
 
@@ -309,19 +306,19 @@ async fn fetch_player(
         let session = it.session.lock().clone();
         if session.is_valid() {
             req = req
-                .header(header::COOKIE, &session.cookie)
-                .header(header::ORIGIN, YTM_ORIGIN)
+                .header("cookie", &session.cookie)
+                .header("origin", YTM_ORIGIN)
                 .header("X-Origin", YTM_ORIGIN)
                 .header("X-Goog-AuthUser", &session.auth_user);
             if let Some(auth) = session.authorization_header(YTM_ORIGIN) {
-                req = req.header(header::AUTHORIZATION, auth);
+                req = req.header("authorization", auth);
             }
         }
     }
 
-    let resp = req.json(&body).send().await.map_err(wrap_net_err)?;
-    let status = resp.status();
-    let text = resp.text().await.map_err(wrap_net_err)?;
+    let resp = it.http.send(req).await.map_err(wrap_net_err)?;
+    let status = resp.status;
+    let text = resp.text();
     let v: Value = serde_json::from_str(&text).map_err(|e| {
         anyhow!(t!("stream.player_parse_failed", status = status, error = e).into_owned())
     })?;
@@ -341,18 +338,11 @@ async fn probe_stream_ok(it: &InnerTube, url: &str, user_agent: &str, size: u64)
     } else {
         "bytes=0-1023".to_string()
     };
-    let Ok(resp) = it
-        .http
-        .get(url)
-        .header(header::USER_AGENT, user_agent)
-        .header(header::RANGE, range)
-        .timeout(std::time::Duration::from_secs(8))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    resp.status().is_success()
+    let request = Request::get(url)
+        .header("user-agent", user_agent)
+        .header("range", range)
+        .timeout(std::time::Duration::from_secs(8));
+    it.http.send(request).await.is_ok_and(|r| r.ok())
 }
 
 fn collect_direct_m4a_formats(v: &Value) -> Vec<CandidateFormat> {

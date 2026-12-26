@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use mono_core::SessionHealth;
-use mono_plugin::http::Http;
+use mono_plugin::http::{Http, TimedOut};
 use mono_plugin::wire::{Call, Operation, Outcome, State, pack};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -274,6 +274,7 @@ impl Instance {
                 },
                 r.body,
             ),
+            Err(e) if e.is::<TimedOut>() => (Outcome::TimedOut, Vec::new()),
             Err(e) => (Outcome::Failed(format!("{e:#}")), Vec::new()),
         }
     }

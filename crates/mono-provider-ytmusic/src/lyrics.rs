@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use mono_core::{LyricLine, Lyrics, Track};
-use reqwest::header;
+use mono_plugin::http::{Http, Request};
 use serde_json::{Value, json};
 
 use crate::innertube::InnerTube;
@@ -132,7 +132,7 @@ fn find_lyrics_browse_id(next: &Value) -> Option<String> {
     None
 }
 
-async fn fetch_lrclib(http: &reqwest::Client, track: &Track) -> Option<Lyrics> {
+async fn fetch_lrclib(http: &Http, track: &Track) -> Option<Lyrics> {
     let artist = track.artists.first().map(|a| a.name.as_str()).unwrap_or("");
     if track.name.is_empty() || artist.is_empty() {
         return None;
@@ -150,33 +150,29 @@ async fn fetch_lrclib(http: &reqwest::Client, track: &Track) -> Option<Lyrics> {
         params.push(("duration", (track.duration_ms / 1000).to_string()));
     }
 
-    if let Ok(resp) = http
-        .get("https://lrclib.net/api/get")
-        .header(header::USER_AGENT, "Mono/0.1 (https://github.com/mono)")
+    let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let request = Request::get("https://lrclib.net/api/get")
         .query(&params)
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
+        .header("user-agent", "Mono/0.1 (https://github.com/mono)")
+        .timeout(std::time::Duration::from_secs(6));
+    if let Ok(resp) = http.send(request).await
+        && resp.ok()
+        && let Ok(v) = resp.json()
         && let Some(l) = lyrics_from_lrclib_entry(&v)
     {
         return Some(l);
     }
 
     // 2. Search fallback via `/api/search`
-    let resp = http
-        .get("https://lrclib.net/api/search")
-        .header(header::USER_AGENT, "Mono/0.1 (https://github.com/mono)")
+    let request = Request::get("https://lrclib.net/api/search")
+        .header("user-agent", "Mono/0.1 (https://github.com/mono)")
         .query(&[("track_name", track.name.as_str()), ("artist_name", artist)])
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
+        .timeout(std::time::Duration::from_secs(6));
+    let resp = http.send(request).await.ok()?;
+    if !resp.ok() {
         return None;
     }
-    let arr = resp.json::<Value>().await.ok()?;
+    let arr = resp.json().ok()?;
     let items = arr.as_array()?;
     let dur_secs = (track.duration_ms / 1000) as i64;
 

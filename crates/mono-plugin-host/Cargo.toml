@@ -24,5 +24,9 @@ wasmtime = { version = "48.0.12", default-features = false, features = ["std", "
 [dev-dependencies]
 mono-provider-bilibili.workspace = true
 mono-provider-netease.workspace = true
+mono-provider-qqmusic.workspace = true
+mono-provider-ytmusic.workspace = true
+mono-provider-applemusic.workspace = true
+tempfile = "3"
 env_logger.workspace = true
 wat = "1"

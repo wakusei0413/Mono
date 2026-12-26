@@ -59,7 +59,7 @@ impl AppState {
         }
     }
 
-    fn record_playing_position(&mut self) {
+    pub(super) fn record_playing_position(&mut self) {
         if self.status.state == PlaybackState::Playing {
             self.record_current_position();
         }
@@ -155,7 +155,7 @@ impl AppState {
 
     /// Persist both the full playback queue and progress (call when queue
     /// contents, order, cursor, or mode change).
-    fn save_playback_queue(&mut self) {
+    pub(super) fn save_playback_queue(&mut self) {
         self.playback.last_playback_save = Instant::now();
         self.playback.queue_dirty = false;
         if self.queue.is_empty() {
@@ -562,7 +562,7 @@ impl AppState {
             .cloned()
     }
 
-    fn stop_playback(&mut self) {
+    pub(super) fn stop_playback(&mut self) {
         self.playback.listening.finish(&self.db, "stopped");
         self.clear_prefetch();
         self.backend().stop();

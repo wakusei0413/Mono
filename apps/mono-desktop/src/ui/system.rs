@@ -32,6 +32,8 @@ pub(super) struct SystemIntegration {
     pub(super) settings_window: Rc<Cell<Option<AnyWindowHandle>>>,
     /// Open standalone Accounts window, if any (single-instance).
     pub(super) accounts_window: Rc<Cell<Option<AnyWindowHandle>>>,
+    /// Open standalone plugin manager, if any (single-instance).
+    pub(super) plugins_window: Rc<Cell<Option<AnyWindowHandle>>>,
     pub(super) _system_poll: Task<()>,
 }
 

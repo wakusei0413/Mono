@@ -8,7 +8,7 @@ use std::{
 };
 
 /// `mono-provider-<name>` becomes `<name>.wasm`.
-const PLUGINS: [&str; 2] = ["bilibili", "netease"];
+const PLUGINS: [&str; 5] = ["applemusic", "bilibili", "netease", "qqmusic", "ytmusic"];
 const TARGET: &str = "wasm32-unknown-unknown";
 
 fn main() {

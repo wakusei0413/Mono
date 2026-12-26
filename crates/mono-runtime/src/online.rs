@@ -1,70 +1,43 @@
 use crate::Command;
 use anyhow::{Context, Result, bail};
 use mono_core::{
-    MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey, platform::register,
+    MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey,
+    platform::{disable, register},
     storage,
 };
+use mono_plugin_host::Kind;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, Mutex, Once},
 };
-/// A platform that is compiled into the app instead of being a plugin.
-struct BuiltIn {
-    manifest: &'static str,
-    new: fn() -> Arc<dyn MusicProvider>,
-    /// Off: the code is there, but the platform isn't offered yet.
-    enabled: bool,
-}
 
-const BUILT_IN: [BuiltIn; 4] = [
-    BuiltIn {
-        manifest: mono_provider_qqmusic::MANIFEST,
-        new: || Arc::new(mono_provider_qqmusic::QqMusicProvider::new()),
-        enabled: false,
-    },
-    BuiltIn {
-        manifest: mono_provider_ytmusic::MANIFEST,
-        new: || Arc::new(mono_provider_ytmusic::YouTubeMusicProvider::new()),
-        enabled: false,
-    },
-    BuiltIn {
-        manifest: mono_provider_spotify::MANIFEST,
-        new: || Arc::new(mono_provider_spotify::SpotifyProvider::new()),
-        enabled: false,
-    },
-    BuiltIn {
-        manifest: mono_provider_applemusic::MANIFEST,
-        new: || Arc::new(mono_provider_applemusic::AppleMusicProvider::new()),
-        enabled: false,
-    },
-];
-
-type New = fn() -> Arc<dyn MusicProvider>;
-
-/// The built-in platforms by id, after making all platforms known. Everything
-/// that asks for the available platforms has to come through here first.
-fn built_in() -> &'static [(ProviderId, New)] {
-    static KNOWN: LazyLock<Vec<(ProviderId, New)>> = LazyLock::new(|| {
-        let mut known = Vec::new();
-        for platform in &BUILT_IN {
-            let manifest = serde_json::from_str(platform.manifest).expect("a valid plugin.json");
-            let id = register(manifest, platform.enabled).expect("a new platform");
-            known.push((id, platform.new));
+/// Bring the known platforms in line with the plugins. Plugins that were
+/// changed are used from the next [`client`] on.
+pub fn refresh() {
+    let mut offered = vec![ProviderId::LOCAL];
+    for plugin in mono_plugin_host::list() {
+        if plugin.manifest.kind != Kind::Provider {
+            continue;
         }
-        for platform in mono_plugin_host::platforms() {
-            if register(platform.clone(), true).is_none() {
-                log::error!("there already is a platform {:?}", platform.id);
-            }
+        match register(plugin.manifest.platform.clone(), plugin.active()) {
+            Some(id) => offered.push(id),
+            None => log::error!("invalid platform {:?}", plugin.id()),
         }
-        known
-    });
-    &KNOWN
+    }
+    for id in ProviderId::all_enabled() {
+        if !offered.contains(&id) {
+            disable(id);
+        }
+    }
 }
 
 /// Make the platforms known ([`ProviderId::all_enabled`]).
+/// Everything that asks for the available platforms has to come through here
+/// first.
 pub fn init() {
-    built_in();
+    static KNOWN: Once = Once::new();
+    KNOWN.call_once(refresh);
 }
 
 /// The online platforms of this app, in display order.
@@ -83,19 +56,21 @@ pub fn default_platform() -> ProviderId {
 /// A new client, `None` for local files, platforms that aren't offered and
 /// plugins that don't start (which is logged).
 pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
-    let built_in = built_in();
+    init();
     if id == ProviderId::LOCAL || !id.enabled() {
         return None;
     }
-    let client: Arc<dyn MusicProvider> = match built_in.iter().find(|(known, _)| *known == id) {
-        Some((_, new)) => new(),
-        None => match mono_plugin_host::open(id.key()) {
+    let client: Arc<dyn MusicProvider> = if mono_plugin_host::is_native(id.key()) {
+        // The only one, see `mono_plugin_host::bundled`.
+        Arc::new(mono_provider_spotify::SpotifyProvider::new())
+    } else {
+        match mono_plugin_host::open(id.key()) {
             Ok(plugin) => Arc::new(plugin),
             Err(e) => {
                 log::error!("the {} plugin does not start: {e:#}", id.key());
                 return None;
             }
-        },
+        }
     };
     if !cfg!(test) {
         keep_device(id, &*client);

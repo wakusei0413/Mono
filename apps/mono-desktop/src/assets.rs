@@ -10,6 +10,7 @@ gpui_kit::assets::icon_assets!(
     LucideIcons,
     [
         SkipBack,
+        Puzzle,
         SkipForward,
         Repeat,
         Repeat1,

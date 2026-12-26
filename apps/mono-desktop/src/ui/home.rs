@@ -299,6 +299,8 @@ impl MonoApp {
         if children.is_empty() {
             if let Some((_, err)) = failed.first() {
                 children.push(page_error(&state, err.clone(), cx).into_any_element());
+            } else {
+                children.push(self.no_sources(cx));
             }
         } else {
             for (provider, err) in failed {
@@ -313,6 +315,27 @@ impl MonoApp {
             .overflow_y_scroll()
             .track_scroll(&self.home_scroll)
             .child(div().px_8().pt_4().pb_10().child(body))
+            .into_any_element()
+    }
+
+    /// The page when no source with a home page is on.
+    fn no_sources(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .items_center()
+            .gap_4()
+            .py_20()
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("home.no_sources")),
+            )
+            .child(
+                Button::new("home-plugins")
+                    .icon(lucide("puzzle"))
+                    .label(t!("home.manage_plugins"))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_plugins_window(cx))),
+            )
             .into_any_element()
     }
 }

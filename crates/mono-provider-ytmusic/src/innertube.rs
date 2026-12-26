@@ -1,8 +1,8 @@
 //! InnerTube HTTP transport for YouTube Music (`WEB_REMIX`) and YouTube (`WEB`).
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use mono_plugin::http::{Http, Request, Response};
 use parking_lot::Mutex;
-use reqwest::header;
 use rust_i18n::t;
 use serde_json::{Value, json};
 
@@ -17,16 +17,12 @@ pub fn proxy_hint() -> String {
 }
 
 /// Wrap network transport errors with an actionable proxy hint for mainland China users.
-pub fn wrap_net_err(err: reqwest::Error) -> anyhow::Error {
-    if err.is_connect() || err.is_timeout() || err.is_request() {
-        anyhow!("{} ({err})", proxy_hint())
-    } else {
-        anyhow!(t!("error.request_failed", error = err).into_owned())
-    }
+pub fn wrap_net_err(err: anyhow::Error) -> anyhow::Error {
+    anyhow!("{} ({err:#})", proxy_hint())
 }
 
 pub struct InnerTube {
-    pub http: reqwest::Client,
+    pub http: Http,
     pub session: Mutex<YtmSession>,
     pub visitor_data: Mutex<Option<String>>,
     /// Dedicated unauthenticated `visitorData` for anonymous player clients
@@ -37,16 +33,8 @@ pub struct InnerTube {
 
 impl InnerTube {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .gzip(true)
-            .timeout(std::time::Duration::from_secs(20))
-            .connect_timeout(std::time::Duration::from_secs(12))
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("http client");
         Self {
-            http,
+            http: Http::new(),
             session: Mutex::new(YtmSession::default()),
             visitor_data: Mutex::new(None),
             anon_visitor_data: Mutex::new(None),
@@ -69,16 +57,13 @@ impl InnerTube {
                 }
             }
         });
-        let resp = self
-            .http
-            .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::CONTENT_TYPE, "application/json")
-            .json(&body)
-            .send()
-            .await
-            .ok()?;
-        let v: Value = resp.json().await.ok()?;
+        let request = Request::json(
+            "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false",
+            &body,
+        )
+        .header("user-agent", WEB_UA);
+        let resp = self.http.send(request).await.ok()?;
+        let v: Value = resp.json().ok()?;
         let vd = v["responseContext"]["visitorData"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -147,14 +132,11 @@ impl InnerTube {
         let session = self.session.lock().clone();
         let vd = self.current_visitor_data();
 
-        let mut req = self
-            .http
-            .post(&url)
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::ORIGIN, YTM_ORIGIN)
-            .header(header::REFERER, "https://music.youtube.com/")
-            .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
-            .header(header::CONTENT_TYPE, "application/json")
+        let mut req = Request::json(url, &body)
+            .header("user-agent", WEB_UA)
+            .header("origin", YTM_ORIGIN)
+            .header("referer", "https://music.youtube.com/")
+            .header("accept-language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header("X-YouTube-Client-Name", "67")
             .header("X-YouTube-Client-Version", WEB_REMIX_VERSION);
 
@@ -163,17 +145,17 @@ impl InnerTube {
         }
         if session.is_valid() {
             req = req
-                .header(header::COOKIE, &session.cookie)
+                .header("cookie", &session.cookie)
                 .header("X-Origin", YTM_ORIGIN)
                 .header("X-Goog-AuthUser", &session.auth_user)
                 .header("X-Youtube-Bootstrap-Logged-In", "true");
             if let Some(auth) = session.authorization_header(YTM_ORIGIN) {
-                req = req.header(header::AUTHORIZATION, auth);
+                req = req.header("authorization", auth);
             }
         }
 
-        let resp = req.json(&body).send().await.map_err(wrap_net_err)?;
-        self.read_json(resp, endpoint).await
+        let resp = self.http.send(req).await.map_err(wrap_net_err)?;
+        self.read_json(resp, endpoint)
     }
 
     /// Call `https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false`
@@ -187,14 +169,11 @@ impl InnerTube {
         let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
         let vd = self.current_visitor_data();
 
-        let mut req = self
-            .http
-            .post(&url)
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::ORIGIN, "https://www.youtube.com")
-            .header(header::REFERER, "https://www.youtube.com/")
-            .header(header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8")
-            .header(header::CONTENT_TYPE, "application/json")
+        let mut req = Request::json(url, &body)
+            .header("user-agent", WEB_UA)
+            .header("origin", "https://www.youtube.com")
+            .header("referer", "https://www.youtube.com/")
+            .header("accept-language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header("X-YouTube-Client-Name", "1")
             .header("X-YouTube-Client-Version", WEB_YT_VERSION);
 
@@ -204,22 +183,22 @@ impl InnerTube {
         let session = self.session.lock().clone();
         if session.is_valid() {
             req = req
-                .header(header::COOKIE, &session.cookie)
+                .header("cookie", &session.cookie)
                 .header("X-Origin", YT_ORIGIN)
                 .header("X-Goog-AuthUser", &session.auth_user)
                 .header("X-Youtube-Bootstrap-Logged-In", "true");
             if let Some(auth) = session.authorization_header(YT_ORIGIN) {
-                req = req.header(header::AUTHORIZATION, auth);
+                req = req.header("authorization", auth);
             }
         }
 
-        let resp = req.json(&body).send().await.map_err(wrap_net_err)?;
-        self.read_json(resp, endpoint).await
+        let resp = self.http.send(req).await.map_err(wrap_net_err)?;
+        self.read_json(resp, endpoint)
     }
 
-    async fn read_json(&self, resp: reqwest::Response, endpoint: &str) -> Result<Value> {
-        let status = resp.status();
-        let text = resp.text().await.map_err(wrap_net_err)?;
+    fn read_json(&self, resp: Response, endpoint: &str) -> Result<Value> {
+        let status = resp.status;
+        let text = resp.text();
         let v: Value = serde_json::from_str(&text).with_context(|| {
             t!(
                 "error.non_json",
@@ -231,7 +210,7 @@ impl InnerTube {
         })?;
         self.absorb_visitor_data(&v);
         if let Some(err) = v.get("error") {
-            let code = err["code"].as_i64().unwrap_or(status.as_u16() as i64);
+            let code = err["code"].as_i64().unwrap_or(i64::from(status));
             let msg = err["message"]
                 .as_str()
                 .map(str::to_string)
@@ -245,7 +224,7 @@ impl InnerTube {
             }
             bail!(t!("error.api", code = code, msg = msg, endpoint = endpoint).into_owned());
         }
-        if !status.is_success() {
+        if !resp.ok() {
             bail!(t!("error.http", status = status, endpoint = endpoint).into_owned());
         }
         Ok(v)

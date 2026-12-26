@@ -8,13 +8,12 @@
 //!   (parsed from raw token, Cookie, HTTP headers, Cookie-Editor JSON, or cURL).
 
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mono_core::SessionHealth;
+use mono_plugin::http::{Http, Request};
 use parking_lot::Mutex;
-use reqwest::{Method, StatusCode};
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,7 +67,7 @@ pub struct AppleMusicSession {
 }
 
 pub struct Client {
-    http: reqwest::Client,
+    http: Http,
     session: Mutex<AppleMusicSession>,
     /// Anonymous Developer Token cache (used even when logged out, e.g. smoke tests).
     anon_dev_token: Mutex<(Option<String>, u64)>,
@@ -83,13 +82,8 @@ impl Default for Client {
 
 impl Client {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            http,
+            http: Http::new(),
             session: Mutex::new(AppleMusicSession::default()),
             anon_dev_token: Mutex::new((None, 0)),
             health: SessionHealth::default(),
@@ -259,18 +253,16 @@ impl Client {
     /// Scrape Apple Music's public web app bundle for the official MusicKit Web
     /// Developer Token (`iss == "AMPWebPlay"`).
     async fn fetch_web_developer_token(&self) -> Result<(String, u64)> {
+        let page = Request::get(WEB_BROWSE_URL)
+            .header("user-agent", USER_AGENT)
+            .header("Accept", "text/html,application/xhtml+xml");
         let html = self
             .http
-            .get(WEB_BROWSE_URL)
-            .header("Accept", "text/html,application/xhtml+xml")
-            .send()
+            .send(page)
             .await
-            .context("fetch music.apple.com")?
-            .error_for_status()
-            .context("music.apple.com status")?
-            .text()
-            .await
-            .context("read music.apple.com html")?;
+            .and_then(|r| r.checked())
+            .context("fetch music.apple.com")?;
+        let html = html.text();
 
         let scripts = extract_asset_scripts(&html);
         if scripts.is_empty() {
@@ -283,12 +275,11 @@ impl Client {
             } else {
                 format!("{WEB_ORIGIN}/{}", script_path.trim_start_matches('/'))
             };
-            let Ok(resp) = self.http.get(&url).send().await else {
+            let script = Request::get(&url).header("user-agent", USER_AGENT);
+            let Ok(resp) = self.http.send(script).await else {
                 continue;
             };
-            let Ok(js) = resp.text().await else {
-                continue;
-            };
+            let js = resp.text();
             if let Some((tok, exp)) = pick_best_musickit_jwt(&js) {
                 log::debug!("applemusic: extracted web developer token (exp={exp}) from {url}");
                 return Ok((tok, exp));
@@ -304,7 +295,7 @@ impl Client {
         query: &[(&str, String)],
         auth: bool,
     ) -> Result<Value> {
-        self.api_request(Method::GET, path_or_url, query, None, auth)
+        self.api_request("GET", path_or_url, query, None, auth)
             .await
     }
 
@@ -315,7 +306,7 @@ impl Client {
         body: Option<Value>,
         auth: bool,
     ) -> Result<Value> {
-        self.api_request(Method::POST, path_or_url, query, body, auth)
+        self.api_request("POST", path_or_url, query, body, auth)
             .await
     }
 
@@ -326,7 +317,7 @@ impl Client {
         body: Option<Value>,
         auth: bool,
     ) -> Result<Value> {
-        self.api_request(Method::PUT, path_or_url, query, body, auth)
+        self.api_request("PUT", path_or_url, query, body, auth)
             .await
     }
 
@@ -336,13 +327,13 @@ impl Client {
         query: &[(&str, String)],
         auth: bool,
     ) -> Result<Value> {
-        self.api_request(Method::DELETE, path_or_url, query, None, auth)
+        self.api_request("DELETE", path_or_url, query, None, auth)
             .await
     }
 
     async fn api_request(
         &self,
-        method: Method,
+        method: &str,
         path_or_url: &str,
         query: &[(&str, String)],
         body: Option<Value>,
@@ -384,9 +375,8 @@ impl Client {
         let mut tried_refresh = false;
         loop {
             let dev_token = self.developer_token(tried_refresh).await?;
-            let mut req = self
-                .http
-                .request(method.clone(), url.clone())
+            let mut req = Request::new(method, url.as_str())
+                .header("User-Agent", USER_AGENT)
                 .header("Authorization", format!("Bearer {dev_token}"))
                 .header("Origin", WEB_ORIGIN)
                 .header("Referer", format!("{WEB_ORIGIN}/"))
@@ -395,33 +385,38 @@ impl Client {
                 req = req.header("Media-User-Token", mut_tok);
             }
             if let Some(ref payload) = body {
-                req = req.json(payload);
+                req = req.header("Content-Type", "application/json");
+                req.body = Some(payload.to_string());
             }
 
-            let resp = req.send().await.context("applemusic api request")?;
-            let status = resp.status();
+            let resp = self
+                .http
+                .send(req)
+                .await
+                .context("applemusic api request")?;
+            let status = resp.status;
 
-            if status == StatusCode::UNAUTHORIZED && !tried_refresh {
+            if status == 401 && !tried_refresh {
                 tried_refresh = true;
                 log::info!("applemusic: HTTP 401, refreshing developer token and retrying");
                 continue;
             }
 
-            if status == StatusCode::TOO_MANY_REQUESTS {
+            if status == 429 {
                 bail!(t!("client.rate_limited").into_owned());
             }
 
-            let text = resp.text().await.unwrap_or_default();
+            let text = resp.text();
 
-            if status == StatusCode::NO_CONTENT || (status.is_success() && text.trim().is_empty()) {
+            if status == 204 || (resp.ok() && text.trim().is_empty()) {
                 return Ok(Value::Null);
             }
 
-            if (status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN) && auth {
+            if (status == 401 || status == 403) && auth {
                 // Distinguish expired user token from genuine forbidden on a specific resource:
                 // 401 after refreshing dev token, or 403 on `/v1/me/*` with invalid user token.
                 let lower = text.to_ascii_lowercase();
-                if status == StatusCode::UNAUTHORIZED
+                if status == 401
                     || lower.contains("user token")
                     || lower.contains("invalid")
                     || path_or_url.contains("/v1/me/storefront")
@@ -432,7 +427,7 @@ impl Client {
             }
 
             let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            if !status.is_success() {
+            if !resp.ok() {
                 let code = parsed
                     .pointer("/errors/0/code")
                     .and_then(Value::as_str)
@@ -453,7 +448,7 @@ impl Client {
                 if !detail.is_empty() {
                     bail!(t!("client.api_error", msg = detail).into_owned());
                 }
-                bail!(t!("client.http_error", status = status.as_u16()).into_owned());
+                bail!(t!("client.http_error", status = status).into_owned());
             }
 
             return Ok(parsed);
@@ -763,10 +758,7 @@ fn default_storefront() -> &'static str {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    mono_core::now_ms() / 1000
 }
 
 #[cfg(test)]

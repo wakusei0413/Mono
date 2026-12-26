@@ -15,6 +15,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 /// The platform's key and its `plugin.json`.
 pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("ytmusic");
 pub const MANIFEST: &str = include_str!("../plugin.json");
+mono_plugin::export_provider!(YouTubeMusicProvider::new(), "../plugin.json");
 
 use rust_i18n::t;
 

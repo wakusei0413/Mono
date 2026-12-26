@@ -40,7 +40,7 @@ pub fn remove(name: &str) {
 /// Atomically write `bytes` to `path` using a unique sibling temporary file and
 /// retrying transient rename collisions (common on Windows when antivirus or
 /// Windows Search briefly holds the destination file).
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
