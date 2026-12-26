@@ -17,13 +17,11 @@ mono-fx.workspace = true
 mono-runtime.workspace = true
 mono-core.workspace = true
 mono-audio.workspace = true
-mono-provider-netease.workspace = true
 mono-provider-qqmusic.workspace = true
 mono-provider-ytmusic.workspace = true
 mono-provider-spotify.workspace = true
 mono-provider-applemusic.workspace = true
 mono-provider-local.workspace = true
-mono-provider-bilibili.workspace = true
 
 gpui-kit.workspace = true
 gpui-motion = { git = "https://github.com/AprilNEA/gpui-motion", rev = "b41d1da1b40a35b10361565d9ae4c9f094806a82", default-features = false }
@@ -44,9 +42,7 @@ url = "2"
 roxmltree = "0.21"
 velopack.workspace = true
 semver.workspace = true
-sha2 = "0.10"
 qrcode = { version = "0.14", default-features = false }
-pinyin = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
 souvlaki = "0.9"
 tray-icon = "0.26"
@@ -79,4 +75,5 @@ webview2-com = "0.39"
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
-
+[dev-dependencies]
+sha2 = "0.10"

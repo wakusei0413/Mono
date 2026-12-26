@@ -20,13 +20,13 @@ pub(super) fn session_file(id: ProviderId) -> String {
 pub(super) fn route_cache_key(route: &Route) -> Option<(ProviderId, String)> {
     match route {
         Route::Daily(p) => Some((*p, format!("daily:{}", p.key()))),
-        Route::Playlist(p, id) if *p != ProviderId::Local => {
+        Route::Playlist(p, id) if *p != ProviderId::LOCAL => {
             Some((*p, format!("playlist:{}:{}", p.key(), id)))
         }
-        Route::Album(p, id) if *p != ProviderId::Local => {
+        Route::Album(p, id) if *p != ProviderId::LOCAL => {
             Some((*p, format!("album:{}:{}", p.key(), id)))
         }
-        Route::Artist(p, id) if *p != ProviderId::Local => {
+        Route::Artist(p, id) if *p != ProviderId::LOCAL => {
             Some((*p, format!("artist:{}:{}", p.key(), id)))
         }
         _ => None,
@@ -277,8 +277,6 @@ pub struct Settings {
     /// Optional whole-UI zoom (1.0 = 100%), from Settings → 界面大小.
     #[serde(rename = "zoom")]
     pub ui_scale: f32,
-    /// Platform used for the home page and search.
-    pub primary: ProviderId,
     /// Sidebar nodes whose open state differs from their default.
     pub sidebar_toggled: BTreeSet<String>,
     /// Hide the window to the system tray when clicking close instead of exiting.
@@ -347,7 +345,6 @@ impl Default for Settings {
             ui_scale: 1.0,
             sidebar_right: false,
             library_extensions: Vec::new(),
-            primary: ProviderId::NetEase,
             sidebar_toggled: BTreeSet::new(),
             close_to_tray: true,
             global_hotkeys: true,

@@ -167,6 +167,7 @@ jobs:
                 filename.startsWith('apps/') ||
                 filename.startsWith('crates/') ||
                 filename.startsWith('compat/') ||
+                filename.startsWith('design/') ||
                 filename === 'Cargo.toml' ||
                 filename === 'Cargo.lock' ||
                 filename === 'rust-toolchain.toml' ||
@@ -267,16 +268,18 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  build-windows:
-    name: Build release (Windows x86_64)
+  # The version and the notes, which the builds for every platform share.
+  meta:
+    name: Resolve version & notes
     needs: check
     if: needs.check.outputs.should_build == 'true'
-    runs-on: windows-2025
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       app_version: ${{ steps.meta.outputs.app_version }}
       vpk_channel: ${{ steps.meta.outputs.vpk_channel }}
+      phone_channel: ${{ steps.meta.outputs.phone_channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       release_name: ${{ steps.meta.outputs.release_name }}
     steps:
@@ -435,8 +438,29 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "app_version=$appVersion" >> $env:GITHUB_OUTPUT
           "vpk_channel=$vpkChannel" >> $env:GITHUB_OUTPUT
+          "phone_channel=android-arm64-$track" >> $env:GITHUB_OUTPUT
           "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
           "release_name=$releaseName" >> $env:GITHUB_OUTPUT
+
+      - name: Upload release notes
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-notes
+          path: release-notes.md
+          retention-days: 1
+          if-no-files-found: error
+
+  build-windows:
+    name: Build release (Windows x86_64)
+    needs: [check, meta]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
 
       - name: Configure Windows Defender exclusions
         shell: pwsh
@@ -480,6 +504,12 @@ jobs:
             $components = [regex]::Matches($componentsLine.Matches.Groups[1].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
             foreach ($comp in $components) {
               $installArgs += @("--component", $comp)
+            }
+          }
+          $targetsLine = Select-String -Path rust-toolchain.toml -Pattern '^targets\s*=\s*\[(.*)\]' | Select-Object -First 1
+          if ($targetsLine) {
+            foreach ($match in [regex]::Matches($targetsLine.Matches.Groups[1].Value, '"([^"]+)"')) {
+              $installArgs += @("--target", $match.Groups[1].Value)
             }
           }
 
@@ -533,7 +563,7 @@ jobs:
         shell: pwsh
         env:
           CARGO_BUILD_JOBS: "4"
-          MONO_VERSION: ${{ steps.meta.outputs.app_version }}
+          MONO_VERSION: ${{ needs.meta.outputs.app_version }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
@@ -546,7 +576,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path bundle | Out-Null
           Copy-Item "target/release/mono.exe" "bundle/mono.exe"
           Copy-Item "target/release/mono-cli.exe" "bundle/mono-cli.exe"
-          Copy-Item "release-notes.md" "bundle/release-notes.md"
 
       - name: Upload Cargo timings report
         if: always()
@@ -562,6 +591,127 @@ jobs:
         with:
           name: windows-release-bundle
           path: bundle
+          retention-days: 1
+          if-no-files-found: error
+
+  build-android:
+    name: Build release (Android arm64)
+    needs: [check, meta]
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/mono-mobile
+    env:
+      NDK_VERSION: "28.2.13676358"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Download release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+          path: notes
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/mono-mobile/package-lock.json
+
+      - name: Install the Android NDK
+        run: |
+          set -euo pipefail
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          set -euo pipefail
+          rustup toolchain install --no-self-update
+          rustup target add aarch64-linux-android wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "mono-release-android-arm64-v1"
+          cache-on-failure: true
+
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-mobile-v1-${{ hashFiles('apps/mono-mobile/package-lock.json', 'apps/mono-mobile/modules/**/build.gradle') }}
+          restore-keys: gradle-mobile-v1-
+
+      - name: Install cargo-ndk
+        run: command -v cargo-ndk || cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Install packages
+        run: npm ci --no-audit --no-fund
+
+      - name: Check & test the interface
+        run: |
+          set -euo pipefail
+          npm run check
+          npm run lint
+          npm test
+
+      - name: Generate the Android project
+        env:
+          CI: "1"
+        run: npx expo prebuild --platform android --no-install
+
+      - name: Build the app
+        env:
+          NODE_ENV: production
+          MONO_VERSION: ${{ needs.meta.outputs.app_version }}
+          MONO_KEYSTORE: ${{ runner.temp }}/mono-release.jks
+          MONO_KEY_ALIAS: mono
+          MONO_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ANDROID_KEYSTORE" ]]; then
+            echo "The secret ANDROID_KEYSTORE is missing: phones only install updates signed by the same key" >&2
+            exit 1
+          fi
+          base64 -d <<<"$ANDROID_KEYSTORE" > "$MONO_KEYSTORE"
+          # Android only installs over a lower number; run numbers rise across both channels.
+          export MONO_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))
+          cd android
+          ./gradlew :app:assembleRelease --console=plain --no-daemon \
+            -x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease
+
+      - name: Collect the app, its interface and the signed feed
+        env:
+          MONO_VERSION: ${{ needs.meta.outputs.app_version }}
+          MONO_UPDATE_KEY: ${{ secrets.MONO_UPDATE_KEY }}
+        run: node scripts/release.mjs "$GITHUB_WORKSPACE/notes/release-notes.md"
+
+      - name: Remove the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/mono-release.jks"
+
+      - name: Upload Android release
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-release
+          path: apps/mono-mobile/release
           retention-days: 1
           if-no-files-found: error
 
@@ -726,7 +876,7 @@ jobs:
 
   publish:
     name: Pack & publish (Velopack)
-    needs: [check, build-ffmpeg, build-windows, test-windows]
+    needs: [check, meta, build-ffmpeg, build-windows, build-android, test-windows]
     if: needs.check.outputs.should_build == 'true'
     runs-on: windows-2025
     timeout-minutes: 15
@@ -743,6 +893,17 @@ jobs:
         with:
           name: windows-release-bundle
           path: bundle
+
+      - name: Download release notes
+        uses: actions/download-artifact@v8
+        with:
+          name: release-notes
+
+      - name: Download Android release
+        uses: actions/download-artifact@v8
+        with:
+          name: android-release
+          path: upload
 
       - name: Download FFmpeg distribution
         uses: actions/download-artifact@v8
@@ -799,9 +960,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          APP_VERSION: ${{ needs.build-windows.outputs.app_version }}
-          VPK_CHANNEL: ${{ needs.build-windows.outputs.vpk_channel }}
-          IS_PRERELEASE: ${{ needs.build-windows.outputs.prerelease }}
+          APP_VERSION: ${{ needs.meta.outputs.app_version }}
+          VPK_CHANNEL: ${{ needs.meta.outputs.vpk_channel }}
+          IS_PRERELEASE: ${{ needs.meta.outputs.prerelease }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
@@ -816,7 +977,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path stage, dist, upload | Out-Null
           Copy-Item "bundle/mono.exe" "stage/mono.exe"
           Copy-Item "bundle/mono-cli.exe" "stage/mono-cli.exe"
-          Copy-Item "bundle/release-notes.md" "release-notes.md"
           Copy-Item -Path LICENSE, COPYRIGHT.md, THIRD_PARTY_NOTICES.md -Destination stage/
           Copy-Item "apps/mono-desktop/assets/brands/README.md" "stage/BRAND_ICONS.md"
           Copy-Item "compat/win7/gpui-pre-windows/LICENSE-APACHE" "stage/LICENSE-APACHE"
@@ -922,7 +1082,7 @@ jobs:
           Get-ChildItem -Path dist -Filter "Mono-$appVersion-*.nupkg" | Copy-Item -Destination "upload/"
 
           $checksumLines = Get-ChildItem -Path upload -File |
-            Where-Object { $_.Extension -in ".exe", ".zip", ".nupkg", ".gz", ".json" } |
+            Where-Object { $_.Extension -in ".exe", ".zip", ".nupkg", ".gz", ".json", ".apk" } |
             Sort-Object Name |
             ForEach-Object {
               $hash = (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLowerInvariant()
@@ -936,38 +1096,40 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ needs.build-windows.outputs.tag }}
+          tag_name: ${{ needs.meta.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: ${{ needs.build-windows.outputs.release_name }}
+          name: ${{ needs.meta.outputs.release_name }}
           body_path: release-notes.md
-          prerelease: ${{ needs.build-windows.outputs.prerelease == 'true' }}
-          make_latest: ${{ needs.build-windows.outputs.prerelease == 'true' && 'false' || 'true' }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.meta.outputs.prerelease == 'true' && 'false' || 'true' }}
           generate_release_notes: false
           files: upload/*
 
-      - name: Publish static channel feed after uploading packages
+      - name: Publish static channel feeds after uploading packages
         shell: bash
         env:
-          CHANNEL: ${{ needs.build-windows.outputs.vpk_channel }}
+          CHANNELS: ${{ needs.meta.outputs.vpk_channel }} ${{ needs.meta.outputs.phone_channel }}
         run: |
           set -euo pipefail
-          branch="updates-$CHANNEL"
-          file="releases.$CHANNEL.json"
-          blob=$(git hash-object -w "upload/$file")
-          tree=$(printf '100644 blob %s\t%s\n' "$blob" "$file" | git mktree)
-          for attempt in 1 2 3; do
-            parent=()
-            if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
-              git fetch --no-tags origin "refs/heads/$branch"
-              parent=(-p FETCH_HEAD)
-            fi
-            commit=$(git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit-tree "$tree" "${parent[@]}" -m "Publish $CHANNEL feed")
-            if git push origin "$commit:refs/heads/$branch"; then
-              break
-            fi
-            if [[ "$attempt" -eq 3 ]]; then
-              echo "Failed to push $branch after 3 attempts" >&2
-              exit 1
-            fi
-            sleep $((attempt * 2))
+          for CHANNEL in $CHANNELS; do
+            branch="updates-$CHANNEL"
+            file="releases.$CHANNEL.json"
+            blob=$(git hash-object -w "upload/$file")
+            tree=$(printf '100644 blob %s\t%s\n' "$blob" "$file" | git mktree)
+            for attempt in 1 2 3; do
+              parent=()
+              if git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+                git fetch --no-tags origin "refs/heads/$branch"
+                parent=(-p FETCH_HEAD)
+              fi
+              commit=$(git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit-tree "$tree" "${parent[@]}" -m "Publish $CHANNEL feed")
+              if git push origin "$commit:refs/heads/$branch"; then
+                break
+              fi
+              if [[ "$attempt" -eq 3 ]]; then
+                echo "Failed to push $branch after 3 attempts" >&2
+                exit 1
+              fi
+              sleep $((attempt * 2))
+            done
           done

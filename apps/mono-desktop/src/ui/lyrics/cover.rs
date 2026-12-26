@@ -72,11 +72,15 @@ pub(super) fn render_cover_flight(
     // Carry the flat cover most of the way. Only introduce the crystal near
     // the large endpoint, so reversing the spring also reverses the handoff.
     let crystal = if progress > 0.65 && state.settings.theme.advanced_visual_effects {
-        app.lyrics_overlay.scroll.crystal_cover.as_ref().and_then(|entity| {
-            entity
-                .read(cx)
-                .rendered_frame(crystal_track_key(&track.key), url)
-        })
+        app.lyrics_overlay
+            .scroll
+            .crystal_cover
+            .as_ref()
+            .and_then(|entity| {
+                entity
+                    .read(cx)
+                    .rendered_frame(crystal_track_key(&track.key), url)
+            })
     } else {
         None
     };
@@ -297,9 +301,7 @@ pub(super) fn render_left_column(props: LeftColumnProps<'_>, cx: &App) -> Div {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .when(in_comments, |d| {
-                        d.bg(ink.opacity(0.14)).text_color(accent)
-                    })
+                    .when(in_comments, |d| d.bg(ink.opacity(0.14)).text_color(accent))
                     .when(!in_comments, |d| {
                         d.text_color(ink.opacity(0.76))
                             .hover(|s| s.bg(ink.opacity(0.10)).text_color(ink))
@@ -325,9 +327,11 @@ pub(super) fn render_left_column(props: LeftColumnProps<'_>, cx: &App) -> Div {
                             s.set_now_tab(next, cx)
                         })
                     })
-                    .child(
-                        lucide("message-square").size(if compact_left { sz(14.) } else { sz(16.) }),
-                    )
+                    .child(lucide("message-square").size(if compact_left {
+                        sz(14.)
+                    } else {
+                        sz(16.)
+                    }))
                     .when_some(cmt_label, |d, label| d.child(label)),
             )
         });

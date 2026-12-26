@@ -2,8 +2,8 @@
 //! `mono-core` domain models.
 
 use mono_core::{
-    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, PlaylistSummary, ProviderId,
-    Quality, RankTrend, Track, TrackKey, UserProfile,
+    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, PlaylistSummary, Quality,
+    RankTrend, Track, TrackKey, UserProfile,
 };
 use rust_i18n::t;
 use serde_json::Value;
@@ -219,7 +219,7 @@ pub fn track_with_meta(v: &Value) -> Option<(Track, Option<u64>, Option<String>)
 
     let track = Track {
         key: TrackKey {
-            provider: ProviderId::QqMusic,
+            provider: crate::ID,
             id: mid,
         },
         name,

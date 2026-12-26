@@ -98,8 +98,7 @@ impl AppState {
                         page.has_more = more.has_more && page.comments.len() > before;
                     }
                     (Err(e), _) => {
-                        this.housekeeping.comments_retry_at =
-                            Some(Instant::now() + COMMENTS_RETRY);
+                        this.housekeeping.comments_retry_at = Some(Instant::now() + COMMENTS_RETRY);
                         cx.emit(AppEvent::Error(
                             t!("state.comments_load_failed", error = e).into_owned(),
                         ));

@@ -101,7 +101,7 @@ impl AppState {
         match self.local.create_smart_playlist(name, query) {
             Ok(pl) => {
                 self.sync_local_account(cx);
-                self.navigate(Route::Playlist(ProviderId::Local, pl.id), cx);
+                self.navigate(Route::Playlist(ProviderId::LOCAL, pl.id), cx);
                 true
             }
             Err(e) => {
@@ -132,7 +132,7 @@ impl AppState {
                         .into_owned(),
                     ));
                     this.sync_local_account(cx);
-                    this.navigate(Route::Playlist(ProviderId::Local, pl.id), cx);
+                    this.navigate(Route::Playlist(ProviderId::LOCAL, pl.id), cx);
                 }
                 Err(e) => cx.emit(AppEvent::Error(e.to_string())),
             },
@@ -247,7 +247,7 @@ impl AppState {
                         if this.playback.loaded_generation.is_none()
                             && this
                                 .current_track()
-                                .is_some_and(|t| t.key.provider == ProviderId::Local)
+                                .is_some_and(|t| t.key.provider == ProviderId::LOCAL)
                         {
                             this.restore_track_metadata(cx);
                         }
@@ -264,7 +264,7 @@ impl AppState {
 
     pub(super) fn sync_local_account(&mut self, cx: &mut Events) {
         self.local_playlists = self.local.custom_playlists();
-        let Some(p) = self.provider(ProviderId::Local) else {
+        let Some(p) = self.provider(ProviderId::LOCAL) else {
             return;
         };
         let p2 = p.clone();
@@ -272,7 +272,7 @@ impl AppState {
             cx,
             async move { p2.user_playlists("local").await },
             |this, res, _| {
-                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&ProviderId::Local)) {
+                if let (Ok(list), Some(a)) = (res, this.accounts.get_mut(&ProviderId::LOCAL)) {
                     a.playlists = list;
                 }
             },
@@ -282,12 +282,12 @@ impl AppState {
             cx,
             async move { p3.liked_track_ids("local").await },
             |this, res, _| {
-                if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&ProviderId::Local)) {
+                if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&ProviderId::LOCAL)) {
                     a.liked = ids.into_iter().collect();
                 }
             },
         );
-        self.reload_collections(ProviderId::Local, p, cx);
+        self.reload_collections(ProviderId::LOCAL, p, cx);
     }
 
     /// Background online enrichment for local tracks missing cover or lyrics.
@@ -409,8 +409,8 @@ impl AppState {
             ));
             return;
         }
-        if self.route == Route::Playlist(ProviderId::Local, id.clone()) {
-            self.route = Route::Playlist(ProviderId::Local, LOCAL_ALL_ID.into());
+        if self.route == Route::Playlist(ProviderId::LOCAL, id.clone()) {
+            self.route = Route::Playlist(ProviderId::LOCAL, LOCAL_ALL_ID.into());
             self.ensure_loaded(&self.route.clone(), true, cx);
             cx.emit(AppEvent::Navigated);
         }

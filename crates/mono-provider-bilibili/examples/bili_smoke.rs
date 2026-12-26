@@ -1,7 +1,7 @@
 //! Live check of Bilibili's anonymous read paths, plus the signed-in ones
 //! when `%APPDATA%\Mono\bilibili-session.json` exists.
 //!
-//! `cargo run -p mono-provider-bilibili --example smoke -- 晴天 [play]`
+//! `cargo run -p mono-provider-bilibili --example bili_smoke -- 晴天 [play]`
 //! With `play`, the first result's audio is decoded by Mono's engine at
 //! volume 0 for a few seconds, then seeked, to check DASH (fMP4) playback.
 

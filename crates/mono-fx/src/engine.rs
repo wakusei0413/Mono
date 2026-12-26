@@ -281,7 +281,10 @@ fn create_engine_inner() -> Option<WgpuFxEngine> {
 pub(crate) fn engine() -> Option<parking_lot::MappedMutexGuard<'static, WgpuFxEngine>> {
     let mut cached = ENGINE.lock();
     let generation = DEVICE_GENERATION.load(Ordering::Acquire);
-    if cached.as_ref().is_none_or(|(previous, _)| *previous != generation) {
+    if cached
+        .as_ref()
+        .is_none_or(|(previous, _)| *previous != generation)
+    {
         let replacement = create_engine();
         ENGINE_READY.store(replacement.is_some(), Ordering::Release);
         *cached = Some((generation, replacement));

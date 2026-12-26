@@ -953,7 +953,10 @@ mod tests {
         // rather than teleporting straight to 1.0 (hard cut).
         let t1 = spring.advance_sim_now(start + Duration::from_secs(2));
         let v1 = spring.sample_at(1., t1, false);
-        assert!(v1 > 0.05 && v1 < 0.6, "expected smooth start after stall, got {v1}");
+        assert!(
+            v1 > 0.05 && v1 < 0.6,
+            "expected smooth start after stall, got {v1}"
+        );
         assert!(spring.is_moving());
     }
 

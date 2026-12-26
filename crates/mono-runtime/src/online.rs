@@ -1,29 +1,121 @@
 use crate::Command;
 use anyhow::{Context, Result, bail};
-use mono_core::{MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey};
+use mono_core::{
+    MusicProvider, ProviderId, SearchKind, SearchResults, Track, TrackKey,
+    platform::{disable, register},
+    storage,
+};
+use mono_plugin_host::Kind;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
 };
+
+/// Bring the known platforms in line with the plugins. Plugins that were
+/// changed are used from the next [`client`] on.
+pub fn refresh() {
+    let mut offered = vec![ProviderId::LOCAL];
+    for plugin in mono_plugin_host::list() {
+        if plugin.manifest.kind != Kind::Provider {
+            continue;
+        }
+        match register(plugin.manifest.platform.clone(), plugin.active()) {
+            Some(id) => offered.push(id),
+            None => log::error!("invalid platform {:?}", plugin.id()),
+        }
+    }
+    for id in ProviderId::all_enabled() {
+        if !offered.contains(&id) {
+            disable(id);
+        }
+    }
+}
+
+/// Make the platforms known ([`ProviderId::all_enabled`]).
+/// Everything that asks for the available platforms has to come through here
+/// first.
+pub fn init() {
+    static KNOWN: Once = Once::new();
+    KNOWN.call_once(refresh);
+}
+
+/// The online platforms of this app, in display order.
+pub fn platforms() -> Vec<ProviderId> {
+    init();
+    let mut all = ProviderId::all_enabled();
+    all.retain(|id| *id != ProviderId::LOCAL);
+    all
+}
+
+/// The platform to start with: the first with a home page.
+pub fn default_platform() -> ProviderId {
+    platforms().first().copied().unwrap_or(ProviderId::LOCAL)
+}
+
+/// A new client, `None` for local files, platforms that aren't offered and
+/// plugins that don't start (which is logged).
 pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
-    if !id.enabled() {
+    init();
+    if id == ProviderId::LOCAL || !id.enabled() {
         return None;
     }
-    Some(match id {
-        ProviderId::NetEase => Arc::new(mono_provider_netease::NetEaseProvider::new()),
-        ProviderId::QqMusic => Arc::new(mono_provider_qqmusic::QqMusicProvider::new()),
-        ProviderId::YouTubeMusic => Arc::new(mono_provider_ytmusic::YouTubeMusicProvider::new()),
-        ProviderId::Spotify => Arc::new(mono_provider_spotify::SpotifyProvider::new()),
-        ProviderId::AppleMusic => Arc::new(mono_provider_applemusic::AppleMusicProvider::new()),
-        ProviderId::Bilibili => Arc::new(mono_provider_bilibili::BilibiliProvider::new()),
-        ProviderId::Local => return None,
-    })
+    let client: Arc<dyn MusicProvider> = if mono_plugin_host::is_native(id.key()) {
+        // The only one, see `mono_plugin_host::bundled`.
+        Arc::new(mono_provider_spotify::SpotifyProvider::new())
+    } else {
+        match mono_plugin_host::open(id.key()) {
+            Ok(plugin) => Arc::new(plugin),
+            Err(e) => {
+                log::error!("the {} plugin does not start: {e:#}", id.key());
+                return None;
+            }
+        }
+    };
+    if !cfg!(test) {
+        keep_device(id, &*client);
+    }
+    Some(client)
+}
+
+fn device_file(id: ProviderId) -> String {
+    format!("{}-device.json", id.key())
+}
+
+/// A platform takes a device it never saw for a new one and asks for a
+/// verification sooner, so all clients stay on the first one.
+fn keep_device(id: ProviderId, client: &dyn MusicProvider) {
+    if client.device().is_none() {
+        return;
+    }
+    match storage::load::<String>(&device_file(id)) {
+        Some(device) => client.import_session(&device),
+        None => save_device(id, client),
+    }
+}
+
+fn save_device(id: ProviderId, client: &dyn MusicProvider) {
+    if let Some(device) = client.device()
+        && let Err(e) = storage::save(&device_file(id), &device)
+    {
+        log::warn!("cannot save the {} device: {e}", id.key());
+    }
+}
+
+/// Keep using the device an account was signed in on: a session taken over from
+/// a computer stays on that computer for the platform, also after signing in
+/// again.
+pub fn adopt_device(id: ProviderId, session: &str) {
+    if let Some(client) = client(id) {
+        client.import_session(session);
+        save_device(id, &*client);
+    }
 }
 
 pub fn provider(key: &str) -> Result<ProviderId> {
+    init();
     ProviderId::from_enabled_key(key)
-        .filter(|id| *id != ProviderId::Local)
+        .filter(|id| *id != ProviderId::LOCAL)
         .context("unknown online provider; run providers")
 }
 
@@ -87,9 +179,5 @@ impl Catalog {
     }
 }
 pub fn keys() -> Vec<&'static str> {
-    ProviderId::ENABLED
-        .into_iter()
-        .filter(|id| *id != ProviderId::Local)
-        .map(ProviderId::key)
-        .collect()
+    platforms().into_iter().map(ProviderId::key).collect()
 }

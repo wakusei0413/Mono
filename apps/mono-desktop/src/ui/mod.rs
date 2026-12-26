@@ -1,3 +1,4 @@
+mod account_transfer;
 mod accounts;
 mod audio_controls;
 mod charts;
@@ -9,11 +10,11 @@ mod home;
 mod local_tools;
 mod login;
 mod lyrics;
-mod lyrics_engine;
 mod lyrics_stage;
 pub(crate) mod motion;
 mod player_bar;
 mod playlist_picker;
+mod plugins;
 mod queue;
 mod search;
 mod search_box;
@@ -28,7 +29,10 @@ mod track_properties;
 mod tracks;
 pub mod widgets;
 
+use mono_core::ProviderId;
+use mono_runtime::lyrics_engine;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[allow(unused_imports)]
@@ -42,12 +46,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
+#[cfg(target_os = "windows")]
+use self::system::win32_hwnd;
 use self::system::{
     SystemIntegration, glass_enabled, hide_window_to_tray, is_window_hidden, set_glass,
     show_window_from_tray, sync_dwm_dark_mode, trim_process_working_set,
 };
-#[cfg(target_os = "windows")]
-use self::system::win32_hwnd;
 use crate::state::{AppEvent, AppState, Route};
 
 actions!(
@@ -66,6 +70,7 @@ actions!(
         OpenSettings,
         CloseSettings,
         CloseAccounts,
+        ClosePlugins,
         QuitApp
     ]
 );
@@ -96,6 +101,12 @@ pub fn bind_keys(cx: &mut App) {
             "escape",
             CloseAccounts,
             Some("AccountsWindow && !Input && !PopupMenu"),
+        ),
+        KeyBinding::new("ctrl-w", ClosePlugins, Some("PluginsWindow")),
+        KeyBinding::new(
+            "escape",
+            ClosePlugins,
+            Some("PluginsWindow && !Input && !PopupMenu"),
         ),
     ]);
 }
@@ -201,8 +212,9 @@ pub struct MonoApp {
     charts_list: charts::ChartsListState,
     /// Home element under the pointer (drives its hover spring).
     home_hover: Option<SharedString>,
-    /// Ambient backdrop of the home hero, tinted by today's lead cover.
-    home_backdrop: crate::backdrop::BackdropController,
+    /// Ambient backdrop of each platform's home hero, tinted by today's lead
+    /// cover.
+    home_backdrops: BTreeMap<ProviderId, crate::backdrop::BackdropController>,
     track_list: tracks::TrackListState,
     library_grid: Option<collection::LibraryGrid>,
     search_list: search::SearchListState,
@@ -234,8 +246,15 @@ impl MonoApp {
         let (search, comment_input, progress, volume) =
             Self::init_sliders_and_inputs(&state, window, cx);
         let (system, launched_at_boot) = Self::init_system_integrations(&state, window, cx);
-        let subscriptions =
-            Self::init_subscriptions(&state, &search, &comment_input, &progress, &volume, window, cx);
+        let subscriptions = Self::init_subscriptions(
+            &state,
+            &search,
+            &comment_input,
+            &progress,
+            &volume,
+            window,
+            cx,
+        );
 
         let glass = glass_enabled();
         if glass {
@@ -256,7 +275,7 @@ impl MonoApp {
             home_scroll: ScrollHandle::new(),
             charts_list: charts::ChartsListState::default(),
             home_hover: None,
-            home_backdrop: crate::backdrop::BackdropController::new(),
+            home_backdrops: BTreeMap::new(),
             track_list: tracks::TrackListState::default(),
             library_grid: None,
             search_list: search::SearchListState::default(),
@@ -317,6 +336,7 @@ impl MonoApp {
         let window_hidden = Rc::new(Cell::new(start_hidden));
         let settings_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
         let accounts_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
+        let plugins_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
 
         // Intercept window close (X button / Alt+F4): persist playback state and
         // hide to the system tray when `close_to_tray` is enabled.
@@ -326,6 +346,7 @@ impl MonoApp {
             let hidden_close = window_hidden.clone();
             let settings_close = settings_window.clone();
             let accounts_close = accounts_window.clone();
+            let plugins_close = plugins_window.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 let close_to_tray = state_close.update(cx, |s, _| {
                     s.save_playback();
@@ -340,7 +361,7 @@ impl MonoApp {
                     s.stage_pending_auto_update_on_exit();
                     s.prepare_for_quit();
                 });
-                for slot in [&settings_close, &accounts_close] {
+                for slot in [&settings_close, &accounts_close, &plugins_close] {
                     if let Some(handle) = slot.take() {
                         let _ = handle.update(cx, |_, w, _| w.remove_window());
                     }
@@ -380,6 +401,7 @@ impl MonoApp {
             initial_show_pending: launched_at_boot,
             settings_window,
             accounts_window,
+            plugins_window,
             _system_poll: system_poll,
         };
         (system, launched_at_boot)
@@ -590,11 +612,12 @@ impl MonoApp {
             });
         }
 
-        // Dev shortcuts: `MONO_DEV_ROUTE=settings|accounts` open the standalone windows.
+        // Dev shortcuts: `MONO_DEV_ROUTE=settings|accounts|plugins` open the standalone windows.
         if let Ok(route) = std::env::var("MONO_DEV_ROUTE") {
             match route.as_str() {
                 "settings" => cx.defer_in(window, |this, _, cx| this.open_settings_window(cx)),
                 "accounts" => cx.defer_in(window, |this, _, cx| this.open_accounts_window(cx)),
+                "plugins" => cx.defer_in(window, |this, _, cx| this.open_plugins_window(cx)),
                 _ => {}
             }
         }
@@ -694,7 +717,9 @@ impl MonoApp {
         self.image_cache
             .update(cx, |cache, cx| cache.trim_background(&[], Some(window), cx));
         self.backdrop.trim_background(Some(window), cx);
-        self.home_backdrop.trim_background(Some(window), cx);
+        for backdrop in self.home_backdrops.values_mut() {
+            backdrop.trim_background(Some(window), cx);
+        }
         self.perf.last_prefetched_covers = (None, None, 0, 0);
         self.state.update(cx, |s, _| s.trim_memory());
         trim_process_working_set();
@@ -739,11 +764,7 @@ impl MonoApp {
             let _ = app_weak.update(cx, |this, cx| this.open_accounts_window(cx));
         });
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                None,
-                size(px(1020.), px(740.)),
-                cx,
-            )),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1020.), px(740.)), cx)),
             window_min_size: Some(size(px(760.), px(560.))),
             titlebar: Some(TitlebarOptions {
                 title: Some(format!("Mono - {}", t!("settings.title")).into()),
@@ -834,6 +855,63 @@ impl MonoApp {
         }
     }
 
+    pub(super) fn is_plugins_open(&self) -> bool {
+        self.system.plugins_window.get().is_some()
+    }
+
+    pub(super) fn open_plugins_window(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |this, cx| this.open_plugins_window_now(cx));
+        })
+        .detach();
+    }
+
+    fn open_plugins_window_now(&self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.system.plugins_window.get() {
+            let brought = handle.update(cx, |_, window, cx| {
+                show_window_from_tray(window, cx);
+            });
+            if brought.is_ok() {
+                return;
+            }
+            self.system.plugins_window.set(None);
+        }
+
+        let state = self.state.clone();
+        let image_cache = self.image_cache.clone();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(780.), px(540.)), cx)),
+            window_min_size: Some(size(px(640.), px(440.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("Mono - {}", t!("plugins.title")).into()),
+                ..gpui_kit::component::TitleBar::title_bar_options()
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        };
+
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| plugins::PluginsWindow::new(state, image_cache, window, cx))
+        }) {
+            Ok((handle, view)) => {
+                self.system.plugins_window.set(Some(handle));
+                cx.observe_release(&view, |this, _, cx| {
+                    this.system.plugins_window.set(None);
+                    cx.notify();
+                })
+                .detach();
+                cx.notify();
+            }
+            Err(e) => log::error!("failed to open plugins window: {e}"),
+        }
+    }
+
+    fn close_plugins_window(&self, cx: &mut App) {
+        if let Some(handle) = self.system.plugins_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
     fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, _| {
             s.stage_pending_auto_update_on_exit();
@@ -842,6 +920,7 @@ impl MonoApp {
         self.system.force_quit.set(true);
         self.close_settings_window(cx);
         self.close_accounts_window(cx);
+        self.close_plugins_window(cx);
         // Drop tray & hotkeys cleanly before quitting.
         self.system.hotkeys = None;
         self.system.tray = None;
@@ -1104,7 +1183,11 @@ impl MonoApp {
         }
     }
 
-    fn sync_frame_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FrameRenderState {
+    fn sync_frame_state(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> FrameRenderState {
         #[cfg(windows)]
         {
             let generation = gpui_windows::gpu_device_generation();

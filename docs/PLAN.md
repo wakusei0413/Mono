@@ -32,10 +32,10 @@
 ```text
 ┌──────────────────────────────────┐   ┌──────────────────────────────────────────┐
 │  桌面端 UI：mono-desktop          │   │  移动端 UI：mono-mobile                   │
-│  · 技术栈：纯 GPUI (Rust)         │   │  · 首选：React Native (新架构 Fabric+JSI) │
-│  · 极致几十 MB 内存 + 原生 GPU    │   │    + Reanimated (UI线程120Hz) + FlashList │
-│  · VSync 物理平滑鼠标滚轮         │   │    + react-native-skia (流光Shader)       │
-│  · theme.toml 样式/动效热加载     │   │  · 备选：Kotlin Jetpack Compose (Android) │
+│  · 技术栈：纯 GPUI (Rust)         │   │  · 原生 + Rust + React Native（Expo）     │
+│  · 极致几十 MB 内存 + 原生 GPU    │   │  · 界面用 RN：热更新、免编译调手感        │
+│  · VSync 物理平滑鼠标滚轮         │   │  · 播放服务、水晶、歌词等用原生 + Rust    │
+│  · theme.toml 样式/动效热加载     │   │  · 先 Android，之后 iOS                   │
 └────────────────┬─────────────────┘   └────────────────────┬─────────────────────┘
                  │ Cargo 直接依赖                            │ Mozilla UniFFI (自动生成绑定)
                  └────────────────────┬─────────────────────┘
@@ -159,7 +159,7 @@ mono/
 │   │   ├── src/
 │   │   ├── examples/preview.rs  # 单组件极速预览入口
 │   │   └── theme.toml           # 视觉与物理滚动实时调参文件
-│   └── mono-mobile/             # 移动端（React Native 新架构 / 或 Kotlin Compose）
+│   └── mono-mobile/             # 手机客户端（React Native 界面 + 原生模块）
 └── docs/                        # 协议文档与设计规范
 ```
 
@@ -194,7 +194,7 @@ mono/
 - **目标**：复用 `mono-core`，实现手机与电脑无缝联动。
 - **交付物**：
   1. 通过 `mono-ffi`（UniFFI）将 `mono-core` 编译为 Android `.so` 动态库并生成绑定；
-  2. 搭建 `mono-mobile`（React Native 新架构 + Reanimated + FlashList + Skia，或 Jetpack Compose）；
+  2. 搭建 `mono-mobile`（React Native / Expo 界面 + Kotlin 原生模块），iOS 之后复用界面、另写 Swift 原生模块；
   3. 适配移动端核心能力：后台前台服务保活、锁屏通知栏 MediaSession、蓝牙线控、120Hz 触控手势与流光歌词；
   4. 登录 Mono 主账号，验证「电脑已登网易云 → 手机登录 Mono 瞬间免扫码同步全部歌单与播放进度」。
 
@@ -254,6 +254,8 @@ mono/
 - **主程序提供的能力（host 接口）**：日志、网络请求（由主程序代发，按域名白名单放行）、每个插件独立的键值存储（SQLite）、通知与进度、读取本地乐库和歌单、读取插件自己的设置。
 - **SDK**：`mono-plugin-sdk`（Rust，基于 `wit-bindgen`），附模板仓库。其他语言只要能编译成 WASM 组件就能写插件。
 - **不选 JS 运行时**：QuickJS 等方案上手更容易，但沙盒和版本化接口都要自己造，性能也差。WASM 一次解决隔离、多语言和接口版本化三个问题。
+- **试点结论（2026-12-25，哔哩哔哩）**：先没用组件模型和 WIT，而是普通 WASM 模块 + 带版本号的 JSON 消息（`crates/mono-plugin`）。原因是数据类型可以直接复用 `mono-core`，不用再写一套；接口是事件式的，任何 WASM 运行时都能接（方便以后的 iOS 和鸿蒙）。同一个 762 KB 的 `.wasm` 供桌面和手机使用。电脑上整体耗时和原生版本没有可见差别：首页的插件计算约 5 ms（编译执行）/ 70 ms（解释执行，iOS 用），内存约 2.3 MB。插件自带界面和独有功能留待以后设计。
+- **插件管理（2026-12-26，先在桌面端）**：QQ 音乐、YouTube Music 和 Apple Music 也已改为插件；Spotify 依赖 librespot 的 TCP 连接，仍编译在程序里，但一起管理。插件有独立的管理窗口（不限于音源，清单里的 `kind` 区分用途），可以从文件或 https 地址添加、更新、停用、删除，内置插件可以被替换和恢复，更改立即生效。安装的文件放在数据目录的 `plugins/`，状态和 sha256 记在同目录的 `plugins.json`。插件中心、屏蔽名单、权限变化对比和手机端管理还没有做。
 
 ### 8.4 插件包与清单
 仓库根目录放 `mono-plugin.toml`，发布时在 GitHub Release 上传 `<名称>-<版本>.monoplugin`（zip：清单 + `plugin.wasm` + `locales/` + 图标）。

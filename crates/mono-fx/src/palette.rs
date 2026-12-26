@@ -298,3 +298,328 @@ pub fn oklab_to_srgb_f32(c: Oklab) -> (f32, f32, f32) {
     let (r, g, b) = oklab_to_linear_rgb(c);
     (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b))
 }
+/// Extract a harmonized 4-color dark-surface palette from BGRA pixels.
+pub fn extract_palette_from_bgra(bgra: &[u8], width: u32, height: u32) -> BackdropPalette {
+    if width == 0 || height == 0 || bgra.len() < (width as usize) * (height as usize) * 4 {
+        return BackdropPalette::default_neutral();
+    }
+
+    // Sample up to a 36×36 grid, inset slightly on larger covers to ignore
+    // thin decorative white/black outer borders.
+    let margin_x = if width >= 32 { width / 25 } else { 0 };
+    let margin_y = if height >= 32 { height / 25 } else { 0 };
+    let x0 = margin_x;
+    let y0 = margin_y;
+    let span_w = (width - margin_x * 2).max(1);
+    let span_h = (height - margin_y * 2).max(1);
+    let cols = span_w.min(36);
+    let rows = span_h.min(36);
+
+    let mut samples = Vec::with_capacity((cols * rows) as usize);
+    let mut avg_l = 0.0_f32;
+    let mut avg_a = 0.0_f32;
+    let mut avg_b = 0.0_f32;
+
+    for ry in 0..rows {
+        let y = y0 + (ry * span_h + span_h / 2) / rows;
+        let y = y.min(height - 1);
+        for rx in 0..cols {
+            let x = x0 + (rx * span_w + span_w / 2) / cols;
+            let x = x.min(width - 1);
+            let idx = ((y * width + x) as usize) * 4;
+            let b = bgra[idx];
+            let g = bgra[idx + 1];
+            let r = bgra[idx + 2];
+            let a = bgra[idx + 3];
+            if a < 128 {
+                continue;
+            }
+            let lab = srgb_u8_to_oklab(r, g, b);
+            avg_l += lab.l;
+            avg_a += lab.a;
+            avg_b += lab.b;
+            samples.push(lab);
+        }
+    }
+
+    if samples.is_empty() {
+        return BackdropPalette::default_neutral();
+    }
+
+    let inv_n = 1.0 / samples.len() as f32;
+    let mean = Oklab::new(avg_l * inv_n, avg_a * inv_n, avg_b * inv_n);
+
+    let clusters = kmeans_oklab(&samples, 6, 8);
+    if clusters.is_empty() {
+        return BackdropPalette::default_neutral();
+    }
+
+    // Detect monochrome / near-grayscale covers so we keep an editorial tonal
+    // look instead of inventing artificial hues.
+    let has_color = |c: &Cluster| {
+        let chroma = c.color.chroma();
+        c.weight >= 0.02
+            && (chroma >= 0.032 || chroma >= 0.014 && chroma >= 0.13 * c.color.l.max(0.10))
+    };
+
+    if !clusters.iter().any(has_color) {
+        let tint_c = mean.chroma().min(0.014);
+        let tint_h = mean.hue();
+        return BackdropPalette {
+            base: Oklab::from_lch(0.165, tint_c * 0.7, tint_h),
+            primary: Oklab::from_lch(0.355, tint_c, tint_h),
+            secondary: Oklab::from_lch(0.245, tint_c * 0.85, tint_h + 0.12),
+            accent: Oklab::from_lch(0.310, tint_c * 0.9, tint_h - 0.14),
+            seed_angle: (mean.l * std::f32::consts::TAU) % std::f32::consts::TAU,
+        };
+    }
+
+    // Score clusters for the hero `primary` role: prioritize the cover's true
+    // dominant visual mood (strong weight preference) while still favoring
+    // chromatic regions over neutral shadows/highlights.
+    let mut primary_ranked: Vec<(usize, f32)> = clusters
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| has_color(c))
+        .map(|(i, c)| {
+            let chroma = c.color.chroma();
+            let midtone = 1.0 - ((c.color.l - 0.52).abs() / 0.56).clamp(0.0, 0.72);
+            let score = c.weight.powf(0.80) * (0.24 + chroma * 2.2) * midtone;
+            (i, score)
+        })
+        .collect();
+    primary_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // Score clusters for vibrant `secondary` / `accent` roles: let smaller
+    // vivid highlights (like a neon stripe or warm sunset flare) shine as
+    // atmospheric accent washes without hijacking the whole canvas.
+    let mut accent_ranked: Vec<(usize, f32)> = clusters
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| has_color(c))
+        .map(|(i, c)| {
+            let chroma = c.color.chroma();
+            let midtone = 1.0 - ((c.color.l - 0.55).abs() / 0.55).clamp(0.0, 0.78);
+            let score = c.weight.powf(0.38) * (0.10 + chroma * 4.8) * midtone;
+            (i, score)
+        })
+        .collect();
+    accent_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let primary_idx = primary_ranked[0].0;
+    let primary_raw = clusters[primary_idx].color;
+
+    // Pick a perceptually distinct secondary color with substantial area.
+    let secondary_raw = primary_ranked
+        .iter()
+        .skip(1)
+        .map(|&(idx, _)| clusters[idx])
+        .find(|c| {
+            c.weight >= 0.04
+                && (c.color.dist_sq(primary_raw) > 0.015
+                    || hue_diff(c.color.hue(), primary_raw.hue()) > 0.50)
+        })
+        .or_else(|| {
+            accent_ranked
+                .iter()
+                .filter(|&&(idx, _)| idx != primary_idx)
+                .map(|&(idx, _)| clusters[idx])
+                .find(|c| {
+                    c.weight >= 0.025
+                        && (c.color.dist_sq(primary_raw) > 0.015
+                            || hue_diff(c.color.hue(), primary_raw.hue()) > 0.50)
+                })
+        })
+        .map(|c| c.color)
+        .unwrap_or_else(|| {
+            // Single-hue cover: derive a harmonious deeper analogous companion.
+            Oklab::from_lch(
+                (primary_raw.l * 0.80).clamp(0.24, 0.46),
+                (primary_raw.chroma() * 0.90).clamp(0.045, 0.125),
+                primary_raw.hue() - 0.52,
+            )
+        });
+
+    // Pick a third vibrant accent distinct from primary (and ideally secondary),
+    // or synthesize a warm/cool analogous highlight.
+    let accent_raw = accent_ranked
+        .iter()
+        .filter(|&&(idx, _)| idx != primary_idx)
+        .map(|&(idx, _)| clusters[idx])
+        .find(|c| {
+            c.weight >= 0.02
+                && c.color.dist_sq(primary_raw) > 0.014
+                && c.color.dist_sq(secondary_raw) > 0.012
+        })
+        .or_else(|| {
+            accent_ranked
+                .iter()
+                .filter(|&&(idx, _)| idx != primary_idx)
+                .map(|&(idx, _)| clusters[idx])
+                .find(|c| c.weight >= 0.02 && c.color.dist_sq(primary_raw) > 0.014)
+        })
+        .map(|c| c.color)
+        .unwrap_or_else(|| {
+            Oklab::from_lch(
+                (primary_raw.l * 1.08).clamp(0.36, 0.58),
+                (primary_raw.chroma() * 0.95).clamp(0.055, 0.14),
+                primary_raw.hue() + 0.48,
+            )
+        });
+
+    // Grounding base follows the cover's overall temperature (blend of heaviest
+    // cluster and overall mean).
+    let heaviest = clusters
+        .iter()
+        .max_by(|a, b| a.weight.total_cmp(&b.weight))
+        .map(|c| c.color)
+        .unwrap_or(mean);
+    let base_raw = heaviest.lerp(mean, 0.45);
+
+    // Sculpt each role into the dark-luxury tonal window so the page glows with
+    // the cover's true identity while keeping white lyrics & controls crisp.
+    let base = sculpt_role(base_raw, (0.16, 0.235), (0.012, 0.047), 0.72);
+    let primary = sculpt_role(primary_raw, (0.45, 0.56), (0.075, 0.160), 1.30);
+    let secondary = sculpt_role(secondary_raw, (0.30, 0.41), (0.057, 0.127), 1.14);
+    let accent = sculpt_role(accent_raw, (0.42, 0.54), (0.068, 0.150), 1.24);
+
+    BackdropPalette {
+        base,
+        primary,
+        secondary,
+        accent,
+        seed_angle: primary.hue(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cluster {
+    color: Oklab,
+    weight: f32,
+}
+
+/// Deterministic k-means++ clustering in Oklab space.
+fn kmeans_oklab(samples: &[Oklab], k: usize, iters: usize) -> Vec<Cluster> {
+    if samples.is_empty() || k == 0 {
+        return Vec::new();
+    }
+    let k = k.min(samples.len());
+
+    // Seed 0: the most vivid midtone pixel (deterministic anchor).
+    let first = samples
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            let sa = a.chroma() * (1.0 - (a.l - 0.52).abs());
+            let sb = b.chroma() * (1.0 - (b.l - 0.52).abs());
+            sa.total_cmp(&sb)
+        })
+        .unwrap_or(samples[0]);
+
+    let mut centroids = Vec::with_capacity(k);
+    centroids.push(first);
+
+    // Remaining seeds: farthest-point selection in Oklab space.
+    while centroids.len() < k {
+        let mut best_sample = samples[0];
+        let mut best_dist = -1.0_f32;
+        for &s in samples {
+            let min_d = centroids
+                .iter()
+                .map(|&c| s.dist_sq(c))
+                .fold(f32::INFINITY, f32::min);
+            if min_d > best_dist {
+                best_dist = min_d;
+                best_sample = s;
+            }
+        }
+        if best_dist <= 1e-6 {
+            break;
+        }
+        centroids.push(best_sample);
+    }
+
+    let m = centroids.len();
+    let mut sums = vec![(0.0_f32, 0.0_f32, 0.0_f32, 0usize); m];
+
+    for _ in 0..iters {
+        sums.fill((0.0, 0.0, 0.0, 0));
+        for &s in samples {
+            let mut best = 0;
+            let mut best_d = f32::INFINITY;
+            for (ci, &c) in centroids.iter().enumerate() {
+                let d = s.dist_sq(c);
+                if d < best_d {
+                    best_d = d;
+                    best = ci;
+                }
+            }
+            let slot = &mut sums[best];
+            slot.0 += s.l;
+            slot.1 += s.a;
+            slot.2 += s.b;
+            slot.3 += 1;
+        }
+        for (ci, &(sl, sa, sb, count)) in sums.iter().enumerate() {
+            if count > 0 {
+                let inv = 1.0 / count as f32;
+                centroids[ci] = Oklab::new(sl * inv, sa * inv, sb * inv);
+            }
+        }
+    }
+
+    let total = samples.len() as f32;
+    sums.iter()
+        .enumerate()
+        .filter(|(_, (_, _, _, count))| *count > 0)
+        .map(|(ci, (_, _, _, count))| Cluster {
+            color: centroids[ci],
+            weight: *count as f32 / total,
+        })
+        .collect()
+}
+
+/// Sculpt a raw extracted Oklab color into a dark-luxury lightness/chroma window.
+fn sculpt_role(raw: Oklab, l_range: (f32, f32), c_range: (f32, f32), chroma_boost: f32) -> Oklab {
+    // Map raw lightness [0.05..0.95] smoothly into the target window rather
+    // than hard-clipping everything to the boundary.
+    let norm_l = ((raw.l - 0.08) / 0.84).clamp(0.0, 1.0);
+    let l = l_range.0 + (l_range.1 - l_range.0) * norm_l;
+    let lift = (l / raw.l.max(0.12)).clamp(1.0, 1.45);
+    let c = (raw.chroma() * chroma_boost * lift).clamp(c_range.0, c_range.1);
+    let h = raw.hue();
+    // Ensure the sculpted color sits comfortably inside the sRGB gamut so the
+    // final blend keeps true hue without channel clipping.
+    fit_srgb_gamut(Oklab::from_lch(l, c, h))
+}
+
+/// Shrink chroma along constant `(L, h)` until the color fits inside sRGB `[0, 1]`.
+fn fit_srgb_gamut(color: Oklab) -> Oklab {
+    let (r, g, b) = oklab_to_linear_rgb(color);
+    if (0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b) {
+        return color;
+    }
+    let h = color.hue();
+    let mut lo = 0.0_f32;
+    let mut hi = color.chroma();
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi);
+        let cand = Oklab::from_lch(color.l, mid, h);
+        let (cr, cg, cb) = oklab_to_linear_rgb(cand);
+        if (0.0..=1.0).contains(&cr) && (0.0..=1.0).contains(&cg) && (0.0..=1.0).contains(&cb) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Oklab::from_lch(color.l, lo, h)
+}
+
+#[inline]
+pub fn hue_diff(a: f32, b: f32) -> f32 {
+    let mut d = (a - b).abs() % std::f32::consts::TAU;
+    if d > std::f32::consts::PI {
+        d = std::f32::consts::TAU - d;
+    }
+    d
+}

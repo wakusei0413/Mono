@@ -281,7 +281,7 @@ impl MonoApp {
             &route,
             local_label,
             lucide("hard-drive"),
-            Route::Playlist(ProviderId::Local, LOCAL_ALL_ID.into()),
+            Route::Playlist(ProviderId::LOCAL, LOCAL_ALL_ID.into()),
         ));
 
         Sidebar::new("sidebar")

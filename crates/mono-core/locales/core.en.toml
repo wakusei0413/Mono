@@ -1,29 +1,5 @@
 _version = 1
 
-[provider.netease]
-name = "NetEase Cloud Music"
-description = "Scan to sign in; sync playlists, daily mixes and liked items"
-
-[provider.qqmusic]
-name = "QQ Music"
-description = "QQ Music account and playlists"
-
-[provider.ytmusic]
-name = "YouTube Music"
-description = "Sign in with Google on the web to sync playlists and recommendations (a proxy may be needed in mainland China)"
-
-[provider.spotify]
-name = "Spotify"
-description = "Browser OAuth sign-in; native streaming for Premium, cross-platform fallback for Free"
-
-[provider.applemusic]
-name = "Apple Music"
-description = "Compliant MusicKit API for library, playlists, recommendations and syllable lyrics; plays via cross-platform fallback or official preview"
-
-[provider.bilibili]
-name = "Bilibili"
-description = "Use Bilibili as an audio platform: listen to music, podcasts and multi-part videos with subtitles and chapters"
-
 [provider.local]
 name = "Local Music"
 description = "Music from folders on this device; lossless formats supported"
@@ -64,6 +40,7 @@ browser_cookie = "Sign in to %{provider} in your browser, then paste the request
 oauth = "Sign in to %{provider} in your browser"
 
 [unsupported]
+plugin = "this function"
 chapters = "chapters"
 radio = "radio"
 charts = "charts"

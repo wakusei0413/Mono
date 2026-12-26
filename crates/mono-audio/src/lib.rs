@@ -21,6 +21,7 @@ mod engine;
 pub mod eq;
 mod ffmpeg;
 mod fmp4;
+mod heard;
 pub mod loudness;
 pub mod meter;
 mod output;
@@ -28,6 +29,8 @@ mod resample;
 pub mod seamless;
 pub mod speed;
 mod stream;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub mod usb_dac;
 #[cfg(target_os = "windows")]
 mod wasapi_exclusive;
 
@@ -36,7 +39,7 @@ rust_i18n::i18n!("locales", fallback = "en");
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
@@ -227,10 +230,20 @@ pub enum PlaybackState {
     Error(String),
 }
 
+/// Where the music is at one moment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Playhead {
+    pub position: Duration,
+    /// It stays there until the first sound from there is heard.
+    pub starts_in: Duration,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub state: PlaybackState,
     pub position: Duration,
+    /// When the music is at `position`: ahead while its sound is still on the way.
+    pub measured_at: Option<Instant>,
     pub duration: Duration,
     /// Download progress of the current source, 0..=1.
     pub buffered: f32,
@@ -313,6 +326,13 @@ pub trait PlaybackBackend: Send + Sync {
     fn set_eq(&self, _config: EqConfig) {}
     fn stop(&self);
     fn status(&self) -> Status;
+    /// Where the music is at this moment; [`Status::position`] can be a poll old.
+    fn playhead(&self) -> Playhead {
+        Playhead {
+            position: self.status().position,
+            starts_in: Duration::ZERO,
+        }
+    }
     /// Events since the last call, oldest first.
     fn drain_events(&self) -> Vec<PlaybackEvent>;
     /// Synchronously stop playback and release hardware audio outputs (ASIO /
@@ -442,6 +462,40 @@ impl Player {
         self.status.lock().clone()
     }
 
+    pub fn playhead(&self) -> Playhead {
+        self.playhead_of(&self.status.lock())
+    }
+
+    fn playhead_of(&self, status: &Status) -> Playhead {
+        match status.measured_at {
+            Some(at) if status.state == PlaybackState::Playing => {
+                let speed = f32::from_bits(self.speed_bits.load(Ordering::Relaxed));
+                let now = Instant::now();
+                // The engine measures again long before this limit.
+                let since = now
+                    .saturating_duration_since(at)
+                    .min(Duration::from_millis(250));
+                Playhead {
+                    position: status.position + since.mul_f32(speed),
+                    starts_in: at.saturating_duration_since(now),
+                }
+            }
+            _ => Playhead {
+                position: status.position,
+                starts_in: Duration::ZERO,
+            },
+        }
+    }
+
+    /// Show the outcome of a command at once: whoever polls before the engine
+    /// has run it would take the old state for an answer.
+    fn expect(&self, state: PlaybackState) {
+        let mut s = self.status.lock();
+        s.position = self.playhead_of(&s).position;
+        s.measured_at = Some(Instant::now() + heard::latency());
+        s.state = state;
+    }
+
     fn next_generation(&self) -> u64 {
         let mut g = self.generation.lock();
         *g += 1;
@@ -460,6 +514,7 @@ impl Player {
             let mut s = self.status.lock();
             s.state = PlaybackState::Loading;
             s.position = req.start_at;
+            s.measured_at = None;
             s.duration = req.duration;
             s.buffered = if is_local { 1.0 } else { 0.0 };
             s.generation = generation;
@@ -488,15 +543,30 @@ impl Player {
     }
 
     pub fn play(&self) {
+        let paused = self.status.lock().state == PlaybackState::Paused;
+        if paused {
+            self.expect(PlaybackState::Playing);
+        }
         let _ = self.tx.send(Command::Play);
     }
 
     pub fn pause(&self) {
+        let active = matches!(
+            self.status.lock().state,
+            PlaybackState::Playing | PlaybackState::Loading
+        );
+        if active {
+            self.expect(PlaybackState::Paused);
+        }
         let _ = self.tx.send(Command::Pause);
     }
 
     pub fn seek(&self, to: Duration) {
-        self.status.lock().position = to;
+        {
+            let mut s = self.status.lock();
+            s.position = to;
+            s.measured_at = Some(Instant::now() + heard::latency());
+        }
         let _ = self.tx.send(Command::Seek(to));
     }
 
@@ -650,6 +720,9 @@ impl PlaybackBackend for Player {
     }
     fn status(&self) -> Status {
         Player::status(self)
+    }
+    fn playhead(&self) -> Playhead {
+        Player::playhead(self)
     }
     fn drain_events(&self) -> Vec<PlaybackEvent> {
         std::mem::take(&mut *self.events.lock())

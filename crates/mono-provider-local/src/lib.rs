@@ -833,7 +833,7 @@ impl LocalProvider {
 #[async_trait]
 impl MusicProvider for LocalProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::Local
+        ProviderId::LOCAL
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -1134,11 +1134,7 @@ impl MusicProvider for LocalProvider {
                 .enrichment
                 .get(track_id)
                 .and_then(|e| e.lrc.clone().map(|lrc| (lrc, e.tlyric.clone())));
-            (
-                st.embedded_lyrics,
-                st.sidecar_lrc,
-                enriched,
-            )
+            (st.embedded_lyrics, st.sidecar_lrc, enriched)
         };
         // 1. Embedded lyrics tag.
         if let Some(raw) = &embedded_lyrics {
@@ -1598,7 +1594,7 @@ mod tests {
         // Lossless takeover selects FLAC over MP3 and ignores Live version
         let online = Track {
             key: TrackKey {
-                provider: ProviderId::NetEase,
+                provider: ProviderId::from_static("netease"),
                 id: "186016".into(),
             },
             name: "晴天".into(),

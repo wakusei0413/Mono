@@ -200,12 +200,15 @@ impl MonoApp {
         let platform_count = platforms.len();
         // Show successful sources above the virtualized sections, even when
         // their results are below the fold.
-        let hits: Vec<_> = sections.iter().filter_map(|sec| match &sec.result {
-            Load::Ready(page) if all && !page.is_empty() => {
-                Some((sec.provider, page.total.max(page.len() as u64)))
-            }
-            _ => None,
-        }).collect();
+        let hits: Vec<_> = sections
+            .iter()
+            .filter_map(|sec| match &sec.result {
+                Load::Ready(page) if all && !page.is_empty() => {
+                    Some((sec.provider, page.total.max(page.len() as u64)))
+                }
+                _ => None,
+            })
+            .collect();
         let sections = Arc::new(sections);
         let rows = Arc::new(rows);
         list(self.search_list.list.clone(), move |ix, _, cx| {
@@ -415,17 +418,24 @@ fn header(
         )
         .child(tabs)
         .when(!hits.is_empty(), |d| {
-            d.child(h_flex().gap_2().flex_wrap().children(hits.iter().map(|&(pid, count)| {
-                let state = state.clone();
-                source_pill(
-                    format!("search-hit-{}", pid.key()),
-                    t!("search.source_hit", provider = pid.name(), count = count),
-                    None,
-                    false,
-                    cx,
-                    move |_, _, cx| state.update(cx, |s, cx| s.set_search_provider(pid, cx)),
-                )
-            })))
+            d.child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .children(hits.iter().map(|&(pid, count)| {
+                        let state = state.clone();
+                        source_pill(
+                            format!("search-hit-{}", pid.key()),
+                            t!("search.source_hit", provider = pid.name(), count = count),
+                            None,
+                            false,
+                            cx,
+                            move |_, _, cx| {
+                                state.update(cx, |s, cx| s.set_search_provider(pid, cx))
+                            },
+                        )
+                    })),
+            )
         })
         .child(
             h_flex()

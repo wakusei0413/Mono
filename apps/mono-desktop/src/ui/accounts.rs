@@ -14,12 +14,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{Capability, ProviderId};
+use mono_core::ProviderId;
 use rust_i18n::t;
 
 use crate::state::{AppEvent, AppState};
 
 use super::CloseAccounts;
+use super::account_transfer::open_transfer_dialog;
 use super::login::open_login_dialog;
 use super::widgets::{lucide, mono_logo, provider_icon, sz, thumb};
 
@@ -76,7 +77,7 @@ impl AccountsWindow {
             if providers.contains(&primary) {
                 primary
             } else {
-                providers.first().copied().unwrap_or(ProviderId::NetEase)
+                providers.first().copied().unwrap_or(primary)
             }
         };
 
@@ -116,8 +117,6 @@ impl AccountsWindow {
         let s = self.state.read(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let primary_provider = s.primary();
-
         let connected_count = providers
             .iter()
             .filter(|&&id| {
@@ -128,13 +127,11 @@ impl AccountsWindow {
 
         let items = providers.iter().map(|&id| {
             let is_selected = self.selected == id;
-            let caps = s.provider_caps(id);
             let profiles = s.profiles(id);
             let account = s.account(id);
             let restoring = account.is_some_and(|a| a.restoring);
             let expired = account.is_some_and(|a| a.expired);
             let active_user = profiles.iter().find(|(_, active)| *active).map(|(u, _)| *u);
-            let is_home = caps.has(Capability::Home) && id == primary_provider;
 
             let (subtitle, subtitle_color, status_dot) = if profiles.is_empty() {
                 (t!("accounts.not_connected").into_owned(), muted, None)
@@ -192,27 +189,14 @@ impl AccountsWindow {
                         .min_w_0()
                         .gap(sz(1.))
                         .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_sm()
-                                        .when(is_selected, |d| d.font_semibold())
-                                        .when(!is_selected, |d| d.font_medium())
-                                        .child(id.name()),
-                                )
-                                .when(is_home, |d| {
-                                    d.child(
-                                        lucide("house")
-                                            .xsmall()
-                                            .flex_none()
-                                            .text_color(theme.primary.opacity(0.85)),
-                                    )
-                                }),
+                            h_flex().w_full().min_w_0().items_center().gap_1().child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .when(is_selected, |d| d.font_semibold())
+                                    .when(!is_selected, |d| d.font_medium())
+                                    .child(id.name()),
+                            ),
                         )
                         .child(
                             div()
@@ -267,10 +251,8 @@ impl AccountsWindow {
         let s = self.state.read(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let caps = s.provider_caps(id);
         let profiles = s.profiles(id);
         let account = s.account(id);
-        let is_home = caps.has(Capability::Home) && id == s.primary();
 
         // Hero subtitle
         let hero_subtitle = match profiles.len() {
@@ -280,7 +262,7 @@ impl AccountsWindow {
         };
 
         // Platform hero header
-        let mut hero = h_flex()
+        let hero = h_flex()
             .w_full()
             .items_center()
             .gap_3p5()
@@ -299,39 +281,6 @@ impl AccountsWindow {
                             .child(hero_subtitle),
                     ),
             );
-
-        if caps.has(Capability::Home) {
-            if is_home {
-                hero = hero.child(
-                    h_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_full()
-                        .bg(theme.primary.opacity(0.10))
-                        .text_color(theme.primary)
-                        .text_xs()
-                        .font_medium()
-                        .child(lucide("house").xsmall())
-                        .child(t!("settings.home_source")),
-                );
-            } else {
-                let state = self.state.clone();
-                hero = hero.child(
-                    Button::new(SharedString::from(format!("set-home-{}", id.key())))
-                        .small()
-                        .outline()
-                        .icon(lucide("house"))
-                        .label(t!("accounts.use_as_home"))
-                        .tooltip(t!("settings.set_home_source"))
-                        .on_click(move |_, _, cx| {
-                            state.update(cx, |s, cx| s.set_primary(id, cx));
-                        }),
-                );
-            }
-        }
 
         // Body: either warm empty state or grouped account list + add button
         let content: AnyElement = if profiles.is_empty() {
@@ -529,6 +478,20 @@ impl AccountsWindow {
                             .label(t!("settings.switch_profile"))
                             .on_click(move |_, _, cx| {
                                 state.update(cx, |s, cx| s.switch_profile(id, &target, cx));
+                            }),
+                    );
+                }
+
+                if active && !expired && !restoring && mono_runtime::transfer::is_supported(id) {
+                    let state = self.state.clone();
+                    actions = actions.child(
+                        Button::new(SharedString::from(format!("transfer-{key}")))
+                            .small()
+                            .outline()
+                            .icon(lucide("smartphone"))
+                            .label(t!("accounts.transfer"))
+                            .on_click(move |_, window, cx| {
+                                open_transfer_dialog(state.clone(), id, window, cx)
                             }),
                     );
                 }

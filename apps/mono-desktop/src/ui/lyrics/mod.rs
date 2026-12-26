@@ -17,12 +17,14 @@ use gpui_kit::*;
 use rust_i18n::t;
 
 use self::cover::{LeftColumnProps, crystal_stage, crystal_track_key, render_left_column};
-use self::layout::{LyricsLayout, has_lyric_content};
+use self::layout::LyricsLayout;
 use self::stage_panel::{StageRenderCtx, render_lyrics_content};
 use self::tools::{LyricToolsProps, lyric_tools, render_chapters_column};
 use super::MonoApp;
 use super::crystal_cover::{CrystalContent, CrystalCoverView, CrystalSpec};
-use super::lyrics_engine::{LYRICS_REVEAL_DURATION_SEC, LyricsAnimator, PreparedLyrics};
+use super::lyrics_engine::{
+    LYRICS_REVEAL_DURATION_SEC, LyricsAnimator, PreparedLyrics, has_lyric_content,
+};
 use super::lyrics_stage::LyricsStage;
 use super::motion::{FrameClock, PixelGrid, PlaybackClock, lerp};
 use super::player_bar::player_bar_height;
@@ -559,7 +561,8 @@ impl MonoApp {
 mod tests {
     use gpui_kit::RenderImage;
 
-    use super::layout::{LyricsLayout, has_lyric_content};
+    use super::has_lyric_content;
+    use super::layout::LyricsLayout;
     use super::sweep::{SweepMaskParams, sweep_mask};
 
     #[test]

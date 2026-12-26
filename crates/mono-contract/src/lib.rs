@@ -154,7 +154,9 @@ impl PlatformCapability {
 pub enum FeatureStatus {
     Implemented,
     /// Temporary opt-out during bring-up; parity gates reject this for release.
-    Pending { reason: Cow<'static, str> },
+    Pending {
+        reason: Cow<'static, str>,
+    },
 }
 
 /// Explicit declaration for a [`PlatformCapability`].

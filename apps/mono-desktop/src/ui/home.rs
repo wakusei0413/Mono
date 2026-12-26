@@ -1,6 +1,6 @@
-//! 精选 (home): a cover-tinted "today" hero with a fanned deck of the daily
-//! picks, a large card leading the first grid, and spring-driven hover
-//! zoom and staggered entrance motion on every card.
+//! 精选 (home): one endless wall of cards mixing every platform's playlists
+//! and songs, under a cover-tinted "today" hero with a fanned deck of each
+//! platform's daily picks. Cards zoom on a spring and rise in as they appear.
 
 use crate::theme::ThemeExt as _;
 use std::sync::Arc;
@@ -12,15 +12,17 @@ use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable as _, StyledExt a
 use gpui_kit::component::{Disableable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use mono_core::{HomeSection, PlaylistSummary, ProviderId, Track, format_count, format_duration};
+use mono_core::{PlaylistSummary, ProviderId, Track, format_count, format_duration};
 use rust_i18n::t;
 
 use super::MonoApp;
 use super::dynamic::{DynamicExt as _, lazy_slot};
 use super::motion::lerp;
-use super::widgets::{cover, cover_frame, cover_image, lucide, own_icon, scale, sz};
+use super::widgets::{
+    cover, cover_frame, cover_image, lucide, own_icon, provider_icon, scale, source_label, sz,
+};
 use crate::assets::own;
-use crate::state::{AppState, Load, Route};
+use crate::state::{AppState, HomeFeed, HomeItem, Load, Route};
 use crate::theme::MonoTheme;
 
 const CARD_MIN: f32 = 168.;
@@ -32,6 +34,11 @@ const HERO_RADIUS: f32 = 20.;
 /// from the image cache, so keep both in sync.
 const HERO_COVER: f32 = 136.;
 const DECK_MAX: usize = 5;
+/// The smaller heroes used when several platforms have daily picks.
+const SHARED_HERO_H: f32 = 196.;
+const SHARED_HERO_COVER: f32 = 112.;
+const SHARED_DECK_MAX: usize = 3;
+const SHARED_HERO_MIN_W: f32 = 420.;
 /// Gap between stacked deck covers at rest and while the hero is hovered.
 const STEP_REST: f32 = 34.;
 const STEP_SPREAD: f32 = 60.;
@@ -89,209 +96,218 @@ impl MonoApp {
     ) -> AnyElement {
         let app = cx.entity().clone();
         let state = self.state.clone();
-        let (home, primary, daily) = {
+        let (feed, dailies) = {
             let s = self.state.read(cx);
-            let primary = s.primary();
-            (s.home.clone(), primary, s.page(&Route::Daily(primary)))
+            let feed = s.home_feed();
+            let dailies: Vec<Option<Arc<Vec<Track>>>> = feed
+                .heroes
+                .iter()
+                .map(|(id, ..)| match s.page(&Route::Daily(*id)) {
+                    Load::Ready(page) if !page.tracks.is_empty() => Some(page.tracks.clone()),
+                    _ => None,
+                })
+                .collect();
+            (feed, dailies)
         };
-        let daily: Option<Arc<Vec<Track>>> = match daily {
-            Load::Ready(page) if !page.tracks.is_empty() => Some(page.tracks.clone()),
-            _ => None,
-        };
+        let HomeFeed {
+            platforms,
+            heroes,
+            items,
+            loading,
+            loading_more,
+            can_load_more,
+            failed,
+        } = feed;
 
         let (cols, card) = grid_metrics(window);
         let compact = content_width(window) < 760.;
         let hover = self.home_hover.clone();
         let is_hovered = |key: &str| hover.as_deref() == Some(key);
+        // Cards and heroes name their platform once there are several.
+        let several = platforms.len() > 1;
+        let shared = heroes.len() > 1;
 
-        // Tint the hero with today's lead cover.
-        let has_hero = matches!(&home, Load::Ready(sections)
-            if sections.iter().any(|s| matches!(s, HomeSection::DailyHero { .. })));
-        let mut hero_bg = None;
-        if has_hero {
+        let mut children: Vec<AnyElement> = Vec::new();
+        if heroes.len() != 1 && (!heroes.is_empty() || !items.is_empty()) {
+            children.push(greeting_header(cx));
+        }
+        let mut hero_cards = Vec::new();
+        for ((provider, title, subtitle), daily) in heroes.into_iter().zip(dailies) {
+            // Tint the hero with today's lead cover.
             let lead = daily
                 .as_ref()
                 .and_then(|t| t.first())
                 .and_then(|t| t.album.cover_url.clone());
             let image_cache = self.image_cache.clone();
-            self.home_backdrop.sync(
+            let backdrop = self.home_backdrops.entry(provider).or_default();
+            backdrop.sync(
                 lead.as_deref(),
-                HERO_COVER,
+                if shared {
+                    SHARED_HERO_COVER
+                } else {
+                    HERO_COVER
+                },
                 &image_cache,
                 window,
                 cx,
-                |this| &mut this.home_backdrop,
+                move |this: &mut Self| this.home_backdrops.entry(provider).or_default(),
             );
             // Neutral slate until the cover is decoded, then the controller
             // crossfades to the tint by itself.
-            hero_bg = Some(self.home_backdrop.render_rounded(window, sz(HERO_RADIUS)));
+            let tint = backdrop.render_rounded(window, sz(HERO_RADIUS));
+            let hovered = is_hovered(&format!("hero-{}", provider.key()));
+            hero_cards.push(daily_hero(
+                &app,
+                &state,
+                HeroContent {
+                    provider,
+                    title,
+                    subtitle,
+                    tracks: daily,
+                    tint,
+                    badge: several,
+                    shared,
+                },
+                hovered,
+                compact,
+                cx,
+            ));
+        }
+        if shared {
+            children.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(sz(GAP))
+                    .children(
+                        hero_cards
+                            .into_iter()
+                            .map(|hero| div().flex_1().min_w(sz(SHARED_HERO_MIN_W)).child(hero)),
+                    )
+                    .into_any_element(),
+            );
+        } else {
+            children.extend(hero_cards);
         }
 
-        let body: AnyElement =
-            match home {
-                Load::Ready(sections) => {
-                    let mut children: Vec<AnyElement> = Vec::new();
-                    if !has_hero {
-                        children.push(greeting_header(cx));
-                    }
-                    let mut first_grid = true;
-                    for section in sections {
-                        match section {
-                            HomeSection::DailyHero { title, subtitle } => {
-                                children.push(daily_hero(
+        if !items.is_empty() {
+            // Songs play on through the other songs of the wall.
+            let tracks: Arc<Vec<Track>> = Arc::new(
+                items
+                    .iter()
+                    .filter_map(|item| match item {
+                        HomeItem::Track(t) => Some(t.clone()),
+                        HomeItem::Playlist(..) => None,
+                    })
+                    .collect(),
+            );
+            let est_h = sz(card + 56.);
+            let mut grid = v_flex().gap(sz(GAP));
+            let mut items = items.into_iter();
+            let mut track_at = 0;
+            for row in 0usize.. {
+                let cards: Vec<(HomeItem, usize)> = items
+                    .by_ref()
+                    .take(cols)
+                    .map(|item| {
+                        let at = track_at;
+                        track_at += usize::from(matches!(item, HomeItem::Track(_)));
+                        (item, at)
+                    })
+                    .collect();
+                if cards.is_empty() {
+                    break;
+                }
+                let app = app.clone();
+                let state = state.clone();
+                let tracks = tracks.clone();
+                let hover = hover.clone();
+                grid = grid.child(
+                    lazy_slot(("home-row", row), est_h, move |_, cx| {
+                        let is_hovered = |key: &str| hover.as_deref() == Some(key);
+                        let mut line = h_flex().gap(sz(GAP)).items_start();
+                        for (item, at) in cards {
+                            let badge = several.then(|| item.provider());
+                            line = line.child(match item {
+                                HomeItem::Playlist(provider, p) => home_card(
                                     &app,
                                     &state,
-                                    title,
-                                    subtitle,
-                                    daily.clone(),
-                                    hero_bg.take(),
-                                    is_hovered("hero"),
-                                    compact,
+                                    provider,
+                                    p,
+                                    card,
+                                    badge,
+                                    &is_hovered,
                                     cx,
-                                ));
-                            }
-                            HomeSection::PlaylistGrid { title, items } => {
-                                let sec_idx = children.len();
-                                let bento = first_grid && cols >= 3 && items.len() > 2 * (cols - 2);
-                                first_grid = false;
-                                let total = items.len();
-                                let est_rows = if bento {
-                                    let after_bento = total.saturating_sub(1 + 2 * (cols - 2));
-                                    2 + after_bento.div_ceil(cols)
-                                } else {
-                                    total.div_ceil(cols)
-                                };
-                                let est_h = sz(42. + est_rows as f32 * (card + 48. + GAP));
-                                let slot_id = SharedString::from(format!(
-                                    "home-sec-pl-{}-{sec_idx}",
-                                    primary.key()
-                                ));
-                                let app = app.clone();
-                                let state = state.clone();
-                                let hover = hover.clone();
-                                children.push(
-                                    lazy_slot(slot_id, est_h, move |_, cx| {
-                                        let is_hovered = |key: &str| hover.as_deref() == Some(key);
-                                        let mut items = items.into_iter();
-                                        let mut grid = v_flex().gap(sz(GAP));
-                                        if bento {
-                                            let lead = items.next().expect("bento needs items");
-                                            let featured = home_card(
-                                                &app,
-                                                &state,
-                                                primary,
-                                                lead,
-                                                card * 2. + GAP,
-                                                true,
-                                                &is_hovered,
-                                                cx,
-                                            );
-                                            let mut rows = v_flex().gap(sz(GAP));
-                                            for _ in 0..2 {
-                                                let mut row = h_flex().gap(sz(GAP)).items_start();
-                                                for p in items.by_ref().take(cols - 2) {
-                                                    row = row.child(home_card(
-                                                        &app,
-                                                        &state,
-                                                        primary,
-                                                        p,
-                                                        card,
-                                                        false,
-                                                        &is_hovered,
-                                                        cx,
-                                                    ));
-                                                }
-                                                rows = rows.child(row);
-                                            }
-                                            grid = grid.child(
-                                                h_flex()
-                                                    .gap(sz(GAP))
-                                                    .items_start()
-                                                    .child(featured)
-                                                    .child(rows),
-                                            );
-                                        }
-                                        let mut rest = div().flex().flex_wrap().gap(sz(GAP));
-                                        for p in items {
-                                            rest = rest.child(home_card(
-                                                &app,
-                                                &state,
-                                                primary,
-                                                p,
-                                                card,
-                                                false,
-                                                &is_hovered,
-                                                cx,
-                                            ));
-                                        }
-                                        v_flex()
-                                            .gap_4()
-                                            .child(section_title(title, cx))
-                                            .child(grid.child(rest))
-                                            .into_any_element()
-                                    })
-                                    .initially_visible(sec_idx <= 2)
-                                    .into_any_element(),
-                                );
-                            }
-                            HomeSection::TrackGrid { title, items } => {
-                                first_grid = false;
-                                let tracks = Arc::new(items);
-                                let sec_idx = children.len();
-                                let est_rows = tracks.len().div_ceil(cols);
-                                let est_h = sz(42. + est_rows as f32 * (card + 56. + GAP));
-                                let slot_id = SharedString::from(format!(
-                                    "home-sec-tr-{}-{sec_idx}",
-                                    primary.key()
-                                ));
-                                let app = app.clone();
-                                let state = state.clone();
-                                let hover = hover.clone();
-                                children.push(
-                                    lazy_slot(slot_id, est_h, move |_, cx| {
-                                        let is_hovered = |key: &str| hover.as_deref() == Some(key);
-                                        let mut grid = div().flex().flex_wrap().gap(sz(GAP));
-                                        for i in 0..tracks.len() {
-                                            grid = grid.child(home_track_card(
-                                                &app,
-                                                &state,
-                                                tracks.clone(),
-                                                sec_idx,
-                                                i,
-                                                card,
-                                                &is_hovered,
-                                                cx,
-                                            ));
-                                        }
-                                        v_flex()
-                                            .gap_4()
-                                            .child(section_title(title, cx))
-                                            .child(grid)
-                                            .into_any_element()
-                                    })
-                                    .initially_visible(sec_idx <= 2)
-                                    .into_any_element(),
-                                );
-                            }
+                                ),
+                                HomeItem::Track(_) => home_track_card(
+                                    &app,
+                                    &state,
+                                    tracks.clone(),
+                                    at,
+                                    card,
+                                    badge,
+                                    &is_hovered,
+                                    cx,
+                                ),
+                            });
                         }
+                        line.into_any_element()
+                    })
+                    .initially_visible(row <= 3),
+                );
+            }
+            children.push(grid.into_any_element());
+        }
+
+        let skeletons = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(sz(GAP))
+                .children((0..cols * 2).map(|_| Skeleton::new().size(sz(card)).rounded_lg()))
+        };
+        if loading {
+            if children.is_empty() {
+                children.push(
+                    Skeleton::new()
+                        .h(sz(HERO_H))
+                        .w_full()
+                        .rounded(sz(HERO_RADIUS))
+                        .into_any_element(),
+                );
+            }
+            children.push(skeletons().into_any_element());
+        } else if can_load_more || loading_more {
+            // Comes into view well before the end and asks for the next batch.
+            let state = state.clone();
+            let more = skeletons();
+            children.push(
+                lazy_slot("home-more", sz(card * 2. + GAP), move |window, cx| {
+                    if !loading_more {
+                        window.defer(cx, move |_, cx| {
+                            state.update(cx, |s, cx| s.load_more_home(cx))
+                        });
                     }
-                    v_flex().gap_10().children(children).into_any_element()
-                }
-                Load::Failed(err) => page_error(&state, err, cx).into_any_element(),
-                Load::Idle | Load::Loading => v_flex()
-                    .gap_4()
-                    .child(
-                        Skeleton::new()
-                            .h(sz(HERO_H))
-                            .w_full()
-                            .rounded(sz(HERO_RADIUS)),
-                    )
-                    .child(Skeleton::new().h(sz(24.)).w(sz(120.)).mt_6())
-                    .child(div().flex().flex_wrap().gap(sz(GAP)).children(
-                        (0..cols * 2).map(|_| Skeleton::new().size(sz(card)).rounded_lg()),
-                    ))
-                    .into_any_element(),
-            };
+                    more.into_any_element()
+                })
+                .overscan(sz(card * 4.))
+                .into_any_element(),
+            );
+        }
+        // One error for the whole page if that is all there is, else a line
+        // under what did load.
+        if children.is_empty() {
+            if let Some((_, err)) = failed.first() {
+                children.push(page_error(&state, err.clone(), cx).into_any_element());
+            } else {
+                children.push(self.no_sources(cx));
+            }
+        } else {
+            for (provider, err) in failed {
+                children.push(platform_error(&state, provider, err, cx));
+            }
+        }
+        let body = v_flex().gap_10().children(children);
 
         div()
             .id("home-scroll")
@@ -301,18 +317,56 @@ impl MonoApp {
             .child(div().px_8().pt_4().pb_10().child(body))
             .into_any_element()
     }
+
+    /// The page when no source with a home page is on.
+    fn no_sources(&self, cx: &mut Context<Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .items_center()
+            .gap_4()
+            .py_20()
+            .child(
+                div()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("home.no_sources")),
+            )
+            .child(
+                Button::new("home-plugins")
+                    .icon(lucide("puzzle"))
+                    .label(t!("home.manage_plugins"))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_plugins_window(cx))),
+            )
+            .into_any_element()
+    }
 }
 
-fn section_title(title: String, cx: &App) -> impl IntoElement {
-    let accent = MonoTheme::get(cx).accent();
+/// A platform whose part of the page failed to load.
+fn platform_error(
+    state: &Entity<AppState>,
+    provider: ProviderId,
+    err: String,
+    cx: &App,
+) -> AnyElement {
+    let state = state.clone();
     h_flex()
-        .gap(sz(10.))
+        .gap_2()
         .items_center()
-        .child(div().w(sz(4.)).h(sz(18.)).rounded_full().bg(accent))
-        .child(div().text_xl().font_bold().child(title))
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(provider_icon(provider).size(sz(16.)))
+        .child(source_label(provider))
+        .child(div().flex_1().min_w_0().truncate().child(err))
+        .child(
+            Button::new(SharedString::from(format!("retry-home-{}", provider.key())))
+                .label(t!("home.retry"))
+                .outline()
+                .small()
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.refresh(cx))),
+        )
+        .into_any_element()
 }
 
-/// Shown instead of the hero on platforms without a daily mix.
+/// Heads the page unless a single hero carries the greeting itself.
 fn greeting_header(cx: &App) -> AnyElement {
     let now = LocalNow::get();
     v_flex()
@@ -329,25 +383,49 @@ fn greeting_header(cx: &App) -> AnyElement {
 
 // ------------------------------------------------------------------- hero
 
-#[allow(clippy::too_many_arguments)]
-fn daily_hero(
-    app: &Entity<MonoApp>,
-    state: &Entity<AppState>,
+struct HeroContent {
+    provider: ProviderId,
     title: String,
     subtitle: String,
     tracks: Option<Arc<Vec<Track>>>,
-    tint: Option<AnyElement>,
+    tint: AnyElement,
+    /// Name the platform: the page shows several.
+    badge: bool,
+    /// One of several heroes, side by side and smaller.
+    shared: bool,
+}
+
+fn daily_hero(
+    app: &Entity<MonoApp>,
+    state: &Entity<AppState>,
+    content: HeroContent,
     hovered: bool,
     compact: bool,
     cx: &App,
 ) -> AnyElement {
+    let HeroContent {
+        provider,
+        title,
+        subtitle,
+        tracks,
+        tint,
+        badge,
+        shared,
+    } = content;
     let accent = MonoTheme::get(cx).accent();
     let now = LocalNow::get();
-    let deck_len = tracks
-        .as_ref()
-        .map_or(0, |t| t.len().min(if compact { 3 } else { DECK_MAX }));
-    let deck_w = HERO_COVER + deck_len.saturating_sub(1) as f32 * STEP_SPREAD;
+    let (height, cover_size, max) = if shared {
+        (SHARED_HERO_H, SHARED_HERO_COVER, SHARED_DECK_MAX)
+    } else if compact {
+        (HERO_H, HERO_COVER, 3)
+    } else {
+        (HERO_H, HERO_COVER, DECK_MAX)
+    };
+    let deck_len = tracks.as_ref().map_or(0, |t| t.len().min(max));
+    let deck_w =
+        cover_size + deck_len.saturating_sub(1) as f32 * STEP_SPREAD * cover_size / HERO_COVER;
     let radius = sz(HERO_RADIUS);
+    let hover_key: SharedString = format!("hero-{}", provider.key()).into();
 
     let state_open = state.clone();
     let state_play = state.clone();
@@ -358,7 +436,7 @@ fn daily_hero(
     let more = tracks.as_ref().map_or(0, |t| t.len().saturating_sub(1));
 
     let play_pill = h_flex()
-        .id("daily-play")
+        .id(SharedString::from(format!("daily-play-{}", provider.key())))
         .h(sz(40.))
         .px(sz(20.))
         .gap_2()
@@ -372,8 +450,7 @@ fn daily_hero(
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
             state_play.update(cx, |s, cx| {
-                let p = s.primary();
-                s.play_route_when_ready(Route::Daily(p), cx);
+                s.play_route_when_ready(Route::Daily(provider), cx);
             })
         });
 
@@ -385,18 +462,29 @@ fn daily_hero(
         .child(
             h_flex()
                 .gap_2()
+                .items_center()
                 .text_sm()
                 .font_medium()
                 .opacity(0.82)
-                .child(now.greeting())
-                .child("·")
-                .child(now.date()),
+                .when(!shared, |d| {
+                    d.child(now.greeting()).child("·").child(now.date())
+                })
+                .when(badge, |d| {
+                    d.when(!shared, |d| d.child("·")).child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(provider_icon(provider).size(sz(14.)))
+                            .child(source_label(provider)),
+                    )
+                }),
         )
         .child(
             div()
-                .text_size(sz(34.))
-                .line_height(sz(44.))
+                .text_size(sz(if shared { 26. } else { 34. }))
+                .line_height(sz(if shared { 34. } else { 44. }))
                 .font_bold()
+                .truncate()
                 .child(title),
         )
         .child(div().text_sm().opacity(0.78).truncate().child(subtitle))
@@ -420,17 +508,23 @@ fn daily_hero(
                     }),
             )
         })
-        .child(h_flex().mt_3().child(play_pill));
+        .child(
+            h_flex()
+                .mt(sz(if shared { 4. } else { 12. }))
+                .child(play_pill),
+        );
 
     let right: AnyElement = match tracks {
-        Some(tracks) if deck_len > 0 => cover_deck(state, tracks, deck_len, deck_w, hovered),
-        _ => day_tile(&now),
+        Some(tracks) if deck_len > 0 => {
+            cover_deck(state, tracks, deck_len, cover_size, deck_w, hovered)
+        }
+        _ => day_tile(&now, cover_size),
     };
 
     let hero = div()
-        .id("daily-hero")
+        .id(SharedString::from(format!("daily-hero-{}", provider.key())))
         .relative()
-        .h(sz(HERO_H))
+        .h(sz(height))
         .w_full()
         .rounded(radius)
         .overflow_hidden()
@@ -438,14 +532,11 @@ fn daily_hero(
         // Matches the backdrop's neutral slate, so anti-aliased corners and
         // the moment before the cover tint arrives never flash another color.
         .bg(rgb(0x161a21))
-        .on_hover(hover_tracker(app.clone(), "hero".into()))
+        .on_hover(hover_tracker(app.clone(), hover_key))
         .on_click(move |_, _, cx| {
-            state_open.update(cx, |s, cx| {
-                let p = s.primary();
-                s.navigate(Route::Daily(p), cx)
-            })
+            state_open.update(cx, |s, cx| s.navigate(Route::Daily(provider), cx))
         })
-        .when_some(tint, |d, tint| d.child(tint))
+        .child(tint)
         // Legibility scrim behind the text, plus a soft top sheen.
         .child(
             div()
@@ -470,7 +561,7 @@ fn daily_hero(
                 )),
         )
         // Editorial day numeral watermark.
-        .when(deck_len > 0 && !compact, |d| {
+        .when(deck_len > 0 && !compact && !shared, |d| {
             d.child(
                 div()
                     .absolute()
@@ -487,9 +578,9 @@ fn daily_hero(
             h_flex()
                 .absolute()
                 .inset_0()
-                .pl(sz(40.))
-                .pr(sz(36.))
-                .gap_8()
+                .pl(sz(if shared { 28. } else { 40. }))
+                .pr(sz(if shared { 24. } else { 36. }))
+                .gap(sz(if shared { 16. } else { 32. }))
                 .items_center()
                 .child(text)
                 .child(right),
@@ -512,6 +603,7 @@ fn cover_deck(
     state: &Entity<AppState>,
     tracks: Arc<Vec<Track>>,
     len: usize,
+    cover_size: f32,
     width: f32,
     hovered: bool,
 ) -> AnyElement {
@@ -520,7 +612,7 @@ fn cover_deck(
         .relative()
         .flex_none()
         .w(sz(width))
-        .h(sz(HERO_COVER))
+        .h(sz(cover_size))
         .with_spring(
             "hero-deck",
             SpringAnimation::new(DECK_SPRING)
@@ -530,11 +622,11 @@ fn cover_deck(
                 // Back to front so the lead cover paints on top.
                 el.children((0..len).rev().map(|i| {
                     let fi = i as f32;
-                    let size = HERO_COVER * (1. - fi * lerp(0.085, 0.045, d));
-                    let right = fi * lerp(STEP_REST, STEP_SPREAD, d);
-                    let top = (HERO_COVER - size) / 2.;
+                    let size = cover_size * (1. - fi * lerp(0.085, 0.045, d));
+                    let right = fi * lerp(STEP_REST, STEP_SPREAD, d) * cover_size / HERO_COVER;
+                    let top = (cover_size - size) / 2.;
                     let alpha = 1. - fi * lerp(0.17, 0.05, d);
-                    let radius = sz(10. * size / HERO_COVER + 2.);
+                    let radius = sz(10. * size / cover_size + 2.);
                     let url = tracks[i].album.cover_url.clone();
                     let state = state.clone();
                     let tracks = tracks.clone();
@@ -542,7 +634,7 @@ fn cover_deck(
                         radius,
                         white().opacity(0.14),
                         url.as_deref()
-                            .map(|url| cover_image(url, HERO_COVER, radius)),
+                            .map(|url| cover_image(url, cover_size, radius)),
                     );
                     art.id(("deck-cover", i))
                         .absolute()
@@ -568,10 +660,10 @@ fn cover_deck(
 }
 
 /// Placeholder for the deck until today's picks have loaded.
-fn day_tile(now: &LocalNow) -> AnyElement {
+fn day_tile(now: &LocalNow, size: f32) -> AnyElement {
     v_flex()
         .flex_none()
-        .size(sz(HERO_COVER))
+        .size(sz(size))
         .rounded(sz(18.))
         .bg(white().opacity(0.14))
         .border_1()
@@ -593,7 +685,6 @@ fn day_tile(now: &LocalNow) -> AnyElement {
 // ------------------------------------------------------------------ cards
 
 /// A playlist card whose cover grows slightly in place while hovered.
-/// `big` is the larger card that leads the first grid at twice the size.
 #[allow(clippy::too_many_arguments)]
 fn home_card(
     app: &Entity<MonoApp>,
@@ -601,11 +692,11 @@ fn home_card(
     provider: ProviderId,
     p: PlaylistSummary,
     size: f32,
-    big: bool,
+    badge: Option<ProviderId>,
     is_hovered: &dyn Fn(&str) -> bool,
     cx: &App,
 ) -> AnyElement {
-    let key: SharedString = format!("card-{}", p.id).into();
+    let key: SharedString = format!("card-{}-{}", provider.key(), p.id).into();
     let hovered = is_hovered(&key);
     let accent = MonoTheme::get(cx).accent();
     let muted = cx.theme().muted;
@@ -622,13 +713,13 @@ fn home_card(
         ..
     } = p;
     // Hover growth on each side, as a fraction of the cover.
-    let zoom = if big { 0.015 } else { 0.03 };
-    let fab = if big { 52. } else { 40. };
+    let zoom = 0.03;
+    let fab = 40.;
 
     let card = v_flex()
         .id(key.clone())
         .w(sz(size))
-        .gap(sz(if big { 12. } else { 8. }))
+        .gap(sz(8.))
         .cursor_pointer()
         .on_hover(on_hover)
         .on_click(open)
@@ -651,6 +742,7 @@ fn home_card(
                         .top(inset)
                         .right(inset)
                         .bottom(inset)
+                        .when_some(badge, |d, id| d.child(platform_mark(id)))
                         .when_some(count, |d, count| {
                             d.child(
                                 h_flex()
@@ -675,7 +767,7 @@ fn home_card(
                                 .right(sz(fab / 4.))
                                 .bottom(sz(fab / 4.))
                                 .child(play_fab(
-                                    SharedString::from(format!("play-{id}")),
+                                    SharedString::from(format!("play-{}-{id}", provider.key())),
                                     fab,
                                     accent,
                                     h,
@@ -688,8 +780,7 @@ fn home_card(
         .child(
             div()
                 .line_clamp(2)
-                .when(big, |d| d.text_lg().font_semibold())
-                .when(!big, |d| d.text_sm())
+                .text_sm()
                 .when(hovered, |d| d.text_color(primary))
                 .child(name),
         );
@@ -700,20 +791,20 @@ fn home_card(
     .into_any_element()
 }
 
-/// A directly playable track card (used by Bilibili's recommendation & picks grids).
+/// A directly playable track card.
 #[allow(clippy::too_many_arguments)]
 fn home_track_card(
     app: &Entity<MonoApp>,
     state: &Entity<AppState>,
     tracks: Arc<Vec<Track>>,
-    section_idx: usize,
     index: usize,
     size: f32,
+    badge: Option<ProviderId>,
     is_hovered: &dyn Fn(&str) -> bool,
     cx: &App,
 ) -> AnyElement {
     let track = &tracks[index];
-    let key: SharedString = format!("tcard-{section_idx}-{}-{}", index, track.key.id).into();
+    let key: SharedString = format!("tcard-{}-{}", track.key.provider.key(), track.key.id).into();
     let hovered = is_hovered(&key);
     let accent = MonoTheme::get(cx).accent();
     let muted = cx.theme().muted;
@@ -761,6 +852,7 @@ fn home_track_card(
                         .top(inset)
                         .right(inset)
                         .bottom(inset)
+                        .when_some(badge, |d, id| d.child(platform_mark(id)))
                         .when_some(dur, |d, dur| {
                             d.child(
                                 div()
@@ -811,6 +903,21 @@ fn home_track_card(
         )
         .dynamic_motion(SharedString::from(format!("dyn-home-{key}")))
         .into_any_element()
+}
+
+/// The platform a card of the mixed wall is from.
+fn platform_mark(id: ProviderId) -> impl IntoElement {
+    div()
+        .absolute()
+        .top_2()
+        .left_2()
+        .size(sz(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(white().opacity(0.9))
+        .child(provider_icon(id).size(sz(15.)))
 }
 
 /// Round accent play button that fades in with the card's hover.

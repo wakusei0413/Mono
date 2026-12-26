@@ -6,16 +6,16 @@ use std::time::{Duration, Instant};
 use super::Events;
 use mono_audio::{
     CachedAudioMeta, DEFAULT_PREFETCH_BYTES, LoadRequest, PlaybackBackend, PlaybackEvent,
-    PlaybackState, PrefetchRequest, Status,
+    PlaybackState, Playhead, PrefetchRequest, Status,
 };
 use mono_core::{
-    BackendKind, Capability, DelegatedPlayback, MusicProvider, PlayMode, PlaybackRoute, ProviderId,
-    SearchKind, SearchPage, SearchResults, StreamSource, Track, TrackKey, db::SavedPosition,
-    now_ms,
+    BackendKind, Capability, DelegatedPlayback, MusicProvider, PlayMode, PlayQueue, PlaybackRoute,
+    ProviderId, SearchKind, SearchPage, SearchResults, StreamSource, Track, TrackKey,
+    db::SavedPosition, now_ms,
 };
 use rust_i18n::t;
 
-use super::matching::{SUBSTITUTE_ORDER, find_substitute};
+use super::matching::find_substitute;
 use super::{
     AppEvent, AppState, CommentView, Load, LoadKind, LocalTakeoverInfo, NowTab,
     PLAYBACK_SAVE_INTERVAL, PREFETCH_REMAINING, PREFETCH_RETRY, PrefetchedStream, QueuedNextTrack,
@@ -59,7 +59,7 @@ impl AppState {
         }
     }
 
-    fn record_playing_position(&mut self) {
+    pub(super) fn record_playing_position(&mut self) {
         if self.status.state == PlaybackState::Playing {
             self.record_current_position();
         }
@@ -155,7 +155,7 @@ impl AppState {
 
     /// Persist both the full playback queue and progress (call when queue
     /// contents, order, cursor, or mode change).
-    fn save_playback_queue(&mut self) {
+    pub(super) fn save_playback_queue(&mut self) {
         self.playback.last_playback_save = Instant::now();
         self.playback.queue_dirty = false;
         if self.queue.is_empty() {
@@ -216,6 +216,19 @@ impl AppState {
             self.status.state,
             PlaybackState::Playing | PlaybackState::Loading
         )
+    }
+
+    /// Where the current track is at this moment; `status` can be a tick old.
+    pub fn playhead(&self) -> Playhead {
+        let status = self.backend().status();
+        if self.playback.loaded_generation == Some(status.generation) {
+            self.backend().playhead()
+        } else {
+            Playhead {
+                position: self.status.position,
+                starts_in: Duration::ZERO,
+            }
+        }
     }
 
     /// Play a route's tracks now, or as soon as they finish loading.
@@ -330,6 +343,20 @@ impl AppState {
                 Err(e) => cx.emit(AppEvent::Error(e.to_string())),
             },
         );
+    }
+
+    /// Transitions, springs and everything that moves with the music.
+    pub fn set_motion(&mut self, on: bool, cx: &mut Events) {
+        self.settings.theme.reduce_motion = !on;
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// The crystal covers.
+    pub fn set_visual_effects(&mut self, on: bool, cx: &mut Events) {
+        self.settings.theme.advanced_visual_effects = on;
+        self.save_settings();
+        cx.notify();
     }
 
     pub fn set_autoplay(&mut self, on: bool, cx: &mut Events) {
@@ -498,6 +525,20 @@ impl AppState {
         cx.notify();
     }
 
+    /// Bring back a queue that was cleared, where it was.
+    pub fn restore_queue(
+        &mut self,
+        queue: PlayQueue,
+        at: Duration,
+        autoplay: bool,
+        cx: &mut Events,
+    ) {
+        self.queue = queue;
+        self.load_current(at, autoplay, LoadKind::Fresh, cx);
+        self.save_playback_queue();
+        cx.notify();
+    }
+
     /// The engine playing the current track.
     pub(super) fn backend(&self) -> &dyn PlaybackBackend {
         self.playback
@@ -521,7 +562,7 @@ impl AppState {
             .cloned()
     }
 
-    fn stop_playback(&mut self) {
+    pub(super) fn stop_playback(&mut self) {
         self.playback.listening.finish(&self.db, "stopped");
         self.clear_prefetch();
         self.backend().stop();
@@ -746,7 +787,7 @@ impl AppState {
     }
 
     fn try_local_takeover(&self, track: &Track) -> Option<(StreamSource, LocalTakeoverInfo)> {
-        if !self.settings.prefer_local_lossless || track.key.provider == ProviderId::Local {
+        if !self.settings.prefer_local_lossless || track.key.provider == ProviderId::LOCAL {
             return None;
         }
         let matched = self.local.find_local_takeover(track, true)?;
@@ -929,10 +970,10 @@ impl AppState {
         cx.notify();
 
         let quality = self.settings.quality;
-        let cache_key = (track.key.provider != ProviderId::Local)
+        let cache_key = (track.key.provider != ProviderId::LOCAL)
             .then(|| mono_audio::cache_key(track.key.provider, track.id(), quality));
 
-        if let Some(source) = (track.key.provider == ProviderId::Local)
+        if let Some(source) = (track.key.provider == ProviderId::LOCAL)
             .then(|| self.local.opened_source(track.id()))
             .flatten()
             .or_else(|| crate::file_source(&track))
@@ -1119,8 +1160,9 @@ impl AppState {
         autoplay: bool,
         cx: &mut Events,
     ) {
-        let candidates: Vec<(ProviderId, Arc<dyn MusicProvider>)> = SUBSTITUTE_ORDER
+        let candidates: Vec<(ProviderId, Arc<dyn MusicProvider>)> = crate::online::platforms()
             .into_iter()
+            .filter(|pid| pid.platform().is_some_and(|p| p.substitutes))
             .filter(|pid| *pid != track.key.provider)
             .filter_map(|pid| {
                 let a = self.accounts.get(&pid)?;
@@ -1239,11 +1281,11 @@ impl AppState {
         }
 
         // Fast path B: local track (resolve and hand straight to engine for true gapless/crossfade).
-        if next.key.provider == ProviderId::Local {
+        if next.key.provider == ProviderId::LOCAL {
             if self.playback.prefetching.as_ref() == Some(&key) {
                 return;
             }
-            let Some(p) = self.provider(ProviderId::Local) else {
+            let Some(p) = self.provider(ProviderId::LOCAL) else {
                 return;
             };
             self.playback.prefetching = Some(key.clone());

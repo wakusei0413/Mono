@@ -431,23 +431,20 @@ pub fn icon_button(
         .child(icon.into().size(sz(17.)))
 }
 
-/// The platform's logo (brand SVG; a drive icon for local files).
+/// The platform's logo (a drive icon for local files).
 pub fn provider_icon(id: mono_core::ProviderId) -> Icon {
-    use mono_core::ProviderId;
-    match id {
-        ProviderId::NetEase => Icon::empty().path("brands/neteasecloudmusic.svg"),
-        ProviderId::QqMusic => Icon::empty().path("brands/qqmusic.svg"),
-        ProviderId::YouTubeMusic => Icon::empty().path("brands/youtubemusic.svg"),
-        ProviderId::Spotify => Icon::empty().path("brands/spotify.svg"),
-        ProviderId::AppleMusic => Icon::empty().path("brands/applemusic.svg"),
-        ProviderId::Bilibili => Icon::empty().path("brands/bilibili.svg"),
-        ProviderId::Local => lucide("hard-drive"),
+    match id.platform() {
+        Some(platform) if !platform.icon.is_empty() => {
+            Icon::empty().path(format!("platforms/{}.svg", id.key()))
+        }
+        Some(_) => lucide("music"),
+        None => lucide("hard-drive"),
     }
 }
 
 /// A platform's display name on source filters ("本地音乐" for local files).
 pub fn source_label(pid: mono_core::ProviderId) -> String {
-    if pid == mono_core::ProviderId::Local {
+    if pid == mono_core::ProviderId::LOCAL {
         rust_i18n::t!("library.local").into_owned()
     } else {
         pid.name().to_string()

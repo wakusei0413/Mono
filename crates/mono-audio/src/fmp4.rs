@@ -58,7 +58,8 @@ fn read_header<R: Read + Seek>(r: &mut R, at: u64) -> io::Result<Option<BoxHeade
     let kind = [h[4], h[5], h[6], h[7]];
     let (body, end) = match size {
         0 => (
-            at.checked_add(8).ok_or_else(|| bad("box offset overflow"))?,
+            at.checked_add(8)
+                .ok_or_else(|| bad("box offset overflow"))?,
             u64::MAX,
         ),
         1 => {
@@ -78,7 +79,8 @@ fn read_header<R: Read + Seek>(r: &mut R, at: u64) -> io::Result<Option<BoxHeade
         }
         s if s < 8 => return Err(bad("invalid box size")),
         s => (
-            at.checked_add(8).ok_or_else(|| bad("box offset overflow"))?,
+            at.checked_add(8)
+                .ok_or_else(|| bad("box offset overflow"))?,
             at.checked_add(s).ok_or_else(|| bad("box size overflow"))?,
         ),
     };
@@ -753,9 +755,9 @@ impl<R: Read + Seek> Fmp4Source<R> {
             };
             if s.ts.saturating_add(s.dur as u64) > ts {
                 let into = ts.saturating_sub(s.ts);
-                self.skip_frames =
-                    (u128::from(into) * u128::from(self.rate) / u128::from(self.track.timescale))
-                        .min(u64::MAX as u128) as u64;
+                self.skip_frames = (u128::from(into) * u128::from(self.rate)
+                    / u128::from(self.track.timescale))
+                .min(u64::MAX as u128) as u64;
                 self.samples.push_front(s);
                 break;
             }

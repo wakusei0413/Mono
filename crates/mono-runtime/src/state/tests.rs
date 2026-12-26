@@ -5,11 +5,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mono_audio::{
-    AudioCache, LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Status,
-};
-use mono_core::db::SavedPosition;
 use anyhow::{Result, bail};
+use mono_audio::{AudioCache, LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Status};
+use mono_core::db::SavedPosition;
 use mono_core::{
     Album, BackendKind, Capabilities, CommentPage, Database, MusicProvider, PlayQueue,
     PlaybackRoute, Playlist, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
@@ -87,7 +85,7 @@ impl PlaybackBackend for MockBackend {
 fn sample_track(id: &str, duration_ms: u64) -> Track {
     Track {
         key: TrackKey {
-            provider: ProviderId::NetEase,
+            provider: ProviderId::from_static("netease"),
             id: id.into(),
         },
         name: format!("Track {id}"),
@@ -116,6 +114,8 @@ fn test_state() -> (AppState, Arc<MockBackend>) {
         db,
         accounts: BTreeMap::new(),
         profiles: BTreeMap::new(),
+        starting: Default::default(),
+        starts: 0,
         local,
         audio_cache: Arc::new(AudioCache::new(0)),
         playback: PlaybackRuntime::new(engine, None, 0, false, HashMap::new()),
@@ -125,10 +125,11 @@ fn test_state() -> (AppState, Arc<MockBackend>) {
         housekeeping: SessionHousekeeping::default(),
         current_takeover: None,
         current_substitute: None,
-        home: Load::Idle,
-        chart_provider: ProviderId::NetEase,
+        home: BTreeMap::new(),
+        home_stream: Default::default(),
+        chart_provider: ProviderId::from_static("netease"),
         search_kind: mono_core::SearchKind::Tracks,
-        search_provider: ProviderId::NetEase,
+        search_provider: ProviderId::from_static("netease"),
         search_all: true,
         playlist_tab: PlaylistTab::Created,
         library_source: None,
@@ -167,6 +168,36 @@ fn test_state() -> (AppState, Arc<MockBackend>) {
 }
 
 #[test]
+fn a_platform_that_goes_takes_its_pages_and_tracks_along() {
+    let (mut state, backend) = test_state();
+    // Never registered, like a platform whose plugin was just deleted.
+    let gone = ProviderId::from_static("gone-platform");
+    let account = Account::new(state.local.clone());
+    state.accounts.insert(gone, account);
+    let track = |id: &str, provider| {
+        let mut track = sample_track(id, 1000);
+        track.key.provider = provider;
+        track
+    };
+    let tracks = vec![track("a", gone), track("b", ProviderId::LOCAL)];
+    state.queue.replace(tracks, 0);
+    state.route = Route::Album(gone, "x".into());
+    state.pages.back_stack = vec![Route::Home, Route::Artist(gone, "y".into())];
+    state.search_provider = gone;
+    state.chart_provider = gone;
+
+    state.detach_platform(gone, &mut Events::default());
+
+    assert!(!state.accounts.contains_key(&gone));
+    let left: Vec<_> = state.queue.tracks().iter().map(|t| t.id()).collect();
+    assert_eq!(left, ["b"]);
+    assert!(*backend.stopped.lock().unwrap());
+    assert_eq!(state.route, Route::Home);
+    assert_eq!(state.pages.back_stack, [Route::Home]);
+    assert!(state.search_provider != gone && state.chart_provider != gone);
+}
+
+#[test]
 fn io_waker_fires_immediately_and_pump_runs_completion() {
     let (mut state, _) = test_state();
     let wake_count = Arc::new(AtomicUsize::new(0));
@@ -182,13 +213,9 @@ fn io_waker_fires_immediately_and_pump_runs_completion() {
     let mut cx = Events::default();
     let observed = Arc::new(Mutex::new(None));
     let observed_done = observed.clone();
-    state.io(
-        &mut cx,
-        async { Ok(42usize) },
-        move |_this, res, _cx| {
-            *observed_done.lock().unwrap() = Some(res.expect("io task ok"));
-        },
-    );
+    state.io(&mut cx, async { Ok(42usize) }, move |_this, res, _cx| {
+        *observed_done.lock().unwrap() = Some(res.expect("io task ok"));
+    });
 
     rx.recv_timeout(Duration::from_secs(2))
         .expect("io_waker should fire immediately when future completes");
@@ -197,7 +224,10 @@ fn io_waker_fires_immediately_and_pump_runs_completion() {
     let mut pump_cx = Events::default();
     state.pump(None, &mut pump_cx);
     assert_eq!(*observed.lock().unwrap(), Some(42));
-    assert!(pump_cx.changed, "completed io task should mark events changed");
+    assert!(
+        pump_cx.changed,
+        "completed io task should mark events changed"
+    );
     assert!(
         state.pending.borrow().is_empty(),
         "completed task should be drained from pending queue"
@@ -240,7 +270,7 @@ fn io_waker_fires_and_reports_error_when_future_panics() {
 fn track_progress_pct_handles_boundaries() {
     let (mut state, _) = test_state();
     let k = |id: &str| TrackKey {
-        provider: ProviderId::NetEase,
+        provider: ProviderId::from_static("netease"),
         id: id.into(),
     };
     let insert = |state: &mut AppState, id: &str, pos_ms: u64, dur_ms: u64| {
@@ -408,7 +438,7 @@ struct FlakyProvider {
 #[async_trait::async_trait]
 impl MusicProvider for FlakyProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::NetEase
+        ProviderId::from_static("netease")
     }
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
@@ -446,9 +476,10 @@ fn flaky_state(trial: bool) -> (AppState, Arc<FlakyProvider>, std::sync::mpsc::R
         streams: AtomicUsize::new(0),
         comments: AtomicUsize::new(0),
     });
-    state
-        .accounts
-        .insert(ProviderId::NetEase, Account::new(provider.clone()));
+    state.accounts.insert(
+        ProviderId::from_static("netease"),
+        Account::new(provider.clone()),
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     state.set_io_waker(move || {
         let _ = tx.send(());

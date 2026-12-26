@@ -45,7 +45,7 @@ impl YtmSession {
         if !set.has_any() {
             return None;
         }
-        let ts = chrono::Utc::now().timestamp();
+        let ts = (mono_core::now_ms() / 1000) as i64;
         Some(build_authorization(ts, origin, &set))
     }
 }

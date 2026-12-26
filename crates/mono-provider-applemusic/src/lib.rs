@@ -16,6 +16,11 @@ mod client;
 mod parse;
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// The platform's key and its `plugin.json`.
+pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("applemusic");
+pub const MANIFEST: &str = include_str!("../plugin.json");
+mono_plugin::export_provider!(AppleMusicProvider::new(), "../plugin.json");
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, anyhow, bail};
@@ -356,7 +361,7 @@ impl AppleMusicProvider {
 #[async_trait]
 impl MusicProvider for AppleMusicProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::AppleMusic
+        crate::ID
     }
 
     fn capabilities(&self) -> ProviderCapabilities {

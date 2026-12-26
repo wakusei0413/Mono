@@ -2,3 +2,5 @@
 channel = "1.95.0"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
+# Platform plugins (crates/mono-plugin-host/build.rs).
+targets = ["wasm32-unknown-unknown"]

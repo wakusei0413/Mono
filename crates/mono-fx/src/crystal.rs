@@ -835,7 +835,11 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// `R = height`, `G = dh/dx`, `B = dh/dy`, `A = 255`) from a band-limited linear mip buffer.
 /// Two gentle separable `[0.25, 0.5, 0.25]` passes turn sharp text/line edges into sculpted
 /// rounded-glass mounds for dramatic `RELIEF_AMP = 0.075` 7-step POM with zero barcode striping.
-fn bake_relief_from_linear(width: usize, height: usize, lin_pm: &[[f32; 4]]) -> (u32, u32, Vec<u8>) {
+fn bake_relief_from_linear(
+    width: usize,
+    height: usize,
+    lin_pm: &[[f32; 4]],
+) -> (u32, u32, Vec<u8>) {
     const ART_RADIUS: f32 = 0.635;
     const GRAD_RANGE: f32 = 0.55;
 
@@ -983,8 +987,87 @@ fn generate_cover_mips_and_relief(
 }
 
 #[cfg(test)]
-fn generate_cover_mips_bgra(width: u32, height: u32, level0_bgra: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
+fn generate_cover_mips_bgra(
+    width: u32,
+    height: u32,
+    level0_bgra: &[u8],
+) -> Vec<(u32, u32, Vec<u8>)> {
     generate_cover_mips_and_relief(width, height, level0_bgra).0
+}
+
+/// Extract a luminous, cover-harmonized optical crystal tint (sRGB 0..1) from
+/// decoded BGRA8 pixels. Samples a coarse 16×16 grid (~5 µs) weighted by chroma² × luminance
+/// so the crystal's glass body and rim reflections naturally match the cover's dominant color.
+pub fn cover_tint(bytes: &[u8], w: usize, h: usize) -> [f32; 3] {
+    const NEUTRAL: [f32; 3] = [0.88, 0.93, 0.98];
+    if w == 0 || h == 0 || bytes.len() < w * h * 4 {
+        return NEUTRAL;
+    }
+
+    let grid = 16usize;
+    let mut sum_r = 0.0f32;
+    let mut sum_g = 0.0f32;
+    let mut sum_b = 0.0f32;
+    let mut w_chroma_total = 0.0f32;
+    let mut fallback_r = 0.0f32;
+    let mut fallback_g = 0.0f32;
+    let mut fallback_b = 0.0f32;
+    let mut fallback_w = 0.0f32;
+
+    for gy in 0..grid {
+        let y = (gy * h + h / 2) / grid;
+        let y = y.min(h - 1);
+        for gx in 0..grid {
+            let x = (gx * w + w / 2) / grid;
+            let x = x.min(w - 1);
+            let i = (y * w + x) * 4;
+            let b = bytes[i] as f32 / 255.0;
+            let g = bytes[i + 1] as f32 / 255.0;
+            let r = bytes[i + 2] as f32 / 255.0;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let chroma = max_c - min_c;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+            // Favor vivid, mid-to-bright accent colors that define the cover's mood.
+            let w_col = chroma * chroma * (0.20 + luma * 0.80);
+            sum_r += r * w_col;
+            sum_g += g * w_col;
+            sum_b += b * w_col;
+            w_chroma_total += w_col;
+
+            let w_fb = 0.15 + luma;
+            fallback_r += r * w_fb;
+            fallback_g += g * w_fb;
+            fallback_b += b * w_fb;
+            fallback_w += w_fb;
+        }
+    }
+
+    if w_chroma_total < 0.08 {
+        // Monochrome / near-achromatic cover: stay clean diamond-clear crystal.
+        if fallback_w > 0.0 {
+            let r = fallback_r / fallback_w;
+            let g = fallback_g / fallback_w;
+            let b = fallback_b / fallback_w;
+            let max_c = r.max(g).max(b).max(0.01);
+            return [
+                (0.85 + 0.15 * (r / max_c)).clamp(0.0, 1.0),
+                (0.88 + 0.12 * (g / max_c)).clamp(0.0, 1.0),
+                (0.92 + 0.08 * (b / max_c)).clamp(0.0, 1.0),
+            ];
+        }
+        return NEUTRAL;
+    }
+
+    let r = sum_r / w_chroma_total;
+    let g = sum_g / w_chroma_total;
+    let b = sum_b / w_chroma_total;
+    let max_c = r.max(g).max(b).max(0.01);
+    // Normalize to full optical luminance and lift floors slightly so it behaves like
+    // translucent tinted crystal glass rather than dark opaque pigment.
+    let lift = |c: f32| (0.22 + 0.78 * (c / max_c)).clamp(0.0, 1.0);
+    [lift(r), lift(g), lift(b)]
 }
 
 /// Render a 3D skeuomorphic optical crystal cover into a transparent BGRA8 buffer.
@@ -1234,9 +1317,8 @@ pub fn render_crystal_cover(
                 && let Ok(mapped) = slice.get_mapped_range()
             {
                 let ts: &[u64] = bytemuck::cast_slice(&mapped);
-                let to_ms = |a: u64, b: u64| {
-                    b.saturating_sub(a) as f64 * tm.period_ns as f64 / 1_000_000.0
-                };
+                let to_ms =
+                    |a: u64, b: u64| b.saturating_sub(a) as f64 * tm.period_ns as f64 / 1_000_000.0;
                 let pass_msaa_ms = to_ms(ts[0], ts[1]);
                 let floor_ms = to_ms(ts[6], ts[7]);
                 let pass_unpremul_ms = to_ms(ts[2], ts[3]);
@@ -1554,7 +1636,8 @@ mod tests {
             round_shape: true,
             ..edge_params
         };
-        let med = render_crystal_cover(256, 256, &med_params, Some((9002, cw, ch, &cover))).unwrap();
+        let med =
+            render_crystal_cover(256, 256, &med_params, Some((9002, cw, ch, &cover))).unwrap();
         assert_eq!(med[(128 * 256 + 128) * 4 + 3], 255);
     }
 }

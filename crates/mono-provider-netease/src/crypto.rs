@@ -8,8 +8,8 @@ use aes::cipher::{BlockEncryptMut, KeyInit, KeyIvInit, block_padding::Pkcs7};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use md5::{Digest, Md5};
+use mono_plugin::random;
 use num_bigint::BigUint;
-use rand::Rng;
 
 const PRESET_KEY: &[u8; 16] = b"0CoJUm6Qyw8W8jud";
 const IV: &[u8; 16] = b"0102030405060708";
@@ -33,9 +33,8 @@ fn rsa_no_padding(data: &[u8]) -> String {
 
 /// Returns `(params, encSecKey)` form fields.
 pub fn weapi(json: &str) -> (String, String) {
-    let mut rng = rand::rng();
     let secret: Vec<u8> = (0..16)
-        .map(|_| BASE62[rng.random_range(0..BASE62.len())])
+        .map(|_| BASE62[random::below(BASE62.len() as u32) as usize])
         .collect();
     let secret_key: [u8; 16] = secret.clone().try_into().expect("16 bytes");
     let params = aes_cbc_b64(
@@ -63,9 +62,8 @@ pub fn md5_hex(s: &str) -> String {
 }
 
 pub fn random_hex(len: usize) -> String {
-    let mut rng = rand::rng();
     (0..len)
-        .map(|_| char::from_digit(rng.random_range(0..16), 16).unwrap())
+        .map(|_| char::from_digit(random::below(16), 16).unwrap())
         .collect()
 }
 

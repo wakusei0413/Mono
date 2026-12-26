@@ -1,5 +1,5 @@
 //! Search-box dropdown: hot searches while the box is empty, autocomplete
-//! while typing. Both come from the primary platform (首页来源).
+//! while typing. Both come from the primary platform (the lead one).
 
 use std::time::Duration;
 

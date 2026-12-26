@@ -1,5 +1,6 @@
 //! Provider account registry, login/logout lifecycle, and session health checks.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::Events;
@@ -40,8 +41,9 @@ impl AppState {
             .collect()
     }
 
+    /// The platform that goes first where one has to: see [`lead_platform`].
     pub fn primary(&self) -> ProviderId {
-        self.settings.primary
+        lead_platform(&self.accounts)
     }
 
     pub fn primary_user(&self) -> Option<&UserProfile> {
@@ -208,7 +210,7 @@ impl AppState {
             return;
         };
         let uid = user.id.clone();
-        if id != ProviderId::Local
+        if id != ProviderId::LOCAL
             && let Err(e) = self.db.save_account_profile(id, &user)
         {
             log::warn!("save account profile failed for {}: {e}", id.key());
@@ -233,9 +235,10 @@ impl AppState {
         self.charts
             .details
             .retain(|(p, _), v| *p != id || !matches!(v, Load::Failed(_)));
-        if id == self.primary() {
-            self.load_home(cx);
-        } else if id == self.chart_provider {
+        if self.home_platforms().contains(&id) {
+            self.load_home_of(id, cx);
+        }
+        if id == self.chart_provider {
             self.load_charts(id, true, cx);
         }
 
@@ -247,7 +250,7 @@ impl AppState {
             async move { p2.user_playlists(&user_id).await },
             move |this, res, cx| match res {
                 Ok(list) => {
-                    if id != ProviderId::Local
+                    if id != ProviderId::LOCAL
                         && let Err(e) = this.db.save_collection(id, "playlists", &list)
                     {
                         log::warn!("save playlists collection failed for {}: {e}", id.key());
@@ -269,7 +272,7 @@ impl AppState {
             async move { p2.liked_track_ids(&uid).await },
             move |this, res, _| {
                 if let (Ok(ids), Some(a)) = (res, this.accounts.get_mut(&id)) {
-                    if id != ProviderId::Local
+                    if id != ProviderId::LOCAL
                         && let Err(e) = this.db.save_collection(id, "liked", &ids)
                     {
                         log::warn!("save liked collection failed for {}: {e}", id.key());
@@ -291,19 +294,17 @@ impl AppState {
             *account = Account::new(client);
         }
         self.reset_library(id, cx);
-        if id == self.primary() {
-            self.load_home(cx);
-        }
+        // With nobody signed in any more the default platform takes over.
+        self.ensure_home(cx);
         cx.emit(AppEvent::Notify(
             t!("state.logged_out", provider = id.name()).into_owned(),
         ));
         cx.notify();
     }
 
-    fn reset_library(&mut self, id: ProviderId, cx: &mut Events) {
-        if id == self.primary() {
-            self.home = Load::Idle;
-        }
+    pub(super) fn reset_library(&mut self, id: ProviderId, cx: &mut Events) {
+        self.home.remove(&id);
+        self.home_stream.reset();
         if let Err(e) = self.db.clear_provider_cache(id) {
             log::warn!("clear provider cache failed for {}: {e}", id.key());
         }
@@ -327,7 +328,7 @@ impl AppState {
     }
 
     pub(super) fn persist_session(&mut self, id: ProviderId) {
-        if id == ProviderId::Local {
+        if id == ProviderId::LOCAL {
             return;
         }
         if let Some(user) = self.account(id).and_then(|a| a.user.clone())
@@ -357,24 +358,16 @@ impl AppState {
             }
         });
     }
+}
 
-    /// Choose which platform drives the home page (and default search).
-    pub fn set_primary(&mut self, id: ProviderId, cx: &mut Events) {
-        if !self.accounts.contains_key(&id)
-            || !self.provider_caps(id).has(Capability::Home)
-            || self.settings.primary == id
-        {
-            return;
-        }
-        self.settings.primary = id;
-        self.search_provider = id;
-        self.search.suggestions.clear();
-        self.save_settings();
-        self.home = Load::Idle;
-        self.load_home(cx);
-        cx.emit(AppEvent::Notify(
-            t!("state.home_source_changed", provider = id.name()).into_owned(),
-        ));
-        cx.notify();
-    }
+/// The first signed-in platform with a home page, else the default platform:
+/// it leads lists of platforms and answers the search box's suggestions.
+pub(super) fn lead_platform(accounts: &BTreeMap<ProviderId, Account>) -> ProviderId {
+    accounts
+        .iter()
+        .find(|(_, a)| {
+            let caps = a.provider.capabilities();
+            caps.requires_login && a.user.is_some() && caps.has(Capability::Home)
+        })
+        .map_or_else(crate::online::default_platform, |(id, _)| *id)
 }

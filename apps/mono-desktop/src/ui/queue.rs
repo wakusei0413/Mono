@@ -189,7 +189,9 @@ impl MonoApp {
         // rows inside the viewport are built each frame, so the drawer's slide
         // animation never has to rebuild a long queue from scratch.
         if self.queue_drawer.list.item_count() != count {
-            self.queue_drawer.list.reset_with_uniform_height(count, sz(64.));
+            self.queue_drawer
+                .list
+                .reset_with_uniform_height(count, sz(64.));
         }
 
         let p = if dark {

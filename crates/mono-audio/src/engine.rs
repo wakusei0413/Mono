@@ -101,6 +101,8 @@ pub(crate) struct AudioEngine {
     seamless_ctrl: Option<Arc<SeamlessShared>>,
     source_loaded: bool,
     want_playing: bool,
+    /// Where the track was started, resumed or moved to: see [`crate::heard`].
+    heard_from: Duration,
     volume: f32,
     reported: bool,
     hotplug_ticks: u32,
@@ -154,6 +156,7 @@ impl AudioEngine {
             seamless_ctrl: None,
             source_loaded: false,
             want_playing: false,
+            heard_from: Duration::ZERO,
             volume: 1.0,
             reported: false,
             hotplug_ticks: 0,
@@ -466,7 +469,8 @@ impl AudioEngine {
             && self.output.as_ref().is_none_or(|(out, _)| {
                 out.mode() != self.output_mode_requested
                     || out.sample_rate() != meta.sample_rate
-                    || out.channels() != meta.channels
+                    // Android's output is always stereo.
+                    || (out.channels() != meta.channels && !cfg!(target_os = "android"))
             });
         if need_exclusive_reopen {
             self.output = None;
@@ -551,6 +555,7 @@ impl AudioEngine {
         {
             log::warn!("initial seek to {abs_pos:?} failed: {e}");
         }
+        self.heard_from = rel_pos;
         if self.want_playing {
             sink.play();
         } else {
@@ -593,6 +598,11 @@ impl AudioEngine {
     }
 
     fn handle_play(&mut self) {
+        if !self.want_playing
+            && let Some(ctrl) = &self.seamless_ctrl
+        {
+            self.heard_from = ctrl.position();
+        }
         self.want_playing = true;
         if self.output.is_none() {
             let fmt = self.current_format();
@@ -615,8 +625,9 @@ impl AudioEngine {
         if self.source_loaded {
             if let (Some((_, sink)), Some(ctrl)) = (&self.output, &self.seamless_ctrl) {
                 let abs = ctrl.current_meta().range_start + to;
-                if let Err(e) = sink.try_seek(abs) {
-                    log::warn!("seek failed: {e}");
+                match sink.try_seek(abs) {
+                    Ok(()) => self.heard_from = to,
+                    Err(e) => log::warn!("seek failed: {e}"),
                 }
             }
         } else {
@@ -730,11 +741,13 @@ impl AudioEngine {
                 old.cancel();
             }
             self.current = self.next_stream.take();
+            self.heard_from = Duration::ZERO;
             {
                 let mut s = self.status.lock();
                 s.generation = tr.to;
                 s.duration = tr.meta.duration;
-                s.position = ctrl.position();
+                s.position = Duration::ZERO;
+                s.measured_at = Some(Instant::now() + crate::heard::latency());
                 s.buffered = if self.current.is_some() {
                     self.current.as_ref().map_or(1.0, |c| c.progress())
                 } else {
@@ -804,6 +817,10 @@ impl AudioEngine {
         if self.output_mode_requested == OutputMode::Asio || using_synthetic_default {
             return;
         }
+        // Android closes the stream itself when the route changes.
+        if cfg!(target_os = "android") && self.output.is_some() {
+            return;
+        }
         let sys_default = default_output_device_name();
         let avail_names: Option<Vec<String>> = self
             .selected_device
@@ -853,7 +870,16 @@ impl AudioEngine {
         if self.source_loaded
             && let (Some((_, sink)), Some(ctrl)) = (&self.output, &self.seamless_ctrl)
         {
-            s.position = ctrl.position();
+            // Paused, the buffered rest is played out.
+            if sink.is_paused() {
+                s.position = ctrl.position();
+                s.measured_at = Some(Instant::now());
+            } else if let Some(heard) =
+                crate::heard::measure(|| ctrl.position(), self.heard_from, speed)
+            {
+                s.position = heard.position;
+                s.measured_at = Some(heard.at);
+            }
             let finished_naturally = ctrl.finished_generation() == self.active_gen;
             if (sink.empty() || finished_naturally) && !self.reported {
                 self.reported = true;
@@ -883,7 +909,11 @@ impl AudioEngine {
                 PlaybackState::Playing
             };
         } else if self.output.is_some() {
-            s.state = PlaybackState::Loading;
+            s.state = if self.want_playing {
+                PlaybackState::Loading
+            } else {
+                PlaybackState::Paused
+            };
         }
     }
 }

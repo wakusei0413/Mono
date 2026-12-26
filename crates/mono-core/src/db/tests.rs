@@ -38,8 +38,8 @@ fn kv_round_trip() {
 #[test]
 fn play_history_deduplicates_and_orders_newest_first() {
     let db = Database::open_in_memory().unwrap();
-    let t1 = sample_track(ProviderId::NetEase, "1");
-    let t2 = sample_track(ProviderId::QqMusic, "2");
+    let t1 = sample_track(ProviderId::from_static("netease"), "1");
+    let t2 = sample_track(ProviderId::from_static("qqmusic"), "2");
     db.record_play(&t1).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(2));
     db.record_play(&t2).unwrap();
@@ -62,9 +62,9 @@ fn playback_full_save_and_position_only_update() {
     let mut q = PlayQueue::default();
     q.replace(
         vec![
-            sample_track(ProviderId::NetEase, "a"),
-            sample_track(ProviderId::NetEase, "b"),
-            sample_track(ProviderId::NetEase, "c"),
+            sample_track(ProviderId::from_static("netease"), "a"),
+            sample_track(ProviderId::from_static("netease"), "b"),
+            sample_track(ProviderId::from_static("netease"), "c"),
         ],
         1,
     );
@@ -100,26 +100,32 @@ fn playback_full_save_and_position_only_update() {
 #[test]
 fn track_positions_round_trip() {
     let db = Database::open_in_memory().unwrap();
-    assert_eq!(db.load_track_position(ProviderId::Bilibili, "BV1abc"), None);
+    assert_eq!(
+        db.load_track_position(ProviderId::from_static("bilibili"), "BV1abc"),
+        None
+    );
     let progress = SavedPosition {
         position_ms: 45_000,
         duration_ms: 300_000,
         updated_at_ms: 42,
     };
-    db.save_track_position(ProviderId::Bilibili, "BV1abc", progress)
+    db.save_track_position(ProviderId::from_static("bilibili"), "BV1abc", progress)
         .unwrap();
     assert_eq!(
-        db.load_track_position(ProviderId::Bilibili, "BV1abc"),
+        db.load_track_position(ProviderId::from_static("bilibili"), "BV1abc"),
         Some(progress)
     );
     let all = db.list_track_positions();
     assert_eq!(
-        all.get(&(ProviderId::Bilibili, "BV1abc".into())),
+        all.get(&(ProviderId::from_static("bilibili"), "BV1abc".into())),
         Some(&progress)
     );
-    db.clear_track_position(ProviderId::Bilibili, "BV1abc")
+    db.clear_track_position(ProviderId::from_static("bilibili"), "BV1abc")
         .unwrap();
-    assert_eq!(db.load_track_position(ProviderId::Bilibili, "BV1abc"), None);
+    assert_eq!(
+        db.load_track_position(ProviderId::from_static("bilibili"), "BV1abc"),
+        None
+    );
 }
 
 #[test]
@@ -130,26 +136,38 @@ fn account_page_and_lyrics_caches() {
         nickname: "Alice".into(),
         avatar_url: None,
     };
-    db.save_account_profile(ProviderId::NetEase, &user).unwrap();
-    assert_eq!(db.load_account_profile(ProviderId::NetEase), Some(user));
-
-    db.save_collection(ProviderId::NetEase, "liked", &vec!["1", "2"])
+    db.save_account_profile(ProviderId::from_static("netease"), &user)
         .unwrap();
     assert_eq!(
-        db.load_collection::<Vec<String>>(ProviderId::NetEase, "liked"),
+        db.load_account_profile(ProviderId::from_static("netease")),
+        Some(user)
+    );
+
+    db.save_collection(ProviderId::from_static("netease"), "liked", &vec!["1", "2"])
+        .unwrap();
+    assert_eq!(
+        db.load_collection::<Vec<String>>(ProviderId::from_static("netease"), "liked"),
         Some(vec!["1".into(), "2".into()])
     );
 
-    db.save_page("playlist:netease:100", ProviderId::NetEase, &"cached")
-        .unwrap();
+    db.save_page(
+        "playlist:netease:100",
+        ProviderId::from_static("netease"),
+        &"cached",
+    )
+    .unwrap();
     let (val, ts) = db.load_page::<String>("playlist:netease:100").unwrap();
     assert_eq!(val, "cached");
     assert!(ts > 0);
 
-    db.clear_provider_cache(ProviderId::NetEase).unwrap();
-    assert!(db.load_account_profile(ProviderId::NetEase).is_none());
+    db.clear_provider_cache(ProviderId::from_static("netease"))
+        .unwrap();
     assert!(
-        db.load_collection::<Vec<String>>(ProviderId::NetEase, "liked")
+        db.load_account_profile(ProviderId::from_static("netease"))
+            .is_none()
+    );
+    assert!(
+        db.load_collection::<Vec<String>>(ProviderId::from_static("netease"), "liked")
             .is_none()
     );
     assert!(db.load_page::<String>("playlist:netease:100").is_none());
@@ -172,8 +190,11 @@ fn account_page_and_lyrics_caches() {
             bg_words: Vec::new(),
         }],
     };
-    db.save_lyrics(ProviderId::Spotify, "sp1", &lyrics).unwrap();
-    let cached = db.load_lyrics(ProviderId::Spotify, "sp1").unwrap();
+    db.save_lyrics(ProviderId::from_static("spotify"), "sp1", &lyrics)
+        .unwrap();
+    let cached = db
+        .load_lyrics(ProviderId::from_static("spotify"), "sp1")
+        .unwrap();
     assert!(cached.has_word_timing);
     assert_eq!(cached.lyrics, lyrics);
 }
@@ -186,7 +207,7 @@ fn local_library_crud() {
     assert_eq!(db.local_folders(), vec![folder.clone()]);
 
     let rec = LocalTrackRecord {
-        track: sample_track(ProviderId::Local, "loc1"),
+        track: sample_track(ProviderId::LOCAL, "loc1"),
         path: PathBuf::from("D:/Music/song.flac"),
         file_mtime_ms: 123456,
         file_size: 987654,
@@ -266,8 +287,8 @@ fn migrates_legacy_json_files_and_backs_them_up() {
     )
     .unwrap();
 
-    let t1 = sample_track(ProviderId::NetEase, "10");
-    let t2 = sample_track(ProviderId::NetEase, "20");
+    let t1 = sample_track(ProviderId::from_static("netease"), "10");
+    let t2 = sample_track(ProviderId::from_static("netease"), "20");
     std::fs::write(
         dir.join("recent.json"),
         serde_json::to_vec(&vec![t1.clone(), t2.clone()]).unwrap(),
@@ -342,9 +363,9 @@ fn migrates_legacy_json_files_and_backs_them_up() {
 #[test]
 fn lyric_offsets_and_hybrid_playlists_round_trip() {
     let db = Database::open_in_memory().unwrap();
-    let t1 = sample_track(ProviderId::NetEase, "n1");
-    let t2 = sample_track(ProviderId::Bilibili, "BV1xx");
-    let t3 = sample_track(ProviderId::Local, "loc1");
+    let t1 = sample_track(ProviderId::from_static("netease"), "n1");
+    let t2 = sample_track(ProviderId::from_static("bilibili"), "BV1xx");
+    let t3 = sample_track(ProviderId::LOCAL, "loc1");
 
     // Lyric offsets
     assert_eq!(db.load_lyric_offset(&t1.key), 0);

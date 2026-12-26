@@ -62,8 +62,7 @@ pub(super) fn render_controls(
     let play_pressure = app.play_button_spring.sample(play_target, window);
     let hover_t = play_pressure.clamp(0., 1.);
     let press_t = (-play_pressure).clamp(0., 1.);
-    let play_size =
-        sz(44.) - zoom_inset(0.7, hover_t) * 2. + zoom_inset(1.5, press_t) * 2.;
+    let play_size = sz(44.) - zoom_inset(0.7, hover_t) * 2. + zoom_inset(1.5, press_t) * 2.;
     let pause_alpha = app
         .play_glyph_spring
         .sample(f32::from(props.playing), window)

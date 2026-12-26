@@ -20,6 +20,10 @@ mod parse;
 mod stream;
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// The platform's key and its `plugin.json`.
+pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("spotify");
+pub const MANIFEST: &str = include_str!("../plugin.json");
+
 use rust_i18n::t;
 
 use anyhow::{Result, anyhow, bail};
@@ -242,7 +246,7 @@ impl SpotifyProvider {
 #[async_trait]
 impl MusicProvider for SpotifyProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::Spotify
+        crate::ID
     }
 
     fn capabilities(&self) -> ProviderCapabilities {

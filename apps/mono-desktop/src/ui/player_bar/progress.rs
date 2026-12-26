@@ -2,8 +2,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::base::slider::{Slider as BaseSlider, SliderIndicator, SliderTrack};
-use gpui_kit::component::slider::SliderState;
 use gpui_kit::component::StyledExt as _;
+use gpui_kit::component::slider::SliderState;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::{Chapter, format_duration};
@@ -202,26 +202,29 @@ pub(super) fn render_progress(props: ProgressProps<'_>) -> Stateful<Div> {
                                                 .rounded_full()
                                                 .bg(pal.muted)
                                         }))
-                                        .when(has_track && thumb_d > 0.5, |d| {
-                                            d.child(
-                                                div()
-                                                    .absolute()
-                                                    .top(sz(rail_h * 0.5 - thumb_d * 0.5))
-                                                    .left(relative(fraction))
-                                                    .ml(sz(-thumb_d * 0.5))
-                                                    .size(sz(thumb_d))
-                                                    .rounded_full()
-                                                    .bg(pal.accent)
-                                                    .opacity(c)
-                                                    .shadow(vec![BoxShadow {
-                                                        color: pal.accent.opacity(0.38 * c),
-                                                        offset: point(px(0.), px(0.)),
-                                                        blur_radius: sz(8.),
-                                                        spread_radius: px(0.),
-                                                        inset: false,
-                                                    }]),
-                                            )
-                                        })
+                                        .when(
+                                            has_track && thumb_d > 0.5,
+                                            |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(sz(rail_h * 0.5 - thumb_d * 0.5))
+                                                        .left(relative(fraction))
+                                                        .ml(sz(-thumb_d * 0.5))
+                                                        .size(sz(thumb_d))
+                                                        .rounded_full()
+                                                        .bg(pal.accent)
+                                                        .opacity(c)
+                                                        .shadow(vec![BoxShadow {
+                                                            color: pal.accent.opacity(0.38 * c),
+                                                            offset: point(px(0.), px(0.)),
+                                                            blur_radius: sz(8.),
+                                                            spread_radius: px(0.),
+                                                            inset: false,
+                                                        }]),
+                                                )
+                                            },
+                                        )
                                     },
                                 ),
                         ),

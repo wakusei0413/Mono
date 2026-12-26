@@ -1,8 +1,8 @@
 //! Apple Music JSON:API -> `mono-core` domain model parsers.
 
 use mono_core::{
-    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, HomeSection, PlaylistSummary,
-    ProviderId, Track, TrackKey, UserProfile,
+    Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, HomeSection, PlaylistSummary, Track,
+    TrackKey, UserProfile,
 };
 use serde_json::Value;
 
@@ -161,7 +161,7 @@ pub fn parse_track(item: &Value) -> Option<Track> {
 
     Some(Track {
         key: TrackKey {
-            provider: ProviderId::AppleMusic,
+            provider: crate::ID,
             id,
         },
         name,
@@ -477,7 +477,7 @@ mod tests {
             }
         });
         let t = parse_track(&item).unwrap();
-        assert_eq!(t.key.provider, ProviderId::AppleMusic);
+        assert_eq!(t.key.provider, crate::ID);
         assert_eq!(t.key.id, "535824738");
         assert_eq!(t.name, "晴天");
         assert_eq!(t.duration_ms, 269747);

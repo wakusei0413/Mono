@@ -1,8 +1,11 @@
+#[cfg(not(target_os = "android"))]
 use std::time::Duration;
 
 use rodio::cpal::SampleFormat;
+#[cfg(not(target_os = "android"))]
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::mixer::Mixer;
+#[cfg(not(target_os = "android"))]
 use rodio::{OutputStream, OutputStreamBuilder};
 
 use crate::seamless::TrackAudioMeta;
@@ -11,6 +14,12 @@ use crate::{AudioSignalPath, OutputMode};
 pub(crate) type OutputResult = Result<(ActiveOutput, Option<String>, Option<String>), String>;
 
 pub(crate) enum ActiveOutput {
+    #[cfg(target_os = "android")]
+    Shared(android::Stream),
+    /// Straight to a USB DAC, see [`crate::usb_dac`].
+    #[cfg(target_os = "android")]
+    UsbDac(android::Stream),
+    #[cfg(not(target_os = "android"))]
     Shared(OutputStream),
     #[cfg(target_os = "windows")]
     WasapiExclusive(crate::wasapi_exclusive::WasapiExclusiveStream),
@@ -21,6 +30,9 @@ pub(crate) enum ActiveOutput {
 impl ActiveOutput {
     pub(crate) fn mixer(&self) -> &Mixer {
         match self {
+            #[cfg(target_os = "android")]
+            ActiveOutput::Shared(s) | ActiveOutput::UsbDac(s) => &s.mixer,
+            #[cfg(not(target_os = "android"))]
             ActiveOutput::Shared(s) => s.mixer(),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.mixer(),
@@ -32,6 +44,8 @@ impl ActiveOutput {
     pub(crate) fn mode(&self) -> OutputMode {
         match self {
             ActiveOutput::Shared(_) => OutputMode::Shared,
+            #[cfg(target_os = "android")]
+            ActiveOutput::UsbDac(_) => OutputMode::WasapiExclusive,
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(_) => OutputMode::WasapiExclusive,
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -41,6 +55,9 @@ impl ActiveOutput {
 
     pub(crate) fn sample_rate(&self) -> u32 {
         match self {
+            #[cfg(target_os = "android")]
+            ActiveOutput::Shared(s) | ActiveOutput::UsbDac(s) => s.sample_rate,
+            #[cfg(not(target_os = "android"))]
             ActiveOutput::Shared(s) => s.config().sample_rate(),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.sample_rate,
@@ -51,6 +68,9 @@ impl ActiveOutput {
 
     pub(crate) fn channels(&self) -> u16 {
         match self {
+            #[cfg(target_os = "android")]
+            ActiveOutput::Shared(_) | ActiveOutput::UsbDac(_) => android::CHANNELS,
+            #[cfg(not(target_os = "android"))]
             ActiveOutput::Shared(s) => s.config().channel_count(),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.channels,
@@ -61,6 +81,9 @@ impl ActiveOutput {
 
     pub(crate) fn bit_depth(&self) -> u8 {
         match self {
+            #[cfg(target_os = "android")]
+            ActiveOutput::Shared(s) | ActiveOutput::UsbDac(s) => sample_format_bits(s.format),
+            #[cfg(not(target_os = "android"))]
             ActiveOutput::Shared(s) => sample_format_bits(s.config().sample_format()),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.wire_format.bit_depth(),
@@ -71,6 +94,11 @@ impl ActiveOutput {
 
     pub(crate) fn sample_format_label(&self) -> String {
         match self {
+            #[cfg(target_os = "android")]
+            ActiveOutput::Shared(s) | ActiveOutput::UsbDac(s) => {
+                sample_format_label(s.format).to_string()
+            }
+            #[cfg(not(target_os = "android"))]
             ActiveOutput::Shared(s) => sample_format_label(s.config().sample_format()).to_string(),
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.wire_format.label().to_string(),
@@ -83,6 +111,9 @@ impl ActiveOutput {
     /// (e.g. DAC unplugged or WASAPI exclusive session invalidated).
     pub(crate) fn is_dead(&self) -> bool {
         match self {
+            #[cfg(target_os = "android")]
+            ActiveOutput::Shared(_) | ActiveOutput::UsbDac(_) => android::stream_lost(),
+            #[cfg(not(target_os = "android"))]
             ActiveOutput::Shared(_) => false,
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => !s.is_alive(),
@@ -94,10 +125,193 @@ impl ActiveOutput {
     pub(crate) fn death_reason(&self) -> Option<String> {
         match self {
             ActiveOutput::Shared(_) => None,
+            #[cfg(target_os = "android")]
+            ActiveOutput::UsbDac(_) => None,
             #[cfg(target_os = "windows")]
             ActiveOutput::WasapiExclusive(s) => s.last_error(),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             ActiveOutput::Asio(_) => Some("ASIO output thread exited unexpectedly".into()),
+        }
+    }
+}
+
+/// AAudio closes a stream for good when the route changes (headphones, a
+/// Bluetooth device…). Remember it so the engine reopens the output.
+#[cfg(target_os = "android")]
+mod android {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use ndk::audio::{
+        AudioCallbackResult, AudioDirection, AudioError, AudioFormat, AudioStream,
+        AudioStreamBuilder, Clockid,
+    };
+    use rodio::cpal::SampleFormat;
+    use rodio::mixer::Mixer;
+
+    use crate::heard;
+    use crate::usb_dac::{self, DacFormat};
+
+    const SAMPLE_RATE: u32 = 44_100;
+    pub(super) const CHANNELS: u16 = 2;
+
+    static LOST: AtomicBool = AtomicBool::new(false);
+
+    /// The default output. Opened without `cpal`, which cannot tell how much
+    /// sound is still on its way to the ear.
+    pub(crate) struct Stream {
+        _stream: AudioStream,
+        pub(super) mixer: Mixer,
+        pub(super) sample_rate: u32,
+        pub(super) format: SampleFormat,
+        /// Gives the DAC back once the stream is closed.
+        _claim: Option<Claim>,
+    }
+
+    struct Claim;
+
+    impl Drop for Claim {
+        fn drop(&mut self) {
+            usb_dac::release();
+        }
+    }
+
+    pub(super) fn stream_lost() -> bool {
+        LOST.load(Ordering::Acquire)
+    }
+
+    pub(super) fn open() -> Result<Stream, AudioError> {
+        open_as(SAMPLE_RATE, SampleFormat::F32, None)
+    }
+
+    /// The DAC alone, as close to the track's own `rate` as it can play.
+    pub(super) fn open_dac(rate: u32) -> Result<Stream, String> {
+        let DacFormat {
+            device,
+            sample_rate,
+            format,
+        } = usb_dac::claim(rate)?;
+        // Dropped after the stream, also when it does not open.
+        let claim = Claim;
+        let mut stream =
+            open_as(sample_rate, format, Some(device)).map_err(|e| format!("aaudio: {e}"))?;
+        stream._claim = Some(claim);
+        Ok(stream)
+    }
+
+    fn open_as(
+        sample_rate: u32,
+        format: SampleFormat,
+        device: Option<i32>,
+    ) -> Result<Stream, AudioError> {
+        LOST.store(false, Ordering::Release);
+        let (mixer, mut source) = rodio::mixer::mixer(CHANNELS, sample_rate);
+        let mut clock = StreamClock::new(sample_rate);
+        let mut builder = AudioStreamBuilder::new()?
+            .direction(AudioDirection::Output)
+            .channel_count(i32::from(CHANNELS))
+            .format(match format {
+                SampleFormat::I16 => AudioFormat::PCM_I16,
+                // The two from `AAudio.h` that the crate does not name (Android 12).
+                SampleFormat::I24 => AudioFormat::__Unknown(3),
+                SampleFormat::I32 => AudioFormat::__Unknown(4),
+                _ => AudioFormat::PCM_Float,
+            })
+            .sample_rate(sample_rate as i32);
+        if let Some(device) = device {
+            builder = builder.device_id(device);
+        }
+        let stream = builder
+            .data_callback(Box::new(move |stream, data, frames| {
+                let samples = frames.max(0) as usize * usize::from(CHANNELS);
+                heard::begin();
+                // SAFETY: AAudio hands over `frames` frames in the format above.
+                unsafe { fill(data.cast(), samples, format, &mut source) };
+                heard::end(clock.heard_at(stream, frames));
+                AudioCallbackResult::Continue
+            }))
+            .error_callback(Box::new(|_, e| {
+                log::warn!("audio stream error: {e}");
+                LOST.store(true, Ordering::Release);
+            }))
+            .open_stream()?;
+        stream.request_start()?;
+        Ok(Stream {
+            _stream: stream,
+            mixer,
+            sample_rate,
+            format,
+            _claim: None,
+        })
+    }
+
+    /// # Safety
+    /// `out` must hold `samples` samples of `format`.
+    unsafe fn fill(
+        out: *mut u8,
+        samples: usize,
+        format: SampleFormat,
+        source: &mut impl Iterator<Item = f32>,
+    ) {
+        let mut next = || source.next().unwrap_or(0.0);
+        // SAFETY: promised by the caller.
+        unsafe {
+            match format {
+                SampleFormat::I16 => std::slice::from_raw_parts_mut(out.cast::<i16>(), samples)
+                    .iter_mut()
+                    .for_each(|s| *s = usb_dac::to_int(next(), 16) as i16),
+                SampleFormat::I24 => std::slice::from_raw_parts_mut(out, samples * 3)
+                    .chunks_exact_mut(3)
+                    .for_each(|s| {
+                        s.copy_from_slice(&usb_dac::to_int(next(), 24).to_le_bytes()[..3])
+                    }),
+                SampleFormat::I32 => std::slice::from_raw_parts_mut(out.cast::<i32>(), samples)
+                    .iter_mut()
+                    .for_each(|s| *s = usb_dac::to_int(next(), 32)),
+                _ => std::slice::from_raw_parts_mut(out.cast::<f32>(), samples)
+                    .iter_mut()
+                    .for_each(|s| *s = next()),
+            }
+        }
+    }
+
+    /// Turns the stream's frame count into the time a frame is heard.
+    struct StreamClock {
+        sample_rate: u32,
+        origin: heard::Origin,
+        underruns: i32,
+    }
+
+    impl StreamClock {
+        fn new(sample_rate: u32) -> Self {
+            Self {
+                sample_rate,
+                origin: heard::Origin::new(),
+                underruns: 0,
+            }
+        }
+
+        /// When the last of the `frames` being written now will be heard.
+        fn heard_at(&mut self, stream: &AudioStream, frames: i32) -> i64 {
+            let rate = i64::from(self.sample_rate);
+            let ns = |frames: i64| frames * 1_000_000_000 / rate;
+            let underruns = stream.x_run_count();
+            if underruns != self.underruns {
+                self.underruns = underruns;
+                self.origin.restart();
+            }
+            let written = stream.frames_written();
+            if let Ok(t) = stream.timestamp(Clockid::Monotonic)
+                && t.time_nanoseconds > 0
+                && (1..=written).contains(&t.frame_position)
+            {
+                self.origin.add(t.time_nanoseconds - ns(t.frame_position));
+            }
+            let end = written + i64::from(frames);
+            match self.origin.value() {
+                Some(origin) => origin + ns(end),
+                // Not known right after the start: count what waits in the buffer.
+                None => heard::now_ns() + ns(end - stream.frames_read()),
+            }
         }
     }
 }
@@ -124,6 +338,15 @@ fn sample_format_label(fmt: SampleFormat) -> &'static str {
     }
 }
 
+/// Android routes audio itself, so there is only the default output.
+#[cfg(target_os = "android")]
+fn open_shared_stream(_wanted: Option<&str>) -> Result<(ActiveOutput, Option<String>), String> {
+    let stream = android::open().map_err(|e| e.to_string())?;
+    let name = crate::default_output_device_name();
+    Ok((ActiveOutput::Shared(stream), name))
+}
+
+#[cfg(not(target_os = "android"))]
 fn open_shared_stream(wanted: Option<&str>) -> Result<(ActiveOutput, Option<String>), String> {
     let host = rodio::cpal::default_host();
     if let Some(target) = wanted
@@ -197,7 +420,23 @@ pub(crate) fn open_output(
                     }
                 }
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "android")]
+            {
+                let (rate, _) = preferred_format.unwrap_or((44_100, 2));
+                match android::open_dac(rate) {
+                    Ok(stream) => {
+                        log::info!("USB DAC: {} Hz, {}", stream.sample_rate, stream.format);
+                        let name = crate::default_output_device_name();
+                        Ok((ActiveOutput::UsbDac(stream), name, None))
+                    }
+                    Err(reason) => {
+                        log::info!("no exclusive USB output: {reason}");
+                        let (shared, name) = open_shared_stream(wanted)?;
+                        Ok((shared, name, Some(reason)))
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "android")))]
             {
                 let _ = preferred_format;
                 let (shared, name) = open_shared_stream(wanted)?;

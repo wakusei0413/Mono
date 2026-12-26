@@ -321,8 +321,11 @@ macro_rules! forward {
     };
 }
 forward! {
+    install_plugin(new: plugins::Candidate);
+    set_plugin_enabled(id: &str, enabled: bool);
+    remove_plugin(id: &str);
+    restore_plugin(id: &str);
     verify_login(id: ProviderId, client: Arc<dyn MusicProvider>, expected: Option<String>);
-    set_primary(id: ProviderId);
     select_chart_provider(pid: ProviderId);
     select_chart(pid: ProviderId, chart_id: String);
     refresh_active_chart();
@@ -357,6 +360,7 @@ forward! {
     reset_lyric_offset();
     toggle_lyric_translation();
     toggle_lyric_romaji();
+    load_more_home();
     switch_feed(route: Route);
     navigate(route: Route);
     go_back();

@@ -84,20 +84,3 @@ impl LyricsLayout {
         }
     }
 }
-
-pub(super) fn has_lyric_content<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
-    lines.any(|line| {
-        let text = line.trim_matches(|c: char| c.is_whitespace() || "。.!！~～".contains(c));
-        if text.starts_with("纯音乐") || text.starts_with("純音樂") {
-            let label: String = text
-                .chars()
-                .filter(|c| !c.is_whitespace() && !matches!(c, ',' | '，'))
-                .collect();
-            return !matches!(
-                label.as_str(),
-                "纯音乐请欣赏" | "純音樂請欣賞" | "纯音乐" | "純音樂"
-            );
-        }
-        !text.is_empty()
-    })
-}

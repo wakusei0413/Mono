@@ -6,15 +6,22 @@ license.workspace = true
 publish.workspace = true
 description = "Mono shared core: domain models, provider abstraction, play queue, lyrics."
 
+[features]
+default = ["native"]
+# Files, database, FFmpeg and the play queue. Provider plugins (WebAssembly)
+# only need the models and the provider interface and build without it.
+native = ["dep:pinyin", "dep:rand", "dep:dirs", "dep:rusqlite"]
+
 [dependencies]
 anyhow.workspace = true
 rust-i18n.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 async-trait = "0.1"
-rand = "0.9"
-dirs.workspace = true
+pinyin = { version = "0.10", optional = true }
+rand = { version = "0.9", optional = true }
+dirs = { workspace = true, optional = true }
 log.workspace = true
 parking_lot.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, optional = true }
 

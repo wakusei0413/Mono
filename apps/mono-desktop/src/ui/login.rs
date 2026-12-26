@@ -97,10 +97,11 @@ pub struct LoginView {
 impl LoginView {
     fn new(
         state: Entity<AppState>,
-        provider_id: ProviderId,
+        client: Arc<dyn mono_core::MusicProvider>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let provider_id = client.id();
         let methods = state.read(cx).provider_caps(provider_id).login_methods;
         let method = methods
             .first()
@@ -109,7 +110,7 @@ impl LoginView {
         let mut this = Self {
             state,
             provider_id,
-            client: mono_runtime::online::client(provider_id).expect("online provider"),
+            client,
             methods,
             method,
             phase: Phase::Loading,
@@ -1236,6 +1237,10 @@ pub(crate) fn open_login_dialog(
     window: &mut Window,
     cx: &mut App,
 ) {
+    // None when the platform's plugin doesn't start, which is in the log.
+    let Some(client) = mono_runtime::online::client(provider_id) else {
+        return;
+    };
     let first = state
         .read(cx)
         .provider_caps(provider_id)
@@ -1252,7 +1257,7 @@ pub(crate) fn open_login_dialog(
         Some(LoginMethod::Password | LoginMethod::SmsCode) => sz(400.),
         _ => sz(360.),
     };
-    let view = cx.new(|cx| LoginView::new(state, provider_id, window, cx));
+    let view = cx.new(|cx| LoginView::new(state, client, window, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog.title(title.clone()).w(width).child(view.clone())
     });

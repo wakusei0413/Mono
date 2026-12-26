@@ -26,9 +26,8 @@ pub struct WebLogin {
 }
 
 pub fn web_login(provider: mono_core::ProviderId) -> Option<WebLogin> {
-    use mono_core::ProviderId;
-    match provider {
-        ProviderId::YouTubeMusic => Some(WebLogin {
+    match provider.key() {
+        "ytmusic" => Some(WebLogin {
             target_host: "music.youtube.com",
             cookie_uri: "https://music.youtube.com",
             required: &[
@@ -37,13 +36,13 @@ pub fn web_login(provider: mono_core::ProviderId) -> Option<WebLogin> {
             ],
             button: t!("webview.google").into_owned(),
         }),
-        ProviderId::Spotify => Some(WebLogin {
+        "spotify" => Some(WebLogin {
             target_host: "open.spotify.com",
             cookie_uri: "https://open.spotify.com",
             required: &[&["sp_dc"]],
             button: t!("webview.spotify").into_owned(),
         }),
-        ProviderId::AppleMusic => Some(WebLogin {
+        "applemusic" => Some(WebLogin {
             target_host: "music.apple.com",
             cookie_uri: "https://music.apple.com",
             required: &[&["media-user-token"]],
@@ -126,8 +125,7 @@ mod win {
         let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
             return;
         };
-        let cutoff = std::time::SystemTime::now()
-            .checked_sub(std::time::Duration::from_secs(3600));
+        let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(3600));
         for entry in entries.flatten() {
             let name = entry.file_name();
             if !name.to_string_lossy().starts_with("mono-web-login-") {

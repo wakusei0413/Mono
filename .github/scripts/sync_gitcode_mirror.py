@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mirror GitHub Releases and static Velopack feeds to AtomGit / GitCode.
+"""Mirror GitHub Releases and static update feeds to AtomGit / GitCode.
 
 Design constraints:
 - Uses only Python standard library (zero pip installs).
@@ -31,9 +31,9 @@ from typing import Any
 
 GITHUB_API = "https://api.github.com"
 GITCODE_API = "https://api.gitcode.com/api/v5"
-CHANNELS = ("win-x64-stable", "win-x64-nightly")
+CHANNELS = ("win-x64-stable", "win-x64-nightly", "android-arm64-stable", "android-arm64-nightly")
 USER_AGENT = "mono-gitcode-mirror-sync/1.0"
-PRUNABLE_SUFFIXES = (".nupkg", ".exe", ".zip", ".tar.gz")
+PRUNABLE_SUFFIXES = (".nupkg", ".exe", ".zip", ".tar.gz", ".apk")
 # Upload a few release assets concurrently: a single GitHub-runner connection to
 # GitCode is heavily throttled, while parallel streams finish a full release in
 # a fraction of the time. All assets are mirrored so GitCode release pages expose
@@ -468,7 +468,7 @@ def sync_feed_release(gc: GitCodeClient, channel: str, feed_bytes: bytes, dry_ru
         tag=tag,
         name=f"Mono Update Feed ({channel})",
         body_text=(
-            f"Auto-synced Velopack static feed for `{channel}`.\n\n"
+            f"Auto-synced static feed for `{channel}`.\n\n"
             f"Direct download: `https://gitcode.com/{gc.owner}/{gc.name}/releases/download/{tag}/{file_name}`"
         ),
         target_commitish="main",

@@ -1,0 +1,24 @@
+[package]
+name = "mono-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What a Mono platform plugin is written against: HTTP, time and the wire format shared with the host."
+
+[dependencies]
+mono-core = { path = "../mono-core", default-features = false }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+form_urlencoded = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+rust-i18n.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = "0.3"
+reqwest.workspace = true
+tokio.workspace = true

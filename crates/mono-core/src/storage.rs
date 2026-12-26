@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -40,7 +40,7 @@ pub fn remove(name: &str) {
 /// Atomically write `bytes` to `path` using a unique sibling temporary file and
 /// retrying transient rename collisions (common on Windows when antivirus or
 /// Windows Search briefly holds the destination file).
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -91,7 +91,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 // ------------------------------------------------ protected secret persistence
 
-#[derive(Serialize, Deserialize)]
+#[cfg(target_os = "windows")]
+#[derive(Serialize, serde::Deserialize)]
 struct DpapiEnvelope {
     mono_dpapi_v1: String,
 }

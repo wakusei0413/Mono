@@ -16,7 +16,8 @@ pub const TOKENS_JSON: &str = include_str!("../../../design/tokens.json");
 pub struct DesignTokens {
     pub schema_version: u32,
     pub brand: BrandTokens,
-    pub dark_surface: DarkSurfaceTokens,
+    pub dark_surface: SurfaceTokens,
+    pub light_surface: SurfaceTokens,
     pub radius: RadiusTokens,
     pub typography: TypographyTokens,
     pub motion: MotionTokens,
@@ -28,7 +29,7 @@ pub struct BrandTokens {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DarkSurfaceTokens {
+pub struct SurfaceTokens {
     pub canvas: String,
     pub chrome: String,
     pub elevated: String,
@@ -88,20 +89,22 @@ mod tests {
     fn shared_tokens_parse_and_have_valid_hex_colors() {
         let t = shared();
         assert_eq!(t.schema_version, 1);
-        for hex in [
-            &t.brand.accent,
-            &t.dark_surface.canvas,
-            &t.dark_surface.chrome,
-            &t.dark_surface.elevated,
-            &t.dark_surface.surface,
-            &t.dark_surface.surface_hover,
-            &t.dark_surface.surface_active,
-            &t.dark_surface.border,
-            &t.dark_surface.input_border,
-            &t.dark_surface.foreground,
-            &t.dark_surface.muted_foreground,
-        ] {
-            parse_hex_rgb(hex).unwrap_or_else(|e| panic!("{e}"));
+        parse_hex_rgb(&t.brand.accent).unwrap_or_else(|e| panic!("{e}"));
+        for surface in [&t.dark_surface, &t.light_surface] {
+            for hex in [
+                &surface.canvas,
+                &surface.chrome,
+                &surface.elevated,
+                &surface.surface,
+                &surface.surface_hover,
+                &surface.surface_active,
+                &surface.border,
+                &surface.input_border,
+                &surface.foreground,
+                &surface.muted_foreground,
+            ] {
+                parse_hex_rgb(hex).unwrap_or_else(|e| panic!("{e}"));
+            }
         }
         assert!(t.radius.control_px > 0.0);
         assert!(t.radius.cover_px > 0.0);

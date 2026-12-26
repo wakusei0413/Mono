@@ -5,8 +5,8 @@
 //! sibling `_uri`, …), so every parser here is lenient.
 
 use mono_core::{
-    Album, AlbumSummary, Artist, ArtistSummary, HomeSection, PlaylistSummary, ProviderId, Track,
-    TrackKey, UserProfile,
+    Album, AlbumSummary, Artist, ArtistSummary, HomeSection, PlaylistSummary, Track, TrackKey,
+    UserProfile,
 };
 use serde_json::Value;
 
@@ -98,7 +98,7 @@ pub fn track(v: &Value, uri: Option<&str>) -> Option<Track> {
         .unwrap_or(0);
     Some(Track {
         key: TrackKey {
-            provider: ProviderId::Spotify,
+            provider: crate::ID,
             id: id_of(uri).to_string(),
         },
         name,

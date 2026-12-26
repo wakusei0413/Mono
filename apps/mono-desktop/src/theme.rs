@@ -136,7 +136,6 @@ pub fn apply(t: &MonoTheme, window: Option<&mut Window>, cx: &mut App) {
         theme.button_primary_active = accent.darken(0.08);
         theme.button_primary_foreground = accent_fg;
         theme.primary_foreground = accent_fg;
-        theme.switch = accent;
     });
 }
 

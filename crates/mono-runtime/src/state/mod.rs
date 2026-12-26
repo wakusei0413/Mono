@@ -6,6 +6,7 @@ mod accounts;
 mod cache;
 mod charts;
 mod comments;
+mod home;
 mod imports;
 mod library;
 mod local;
@@ -13,7 +14,9 @@ mod lyrics;
 use crate::matching;
 mod navigation;
 mod playback;
+pub mod plugins;
 mod profiles;
+use profiles::Profiles;
 mod search;
 mod settings;
 mod stores;
@@ -21,6 +24,7 @@ mod stores;
 mod tests;
 mod types;
 
+pub use home::{HomeFeed, HomeItem};
 pub use types::*;
 
 use std::collections::BTreeMap;
@@ -87,10 +91,12 @@ pub struct AppState {
     catalog: Arc<crate::online::Catalog>,
     /// Local-First SQLite database shared across desktop and providers.
     db: Arc<Database>,
-    /// Implemented providers. Platforms in `ProviderId::ENABLED` that are
+    /// Implemented providers. Platforms in `ProviderId::all_enabled` that are
     /// missing here are shown as "coming soon" in settings.
     accounts: BTreeMap<ProviderId, Account>,
-    profiles: BTreeMap<ProviderId, profiles::Profiles>,
+    profiles: BTreeMap<ProviderId, Profiles>,
+    starting: plugins::Starting,
+    starts: u64,
     local: Arc<LocalProvider>,
     /// Disk LRU cache shared with the rodio engine.
     audio_cache: Arc<AudioCache>,
@@ -106,12 +112,14 @@ pub struct AppState {
     /// Actual online source and whether the original only offered a preview.
     pub current_substitute: Option<(ProviderId, bool)>,
 
-    pub home: Load<Vec<HomeSection>>,
+    /// Each platform's part of the home page, see [`AppState::home_feed`].
+    pub home: BTreeMap<ProviderId, Load<Vec<HomeSection>>>,
+    home_stream: home::HomeStream,
     /// Active platform shown in the Discover charts sidebar.
     pub chart_provider: ProviderId,
     /// Active tab on the search page.
     pub search_kind: SearchKind,
-    /// Active source on the search page (independent of `settings.primary`).
+    /// Active source on the search page (independent of [`AppState::primary`]).
     /// While `search_all` is on it is the primary platform, the first section.
     pub search_provider: ProviderId,
     /// The search page shows every searchable platform in its own section
@@ -247,82 +255,33 @@ impl AppState {
         let db = Database::shared();
         let mut accounts = BTreeMap::new();
         let mut profiles = BTreeMap::new();
-        for &id in ProviderId::ENABLED.iter() {
+        for id in crate::online::platforms() {
             if let Some(client) = Self::new_client(id) {
                 accounts.insert(id, Account::new(client));
             }
         }
         let local = Arc::new(LocalProvider::with_db(db.clone()));
         let local_provider: Arc<dyn MusicProvider> = local.clone();
-        accounts.insert(ProviderId::Local, Account::new(local_provider));
+        accounts.insert(ProviderId::LOCAL, Account::new(local_provider));
         for (id, account) in &mut accounts {
-            if !account.provider.capabilities().requires_login {
-                continue;
+            if let Some(list) = load_account(&db, *id, account) {
+                profiles.insert(*id, list);
             }
-            let list = match profiles::Profiles::load(*id, &db, &session_file(*id)) {
-                Ok(list) => list,
-                Err(e) => {
-                    let backup = profiles::Profiles::backup_corrupt(*id);
-                    log::warn!(
-                        "{}: unreadable account store ({e}); backed up to {:?} and reset to empty",
-                        id.key(),
-                        backup
-                    );
-                    profiles::Profiles::default()
-                }
-            };
-            if let Some((user, session)) = list.current() {
-                account.provider.import_session(session);
-                account.user = Some(user.clone());
-                if let Some(user) = db.load_account_profile(*id).filter(|u| u.id == user.id) {
-                    account.user = Some(user);
-                    if let Some(playlists) =
-                        db.load_collection::<Vec<PlaylistSummary>>(*id, "playlists")
-                    {
-                        account.playlists = playlists;
-                    }
-                    if let Some(liked) = db.load_collection::<Vec<String>>(*id, "liked") {
-                        account.liked = liked.into_iter().collect();
-                    }
-                    if let Some(albums) =
-                        db.load_collection::<Vec<AlbumSummary>>(*id, "saved_albums")
-                    {
-                        account.saved_albums = albums;
-                    }
-                    if let Some(artists) =
-                        db.load_collection::<Vec<ArtistSummary>>(*id, "followed_artists")
-                    {
-                        account.followed_artists = artists;
-                    }
-                }
-            } else if let Some(session) = storage::load_secret(&session_file(*id)) {
-                account.provider.import_session(&session);
-            }
-            profiles.insert(*id, list);
         }
 
         let mut settings: Settings = db.kv_get(SETTINGS_KV_KEY).unwrap_or_default();
         settings.theme = settings.theme.sanitized();
         settings.language.apply();
-        if !accounts
-            .get(&settings.primary)
-            .is_some_and(|a| a.provider.capabilities().has(Capability::Home))
-        {
-            settings.primary = ProviderId::NetEase;
-        }
-        let search_provider = settings.primary;
+        let lead = accounts::lead_platform(&accounts);
+        let search_provider = lead;
         let chart_provider = if accounts
-            .get(&settings.primary)
+            .get(&lead)
             .is_some_and(|a| a.provider.capabilities().has(Capability::Charts))
         {
-            settings.primary
+            lead
         } else {
-            ProviderId::NetEase
+            crate::online::default_platform()
         };
-        let cached_home = db
-            .load_collection::<Vec<HomeSection>>(settings.primary, "home")
-            .map(Load::Ready)
-            .unwrap_or(Load::Idle);
         let local_folders = local.folders();
         let local_track_count = local.track_count();
         let local_playlists = local.custom_playlists();
@@ -384,6 +343,7 @@ impl AppState {
                     let st = Status {
                         state: PlaybackState::Paused,
                         position: Duration::from_millis(pos_ms),
+                        measured_at: None,
                         duration: Duration::from_millis(dur_ms),
                         buffered: 0.0,
                         generation: 0,
@@ -419,6 +379,8 @@ impl AppState {
             db,
             accounts,
             profiles,
+            starting: Default::default(),
+            starts: 0,
             local,
             audio_cache,
             playback: PlaybackRuntime::new(
@@ -434,7 +396,8 @@ impl AppState {
             housekeeping: SessionHousekeeping::default(),
             current_takeover: None,
             current_substitute: None,
-            home: cached_home,
+            home: BTreeMap::new(),
+            home_stream: Default::default(),
             chart_provider,
             search_kind: SearchKind::Tracks,
             search_provider,
@@ -521,7 +484,7 @@ impl AppState {
         let dev_provider = std::env::var("MONO_DEV_PROVIDER")
             .ok()
             .and_then(|k| ProviderId::from_enabled_key(&k));
-        let primary = dev_provider.unwrap_or(self.settings.primary);
+        let primary = dev_provider.unwrap_or_else(|| self.primary());
         self.search_provider = primary;
         // A targeted platform searches only that platform.
         if dev_provider.is_some() {
@@ -626,10 +589,10 @@ impl AppState {
             self.restore_account(id, cx);
         }
         // Initialize local account immediately (no login required).
-        if let Some(a) = self.accounts.get_mut(&ProviderId::Local) {
+        if let Some(a) = self.accounts.get_mut(&ProviderId::LOCAL) {
             a.user = Some(UserProfile {
                 id: "local".into(),
-                nickname: ProviderId::Local.name().to_string(),
+                nickname: ProviderId::LOCAL.name().to_string(),
                 avatar_url: None,
             });
         }
@@ -658,11 +621,11 @@ impl AppState {
     /// buffers when entering background/tray mode. Evicted pages re-hydrate
     /// instantaneously from SQLite `page_cache` if revisited.
     pub fn trim_memory(&mut self) {
-        let keep_daily = (self.route == Route::Home).then(|| Route::Daily(self.primary()));
+        let keep_daily = self.shown_dailies();
         let active_route = self.route.clone();
         self.pages
             .entries
-            .retain(|r, _| *r == active_route || keep_daily.as_ref().is_some_and(|d| d == r));
+            .retain(|r, _| *r == active_route || keep_daily.contains(r));
         self.pages.entries.shrink_to_fit();
         self.pages
             .loaded_at
@@ -733,6 +696,45 @@ pub(super) fn sanitize_speed(speed: f32) -> f32 {
     }
 }
 
+/// Sign a fresh client in with the saved session and show the library as it was
+/// last seen. `None` for platforms without accounts.
+fn load_account(db: &Database, id: ProviderId, account: &mut Account) -> Option<Profiles> {
+    if !account.provider.capabilities().requires_login {
+        return None;
+    }
+    let list = Profiles::load(id, db, &session_file(id)).unwrap_or_else(|e| {
+        let backup = Profiles::backup_corrupt(id);
+        log::warn!(
+            "{}: unreadable account store ({e}); backed up to {backup:?} and reset to empty",
+            id.key(),
+        );
+        Profiles::default()
+    });
+    if let Some((user, session)) = list.current() {
+        account.provider.import_session(session);
+        account.user = Some(user.clone());
+        if let Some(user) = db.load_account_profile(id).filter(|u| u.id == user.id) {
+            account.user = Some(user);
+            if let Some(playlists) = db.load_collection::<Vec<PlaylistSummary>>(id, "playlists") {
+                account.playlists = playlists;
+            }
+            if let Some(liked) = db.load_collection::<Vec<String>>(id, "liked") {
+                account.liked = liked.into_iter().collect();
+            }
+            if let Some(albums) = db.load_collection::<Vec<AlbumSummary>>(id, "saved_albums") {
+                account.saved_albums = albums;
+            }
+            if let Some(artists) = db.load_collection::<Vec<ArtistSummary>>(id, "followed_artists")
+            {
+                account.followed_artists = artists;
+            }
+        }
+    } else if let Some(session) = storage::load_secret(&session_file(id)) {
+        account.provider.import_session(&session);
+    }
+    Some(list)
+}
+
 /// Preserve playback order and report whether the old position still applies.
 fn retain_enabled_sources(queue: &mut PlayQueue) -> bool {
     if queue.tracks().iter().all(|t| t.key.provider.enabled()) {
@@ -740,14 +742,21 @@ fn retain_enabled_sources(queue: &mut PlayQueue) -> bool {
     }
     let keep_current = queue.current().is_some_and(|t| t.key.provider.enabled());
     let mut tracks = Vec::new();
-    let indices: Vec<_> = queue.tracks().iter().map(|track| {
-        track.key.provider.enabled().then(|| {
-            tracks.push(track.clone());
-            tracks.len() - 1
+    let indices: Vec<_> = queue
+        .tracks()
+        .iter()
+        .map(|track| {
+            track.key.provider.enabled().then(|| {
+                tracks.push(track.clone());
+                tracks.len() - 1
+            })
         })
-    }).collect();
+        .collect();
     let cursor = queue.cursor().unwrap_or(0);
-    let before = queue.order()[..cursor].iter().filter(|&&i| indices[i].is_some()).count();
+    let before = queue.order()[..cursor]
+        .iter()
+        .filter(|&&i| indices[i].is_some())
+        .count();
     let order: Vec<_> = queue.order().iter().filter_map(|&i| indices[i]).collect();
     let next = (!order.is_empty()).then_some(if before < order.len() { before } else { 0 });
     *queue = PlayQueue::from_parts(tracks, order, next, queue.mode());

@@ -12,8 +12,14 @@ mod client;
 pub mod parse;
 rust_i18n::i18n!("locales", fallback = "en");
 
+/// The platform's key and its `plugin.json`.
+pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("bilibili");
+pub const MANIFEST: &str = include_str!("../plugin.json");
+mono_plugin::export_provider!(crate::BilibiliProvider::new(), "../plugin.json");
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
@@ -25,6 +31,7 @@ use mono_core::{
     ProviderId, QrImage, QrVariant, Quality, SearchKind, SearchPage, SearchResults, SessionHealth,
     StreamSource, Track, UserProfile, unsupported,
 };
+use mono_plugin::time::sleep;
 use parking_lot::Mutex;
 use rust_i18n::t;
 use serde::{Deserialize, Serialize};
@@ -46,7 +53,9 @@ const FAV_PAGE: u32 = 20;
 /// Upper bound for paged reads (folders, followings, 合集).
 const MAX_PAGES: u32 = 60;
 /// How many paged reads run at once.
-const PARALLEL: usize = 4;
+const PARALLEL: usize = 2;
+/// Short delay between paged request batches to avoid triggering risk control.
+const PAGE_PACE: Duration = Duration::from_millis(150);
 
 const LOGIN_METHODS: &[LoginMethod] = &[LoginMethod::Qr(QrVariant::App)];
 const FEATURES: Capabilities = Capabilities::of(&[
@@ -99,6 +108,8 @@ pub struct BilibiliProvider {
     videos: Mutex<HashMap<String, VideoInfo>>,
     /// `/x/player/wbi/v2` per `(bvid, cid)`: subtitles and chapters.
     player_info: Mutex<HashMap<(String, u64), Arc<Value>>>,
+    /// Cached creator display names keyed by `mid`.
+    creator_names: Mutex<HashMap<String, String>>,
     /// Pages already served by the personal station.
     feed_index: Mutex<u32>,
 }
@@ -117,6 +128,7 @@ impl BilibiliProvider {
             liked_folder: Mutex::new(None),
             videos: Mutex::new(HashMap::new()),
             player_info: Mutex::new(HashMap::new()),
+            creator_names: Mutex::new(HashMap::new()),
             feed_index: Mutex::new(0),
         }
     }
@@ -167,7 +179,12 @@ impl BilibiliProvider {
             .as_array()
             .into_iter()
             .flatten()
-            .map(|p| (u64_of(&p["cid"]), u64_of(&p["duration"]).saturating_mul(1000)))
+            .map(|p| {
+                (
+                    u64_of(&p["cid"]),
+                    u64_of(&p["duration"]).saturating_mul(1000),
+                )
+            })
             .collect();
         let info = VideoInfo {
             aid: u64_of(&data["aid"]),
@@ -350,6 +367,7 @@ impl BilibiliProvider {
         let mut medias = vec![first["data"]["medias"].clone()];
         let rest: Vec<u32> = (2..=pages).collect();
         for chunk in rest.chunks(PARALLEL) {
+            sleep(PAGE_PACE).await;
             for r in join_all(chunk.iter().map(|&pn| page(pn))).await {
                 medias.push(r?["data"]["medias"].clone());
             }
@@ -382,6 +400,7 @@ impl BilibiliProvider {
         let mut medias = vec![first["data"]["medias"].clone()];
         let rest: Vec<u32> = (2..=pages).collect();
         for chunk in rest.chunks(PARALLEL) {
+            sleep(PAGE_PACE).await;
             for r in join_all(chunk.iter().map(|&pn| page(pn))).await {
                 medias.push(r?["data"]["medias"].clone());
             }
@@ -441,8 +460,24 @@ impl BilibiliProvider {
         Ok((name, tracks))
     }
 
+    fn cache_creator_name(&self, mid: &str, name: &str) {
+        if mid.is_empty() || name.is_empty() {
+            return;
+        }
+        let mut cache = self.creator_names.lock();
+        if cache.len() > 64 {
+            cache.clear();
+            cache.shrink_to_fit();
+        }
+        cache.insert(mid.to_string(), name.to_string());
+    }
+
     async fn owner_name(&self, mid: &str) -> String {
-        self.client
+        if let Some(name) = self.creator_names.lock().get(mid).cloned() {
+            return name;
+        }
+        let name = self
+            .client
             .get(
                 &format!("{API}/x/web-interface/card"),
                 &[("mid", mid.to_string())],
@@ -450,7 +485,9 @@ impl BilibiliProvider {
             .await
             .ok()
             .and_then(|v| v["data"]["card"]["name"].as_str().map(str::to_string))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.cache_creator_name(mid, &name);
+        name
     }
 
     /// A creator's uploads, newest first. The space endpoint is guarded by
@@ -483,6 +520,7 @@ impl BilibiliProvider {
             Ok(v) => Ok(parse::videos(&v["data"]["list"]["vlist"])),
             Err(e) => {
                 log::info!("bilibili uploads via space failed ({e}), using series fallback");
+                sleep(Duration::from_millis(250)).await;
                 let v = self
                     .client
                     .get(
@@ -587,7 +625,7 @@ fn deadline_ms(url: &str) -> Option<u64> {
 #[async_trait]
 impl MusicProvider for BilibiliProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::Bilibili
+        crate::ID
     }
 
     fn capabilities(&self) -> ProviderCapabilities {
@@ -725,7 +763,7 @@ impl MusicProvider for BilibiliProvider {
         }
         let v = self
             .client
-            .get_raw(&format!("{API}/x/web-interface/nav"), &[])
+            .get(&format!("{API}/x/web-interface/nav"), &[])
             .await?;
         if !v["data"]["isLogin"].as_bool().unwrap_or(false) {
             return Err(self.client.health.expired("/x/web-interface/nav"));
@@ -786,6 +824,14 @@ impl MusicProvider for BilibiliProvider {
             return Err(e);
         }
         Ok(sections)
+    }
+
+    /// The recommendation feed, a new batch on every call.
+    async fn home_more(&self, _page: u32) -> Result<Vec<HomeSection>> {
+        Ok(vec![HomeSection::TrackGrid {
+            title: t!("home.recommended").into_owned(),
+            items: self.radio(None).await?,
+        }])
     }
 
     async fn charts(&self) -> Result<Vec<ChartSummary>> {
@@ -931,7 +977,7 @@ impl MusicProvider for BilibiliProvider {
     async fn hot_searches(&self) -> Result<Vec<String>> {
         let v = self
             .client
-            .get_raw("https://s.search.bilibili.com/main/hotword", &[])
+            .get_raw_retry("https://s.search.bilibili.com/main/hotword", &[])
             .await?;
         let words = v["list"]
             .as_array()
@@ -944,7 +990,7 @@ impl MusicProvider for BilibiliProvider {
     async fn search_suggestions(&self, keyword: &str) -> Result<Vec<String>> {
         let v = self
             .client
-            .get_raw(
+            .get_raw_retry(
                 "https://s.search.bilibili.com/main/suggest",
                 &[
                     ("term", keyword.to_string()),
@@ -1218,6 +1264,7 @@ impl MusicProvider for BilibiliProvider {
             .await?;
         let mut creator = parse::creator(&card["data"]["card"])
             .ok_or_else(|| anyhow!(t!("error.creator_missing").into_owned()))?;
+        self.cache_creator_name(id, &creator.name);
         creator.album_count = u64_of(&card["data"]["archive_count"]);
         let tracks = self.uploads_page(id, 1, 50).await?;
         Ok((creator, tracks))
@@ -1478,9 +1525,13 @@ impl MusicProvider for BilibiliProvider {
         let mut out = parse::creators(&first["data"]["list"]);
         let rest: Vec<u32> = (2..=pages).collect();
         for chunk in rest.chunks(PARALLEL) {
+            sleep(PAGE_PACE).await;
             for r in join_all(chunk.iter().map(|&pn| page(pn))).await {
                 out.extend(parse::creators(&r?["data"]["list"]));
             }
+        }
+        for creator in &out {
+            self.cache_creator_name(&creator.id, &creator.name);
         }
         Ok(out)
     }

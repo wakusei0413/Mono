@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::Events;
-use mono_core::{
-    AlbumSummary, Capability, HomeSection, ProviderId, SearchKind, Track, is_unsupported,
-};
+use mono_core::{AlbumSummary, ProviderId, SearchKind, Track, is_unsupported};
 use rust_i18n::t;
 
 use super::{
@@ -22,8 +20,8 @@ impl AppState {
         let primary = self.primary();
         let mut platforms = self.signed_in();
         platforms.sort_by_key(|(pid, _)| *pid != primary);
-        if let Some(local) = self.account(ProviderId::Local) {
-            platforms.push((ProviderId::Local, local));
+        if let Some(local) = self.account(ProviderId::LOCAL) {
+            platforms.push((ProviderId::LOCAL, local));
         }
         platforms
     }
@@ -37,13 +35,13 @@ impl AppState {
             .filter(|(pid, _)| self.provider_caps(*pid).has(feed.capability()))
             .filter_map(|(pid, a)| {
                 let route = match feed {
-                    Feed::Liked if pid == ProviderId::Local => (!a.liked.is_empty())
+                    Feed::Liked if pid == ProviderId::LOCAL => (!a.liked.is_empty())
                         .then(|| Route::Playlist(pid, mono_provider_local::LOCAL_LIKED_ID.into())),
                     Feed::Liked => a
                         .liked_playlist()
                         .map(|p| Route::Playlist(pid, p.id.clone())),
                     Feed::Daily => Some(Route::Daily(pid)),
-                    Feed::Radio if pid == ProviderId::Local => None,
+                    Feed::Radio if pid == ProviderId::LOCAL => None,
                     Feed::Radio => Some(Route::Radio(pid)),
                 };
                 route.map(|r| (pid, r))
@@ -247,7 +245,7 @@ impl AppState {
     }
 
     pub fn can_load_more_artist(&self, pid: ProviderId, id: &str) -> bool {
-        if pid != ProviderId::Bilibili {
+        if !pid.platform().is_some_and(|p| p.artist_pages) {
             return false;
         }
         let key = (pid, id.to_string());
@@ -375,50 +373,13 @@ impl AppState {
         }
     }
 
-    pub(super) fn load_home(&mut self, cx: &mut Events) {
-        let primary = self.primary();
-        let Some(p) = self.provider(primary) else {
-            return;
-        };
-        // The home hero shows today's daily picks as a cover deck.
-        if self.provider_caps(primary).has(Capability::Daily) {
-            self.ensure_loaded(&Route::Daily(primary), false, cx);
-        }
-        if !matches!(self.home, Load::Ready(_)) {
-            if let Some(cached) = self.db.load_collection::<Vec<HomeSection>>(primary, "home") {
-                self.home = Load::Ready(cached);
-            } else {
-                self.home = Load::Loading;
-            }
-        }
-        let had_home = matches!(self.home, Load::Ready(_));
-        self.account_io(
-            primary,
-            cx,
-            async move { p.home().await },
-            move |this, res, _| {
-                if this.primary() != primary {
-                    return;
-                }
-                match res {
-                    Ok(s) => {
-                        let _ = this.db.save_collection(primary, "home", &s);
-                        this.home = Load::Ready(s);
-                    }
-                    Err(_) if had_home && matches!(this.home, Load::Ready(_)) => {}
-                    Err(e) => {
-                        this.home = Load::Failed(e.to_string());
-                    }
-                }
-            },
-        );
-    }
-
     pub(super) fn ensure_loaded(&mut self, route: &Route, force: bool, cx: &mut Events) {
         match route {
             Route::Home => {
-                if force || matches!(self.home, Load::Idle | Load::Failed(_)) {
+                if force {
                     self.load_home(cx);
+                } else {
+                    self.ensure_home(cx);
                 }
                 return;
             }
@@ -567,7 +528,7 @@ impl AppState {
                 async move {
                     let pl = p.playlist(&id).await?;
                     let creator = pl.summary.creator.as_ref().map(|c| c.nickname.clone());
-                    let title = if pl.summary.is_liked && pid != ProviderId::Local {
+                    let title = if pl.summary.is_liked && pid != ProviderId::LOCAL {
                         PageTitle::Liked
                     } else {
                         PageTitle::Text(pl.summary.name)

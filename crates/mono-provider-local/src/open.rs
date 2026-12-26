@@ -238,13 +238,17 @@ mod tests {
 
         let fresh = provider();
         assert!(fresh.opened_source(opened[1].id()).is_none());
-        let Ok(PlaybackRoute::Stream(two)) =
-            fresh.stream(opened[1].id(), Quality::Lossless).await
+        let Ok(PlaybackRoute::Stream(two)) = fresh.stream(opened[1].id(), Quality::Lossless).await
         else {
             panic!("cue track must resolve");
         };
         assert_eq!(two.range_start_ms, Some(60_000));
         assert!(!fresh.lyrics(opened[2].id()).await.unwrap().is_empty());
-        assert!(fresh.stream("file:relative.mp3", Quality::Lossless).await.is_err());
+        assert!(
+            fresh
+                .stream("file:relative.mp3", Quality::Lossless)
+                .await
+                .is_err()
+        );
     }
 }

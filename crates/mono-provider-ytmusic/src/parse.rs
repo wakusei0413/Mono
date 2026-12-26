@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use mono_core::{
     Album, AlbumSummary, Artist, ArtistSummary, ChartSummary, Comment, HomeSection, Playlist,
-    PlaylistSummary, ProviderId, Track, TrackKey, UserProfile,
+    PlaylistSummary, Track, TrackKey, UserProfile,
 };
 use serde_json::Value;
 
@@ -383,7 +383,7 @@ pub fn parse_track_from_list_item(
 
     Some(Track {
         key: TrackKey {
-            provider: ProviderId::YouTubeMusic,
+            provider: crate::ID,
             id: video_id.to_string(),
         },
         name: title.trim().to_string(),
@@ -440,7 +440,7 @@ pub fn parse_track_from_two_row(item: &Value) -> Option<Track> {
 
     Some(Track {
         key: TrackKey {
-            provider: ProviderId::YouTubeMusic,
+            provider: crate::ID,
             id: video_id.to_string(),
         },
         name: title.trim().to_string(),
@@ -1638,7 +1638,7 @@ mod tests {
             ]
         });
         let t = parse_track_from_list_item(&item, None, None).unwrap();
-        assert_eq!(t.key.provider, ProviderId::YouTubeMusic);
+        assert_eq!(t.key.provider, crate::ID);
         assert_eq!(t.id(), "dQw4w9WgXcQ");
         assert_eq!(t.name, "晴天");
         assert_eq!(t.artists[0].name, "周杰伦");
