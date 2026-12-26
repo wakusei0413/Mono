@@ -351,16 +351,6 @@ impl MonoApp {
                     }),
             ))
             .child(control(
-                Button::new("plugins")
-                    .icon(lucide("puzzle"))
-                    .ghost()
-                    .selected(self.is_plugins_open())
-                    .tooltip(t!("plugins.title"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_plugins_window(cx);
-                    })),
-            ))
-            .child(control(
                 Button::new("settings")
                     .icon(IconName::Settings)
                     .ghost()

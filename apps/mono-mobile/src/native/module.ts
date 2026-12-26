@@ -91,6 +91,12 @@ export type CoreCommandMap = {
   setNightlyUpdates: [on: boolean];
   setAutoCheckUpdates: [on: boolean];
   setAutoDownloadUpdates: [on: boolean];
+  setPluginEnabled: [id: string, on: boolean];
+  removePlugin: [id: string, withData: boolean];
+  restorePlugin: [id: string];
+  findPlugin: [from: string, updateOf: string | null];
+  pluginSearchSeen: [];
+  installPlugin: [];
 };
 
 export type CoreCommandName = keyof CoreCommandMap;
@@ -125,6 +131,8 @@ declare class MonoNative extends NativeModule<{
   cacheSize(): Promise<number>;
   musicFolders(): Promise<{ path: string; songs: number }[]>;
   signIn(provider: string): void;
+  /** A copy of the file the user picks, or null. */
+  pickPlugin(): Promise<string | null>;
   /** Whether the platform's verification page was completed. */
   verify(url: string): Promise<boolean>;
 }
@@ -157,4 +165,5 @@ export const installUpdate = (path: string) => native.installUpdate(path);
 export const readCacheSize = () => native.cacheSize();
 export const readMusicFolders = () => native.musicFolders();
 export const openSignIn = (provider: string) => native.signIn(provider);
+export const pickPlugin = () => native.pickPlugin();
 export const openVerify = (url: string) => native.verify(url);

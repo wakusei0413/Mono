@@ -4,6 +4,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { ReducedMotionConfig, ReduceMotion } from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { PlayerOverlay } from './src/features/player';
+import { PluginsScreen } from './src/features/plugins';
 import { SettingsScreen } from './src/features/settings';
 import { useKeyboardInset, useKeyboardVisible } from './src/hooks/useKeyboard';
 import { announceUpdates } from './src/features/settings/updates';
@@ -19,6 +20,7 @@ export default function App() {
   const [fullSize, setFullSize] = useState<{ width: number; height: number } | null>(null);
   const [viewportHeight, setViewportHeight] = useState(0);
   const settings = useNavStore((state) => state.settings);
+  const plugins = useNavStore((state) => state.plugins);
   const motion = useMotion();
   const keyboardOpen = useKeyboardVisible();
   const keyboardInset = useKeyboardInset(viewportHeight, fullSize?.height ?? viewportHeight);
@@ -58,6 +60,7 @@ export default function App() {
             <Shell keyboardOpen={keyboardOpen} keyboardInset={keyboardInset} />
             {fullSize && <PlayerOverlay size={fullSize} keyboardOpen={keyboardOpen} keyboardInset={keyboardInset} />}
             {settings && <SettingsScreen />}
+            {plugins && <PluginsScreen />}
             <Layers />
             <Snackbar keyboardOpen={keyboardOpen} keyboardInset={keyboardInset} />
           </View>

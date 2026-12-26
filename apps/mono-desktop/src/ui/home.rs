@@ -334,7 +334,7 @@ impl MonoApp {
                 Button::new("home-plugins")
                     .icon(lucide("puzzle"))
                     .label(t!("home.manage_plugins"))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_plugins_window(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| this.open_plugins(cx))),
             )
             .into_any_element()
     }

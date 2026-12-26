@@ -112,7 +112,7 @@ function LoadedPlayer({
   const open = useSharedValue(0);
   /** 0 is the cover, 1 the lyrics. */
   const page = useSharedValue(0);
-  const settingsOpen = useNavStore((s) => s.settings);
+  const settingsOpen = useNavStore((s) => s.settings || s.plugins);
   const motion = useMotion();
   const effects = useVisualEffects();
   const [target, setTarget] = useState(0);

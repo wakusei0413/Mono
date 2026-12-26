@@ -252,6 +252,26 @@ export function Toggle({
   );
 }
 
+/** A switch on its own, for rows that do something else when tapped. */
+export function Switch({ label, on, disabled, onChange }: { label: string; on: boolean; disabled?: boolean; onChange: (on: boolean) => void }) {
+  const theme = useTheme();
+  return (
+    <Pressable
+      onPress={() => onChange(!on)}
+      disabled={disabled}
+      hitSlop={10}
+      accessibilityRole="switch"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: on, disabled }}
+      style={{ opacity: disabled ? 0.4 : 1 }}
+    >
+      <View pointerEvents="none">
+        <NativeSwitch style={{ width: 52, height: 32 }} dark={theme.dark} on={on} icon={svgOf('check')} />
+      </View>
+    </Pressable>
+  );
+}
+
 export function Spinner({ size = 32, style }: { size?: number; style?: StyleProp<ViewStyle> }) {
   const dark = useTheme().dark;
   return (

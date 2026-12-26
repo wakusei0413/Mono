@@ -21,6 +21,10 @@ tokio.workspace = true
 # 48 is the long-term support release (maintained until August 2028).
 wasmtime = { version = "48.0.12", default-features = false, features = ["std", "anyhow", "runtime", "cranelift", "parallel-compilation", "pulley"] }
 
+[build-dependencies]
+serde_json.workspace = true
+sha2 = "0.10"
+
 [dev-dependencies]
 mono-provider-bilibili.workspace = true
 mono-provider-netease.workspace = true

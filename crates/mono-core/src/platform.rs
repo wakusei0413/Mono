@@ -157,7 +157,7 @@ const fn valid(key: &str) -> bool {
     !bytes.is_empty() && bytes.len() <= 32
 }
 
-fn localized(texts: &'static BTreeMap<String, String>) -> Option<&'static str> {
+fn localized(texts: &BTreeMap<String, String>) -> Option<&str> {
     texts
         .get(&*rust_i18n::locale())
         .or_else(|| texts.get("en"))
@@ -241,6 +241,14 @@ pub struct Platform {
 }
 
 impl Platform {
+    pub fn localized_name(&self) -> &str {
+        localized(&self.name).unwrap_or(&self.id)
+    }
+
+    pub fn localized_description(&self) -> &str {
+        localized(&self.description).unwrap_or_default()
+    }
+
     pub fn like_key<'a>(&self, track_id: &'a str) -> &'a str {
         self.like_key_until
             .as_deref()

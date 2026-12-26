@@ -1,8 +1,8 @@
-//! The bundled plugins whose sessions are plain JSON, against the same code
+//! The preinstalled plugins whose sessions are plain JSON, against the same code
 //! built natively.
 
 use mono_core::{MusicProvider, SearchKind};
-use mono_plugin_host::{Mode, Plugin, PluginProvider, bundled};
+use mono_plugin_host::{Mode, Packages, Plugin, PluginProvider};
 use mono_provider_applemusic::AppleMusicProvider;
 use mono_provider_qqmusic::QqMusicProvider;
 use mono_provider_ytmusic::YouTubeMusicProvider;
@@ -32,17 +32,29 @@ fn compare(wasm: &[u8], native: &dyn MusicProvider, session: &str) {
 
 #[test]
 fn qqmusic_matches_native() {
-    compare(bundled::QQMUSIC, &QqMusicProvider::new(), QQ);
+    compare(
+        &Packages::built().wasm("qqmusic").unwrap(),
+        &QqMusicProvider::new(),
+        QQ,
+    );
 }
 
 #[test]
 fn ytmusic_matches_native() {
-    compare(bundled::YTMUSIC, &YouTubeMusicProvider::new(), YT);
+    compare(
+        &Packages::built().wasm("ytmusic").unwrap(),
+        &YouTubeMusicProvider::new(),
+        YT,
+    );
 }
 
 #[test]
 fn applemusic_matches_native() {
-    compare(bundled::APPLEMUSIC, &AppleMusicProvider::new(), APPLE);
+    compare(
+        &Packages::built().wasm("applemusic").unwrap(),
+        &AppleMusicProvider::new(),
+        APPLE,
+    );
 }
 
 async fn finds_songs(wasm: &[u8]) {
@@ -53,17 +65,17 @@ async fn finds_songs(wasm: &[u8]) {
 #[tokio::test]
 #[ignore = "needs the network"]
 async fn qqmusic_finds_songs() {
-    finds_songs(bundled::QQMUSIC).await;
+    finds_songs(&Packages::built().wasm("qqmusic").unwrap()).await;
 }
 
 #[tokio::test]
 #[ignore = "needs the network"]
 async fn ytmusic_finds_songs() {
-    finds_songs(bundled::YTMUSIC).await;
+    finds_songs(&Packages::built().wasm("ytmusic").unwrap()).await;
 }
 
 #[tokio::test]
 #[ignore = "needs the network"]
 async fn applemusic_finds_songs() {
-    finds_songs(bundled::APPLEMUSIC).await;
+    finds_songs(&Packages::built().wasm("applemusic").unwrap()).await;
 }

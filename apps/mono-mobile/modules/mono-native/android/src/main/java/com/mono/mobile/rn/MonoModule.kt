@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.text.format.Formatter
@@ -44,6 +45,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+import java.io.File
+import java.io.IOException
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -66,6 +69,9 @@ class MonoModule : Module() {
 
     /** Waits for the platform's verification page to be completed. */
     private var verifying: Promise? = null
+
+    /** Waits for a plugin file to be picked. */
+    private var picking: Promise? = null
 
     private val context: Context get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
 
@@ -144,10 +150,29 @@ class MonoModule : Module() {
             screen(ScreenActivity.VERIFY, url, VERIFIED)
         }
 
-        OnActivityResult { _, (code, result, _) ->
-            if (code != VERIFIED) return@OnActivityResult
-            verifying?.resolve(result == Activity.RESULT_OK)
-            verifying = null
+        // A copy of the file the user picks, for the core to read; null when they don't.
+        AsyncFunction("pickPlugin") { promise: Promise ->
+            val activity = appContext.currentActivity ?: throw Exceptions.MissingActivity()
+            // Android has no type for plugins.
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            activity.startActivityForResult(intent, PLUGIN_FILE)
+            picking?.resolve(null)
+            picking = promise
+        }
+
+        OnActivityResult { _, (code, result, data) ->
+            when (code) {
+                VERIFIED -> {
+                    verifying?.resolve(result == Activity.RESULT_OK)
+                    verifying = null
+                }
+                PLUGIN_FILE -> {
+                    val promise = picking ?: return@OnActivityResult
+                    picking = null
+                    val file = data?.data?.takeIf { result == Activity.RESULT_OK }
+                    if (file == null) promise.resolve(null) else scope.launch(Dispatchers.IO) { copyPlugin(file, promise) }
+                }
+            }
         }
 
         OnActivityEntersForeground {
@@ -165,6 +190,8 @@ class MonoModule : Module() {
             controller = null
             verifying?.resolve(false)
             verifying = null
+            picking?.resolve(null)
+            picking = null
             scope.cancel()
         }
 
@@ -284,6 +311,30 @@ class MonoModule : Module() {
         }
     }
 
+    private fun copyPlugin(from: Uri, promise: Promise) {
+        val copy = File(context.cacheDir, "picked.monoplugin")
+        try {
+            val input = context.contentResolver.openInputStream(from) ?: throw IOException("the file cannot be opened")
+            // The core refuses larger ones, so there is no need for all of those.
+            input.use { source ->
+                copy.outputStream().use { target ->
+                    val buffer = ByteArray(1 shl 16)
+                    var copied = 0
+                    while (copied <= LARGEST_PLUGIN) {
+                        val count = source.read(buffer)
+                        if (count < 0) break
+                        target.write(buffer, 0, count)
+                        copied += count
+                    }
+                }
+            }
+            promise.resolve(copy.path)
+        } catch (e: Exception) {
+            // Other apps provide the file, with errors of their own.
+            promise.reject("ERR_PLUGIN_FILE", e.message, e)
+        }
+    }
+
     private fun ensureStarted(): MonoPlayer {
         Mono.start(context)
         look()
@@ -343,6 +394,7 @@ class MonoModule : Module() {
         // Unknown while they load.
         "hasLyrics" to mono.lyrics.map { if (it.status == LoadStatus.Loading) null else it.lines.isNotEmpty() },
         "update" to mono.update.map(::plain),
+        "plugins" to mono.plugins.map(::plain),
         "look" to look,
     )
 
@@ -429,11 +481,21 @@ class MonoModule : Module() {
             "setNightlyUpdates" -> core.setNightlyUpdates(args[0] as Boolean)
             "setAutoCheckUpdates" -> core.setAutoCheckUpdates(args[0] as Boolean)
             "setAutoDownloadUpdates" -> core.setAutoDownloadUpdates(args[0] as Boolean)
+            "setPluginEnabled" -> core.setPluginEnabled(text(0), args[1] as Boolean)
+            "removePlugin" -> core.removePlugin(text(0), args[1] as Boolean)
+            "restorePlugin" -> core.restorePlugin(text(0))
+            "findPlugin" -> core.findPlugin(text(0), args.getOrNull(1) as String?)
+            "pluginSearchSeen" -> core.pluginSearchSeen()
+            "installPlugin" -> core.installPlugin()
             else -> throw IllegalArgumentException("Unknown command $name")
         }
     }
 
     private companion object {
         const val VERIFIED = 0x4d6f
+        const val PLUGIN_FILE = 0x4d70
+
+        /** `MAX_SIZE` of crates/mono-plugin-host. */
+        const val LARGEST_PLUGIN = 32 shl 20
     }
 }

@@ -15,7 +15,7 @@ mod scanner;
 mod store;
 mod tag_edit;
 pub use tag_edit::TagPatch;
-mod watcher;
+pub mod watcher;
 rust_i18n::i18n!("locales", fallback = "en");
 
 use rust_i18n::t;

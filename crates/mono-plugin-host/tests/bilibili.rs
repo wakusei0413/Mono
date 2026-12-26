@@ -1,14 +1,17 @@
-//! The bundled Bilibili plugin against the same code built natively, in both
+//! The preinstalled Bilibili plugin against the same code built natively, in both
 //! ways of running it. No network.
 
 use mono_core::{LoginMethod, MusicProvider, QrVariant, SearchKind};
-use mono_plugin_host::{Mode, Plugin, PluginProvider, bundled};
+use mono_plugin_host::{Mode, Packages, Plugin, PluginProvider};
 use mono_provider_bilibili::BilibiliProvider;
 
 const SESSION: &str = r#"{"cookies":{"SESSDATA":"a%2Cb","bili_jct":"csrf","DedeUserID":"1","buvid3":"x"},"liked_folder":7}"#;
 
 fn load(mode: Mode) -> PluginProvider {
-    PluginProvider::new(Plugin::load(bundled::BILIBILI, mode, None).unwrap()).unwrap()
+    PluginProvider::new(
+        Plugin::load(&Packages::built().wasm("bilibili").unwrap(), mode, None).unwrap(),
+    )
+    .unwrap()
 }
 
 fn same_as_native(mode: Mode) {
@@ -83,13 +86,23 @@ fn the_compiled_code_is_kept() {
     let dir = std::env::temp_dir().join(format!("mono-plugin-test-{}", std::process::id()));
     let files = || std::fs::read_dir(&dir).unwrap().count();
     for _ in 0..2 {
-        Plugin::load(bundled::BILIBILI, Mode::Interpreted, Some(&dir)).unwrap();
+        Plugin::load(
+            &Packages::built().wasm("bilibili").unwrap(),
+            Mode::Interpreted,
+            Some(&dir),
+        )
+        .unwrap();
         assert_eq!(files(), 1);
     }
     // A damaged file is replaced.
     let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
     std::fs::write(file.path(), b"damaged").unwrap();
-    Plugin::load(bundled::BILIBILI, Mode::Interpreted, Some(&dir)).unwrap();
+    Plugin::load(
+        &Packages::built().wasm("bilibili").unwrap(),
+        Mode::Interpreted,
+        Some(&dir),
+    )
+    .unwrap();
     assert!(file.metadata().unwrap().len() > 1000 || files() == 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }

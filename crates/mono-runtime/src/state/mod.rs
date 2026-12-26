@@ -211,6 +211,9 @@ impl AppState {
             if self.local.take_watch_dirty() && !self.local_scanning {
                 self.rescan_local(cx);
             }
+            if self.housekeeping.plugin_folder.take_ready() {
+                self.sync_plugins(cx);
+            }
         }
         if self.housekeeping.last_check.elapsed() >= SESSION_CHECK_INTERVAL {
             self.housekeeping.last_check = Instant::now();

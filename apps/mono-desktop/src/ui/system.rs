@@ -3,6 +3,8 @@ use std::rc::Rc;
 
 use gpui_kit::*;
 
+use super::settings::SettingsWindow;
+
 #[cfg(windows)]
 use super::touchpad;
 
@@ -30,10 +32,10 @@ pub(super) struct SystemIntegration {
     pub(super) initial_show_pending: bool,
     /// Open standalone Settings window, if any (single-instance).
     pub(super) settings_window: Rc<Cell<Option<AnyWindowHandle>>>,
+    /// The view in that window, to turn to one of its pages.
+    pub(super) settings_view: Option<WeakEntity<SettingsWindow>>,
     /// Open standalone Accounts window, if any (single-instance).
     pub(super) accounts_window: Rc<Cell<Option<AnyWindowHandle>>>,
-    /// Open standalone plugin manager, if any (single-instance).
-    pub(super) plugins_window: Rc<Cell<Option<AnyWindowHandle>>>,
     pub(super) _system_poll: Task<()>,
 }
 

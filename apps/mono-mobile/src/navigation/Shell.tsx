@@ -48,7 +48,7 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
   const ahead = useTabsAhead();
   const stacks = useNavStore((s) => s.stacks);
   const route = useNavStore(routeOf);
-  const covered = useNavStore((s) => s.settings);
+  const covered = useNavStore((s) => s.settings || s.plugins);
 
   useEffect(() => {
     if (route) core.open(route);

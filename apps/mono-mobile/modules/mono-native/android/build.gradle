@@ -18,6 +18,7 @@ def repo = file('../../../../..').canonicalFile
 def cargoTarget = System.getenv('CARGO_TARGET_DIR') ? file(System.getenv('CARGO_TARGET_DIR')) : new File(repo, 'target')
 def rustLibs = layout.buildDirectory.dir('rust/jniLibs').get().asFile
 def rustBindings = layout.buildDirectory.dir('rust/kotlin').get().asFile
+def pluginAssets = layout.buildDirectory.dir('rust/assets').get().asFile
 def rustNdk = '28.2.13676358'
 
 android {
@@ -31,7 +32,7 @@ android {
   sourceSets {
     main {
       java.srcDirs += [rustBindings]
-      assets.srcDirs += [new File(repo, 'design')]
+      assets.srcDirs += [new File(repo, 'design'), pluginAssets]
       jniLibs.srcDirs += [rustLibs]
     }
   }
@@ -72,4 +73,11 @@ def generateBindings = tasks.register('generateBindings', Exec) {
   commandLine 'cargo', 'run', '-q', '-p', 'mono-bindgen', '--', 'generate', '--library', library.path, '--language', 'kotlin', '--no-format', '--out-dir', rustBindings.path
 }
 
-tasks.named('preBuild') { dependsOn generateBindings }
+def packPlugins = tasks.register('packPlugins', Sync) {
+  description = 'Take along the plugins that come with the app (crates/mono-plugin-host/build.rs).'
+  dependsOn buildRust
+  from new File(cargoTarget, 'aarch64-linux-android/android/plugins')
+  into new File(pluginAssets, 'plugins')
+}
+
+tasks.named('preBuild') { dependsOn generateBindings, packPlugins }

@@ -302,12 +302,22 @@ impl AppState {
         cx.notify();
     }
 
+    /// Forget what belongs to an account, also what is cached of it.
     pub(super) fn reset_library(&mut self, id: ProviderId, cx: &mut Events) {
-        self.home.remove(&id);
-        self.home_stream.reset();
+        self.clear_library_cache(id);
+        self.close_library(id, cx);
+    }
+
+    pub(super) fn clear_library_cache(&self, id: ProviderId) {
         if let Err(e) = self.db.clear_provider_cache(id) {
             log::warn!("clear provider cache failed for {}: {e}", id.key());
         }
+    }
+
+    /// Take an account's library off the screen; what is cached stays.
+    pub(super) fn close_library(&mut self, id: ProviderId, cx: &mut Events) {
+        self.home.remove(&id);
+        self.home_stream.reset();
         self.pages.entries.clear();
         // Leave pages that belong to the signed-out account.
         let stale = |r: &Route| {

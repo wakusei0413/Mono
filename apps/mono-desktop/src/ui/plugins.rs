@@ -1,27 +1,29 @@
-//! The plugin manager, a window of its own: add, update, switch and delete
+//! The plugin manager, a page of the settings: add, update, switch and delete
 //! plugins. It lists plugins by what they are for and knows nothing else about
 //! the kinds, so a new kind only needs a heading here.
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::ProviderId;
-use mono_runtime::state::plugins::{Candidate, Plugin, PluginKind, PluginOrigin, fetch_plugin};
+use mono_runtime::state::plugins::{
+    Candidate, Manifest, Plugin, PluginKind, PluginOrigin, fetch_plugin, plugins_folder,
+};
 use rust_i18n::t;
 
-use crate::state::{AppEvent, AppState};
+use crate::state::AppState;
 
-use super::ClosePlugins;
-use super::widgets::{lucide, mono_logo, provider_icon, sz};
+use super::settings::{rows_card, section_group};
+use super::widgets::{lucide, provider_icon, sz};
 
 const KINDS: [PluginKind; 2] = [PluginKind::Provider, PluginKind::Unknown];
 
@@ -36,59 +38,20 @@ fn plugin_name(id: &str) -> String {
     ProviderId::from_key(id).map_or_else(|| id.into(), |id| id.name().into_owned())
 }
 
-pub(super) struct PluginsWindow {
+pub(super) struct PluginsPanel {
     state: Entity<AppState>,
-    image_cache: Entity<crate::image_cache::LruImageCache>,
-    focus: FocusHandle,
-    smooth_scroll: crate::smooth_scroll::SmoothScroll,
     /// A plugin is being downloaded or tried out.
     fetching: bool,
-    _touch: Option<crate::touch::WindowsTouch>,
-    _subscriptions: Vec<Subscription>,
+    _subscription: Subscription,
 }
 
-impl PluginsWindow {
-    pub(super) fn new(
-        state: Entity<AppState>,
-        image_cache: Entity<crate::image_cache::LruImageCache>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        window.set_window_title(&format!("{} - Mono", t!("plugins.title")));
-        window.on_window_should_close(cx, |window, _| {
-            window.remove_window();
-            false
-        });
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        let subscriptions = vec![
-            cx.observe_in(&state, window, |_, _, _, cx| cx.notify()),
-            cx.subscribe_in(
-                &state,
-                window,
-                |_, _, event: &AppEvent, window, cx| match event {
-                    AppEvent::Notify(msg) if window.is_window_active() => {
-                        window.push_notification(Notification::new().message(msg.clone()), cx);
-                    }
-                    AppEvent::Error(msg) if window.is_window_active() => {
-                        window.push_notification(Notification::error(msg.clone()), cx);
-                    }
-                    AppEvent::LanguageChanged => {
-                        window.set_window_title(&format!("{} - Mono", t!("plugins.title")));
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            ),
-        ];
+impl PluginsPanel {
+    pub(super) fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&state, |_, _, cx| cx.notify());
         Self {
             state,
-            image_cache,
-            focus,
-            smooth_scroll: Default::default(),
             fetching: false,
-            _touch: crate::touch::WindowsTouch::install(window, cx),
-            _subscriptions: subscriptions,
+            _subscription: subscription,
         }
     }
 
@@ -112,7 +75,8 @@ impl PluginsWindow {
     }
 
     fn ask_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("https://…/plugin.wasm"));
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://…/plugin.monoplugin"));
         let focus = input.clone();
         let this = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -228,11 +192,8 @@ impl PluginsWindow {
             Some(old) => format!("{} → {}", old.manifest.version, manifest.version),
             None => manifest.version.clone(),
         };
-        let locale = rust_i18n::locale();
-        let texts = &manifest.platform.name;
-        let name = texts.get(&*locale).or_else(|| texts.get("en"));
-        let title = t!("plugins.install_title", name = name.unwrap_or(id)).into_owned();
-        let takes_over = ProviderId::from_key(id).is_some_and(|id| !s.profiles(id).is_empty());
+        let title = t!("plugins.install_title", name = new.name()).into_owned();
+        let takes_over = ProviderId::from_key(id).is_some_and(|id| s.has_saved_accounts(id));
         let hosts = manifest.hosts.join("\n");
         let from = new.source.clone();
         window.open_alert_dialog(cx, move |alert, _, cx| {
@@ -290,16 +251,32 @@ impl PluginsWindow {
 
     fn confirm_remove(&self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
+        let with_data = std::rc::Rc::new(std::cell::Cell::new(false));
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (state, id) = (state.clone(), id.clone());
+            let (chosen, with_data) = (with_data.clone(), with_data.clone());
             alert
                 .title(t!("plugins.remove_title", name = plugin_name(&id)).into_owned())
-                .description(t!("plugins.remove_hint"))
+                .description(
+                    v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(t!("plugins.remove_hint").into_owned())
+                        .child(
+                            Checkbox::new("remove-data")
+                                .label(t!("plugins.remove_data").into_owned())
+                                .checked(chosen.get())
+                                .on_change(move |on, window, _| {
+                                    chosen.set(*on);
+                                    window.refresh();
+                                }),
+                        ),
+                )
                 .confirm()
                 .ok_text(t!("plugins.remove"))
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
-                    state.update(cx, |s, cx| s.remove_plugin(&id, cx));
+                    state.update(cx, |s, cx| s.remove_plugin(&id, with_data.get(), cx));
                     true
                 })
         });
@@ -309,52 +286,67 @@ impl PluginsWindow {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let id = plugin.id().to_string();
-        let platform = ProviderId::from_key(&id);
         let starting = self.state.read(cx).is_starting(&id);
         let on = plugin.active();
         let origin = match plugin.origin {
-            PluginOrigin::Bundled => t!("plugins.origin_bundled"),
-            PluginOrigin::Installed => t!("plugins.origin_installed"),
-            PluginOrigin::Development => t!("plugins.origin_development"),
+            PluginOrigin::Preinstalled => None,
+            PluginOrigin::Installed => Some(t!("plugins.origin_installed")),
+            PluginOrigin::Development => Some(t!("plugins.origin_development")),
         };
         let state = self.state.clone();
 
-        let controls = if plugin.removed {
-            let id = id.clone();
-            Button::new(SharedString::from(format!("restore-{id}")))
-                .small()
-                .outline()
-                .icon(lucide("plus"))
-                .label(t!("plugins.add_back"))
-                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.restore_plugin(&id, cx)))
-                .into_any_element()
-        } else {
-            let toggled = id.clone();
-            h_flex()
-                .gap_2()
-                .items_center()
-                .when(starting, |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(t!("plugins.starting")),
-                    )
-                })
-                .child(
-                    Switch::new(SharedString::from(format!("enable-{id}")))
-                        .checked(on)
-                        .disabled(!plugin.supported())
-                        .accessibility_label(plugin_name(&id))
-                        .on_click(move |on, _, cx| {
-                            let on = *on;
-                            state.update(cx, |s, cx| s.set_plugin_enabled(&toggled, on, cx))
-                        }),
+        let toggled = id.clone();
+        let controls = h_flex()
+            .gap_2()
+            .items_center()
+            .when(starting, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(t!("plugins.starting")),
                 )
-                .child(self.render_menu(plugin, cx))
-                .into_any_element()
-        };
+            })
+            .child(
+                Switch::new(SharedString::from(format!("enable-{id}")))
+                    .checked(on)
+                    .disabled(!plugin.supported())
+                    .accessibility_label(plugin_name(&id))
+                    .on_click(move |on, _, cx| {
+                        let on = *on;
+                        state.update(cx, |s, cx| s.set_plugin_enabled(&toggled, on, cx))
+                    }),
+            )
+            .child(self.render_menu(plugin, cx));
 
+        let (manifest, tag) = (&plugin.manifest, origin.map(|o| o.into_owned()));
+        self.render_row(manifest, on, tag, controls, cx)
+    }
+
+    /// A plugin that comes with the app and isn't installed.
+    fn render_available(&self, manifest: &Manifest, cx: &mut Context<Self>) -> AnyElement {
+        let id = manifest.platform.id.clone();
+        let state = self.state.clone();
+        let add = Button::new(SharedString::from(format!("add-{id}")))
+            .small()
+            .outline()
+            .icon(lucide("plus"))
+            .label(t!("plugins.install"))
+            .on_click(move |_, _, cx| state.update(cx, |s, cx| s.restore_plugin(&id, cx)));
+        self.render_row(manifest, false, None, add, cx)
+    }
+
+    fn render_row(
+        &self,
+        manifest: &Manifest,
+        on: bool,
+        tag: Option<String>,
+        controls: impl IntoElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let id = &manifest.platform.id;
+        let platform = ProviderId::from_key(id);
         h_flex()
             .w_full()
             .min_w_0()
@@ -390,15 +382,15 @@ impl PluginsWindow {
                             .gap_2()
                             .min_w_0()
                             .items_center()
-                            .child(div().truncate().font_medium().child(plugin_name(&id)))
+                            .child(div().truncate().font_medium().child(plugin_name(id)))
                             .child(
                                 div()
                                     .flex_none()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child(plugin.manifest.version.clone()),
+                                    .child(manifest.version.clone()),
                             )
-                            .child(Tag::secondary().small().child(origin.into_owned())),
+                            .children(tag.map(|tag| Tag::secondary().small().child(tag))),
                     )
                     .child(div().truncate().text_xs().text_color(muted).child(
                         platform.map_or_else(String::new, |id| id.description().into_owned()),
@@ -448,16 +440,15 @@ impl PluginsWindow {
                 {
                     let (this, id) = (this.clone(), id.clone());
                     menu = menu.item(
-                        PopupMenuItem::new(t!("plugins.use_bundled", version = version)).on_click(
-                            move |_, _, cx| {
+                        PopupMenuItem::new(t!("plugins.use_preinstalled", version = version))
+                            .on_click(move |_, _, cx| {
                                 let _ = this.update(cx, |this, cx| {
                                     this.state.update(cx, |s, cx| s.restore_plugin(&id, cx))
                                 });
-                            },
-                        ),
+                            }),
                     );
                 }
-                if plugin.origin != PluginOrigin::Development {
+                if plugin.removable() {
                     let this = this.clone();
                     menu = menu.item(
                         PopupMenuItem::new(t!("plugins.remove"))
@@ -473,63 +464,12 @@ impl PluginsWindow {
             })
     }
 
-    fn render_group(
-        &self,
-        title: String,
-        plugins: Vec<&Plugin>,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if plugins.is_empty() {
-            return None;
-        }
-        let rows: Vec<_> = plugins.iter().map(|p| self.render_plugin(p, cx)).collect();
-        let theme = cx.theme();
-        let border = theme.border;
-        let card = v_flex()
-            .w_full()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(border)
-            .overflow_hidden()
-            .children(rows.into_iter().enumerate().map(|(i, row)| {
-                div()
-                    .w_full()
-                    .when(i > 0, |d| d.border_t_1().border_color(border.opacity(0.7)))
-                    .child(row)
-            }));
-        let group = v_flex()
-            .w_full()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child(title),
-            )
-            .child(card);
-        Some(group.into_any_element())
-    }
-
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         h_flex()
             .w_full()
-            .gap_4()
-            .items_center()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(div().text_xl().font_bold().child(t!("plugins.title")))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(t!("plugins.hint")),
-                    ),
-            )
+            .flex_wrap()
+            .gap_2()
             .child(
                 Button::new("add-plugin")
                     .primary()
@@ -554,6 +494,13 @@ impl PluginsWindow {
                                 }),
                         )
                     }),
+            )
+            .child(
+                Button::new("open-plugins")
+                    .outline()
+                    .icon(lucide("folder-open"))
+                    .label(t!("plugins.open_folder"))
+                    .on_click(|_, _, cx| cx.open_with_system(&plugins_folder())),
             )
     }
 }
@@ -581,76 +528,25 @@ fn show_details(plugin: Plugin, window: &mut Window, cx: &mut App) {
     });
 }
 
-impl Focusable for PluginsWindow {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
-}
-
-impl Render for PluginsWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(cx.theme().font_size);
-        super::widgets::set_device_scale(window.scale_factor());
-
-        let plugins = self.state.read(cx).plugins();
-        let mut groups = Vec::new();
+impl Render for PluginsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.read(cx);
+        let (plugins, available) = (state.plugins(), state.available_plugins());
+        let mut groups: Vec<(String, Vec<AnyElement>)> = Vec::new();
         for kind in KINDS {
-            let of_kind = plugins
-                .iter()
-                .filter(|p| p.manifest.kind == kind && !p.removed)
-                .collect();
-            groups.extend(self.render_group(kind_title(kind), of_kind, cx));
+            let of_kind = plugins.iter().filter(|p| p.manifest.kind == kind);
+            let rows = of_kind.map(|p| self.render_plugin(p, cx)).collect();
+            groups.push((kind_title(kind), rows));
         }
-        let removed = plugins.iter().filter(|p| p.removed).collect();
-        groups.extend(self.render_group(t!("plugins.removed").into_owned(), removed, cx));
-        let header = self.render_header(cx).into_any_element();
+        let rows = available.iter().map(|m| self.render_available(m, cx));
+        groups.push((t!("plugins.available").into_owned(), rows.collect()));
+        let actions = self.render_actions(cx).into_any_element();
 
-        let theme = cx.theme();
-        let title_bar = TitleBar::new()
-            .h(sz(44.))
-            .bg(theme.sidebar)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex().gap_2().items_center().child(mono_logo(24.)).child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t!("plugins.title")),
-                ),
-            );
-
-        v_flex()
-            .image_cache(self.image_cache.clone())
-            .id("mono-plugins-window")
-            .key_context("PluginsWindow")
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &ClosePlugins, window, _| {
-                window.remove_window();
-            }))
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(self.smooth_scroll.interceptor())
-            .child(title_bar)
-            .child(
-                div()
-                    .id("plugins-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(sz(680.))
-                            .mx_auto()
-                            .px_7()
-                            .py_7()
-                            .gap_6()
-                            .child(header)
-                            .children(groups),
-                    ),
-            )
+        v_flex().w_full().min_w_0().gap_7().child(actions).children(
+            groups
+                .into_iter()
+                .filter(|(_, rows)| !rows.is_empty())
+                .map(|(title, rows)| section_group(&title, None, rows_card(rows, cx), cx)),
+        )
     }
 }

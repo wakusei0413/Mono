@@ -231,6 +231,12 @@ export const core = {
   setNightlyUpdates: (on: boolean) => dispatchCoreCommand('setNightlyUpdates', on),
   setAutoCheckUpdates: (on: boolean) => dispatchCoreCommand('setAutoCheckUpdates', on),
   setAutoDownloadUpdates: (on: boolean) => dispatchCoreCommand('setAutoDownloadUpdates', on),
+  setPluginEnabled: (id: string, on: boolean) => dispatchCoreCommand('setPluginEnabled', id, on),
+  removePlugin: (id: string, withData: boolean) => dispatchCoreCommand('removePlugin', id, withData),
+  restorePlugin: (id: string) => dispatchCoreCommand('restorePlugin', id),
+  findPlugin: (from: string, updateOf: string | null) => dispatchCoreCommand('findPlugin', from, updateOf),
+  pluginSearchSeen: () => dispatchCoreCommand('pluginSearchSeen'),
+  installPlugin: () => dispatchCoreCommand('installPlugin'),
 };
 
 /** Removes a cached page immediately (for example after deleting a playlist). */
@@ -300,5 +306,6 @@ export function __resetCoreBridgeForTests() {
     lyricOffset: undefined,
     hasLyrics: undefined,
     update: undefined,
+    plugins: undefined,
   });
 }

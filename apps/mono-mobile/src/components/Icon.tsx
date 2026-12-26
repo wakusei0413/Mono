@@ -79,6 +79,11 @@ function getBrandAst(xml: string): JsxAST | null {
 
 const BrandIcon = memo(function BrandIcon({ provider, size, color }: { provider: string; size: number; color: string }) {
   const svg = useCoreStore((s) => s.accounts?.find((account) => account.provider === provider)?.icon);
+  return <Logo svg={svg} size={size} color={color} />;
+});
+
+/** A logo that is given as SVG text. */
+export const Logo = memo(function Logo({ svg, size, color }: { svg: string | undefined; size: number; color: string }) {
   const override = useMemo(() => ({ width: size, height: size, color }), [size, color]);
   const ast = svg ? getBrandAst(svg) : null;
   return ast ? <SvgAst ast={ast} override={override} /> : <View style={{ width: size, height: size }} />;

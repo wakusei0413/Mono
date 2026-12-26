@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
 import { FlatList, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Tile } from '../../components/Cards';
-import { brandIcon, Cover, Icon, Loading, PillButton, SectionTitle, TextButton, type OwnIcon } from '../../components/Primitives';
+import { brandIcon, Cover, EmptyState, Icon, Loading, PillButton, SectionTitle, TextButton, type OwnIcon } from '../../components/Primitives';
 import { choose } from '../../components/Sheet';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
@@ -36,6 +36,8 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
   const { width } = useWindowDimensions();
   const home = useCoreStore((s) => s.home);
   const accounts = useCoreStore((s) => s.accounts) ?? EMPTY_ACCOUNTS;
+  /** Every music source is switched off or deleted. */
+  const noSources = useCoreStore((s) => s.accounts?.length === 0);
   const libraries = useCoreStore((s) => s.libraries) ?? EMPTY_LIBRARIES;
   const refresh = useRefreshControl(insets.top + BAR);
   const { y, Scroll } = useCollapse('tab');
@@ -95,10 +97,17 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
         {home?.failed.map(({ provider, status }) => (
           <Failure key={provider} provider={provider} status={status} retry={retryHome} />
         ))}
-        {(!home || home.loading || home.loadingMore) && <Loading retry={retryHome} style={{ minHeight: 120 }} />}
+        {noSources ? (
+          <EmptyState
+            icon="library"
+            title={t('no_sources')}
+            detail={t('no_sources_hint')}
+            action={{ label: t('plugins_manage'), onPress: () => nav.plugins(true) }}
+          />
+        ) : (!home || home.loading || home.loadingMore) && <Loading retry={retryHome} style={{ minHeight: 120 }} />}
       </View>
     ),
-    [home],
+    [home, noSources],
   );
 
   const renderItem = useCallback(

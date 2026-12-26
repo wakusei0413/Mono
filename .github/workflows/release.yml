@@ -618,6 +618,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path bundle | Out-Null
           Copy-Item "target/release/mono.exe" "bundle/mono.exe"
           Copy-Item "target/release/mono-cli.exe" "bundle/mono-cli.exe"
+          # The preinstalled plugins are files of their own (crates/mono-plugin-host/build.rs).
+          New-Item -ItemType Directory -Force -Path bundle/plugins | Out-Null
+          Copy-Item "target/release/plugins/preinstalled.json" "bundle/plugins/"
+          foreach ($plugin in Get-Content "bundle/plugins/preinstalled.json" -Raw | ConvertFrom-Json) {
+            Copy-Item "target/release/plugins/$($plugin.manifest.id).monoplugin" "bundle/plugins/"
+          }
 
       - name: Upload Cargo timings report
         if: always()
@@ -1081,6 +1087,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path stage, dist, upload | Out-Null
           Copy-Item "bundle/mono.exe" "stage/mono.exe"
           Copy-Item "bundle/mono-cli.exe" "stage/mono-cli.exe"
+          Copy-Item "bundle/plugins" "stage/plugins" -Recurse
           Copy-Item -Path LICENSE, COPYRIGHT.md, THIRD_PARTY_NOTICES.md -Destination stage/
           Copy-Item "docs/BRAND_ICONS.md" "stage/BRAND_ICONS.md"
           Copy-Item "compat/win7/gpui-pre-windows/LICENSE-APACHE" "stage/LICENSE-APACHE"

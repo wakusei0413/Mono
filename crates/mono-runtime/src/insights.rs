@@ -245,6 +245,7 @@ mod tests {
 
     #[test]
     fn bilibili_multipart_like_matches_bare_bvid() {
+        crate::online::init();
         let db = Database::open_in_memory().unwrap();
         let playlists = vec![PlaylistSummary {
             id: "mono".into(),
@@ -305,6 +306,7 @@ mod tests {
 
     #[test]
     fn bilibili_outside_playlist_like_falls_back_to_history_bvid() {
+        crate::online::init();
         let db = Database::open_in_memory().unwrap();
         db.save_collection(
             ProviderId::from_static("bilibili"),

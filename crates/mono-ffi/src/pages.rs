@@ -911,7 +911,9 @@ impl Session {
 
     /// The platform whose charts are shown.
     fn chart_source(&self) -> ProviderId {
-        self.charts_of.unwrap_or(self.app.primary())
+        self.charts_of
+            .filter(|id| id.enabled())
+            .unwrap_or(self.app.primary())
     }
 
     /// The page on screen, with its route in the core.
@@ -1188,6 +1190,22 @@ impl Session {
             self.sent.hybrid = Some(hybrid);
         }
         let mut likes_changed = false;
+        // Platforms whose plugin was switched off or deleted.
+        let gone: Vec<ProviderId> = self
+            .sent
+            .library
+            .keys()
+            .copied()
+            .filter(|pid| self.app.account(*pid).is_none())
+            .collect();
+        for pid in gone {
+            self.sent.library.remove(&pid);
+            likes_changed |= self.sent.liked.remove(&pid).is_some();
+            self.listener.on_library(LibraryState {
+                provider: pid.key().into(),
+                ..Default::default()
+            });
+        }
         for pid in ProviderId::all_enabled() {
             let Some(account) = self.app.account(pid) else {
                 continue;

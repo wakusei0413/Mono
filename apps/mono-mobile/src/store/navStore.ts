@@ -19,6 +19,8 @@ export type NavState = {
   search: (Route & { type: 'Search' }) | null;
   libraryTab: number | null;
   settings: boolean;
+  /** The plugin manager, above the settings. */
+  plugins: boolean;
   layers: Layer[];
   snack: Snack | null;
   /** The now-playing page is open. */
@@ -65,6 +67,7 @@ const initialState = (): NavState => ({
   search: null,
   libraryTab: null,
   settings: false,
+  plugins: false,
   layers: [],
   snack: null,
   playing: false,
@@ -105,6 +108,7 @@ export const nav = {
       visitedTabs,
       libraryTab,
       settings: false,
+      plugins: false,
       stacks: { ...state.stacks, Library: [] },
     });
   },
@@ -114,11 +118,12 @@ export const nav = {
     const stack = state.stacks[state.tab];
     const top = stack.at(-1);
     if (top && routeKey(top.route) === routeKey(route)) {
-      if (state.settings) useNavStore.setState({ settings: false });
+      if (state.settings || state.plugins) useNavStore.setState({ settings: false, plugins: false });
       return;
     }
     useNavStore.setState({
       settings: false,
+      plugins: false,
       stacks: { ...state.stacks, [state.tab]: [...stack, { route, ranked, key: ++keys, preview: preview && { title: preview.title, coverUrl: preview.coverUrl } }] },
     });
   },
@@ -130,6 +135,7 @@ export const nav = {
   },
   search: (keyword: string) => useNavStore.setState({ search: { type: 'Search', keyword } }),
   settings: (settings: boolean) => useNavStore.setState({ settings }),
+  plugins: (plugins: boolean) => useNavStore.setState({ plugins }),
   present(render: Layer['render']) {
     const key = ++keys;
     useNavStore.setState((state) => ({ layers: [...state.layers, { key, render }] }));

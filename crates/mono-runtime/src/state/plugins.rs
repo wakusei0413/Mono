@@ -7,7 +7,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use mono_core::{ProviderId, storage};
 use mono_plugin::http::{Http, Request};
-pub use mono_plugin_host::{Entry as Plugin, Kind as PluginKind, Manifest, Origin as PluginOrigin};
+pub use mono_plugin_host::{
+    Entry as Plugin, Kind as PluginKind, Manifest, Origin as PluginOrigin, Packages,
+    folder as plugins_folder, setup,
+};
 use rust_i18n::t;
 
 use super::{
@@ -23,6 +26,13 @@ pub struct Candidate {
     /// The address it came from.
     pub source: Option<String>,
     wasm: Vec<u8>,
+}
+
+impl Candidate {
+    /// In the current language.
+    pub fn name(&self) -> String {
+        self.manifest.platform.localized_name().into()
+    }
 }
 
 /// Read a plugin from a file or an `https://` address and see if it works.
@@ -62,9 +72,14 @@ async fn download(url: &str) -> Result<Vec<u8>> {
 pub(super) type Starting = HashMap<ProviderId, u64>;
 
 impl AppState {
-    /// Every plugin, deleted bundled ones included.
+    /// Every installed plugin.
     pub fn plugins(&self) -> Vec<Plugin> {
         mono_plugin_host::list()
+    }
+
+    /// Plugins that come with the app and aren't installed.
+    pub fn available_plugins(&self) -> Vec<Manifest> {
+        mono_plugin_host::available()
     }
 
     /// Whether a platform's plugin is still being started.
@@ -75,7 +90,7 @@ impl AppState {
     pub fn install_plugin(&mut self, new: Candidate, cx: &mut Events) {
         let id = new.manifest.platform.id.clone();
         let done = move || {
-            mono_plugin_host::install(new.wasm, new.source)?;
+            mono_plugin_host::install(&new.wasm, new.source)?;
             Ok(())
         };
         if self.change_plugin(&id, done, cx) {
@@ -90,19 +105,69 @@ impl AppState {
         self.change_plugin(id, || mono_plugin_host::set_enabled(id, enabled), cx);
     }
 
-    /// Delete a plugin and the accounts saved for it. The library's own data
-    /// (playlists made in Mono, history) stays.
-    pub fn remove_plugin(&mut self, id: &str, cx: &mut Events) {
+    /// Whether accounts are saved for a platform, also while it has no plugin.
+    pub fn has_saved_accounts(&self, id: ProviderId) -> bool {
+        match self.profiles.get(&id) {
+            Some(list) => !list.entries.is_empty(),
+            None => Profiles::load(id, &self.db, &session_file(id))
+                .map_or(true, |list| !list.entries.is_empty()),
+        }
+    }
+
+    /// Delete a plugin. Its accounts stay for when it is installed again,
+    /// unless `with_data`. The library's own data (playlists made in Mono,
+    /// history) always stays.
+    pub fn remove_plugin(&mut self, id: &str, with_data: bool, cx: &mut Events) {
         if self.change_plugin(id, || mono_plugin_host::remove(id), cx)
+            && with_data
             && let Some(id) = ProviderId::from_key(id)
         {
+            self.clear_library_cache(id);
             storage::remove(&Profiles::path(id));
             storage::remove(&session_file(id));
         }
     }
 
+    /// Install a plugin that comes with the app, in place of what is there.
     pub fn restore_plugin(&mut self, id: &str, cx: &mut Events) {
         self.change_plugin(id, || mono_plugin_host::restore(id), cx);
+    }
+
+    /// Take over what the user did in the plugin folder.
+    pub(super) fn sync_plugins(&mut self, cx: &mut Events) {
+        self.flush_updated_sessions();
+        let synced = mono_plugin_host::sync();
+        for (file, error) in synced.refused {
+            let error = format!("{error:#}");
+            cx.emit(AppEvent::Error(
+                t!("plugins.file_refused", file = file, error = error).into_owned(),
+            ));
+        }
+        if synced.added.is_empty() && synced.removed.is_empty() {
+            return;
+        }
+        crate::online::refresh();
+        let added = synced.added.into_iter().map(|id| (id, true));
+        for (id, added) in added.chain(synced.removed.into_iter().map(|id| (id, false))) {
+            self.follow_plugin(&id, cx);
+            let name = ProviderId::from_key(&id).map_or(id.into(), ProviderId::name);
+            let text = match added {
+                true => t!("plugins.installed", name = name),
+                false => t!("plugins.removed", name = name),
+            };
+            cx.emit(AppEvent::Notify(text.into_owned()));
+        }
+        cx.notify();
+    }
+
+    /// Restart the platform of a plugin that changed, or take it out.
+    fn follow_plugin(&mut self, id: &str, cx: &mut Events) {
+        if let Some(id) = ProviderId::from_key(id) {
+            self.detach_platform(id, cx);
+            if id.enabled() {
+                self.attach_platform(id, cx);
+            }
+        }
     }
 
     /// Returns whether it worked; if not, everything is as before.
@@ -121,12 +186,7 @@ impl AppState {
             ));
         } else {
             crate::online::refresh();
-            if let Some(id) = ProviderId::from_key(id) {
-                self.detach_platform(id, cx);
-                if id.enabled() {
-                    self.attach_platform(id, cx);
-                }
-            }
+            self.follow_plugin(id, cx);
         }
         cx.notify();
         result.is_ok()
@@ -174,13 +234,14 @@ impl AppState {
             return;
         }
         self.profiles.remove(&id);
-        self.reset_library(id, cx);
+        // Signed in and cached as before, should it come back.
+        self.close_library(id, cx);
         self.charts.lists.remove(&id);
         self.charts.lists_loaded_at.remove(&id);
         self.charts.selected.remove(&id);
         self.charts.details.retain(|(p, _), _| *p != id);
         self.charts.loaded_at.retain(|(p, _), _| *p != id);
-        // `reset_library` keeps pages that work without an account.
+        // `close_library` keeps pages that work without an account.
         let gone = |r: &Route| matches!(r, Route::Album(p, _) | Route::Artist(p, _) if *p == id);
         self.pages.back_stack.retain(|r| !gone(r));
         if gone(&self.route) {
