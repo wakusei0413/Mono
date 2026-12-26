@@ -19,6 +19,9 @@ import { newPlaylist } from '../tracks';
 const EMPTY_ACCOUNTS: Account[] = [];
 const EMPTY_LIBRARIES: Record<string, Library> = {};
 
+/** Playlists are rows; albums and artists are covers, two in a row of about this many rows' height. */
+const COVERS: Record<number, number> = { 2: 3.5, 3: 2.9 };
+
 const cardBrand = (card: Card) => brandIcon(providerOf(card.route) ?? HYBRID);
 const keyOfItem = (item: Card | Pair) => {
   const card = 'pair' in item ? item.pair[0] : item;
@@ -69,7 +72,7 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
   );
 
   const rowsByTab = useMemo(
-    () => groups.map((group, idx): (Card | Pair)[] => (idx === 2 ? paired(group.cards) : group.cards)),
+    () => groups.map((group, idx): (Card | Pair)[] => (idx in COVERS ? paired(group.cards) : group.cards)),
     [groups],
   );
   const rows = rowsByTab[tab];
@@ -89,7 +92,7 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
     scrollTo: (offset) => list.current?.scrollToOffset({ offset, animated: false }),
     panel: (at, most) =>
       groups[at].cards.length ? (
-        rowsByTab[at].slice(0, at === 2 ? Math.ceil(most / 3) : most).map((item, place) => (
+        rowsByTab[at].slice(0, at in COVERS ? Math.ceil(most / 2.9) : most).map((item, place) => (
           <View key={`${place}:${keyOfItem(item)}`}>{draw(item)}</View>
         ))
       ) : (
@@ -126,7 +129,7 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
   const getItemType = useCallback((item: Card | Pair) => ('pair' in item ? 'pair' : 'card'), []);
   const keyExtractor = useCallback((item: Card | Pair, at: number) => `${tab}:${at}:${keyOfItem(item)}`, [tab]);
   const contentContainerStyle = useMemo(() => ({ paddingBottom: bottom }), [bottom]);
-  const listFooter = useMemo(() => filler(tab === 2 ? rows.length * 3.5 : rows.length), [filler, tab, rows.length]);
+  const listFooter = useMemo(() => filler(rows.length * (COVERS[tab] ?? 1)), [filler, tab, rows.length]);
   const listEmpty = useMemo(
     () =>
       row(

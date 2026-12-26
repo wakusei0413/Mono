@@ -103,6 +103,7 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
             fixedTitleHeight={false}
             cover={card.coverUrl}
             playCount={card.playCount}
+            stack
             brand={several ? brandIcon(provider) : undefined}
             onPressIn={() => prepareCoverForPage(card.coverUrl)}
             onPress={() => nav.open(card.route)}
@@ -223,6 +224,7 @@ function Shelf({ title, cards }: { title: string; cards: Card[] }) {
         title={item.title}
         cover={item.coverUrl}
         playCount={item.playCount}
+        stack
         onPressIn={() => prepareCoverForPage(item.coverUrl)}
         onPress={() => nav.open(item.route)}
       />
