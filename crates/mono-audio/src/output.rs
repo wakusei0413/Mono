@@ -154,17 +154,39 @@ mod android {
     const SAMPLE_RATE: u32 = 44_100;
     pub(super) const CHANNELS: u16 = 2;
 
+    /// How much sound waits for Bluetooth, in milliseconds. Left alone, Android
+    /// keeps as little as two rounds of its mixer, and everything from reading
+    /// the file to the equalizer happens while it waits for more: one late
+    /// round and the headphones run dry. Android asks for more when half of it
+    /// is played, so rendering may be late by the other half. It is also how
+    /// much later a pause is heard, hence not more, and only for Bluetooth.
+    const WIRELESS_BUFFER_MS: u32 = 400;
+
     static LOST: AtomicBool = AtomicBool::new(false);
 
     /// The default output. Opened without `cpal`, which cannot tell how much
     /// sound is still on its way to the ear.
     pub(crate) struct Stream {
-        _stream: AudioStream,
+        stream: AudioStream,
         pub(super) mixer: Mixer,
         pub(super) sample_rate: u32,
         pub(super) format: SampleFormat,
         /// Gives the DAC back once the stream is closed.
         _claim: Option<Claim>,
+    }
+
+    impl Stream {
+        fn start(&self) -> Result<(), AudioError> {
+            log::info!(
+                "audio stream: device {}, {} Hz, buffer {} of {} frames, burst {}",
+                self.stream.device_id(),
+                self.sample_rate,
+                self.stream.buffer_size_in_frames(),
+                self.stream.buffer_capacity_in_frames(),
+                self.stream.frames_per_burst(),
+            );
+            self.stream.request_start()
+        }
     }
 
     struct Claim;
@@ -180,7 +202,21 @@ mod android {
     }
 
     pub(super) fn open() -> Result<Stream, AudioError> {
-        open_as(SAMPLE_RATE, SampleFormat::F32, None)
+        let open = |buffer_ms| open_as(SAMPLE_RATE, SampleFormat::F32, None, buffer_ms);
+        let stream = if usb_dac::wireless(0) {
+            open(Some(WIRELESS_BUFFER_MS))?
+        } else {
+            let stream = open(None)?;
+            // While headphones connect, the system may be ahead of its answer.
+            if usb_dac::wireless(stream.stream.device_id()) {
+                drop(stream);
+                open(Some(WIRELESS_BUFFER_MS))?
+            } else {
+                stream
+            }
+        };
+        stream.start()?;
+        Ok(stream)
     }
 
     /// The DAC alone, as close to the track's own `rate` as it can play.
@@ -193,8 +229,9 @@ mod android {
         // Dropped after the stream, also when it does not open.
         let claim = Claim;
         let mut stream =
-            open_as(sample_rate, format, Some(device)).map_err(|e| format!("aaudio: {e}"))?;
+            open_as(sample_rate, format, Some(device), None).map_err(|e| format!("aaudio: {e}"))?;
         stream._claim = Some(claim);
+        stream.start().map_err(|e| format!("aaudio: {e}"))?;
         Ok(stream)
     }
 
@@ -202,6 +239,7 @@ mod android {
         sample_rate: u32,
         format: SampleFormat,
         device: Option<i32>,
+        buffer_ms: Option<u32>,
     ) -> Result<Stream, AudioError> {
         LOST.store(false, Ordering::Release);
         let (mixer, mut source) = rodio::mixer::mixer(CHANNELS, sample_rate);
@@ -220,6 +258,9 @@ mod android {
         if let Some(device) = device {
             builder = builder.device_id(device);
         }
+        if let Some(ms) = buffer_ms {
+            builder = builder.buffer_capacity_in_frames((sample_rate * ms / 1000) as i32);
+        }
         let stream = builder
             .data_callback(Box::new(move |stream, data, frames| {
                 let samples = frames.max(0) as usize * usize::from(CHANNELS);
@@ -234,9 +275,8 @@ mod android {
                 LOST.store(true, Ordering::Release);
             }))
             .open_stream()?;
-        stream.request_start()?;
         Ok(Stream {
-            _stream: stream,
+            stream,
             mixer,
             sample_rate,
             format,
@@ -297,6 +337,10 @@ mod android {
             let underruns = stream.x_run_count();
             if underruns != self.underruns {
                 self.underruns = underruns;
+                // Ever rarer, so that a bad connection does not flood the log.
+                if underruns.count_ones() == 1 {
+                    log::warn!("audio buffer ran dry {underruns} times");
+                }
                 self.origin.restart();
             }
             let written = stream.frames_written();

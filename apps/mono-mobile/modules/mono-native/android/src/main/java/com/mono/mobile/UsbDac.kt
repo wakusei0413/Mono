@@ -1,5 +1,6 @@
 package com.mono.mobile
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
@@ -12,14 +13,21 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.annotation.RequiresApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Android 14 can leave the samples for a USB DAC alone: no mixing, no resampling.
- * The Rust output asks for it right before it opens its stream.
+ * The Rust output asks for it right before it opens its stream, and whether music goes to Bluetooth.
  */
 object UsbDac {
     private lateinit var manager: AudioManager
     private var claimed: AudioDeviceInfo? = null
+    private val _wireless = MutableStateFlow(false)
+
+    /** Music goes to a Bluetooth device. */
+    val wireless: StateFlow<Boolean> = _wireless.asStateFlow()
 
     // What an AAudio stream has unless told otherwise: the two must match.
     private val music = AudioAttributes.Builder()
@@ -43,7 +51,10 @@ object UsbDac {
     /** Calls [changed] with the name of the device that plays music, now and whenever it is another one. */
     fun watchOutput(changed: (String?) -> Unit) {
         val handler = Handler(Looper.getMainLooper())
-        val tell = Runnable { changed(output()) }
+        val tell = Runnable {
+            _wireless.value = isWireless(0)
+            changed(output())
+        }
         manager.registerAudioDeviceCallback(object : AudioDeviceCallback() {
             override fun onAudioDevicesAdded(added: Array<AudioDeviceInfo>) = later()
             override fun onAudioDevicesRemoved(removed: Array<AudioDeviceInfo>) = later()
@@ -56,13 +67,21 @@ object UsbDac {
         }, handler)
     }
 
+    private fun device(): AudioDeviceInfo? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return manager.getAudioDevicesForAttributes(music).firstOrNull()
+        val all = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return BEFORE_SPEAKER.firstNotNullOfOrNull { type -> all.find { it.type == type } }
+    }
+
+    /** Whether the device with this [id] is a Bluetooth one; 0 is the one that music goes to. */
+    @JvmStatic
+    fun isWireless(id: Int): Boolean {
+        val device = if (id == 0) device() else manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).find { it.id == id }
+        return device?.type in WIRELESS
+    }
+
     private fun output(): String? {
-        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            manager.getAudioDevicesForAttributes(music).firstOrNull()
-        } else {
-            val all = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            BEFORE_SPEAKER.firstNotNullOfOrNull { type -> all.find { it.type == type } }
-        }
+        val device = device()
         val name = device?.productName?.toString()?.takeIf(String::isNotBlank) ?: return null
         // The phone's own jack has the name of the phone, like its speaker.
         val jack = device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET
@@ -106,9 +125,16 @@ object UsbDac {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) manager.clearPreferredMixerAttributes(music, dac)
     }
 
+    // Constants, so older systems just never report the newer ones.
+    @SuppressLint("InlinedApi")
+    private val WIRELESS = listOf(
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLE_SPEAKER,
+        AudioDeviceInfo.TYPE_BLE_BROADCAST, AudioDeviceInfo.TYPE_HEARING_AID,
+    )
+
     /** Where music goes first. */
-    private val BEFORE_SPEAKER = listOf(
-        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
+    private val BEFORE_SPEAKER = WIRELESS + listOf(
+        AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE,
         AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
     )
 

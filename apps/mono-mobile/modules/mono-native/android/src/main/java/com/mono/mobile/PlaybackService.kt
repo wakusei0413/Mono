@@ -24,6 +24,7 @@ class PlaybackService : MediaSessionService() {
     private lateinit var wakeLock: PowerManager.WakeLock
     private lateinit var wifiLock: WifiManager.WifiLock
     private var session: MediaSession? = null
+    private var playing = false
 
     override fun onCreate() {
         super.onCreate()
@@ -42,6 +43,7 @@ class PlaybackService : MediaSessionService() {
             this, 0, packageManager.getLaunchIntentForPackage(packageName) ?: Intent(), PendingIntent.FLAG_IMMUTABLE,
         )
         session = MediaSession.Builder(this, player).setSessionActivity(open).build()
+        scope.launch { UsbDac.wireless.collect { holdWifi() } }
         scope.launch {
             var active = false
             mono.playback.collect { playback ->
@@ -58,11 +60,21 @@ class PlaybackService : MediaSessionService() {
     private fun holdLocks(active: Boolean) {
         if (active) {
             wakeLock.acquire(MAX_WAKE_MS)
-            wifiLock.acquire()
-        } else {
-            if (wakeLock.isHeld) wakeLock.release()
-            if (wifiLock.isHeld) wifiLock.release()
+        } else if (wakeLock.isHeld) {
+            wakeLock.release()
         }
+        playing = active
+        holdWifi()
+    }
+
+    /**
+     * Wi-Fi that never rests takes the antenna away from Bluetooth where both share 2.4 GHz.
+     * Songs download far ahead of the music, so Bluetooth goes first.
+     */
+    private fun holdWifi() {
+        val hold = playing && !UsbDac.wireless.value
+        if (hold == wifiLock.isHeld) return
+        if (hold) wifiLock.acquire() else wifiLock.release()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session

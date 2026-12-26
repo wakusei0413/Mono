@@ -62,7 +62,7 @@ mod dac {
         match (env.get_java_vm(), class) {
             (Ok(vm), Ok(class)) => {
                 let _ = CLASS.set((vm, class));
-                usb_dac::install(claim, release);
+                usb_dac::install(claim, release, wireless);
             }
             _ => {
                 let _ = env.exception_clear();
@@ -100,6 +100,14 @@ mod dac {
             _ => None,
         };
         format.ok_or_else(|| usb_dac::UNSUPPORTED.into())
+    }
+
+    fn wireless(device: i32) -> bool {
+        call(|env, class| {
+            env.call_static_method(class, "isWireless", "(I)Z", &[JValue::Int(device)])?
+                .z()
+        })
+        .unwrap_or(false)
     }
 
     fn release() {
