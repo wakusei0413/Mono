@@ -58,6 +58,7 @@ export const CoverPair = memo(
         {pair.map((card) => (
           <Tile
             key={card.id}
+            round={card.route.type === 'Artist'}
             width={tileWidth}
             title={card.title}
             detail={dots(card.trackCount > 0 && t('track_count', card.trackCount), card.subtitle)}
@@ -65,7 +66,7 @@ export const CoverPair = memo(
             playCount={card.playCount}
             stack={card.route.type === 'Playlist'}
             brand={brandOf?.(card)}
-            onPressIn={() => prepareCoverForPage(card.coverUrl)}
+            onPressIn={() => prepareCoverForPage(card.coverUrl, card.route.type === 'Artist')}
             onPress={() => nav.open(card.route)}
           />
         ))}
@@ -82,6 +83,7 @@ export const Tile = memo(function Tile({
   playCount,
   brand,
   stack,
+  round,
   detail,
   fixedTitleHeight = detail === undefined,
   width,
@@ -96,6 +98,8 @@ export const Tile = memo(function Tile({
   brand?: IconName;
   /** A pile of covers instead of a single one: this holds songs and isn't one. */
   stack?: boolean;
+  /** An artist: a round picture over centered text, as on the desktop. */
+  round?: boolean;
   /** A second line; when provided the tile sizes to its text unless `fixedTitleHeight` is set. */
   detail?: string;
   fixedTitleHeight?: boolean;
@@ -105,6 +109,13 @@ export const Tile = memo(function Tile({
   onLongPress?: () => void;
 }) {
   const theme = useTheme();
+  const size = round ? width * 0.86 : width;
+  const mark = brand && (
+    // On the edge of a round picture, whose corners are cut off.
+    <View style={[styles.brand, round && { top: undefined, left: undefined, right: size * 0.146 - 11, bottom: size * 0.146 - 11 }]}>
+      <Icon name={brand} size={13} color="#fff" />
+    </View>
+  );
   return (
     <Pressable onPressIn={onPressIn} onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => [styles.tile, { width, opacity: pressed ? 0.7 : 1 }]}>
       {stack && (
@@ -113,35 +124,33 @@ export const Tile = memo(function Tile({
           <View style={[styles.sheet, { width: width * 0.88, backgroundColor: `${theme.foreground}5c` }]} />
         </View>
       )}
-      <View
-        style={[
-          styles.tileCover,
-          { width, height: width, borderRadius: theme.coverRadius, backgroundColor: theme.surface },
-        ]}
-      >
-        {/* Some charts have no cover of their own. */}
-        {cover ? (
-          <Image {...appearing(coverAt(cover, width))} recyclingKey={cover} style={StyleSheet.absoluteFill} />
-        ) : (
-          <Icon name="flame" size={34} color={theme.accent} />
-        )}
-        {brand && (
-          <View style={styles.brand}>
-            <Icon name={brand} size={13} color="#fff" />
-          </View>
-        )}
-        {playCount && (
-          <View style={styles.count}>
-            <Icon name="play" size={9} color="#fff" />
-            <Text style={styles.countText}>{playCount}</Text>
-          </View>
-        )}
+      <View style={round && styles.round}>
+        <View
+          style={[
+            styles.tileCover,
+            { width: size, height: size, borderRadius: round ? size / 2 : theme.coverRadius, backgroundColor: theme.surface },
+          ]}
+        >
+          {/* Some charts have no cover of their own. */}
+          {cover ? (
+            <Image {...appearing(coverAt(cover, size))} recyclingKey={cover} style={StyleSheet.absoluteFill} />
+          ) : (
+            <Icon name={round ? 'mic_vocal' : 'flame'} size={34} color={theme.accent} />
+          )}
+          {playCount && (
+            <View style={styles.count}>
+              <Icon name="play" size={9} color="#fff" />
+              <Text style={styles.countText}>{playCount}</Text>
+            </View>
+          )}
+        </View>
+        {mark}
       </View>
-      <Text numberOfLines={2} style={[styles.tileTitle, { color: theme.foreground, height: fixedTitleHeight ? 34 : undefined }]}>
+      <Text numberOfLines={round ? 1 : 2} style={[styles.tileTitle, round && styles.centered, { color: theme.foreground, height: fixedTitleHeight ? 34 : undefined }]}>
         {title}
       </Text>
       {!!detail && (
-        <Text numberOfLines={1} style={[styles.tileDetail, { color: theme.muted }]}>
+        <Text numberOfLines={1} style={[styles.tileDetail, round && styles.centered, { color: theme.muted }]}>
           {detail}
         </Text>
       )}
@@ -159,6 +168,8 @@ const styles = StyleSheet.create({
   tile: { gap: 6 },
   stack: { alignItems: 'center', gap: 2, marginBottom: -4 },
   sheet: { height: 4, borderTopLeftRadius: 4, borderTopRightRadius: 4 },
+  round: { alignSelf: 'center' },
+  centered: { textAlign: 'center' },
   tileCover: { overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
   tileTitle: { fontSize: 13, lineHeight: 17 },
   tileDetail: { fontSize: 12, marginTop: -3 },
