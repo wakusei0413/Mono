@@ -19,6 +19,8 @@ import com.mono.mobile.core.PageRoute
 import com.mono.mobile.core.PageState
 import com.mono.mobile.core.PlayState
 import com.mono.mobile.core.PlayerState
+import com.mono.mobile.core.PluginPackages
+import com.mono.mobile.core.PluginsState
 import com.mono.mobile.core.RepeatMode
 import com.mono.mobile.core.SearchState
 import com.mono.mobile.core.SettingsState
@@ -67,7 +69,7 @@ data class Platforms(val accounts: List<AccountItem> = emptyList(), private val 
 data class Message(val text: String, val isError: Boolean)
 
 /** The process-wide Rust core, with its callbacks turned into flows. */
-class MonoPlayer(dataDir: String) : CoreListener {
+class MonoPlayer(dataDir: String, packages: PluginPackages) : CoreListener {
     private val _playback = MutableStateFlow(
         Playback(PlayerState(null, PlayState.IDLE, 0u, 0u, 0u, 1f, RepeatMode.ALL, 0u, 0u, null, null, null)),
     )
@@ -88,6 +90,7 @@ class MonoPlayer(dataDir: String) : CoreListener {
     private val _platforms = MutableStateFlow(Platforms())
     private val _login = MutableStateFlow<LoginState>(LoginState.Idle)
     private val _update = MutableStateFlow<UpdateState?>(null)
+    private val _plugins = MutableStateFlow<PluginsState?>(null)
     private val _messages =
         MutableSharedFlow<Message>(extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -114,9 +117,10 @@ class MonoPlayer(dataDir: String) : CoreListener {
     val login: StateFlow<LoginState> = _login.asStateFlow()
     /** Null in an app that doesn't update itself. */
     val update: StateFlow<UpdateState?> = _update.asStateFlow()
+    val plugins: StateFlow<PluginsState?> = _plugins.asStateFlow()
     val messages: SharedFlow<Message> = _messages.asSharedFlow()
 
-    val core = MonoCore(dataDir, this)
+    val core = MonoCore(dataDir, packages, this)
 
     fun togglePlay() = if (playback.value.active) pause() else play()
 
@@ -222,6 +226,10 @@ class MonoPlayer(dataDir: String) : CoreListener {
     }
 
     override fun onUpdate(update: UpdateState) = Updates.receive(core, update) { _update.value = it }
+
+    override fun onPlugins(plugins: PluginsState) {
+        _plugins.value = plugins
+    }
 
     override fun onMessage(text: String, isError: Boolean) {
         _messages.tryEmit(Message(text, isError))

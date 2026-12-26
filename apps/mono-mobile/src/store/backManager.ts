@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { BackHandler } from 'react-native';
 
 /** Back goes to the topmost of what is open, however late the others were drawn again. */
-export const Level = { Page: 0, Screen: 1, Player: 2, Settings: 3, Layer: 4 } as const;
+export const Level = { Page: 0, Screen: 1, Player: 2, Settings: 3, Plugins: 4, Layer: 5 } as const;
 
 type BackEntry = { level: number; run: () => void };
 

@@ -362,7 +362,7 @@ placeholder = "New playlist name (Enter to create and add)"
 liked_label = "Liked"
 hybrid_playlists = "Mono Hybrid Playlists · Cross-Platform (%{count})"
 create_hybrid_now = "Create a cross-platform hybrid playlist"
-hybrid_hint = "Mix tracks from NetEase, QQ, Spotify, Bilibili, and Local"
+hybrid_hint = "Mix tracks from NetEase, QQ, Bilibili, and Local"
 my_playlists = "My Playlists (%{count})"
 no_playlists = "No playlists on %{provider} yet"
 create_hint = "Use \"New Playlist\" below to create your first one"
@@ -704,5 +704,7 @@ multi_hint = "You can add multiple accounts per platform and switch between them
 
 [plugins]
 installed = "%{name} installed"
+removed = "%{name} removed"
+file_refused = "Can't use %{file} in the plugins folder: %{error}"
 change_failed = "Can't change the plugin: %{error}"
 start_failed = "The %{name} plugin doesn't start: %{error}"

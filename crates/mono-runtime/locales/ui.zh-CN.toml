@@ -362,7 +362,7 @@ placeholder = "输入新播放列表名称（按回车创建并添加）"
 liked_label = "已喜欢"
 hybrid_playlists = "Mono 聚合播放列表 · 跨平台 (%{count})"
 create_hybrid_now = "新建跨平台聚合播放列表"
-hybrid_hint = "可混编网易云、QQ、Spotify、B站与本地曲目"
+hybrid_hint = "可混编网易云、QQ、B站与本地曲目"
 my_playlists = "我创建的播放列表 (%{count})"
 no_playlists = "在%{provider}还没有自建播放列表"
 create_hint = "点击下方「新建播放列表」来创建第一个播放列表"
@@ -704,5 +704,7 @@ multi_hint = "可为同一平台添加多个账号，随时一键切换，数据
 
 [plugins]
 installed = "已安装 %{name}"
+removed = "已移除 %{name}"
+file_refused = "无法使用插件文件夹里的 %{file}：%{error}"
 change_failed = "无法更改插件：%{error}"
 start_failed = "%{name} 插件无法启动：%{error}"

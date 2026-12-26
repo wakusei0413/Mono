@@ -17,6 +17,7 @@ mono-core.workspace = true
 mono-fx.workspace = true
 mono-provider-local.workspace = true
 mono-runtime.workspace = true
+anyhow.workspace = true
 log.workspace = true
 qrcode = { version = "0.14", default-features = false }
 tokio.workspace = true

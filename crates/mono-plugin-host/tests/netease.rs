@@ -1,14 +1,17 @@
-//! The bundled NetEase plugin against the same code built natively.
+//! The preinstalled NetEase plugin against the same code built natively.
 
 use mono_core::{MusicProvider, PlaybackRoute, Quality, SearchKind};
-use mono_plugin_host::{Mode, Plugin, PluginProvider, bundled};
+use mono_plugin_host::{Mode, Packages, Plugin, PluginProvider};
 use mono_provider_netease::NetEaseProvider;
 
 const SESSION: &str = r#"{"MUSIC_U":"token","NMTID":"b","__csrf":"c","_ntes_nuid":"a"}"#;
 const DEVICE: &str = r#"{"NMTID":"b","_ntes_nuid":"a"}"#;
 
 fn load(mode: Mode) -> PluginProvider {
-    PluginProvider::new(Plugin::load(bundled::NETEASE, mode, None).unwrap()).unwrap()
+    PluginProvider::new(
+        Plugin::load(&Packages::built().wasm("netease").unwrap(), mode, None).unwrap(),
+    )
+    .unwrap()
 }
 
 #[test]

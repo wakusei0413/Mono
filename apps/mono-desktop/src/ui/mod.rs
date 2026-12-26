@@ -46,6 +46,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use rust_i18n::t;
 
+use self::settings::SettingsPage;
 #[cfg(target_os = "windows")]
 use self::system::win32_hwnd;
 use self::system::{
@@ -70,7 +71,6 @@ actions!(
         OpenSettings,
         CloseSettings,
         CloseAccounts,
-        ClosePlugins,
         QuitApp
     ]
 );
@@ -101,12 +101,6 @@ pub fn bind_keys(cx: &mut App) {
             "escape",
             CloseAccounts,
             Some("AccountsWindow && !Input && !PopupMenu"),
-        ),
-        KeyBinding::new("ctrl-w", ClosePlugins, Some("PluginsWindow")),
-        KeyBinding::new(
-            "escape",
-            ClosePlugins,
-            Some("PluginsWindow && !Input && !PopupMenu"),
         ),
     ]);
 }
@@ -336,7 +330,6 @@ impl MonoApp {
         let window_hidden = Rc::new(Cell::new(start_hidden));
         let settings_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
         let accounts_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
-        let plugins_window = Rc::new(Cell::new(None::<AnyWindowHandle>));
 
         // Intercept window close (X button / Alt+F4): persist playback state and
         // hide to the system tray when `close_to_tray` is enabled.
@@ -346,7 +339,6 @@ impl MonoApp {
             let hidden_close = window_hidden.clone();
             let settings_close = settings_window.clone();
             let accounts_close = accounts_window.clone();
-            let plugins_close = plugins_window.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 let close_to_tray = state_close.update(cx, |s, _| {
                     s.save_playback();
@@ -361,7 +353,7 @@ impl MonoApp {
                     s.stage_pending_auto_update_on_exit();
                     s.prepare_for_quit();
                 });
-                for slot in [&settings_close, &accounts_close, &plugins_close] {
+                for slot in [&settings_close, &accounts_close] {
                     if let Some(handle) = slot.take() {
                         let _ = handle.update(cx, |_, w, _| w.remove_window());
                     }
@@ -400,8 +392,8 @@ impl MonoApp {
             was_hidden: start_hidden,
             initial_show_pending: launched_at_boot,
             settings_window,
+            settings_view: None,
             accounts_window,
-            plugins_window,
             _system_poll: system_poll,
         };
         (system, launched_at_boot)
@@ -612,12 +604,13 @@ impl MonoApp {
             });
         }
 
-        // Dev shortcuts: `MONO_DEV_ROUTE=settings|accounts|plugins` open the standalone windows.
+        // Dev shortcuts: `MONO_DEV_ROUTE=settings|accounts|plugins` open the windows
+        // of their own (plugins are a page of the settings).
         if let Ok(route) = std::env::var("MONO_DEV_ROUTE") {
             match route.as_str() {
                 "settings" => cx.defer_in(window, |this, _, cx| this.open_settings_window(cx)),
                 "accounts" => cx.defer_in(window, |this, _, cx| this.open_accounts_window(cx)),
-                "plugins" => cx.defer_in(window, |this, _, cx| this.open_plugins_window(cx)),
+                "plugins" => cx.defer_in(window, |this, _, cx| this.open_plugins(cx)),
                 _ => {}
             }
         }
@@ -737,19 +730,31 @@ impl MonoApp {
     }
 
     pub(super) fn open_settings_window(&self, cx: &mut Context<Self>) {
+        self.open_settings_page(None, cx);
+    }
+
+    pub(super) fn open_plugins(&self, cx: &mut Context<Self>) {
+        self.open_settings_page(Some(SettingsPage::Plugins), cx);
+    }
+
+    fn open_settings_page(&self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
         // Schedule onto the next foreground tick (after `dispatch_event` releases its
         // `App` borrow) so Win32 window creation/activation never re-enters `wnd_proc`
         // with `RefCell already borrowed`.
         cx.spawn(async move |this, cx| {
-            let _ = this.update(cx, |this, cx| this.open_settings_window_now(cx));
+            let _ = this.update(cx, |this, cx| this.open_settings_window_now(page, cx));
         })
         .detach();
     }
 
-    fn open_settings_window_now(&self, cx: &mut Context<Self>) {
+    fn open_settings_window_now(&mut self, page: Option<SettingsPage>, cx: &mut Context<Self>) {
         if let Some(handle) = self.system.settings_window.get() {
+            let view = self.system.settings_view.clone();
             let brought = handle.update(cx, |_, window, cx| {
                 show_window_from_tray(window, cx);
+                if let (Some(page), Some(view)) = (page, view) {
+                    let _ = view.update(cx, |view, cx| view.go_to_page(page, Some(window), cx));
+                }
             });
             if brought.is_ok() {
                 return;
@@ -776,11 +781,17 @@ impl MonoApp {
 
         match gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| {
-                settings::SettingsWindow::new(state, image_cache, open_accounts, window, cx)
+                let mut view =
+                    settings::SettingsWindow::new(state, image_cache, open_accounts, window, cx);
+                if let Some(page) = page {
+                    view.go_to_page(page, None, cx);
+                }
+                view
             })
         }) {
             Ok((handle, view)) => {
                 self.system.settings_window.set(Some(handle));
+                self.system.settings_view = Some(view.downgrade());
                 cx.observe_release(&view, |this, _, cx| {
                     this.system.settings_window.set(None);
                     cx.notify();
@@ -855,63 +866,6 @@ impl MonoApp {
         }
     }
 
-    pub(super) fn is_plugins_open(&self) -> bool {
-        self.system.plugins_window.get().is_some()
-    }
-
-    pub(super) fn open_plugins_window(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let _ = this.update(cx, |this, cx| this.open_plugins_window_now(cx));
-        })
-        .detach();
-    }
-
-    fn open_plugins_window_now(&self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.system.plugins_window.get() {
-            let brought = handle.update(cx, |_, window, cx| {
-                show_window_from_tray(window, cx);
-            });
-            if brought.is_ok() {
-                return;
-            }
-            self.system.plugins_window.set(None);
-        }
-
-        let state = self.state.clone();
-        let image_cache = self.image_cache.clone();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(780.), px(540.)), cx)),
-            window_min_size: Some(size(px(640.), px(440.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(format!("Mono - {}", t!("plugins.title")).into()),
-                ..gpui_kit::component::TitleBar::title_bar_options()
-            }),
-            app_owns_titlebar_drag: true,
-            ..Default::default()
-        };
-
-        match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| plugins::PluginsWindow::new(state, image_cache, window, cx))
-        }) {
-            Ok((handle, view)) => {
-                self.system.plugins_window.set(Some(handle));
-                cx.observe_release(&view, |this, _, cx| {
-                    this.system.plugins_window.set(None);
-                    cx.notify();
-                })
-                .detach();
-                cx.notify();
-            }
-            Err(e) => log::error!("failed to open plugins window: {e}"),
-        }
-    }
-
-    fn close_plugins_window(&self, cx: &mut App) {
-        if let Some(handle) = self.system.plugins_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        }
-    }
-
     fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.update(cx, |s, _| {
             s.stage_pending_auto_update_on_exit();
@@ -920,7 +874,6 @@ impl MonoApp {
         self.system.force_quit.set(true);
         self.close_settings_window(cx);
         self.close_accounts_window(cx);
-        self.close_plugins_window(cx);
         // Drop tray & hotkeys cleanly before quitting.
         self.system.hotkeys = None;
         self.system.tray = None;

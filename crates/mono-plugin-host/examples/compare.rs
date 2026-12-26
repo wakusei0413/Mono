@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use mono_core::{MusicProvider, Quality, SearchKind, SearchResults};
-use mono_plugin_host::{Mode, Plugin, PluginProvider, bundled};
+use mono_plugin_host::{Mode, Packages, Plugin, PluginProvider};
 
 const ROUNDS: usize = 3;
 
@@ -14,7 +14,10 @@ const ROUNDS: usize = 3;
 async fn main() -> anyhow::Result<()> {
     env_logger::init();
     let keyword = std::env::args().nth(1).unwrap_or_else(|| "晴天".into());
-    println!("plugin: {} KB", bundled::BILIBILI.len() / 1024);
+    println!(
+        "plugin: {} KB",
+        &Packages::built().wasm("bilibili").unwrap().len() / 1024
+    );
 
     let native = mono_provider_bilibili::BilibiliProvider::new();
     println!(
@@ -26,10 +29,18 @@ async fn main() -> anyhow::Result<()> {
     for mode in [Mode::Native, Mode::Interpreted] {
         let _ = std::fs::remove_dir_all(&dir);
         let start = Instant::now();
-        Plugin::load(bundled::BILIBILI, mode, Some(&dir))?;
+        Plugin::load(
+            &Packages::built().wasm("bilibili").unwrap(),
+            mode,
+            Some(&dir),
+        )?;
         let compile = start.elapsed();
         let start = Instant::now();
-        let plugin = Plugin::load(bundled::BILIBILI, mode, Some(&dir))?;
+        let plugin = Plugin::load(
+            &Packages::built().wasm("bilibili").unwrap(),
+            mode,
+            Some(&dir),
+        )?;
         let load = start.elapsed();
         let start = Instant::now();
         let provider = PluginProvider::new(plugin)?;

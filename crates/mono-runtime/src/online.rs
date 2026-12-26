@@ -25,6 +25,10 @@ pub fn refresh() {
             None => log::error!("invalid platform {:?}", plugin.id()),
         }
     }
+    // Deleted ones lend their name to what the library still has of them.
+    for plugin in mono_plugin_host::available() {
+        register(plugin.platform, false);
+    }
     for id in ProviderId::all_enabled() {
         if !offered.contains(&id) {
             disable(id);
@@ -37,7 +41,16 @@ pub fn refresh() {
 /// first.
 pub fn init() {
     static KNOWN: Once = Once::new();
-    KNOWN.call_once(refresh);
+    KNOWN.call_once(|| {
+        #[cfg(test)]
+        {
+            // The same one every time, but without what the last run decided.
+            let dir = std::env::temp_dir().join("mono-test-plugins");
+            let _ = std::fs::remove_file(dir.join("plugins.json"));
+            mono_plugin_host::setup(dir, mono_plugin_host::Packages::built());
+        }
+        refresh();
+    });
 }
 
 /// The online platforms of this app, in display order.
@@ -60,16 +73,11 @@ pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
     if id == ProviderId::LOCAL || !id.enabled() {
         return None;
     }
-    let client: Arc<dyn MusicProvider> = if mono_plugin_host::is_native(id.key()) {
-        // The only one, see `mono_plugin_host::bundled`.
-        Arc::new(mono_provider_spotify::SpotifyProvider::new())
-    } else {
-        match mono_plugin_host::open(id.key()) {
-            Ok(plugin) => Arc::new(plugin),
-            Err(e) => {
-                log::error!("the {} plugin does not start: {e:#}", id.key());
-                return None;
-            }
+    let client: Arc<dyn MusicProvider> = match mono_plugin_host::open(id.key()) {
+        Ok(plugin) => Arc::new(plugin),
+        Err(e) => {
+            log::error!("the {} plugin does not start: {e:#}", id.key());
+            return None;
         }
     };
     if !cfg!(test) {

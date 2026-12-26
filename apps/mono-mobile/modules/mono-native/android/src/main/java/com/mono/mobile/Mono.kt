@@ -2,7 +2,19 @@ package com.mono.mobile
 
 import android.app.Application
 import android.content.Context
+import android.content.res.AssetManager
+import com.mono.mobile.core.PluginPackages
 import java.io.File
+import java.io.IOException
+
+/** The plugins that come with the app; the core installs them when it first starts. */
+private class Packages(private val assets: AssetManager) : PluginPackages {
+    override fun read(name: String): ByteArray? = try {
+        assets.open("plugins/$name").use { it.readBytes() }
+    } catch (_: IOException) {
+        null
+    }
+}
 
 /** The process-wide player. */
 object Mono {
@@ -17,7 +29,7 @@ object Mono {
         Language.apply(app)
         UsbDac.init(app)
         NativeContext.init(app)
-        val player = MonoPlayer(File(app.filesDir, "mono").path)
+        val player = MonoPlayer(File(app.filesDir, "mono").path, Packages(app.assets))
         started = player
         Updates.start(app, player.core)
         UsbDac.watch(player.core::outputsChanged)

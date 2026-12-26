@@ -14,6 +14,7 @@ mod login;
 mod lyrics;
 mod models;
 mod pages;
+mod plugins;
 mod updates;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -22,6 +23,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use mono_audio::OutputMode;
 use mono_core::{MusicProvider, PlayMode, PlayQueue, ProviderId, SearchKind, SearchResults, Track};
 use mono_runtime::preferences::Language;
@@ -30,6 +32,7 @@ use mono_runtime::state::{AppEvent, AppState, Events, Route, SleepTimer};
 pub use login::{LoginState, QrCode};
 pub use models::*;
 pub use pages::*;
+pub use plugins::*;
 pub use updates::*;
 
 uniffi::setup_scaffolding!();
@@ -80,6 +83,7 @@ pub trait CoreListener: Send + Sync {
     fn on_local(&self, local: LocalState);
     /// Only in an app that updates itself, see [`MonoCore::start_updates`].
     fn on_update(&self, update: UpdateState);
+    fn on_plugins(&self, plugins: PluginsState);
     fn on_message(&self, text: String, is_error: bool);
 }
 
@@ -101,12 +105,20 @@ pub struct MonoCore {
 
 #[uniffi::export]
 impl MonoCore {
-    /// Start the core with its files under `data_dir`. Only one per process.
+    /// Start the core with its files under `data_dir`; `packages` are the
+    /// plugins that come with the app. Only one per process.
     #[uniffi::constructor]
-    pub fn new(data_dir: String, listener: Arc<dyn CoreListener>) -> Arc<Self> {
+    pub fn new(
+        data_dir: String,
+        packages: Arc<dyn PluginPackages>,
+        listener: Arc<dyn CoreListener>,
+    ) -> Arc<Self> {
         static DATA_DIR: Once = Once::new();
         // SAFETY: the first core sets it before any Mono thread exists.
-        DATA_DIR.call_once(|| unsafe { std::env::set_var("MONO_DATA_DIR", data_dir) });
+        DATA_DIR.call_once(|| unsafe { std::env::set_var("MONO_DATA_DIR", &data_dir) });
+        let read = move |name: &str| packages.read(name.into()).context("not in the app");
+        let packages = mono_runtime::state::plugins::Packages::new(read);
+        mono_runtime::state::plugins::setup(PathBuf::from(data_dir).join("plugins"), packages);
         let (tx, rx) = mpsc::channel();
         let waker = tx.clone();
         std::thread::Builder::new()
@@ -637,6 +649,7 @@ struct Session {
     /// `verify_login` runs; its error or the new account ends the sign-in.
     verifying: Option<Arc<dyn MusicProvider>>,
     updater: Option<updates::Updater>,
+    plugins: plugins::Manager,
 }
 
 fn run(rx: mpsc::Receiver<Message>, waker: Sender<Message>, listener: Arc<dyn CoreListener>) {
@@ -663,6 +676,7 @@ fn run(rx: mpsc::Receiver<Message>, waker: Sender<Message>, listener: Arc<dyn Co
             login: Default::default(),
             verifying: None,
             updater: None,
+            plugins: Default::default(),
         };
         session.publish(cx);
         loop {
@@ -724,6 +738,7 @@ impl Session {
             }
         }
         if events.changed || self.sent_player.is_none() {
+            self.publish_plugins();
             self.publish_account();
             self.publish_player();
             self.publish_pages();

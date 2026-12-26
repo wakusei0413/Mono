@@ -74,6 +74,7 @@ export function SettingsScreen() {
   const motion = useMemo(() => pageMotion(width), [width]);
   const settings = useCoreStore((s) => s.settings);
   const accounts = useCoreStore((s) => s.accounts) ?? [];
+  const plugins = useCoreStore((s) => s.plugins);
   const look = useCoreStore((s) => s.look);
   const [cache, setCache] = useState('');
   const { y, Scroll } = useCollapse('page');
@@ -200,7 +201,15 @@ export function SettingsScreen() {
               }
             />
           </Segments>
-          <Group title={t('account')} />
+          <Group title={t('plugins')} />
+          <Segments>
+            <Value
+              title={t('plugins_manage')}
+              value={plugins ? t('plugins_on', plugins.plugins.filter(({ enabled }) => enabled).length) : ''}
+              onPress={() => nav.plugins(true)}
+            />
+          </Segments>
+          {accounts.length > 0 && <Group title={t('account')} />}
           <Segments>
             {accounts.map((account) => {
               const user = account.expired ? null : account.user;

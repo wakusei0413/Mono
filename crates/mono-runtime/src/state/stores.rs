@@ -10,6 +10,7 @@ use mono_core::{
     AlbumSummary, BackendKind, Chart, ChartSummary, ProviderId, Quality, SearchKind, SearchPage,
     StreamSource, Track, TrackKey,
 };
+use mono_provider_local::watcher::FolderWatcher;
 
 use super::{Feed, Load, PrefetchedStream, QueuedNextTrack, Route, TrackPage};
 
@@ -164,6 +165,7 @@ pub(super) struct PageStore {
 
 /// Periodic timers and background housekeeping flags (local watcher, session health, radio, sleep fade).
 pub(super) struct SessionHousekeeping {
+    pub(super) plugin_folder: FolderWatcher,
     pub(super) last_watch: Instant,
     pub(super) last_check: Instant,
     pub(super) last_keep: SystemTime,
@@ -176,7 +178,10 @@ pub(super) struct SessionHousekeeping {
 
 impl Default for SessionHousekeeping {
     fn default() -> Self {
+        let mut plugin_folder = FolderWatcher::new();
+        plugin_folder.sync_folders(&[mono_plugin_host::folder()]);
         Self {
+            plugin_folder,
             last_watch: Instant::now(),
             last_check: Instant::now(),
             last_keep: SystemTime::now(),

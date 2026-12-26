@@ -323,7 +323,7 @@ macro_rules! forward {
 forward! {
     install_plugin(new: plugins::Candidate);
     set_plugin_enabled(id: &str, enabled: bool);
-    remove_plugin(id: &str);
+    remove_plugin(id: &str, with_data: bool);
     restore_plugin(id: &str);
     verify_login(id: ProviderId, client: Arc<dyn MusicProvider>, expected: Option<String>);
     select_chart_provider(pid: ProviderId);

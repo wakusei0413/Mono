@@ -290,6 +290,60 @@ export type CoreStates = {
   look: Look;
   /** Null in an app that doesn't update itself, like Mono Dev. */
   update: Update | null;
+  plugins: Plugins | null;
+};
+
+/** A plugin that comes with the app and isn't installed. */
+export type PluginOffer = {
+  id: string;
+  name: string;
+  description: string;
+  version: string;
+  /** The logo as SVG text. */
+  icon: string;
+  color: string;
+};
+
+export type Plugin = PluginOffer & {
+  /** What it is for. */
+  kind: 'PROVIDER' | 'UNKNOWN';
+  origin: 'PREINSTALLED' | 'INSTALLED' | 'DEVELOPMENT';
+  enabled: boolean;
+  /** Whether this Mono can run it. */
+  supported: boolean;
+  starting: boolean;
+  removable: boolean;
+  /** The only servers it can reach. */
+  hosts: string[];
+  /** The address it was installed from, and is updated from. */
+  source: string | null;
+  /** Version of the preinstalled plugin that it replaced. */
+  replaces: string | null;
+};
+
+export type FoundPlugin = {
+  type: 'Found';
+  name: string;
+  version: string;
+  /** Version of the plugin it would replace. */
+  current: string | null;
+  source: string | null;
+  hosts: string[];
+  /** It could use an account that is signed in. */
+  takesOver: boolean;
+};
+
+export type Plugins = {
+  plugins: Plugin[];
+  available: PluginOffer[];
+  /** What came of `findPlugin`. */
+  search:
+    | { type: 'Idle' }
+    | { type: 'Busy' }
+    | { type: 'OtherPlugin' }
+    | { type: 'UpToDate'; version: string }
+    | { type: 'Failed'; error: string }
+    | FoundPlugin;
 };
 
 export type Update = {

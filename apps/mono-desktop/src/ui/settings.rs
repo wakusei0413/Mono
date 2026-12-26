@@ -26,6 +26,7 @@ use crate::state::{AppEvent, AppState};
 use crate::theme::{AppearanceMode, MonoTheme};
 use crate::updater::{UpdateChannel, UpdateStatus};
 
+use super::plugins::PluginsPanel;
 use super::widgets::{blend, lucide, mono_logo, sz};
 use super::{CloseSettings, FocusSettingsSearch, MonoApp};
 
@@ -38,23 +39,25 @@ const SCALES: [(f32, &str); 5] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsPage {
+pub(super) enum SettingsPage {
     General,
     Appearance,
     Playback,
     Equalizer,
     Sources,
+    Plugins,
     Desktop,
     About,
 }
 
 impl SettingsPage {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::Playback,
         Self::Equalizer,
         Self::Sources,
+        Self::Plugins,
         Self::Desktop,
         Self::About,
     ];
@@ -70,6 +73,7 @@ impl SettingsPage {
             Self::Playback => "playback",
             Self::Equalizer => "equalizer",
             Self::Sources => "sources",
+            Self::Plugins => "plugins",
             Self::Desktop => "desktop",
             Self::About => "about",
         }
@@ -82,6 +86,7 @@ impl SettingsPage {
             Self::Playback => "volume-2",
             Self::Equalizer => "sliders-horizontal",
             Self::Sources => "library",
+            Self::Plugins => "puzzle",
             Self::Desktop => "keyboard",
             Self::About => "info",
         }
@@ -94,6 +99,7 @@ impl SettingsPage {
             Self::Playback => t!("settings.page_playback").into_owned(),
             Self::Equalizer => t!("settings.page_equalizer").into_owned(),
             Self::Sources => t!("settings.page_sources").into_owned(),
+            Self::Plugins => t!("plugins.title").into_owned(),
             Self::Desktop => t!("settings.desktop").into_owned(),
             Self::About => t!("settings.about").into_owned(),
         }
@@ -106,6 +112,7 @@ impl SettingsPage {
             Self::Playback => t!("settings.page_playback_hint").into_owned(),
             Self::Equalizer => t!("settings.page_equalizer_hint").into_owned(),
             Self::Sources => t!("settings.sources_hint").into_owned(),
+            Self::Plugins => t!("plugins.hint").into_owned(),
             Self::Desktop => t!("settings.page_desktop_hint").into_owned(),
             Self::About => t!("settings.page_about_hint").into_owned(),
         }
@@ -135,6 +142,10 @@ impl SettingsPage {
                 "音源 音源与账号 平台 账号 登录 本地 文件夹 音乐库 扫描 曲库 \
                  sources accounts providers login sign in local folder library scan"
             }
+            Self::Plugins => {
+                "插件 扩展 音源 平台 添加 安装 更新 删除 wasm \
+                 plugins extensions add-ons sources providers install update remove"
+            }
             Self::Desktop => {
                 "桌面 窗口 托盘 关闭 最小化 退出 快捷键 全局快捷键 热键 文件关联 打开方式 默认播放器 \
                  desktop window tray close minimize quit shortcut shortcuts hotkey hotkeys keyboard \
@@ -148,7 +159,7 @@ impl SettingsPage {
     }
 
     fn resettable(self) -> bool {
-        !matches!(self, Self::Sources)
+        !matches!(self, Self::Sources | Self::Plugins)
     }
 
     fn matches(self, query: &str) -> bool {
@@ -199,7 +210,12 @@ fn settings_section(title: &str, hint: Option<&str>, cx: &App) -> Div {
         })
 }
 
-fn section_group(title: &str, hint: Option<&str>, content: impl IntoElement, cx: &App) -> Div {
+pub(super) fn section_group(
+    title: &str,
+    hint: Option<&str>,
+    content: impl IntoElement,
+    cx: &App,
+) -> Div {
     v_flex()
         .w_full()
         .min_w_0()
@@ -254,7 +270,7 @@ pub(super) fn format_list(exts: &[&str]) -> String {
     list.join(" ")
 }
 
-fn rows_card(rows: Vec<AnyElement>, cx: &App) -> Div {
+pub(super) fn rows_card(rows: Vec<AnyElement>, cx: &App) -> Div {
     let count = rows.len();
     settings_card(cx).children(rows.into_iter().enumerate().map(|(index, row)| {
         div()
@@ -390,7 +406,7 @@ fn reset_page_defaults(state: &Entity<AppState>, page: SettingsPage, cx: &mut Ap
             s.set_auto_start(true, cx);
             s.set_auto_update(true, cx);
         }
-        SettingsPage::Sources => {}
+        SettingsPage::Sources | SettingsPage::Plugins => {}
     });
 }
 
@@ -790,6 +806,7 @@ pub(super) struct SettingsWindow {
     last_searching: bool,
     hovered_nav: Option<SettingsPage>,
     search: Entity<InputState>,
+    plugins: Entity<PluginsPanel>,
     smooth_scroll: crate::smooth_scroll::SmoothScroll,
     recorder: HotkeyRecorder,
     _touch: Option<crate::touch::WindowsTouch>,
@@ -890,6 +907,7 @@ impl SettingsWindow {
             }),
         ];
 
+        let plugins = cx.new(|cx| PluginsPanel::new(state.clone(), cx));
         Self {
             state,
             image_cache,
@@ -901,6 +919,7 @@ impl SettingsWindow {
             last_searching: false,
             hovered_nav: None,
             search,
+            plugins,
             smooth_scroll: Default::default(),
             recorder: HotkeyRecorder::default(),
             _touch: crate::touch::WindowsTouch::install(window, cx),
@@ -908,7 +927,7 @@ impl SettingsWindow {
         }
     }
 
-    fn go_to_page(
+    pub(super) fn go_to_page(
         &mut self,
         page: SettingsPage,
         window: Option<&mut Window>,
@@ -1420,6 +1439,7 @@ impl SettingsWindow {
             .child(nav_item(self, SettingsPage::Equalizer, cx))
             .child(group_label(t!("settings.nav_group_content").into_owned()))
             .child(nav_item(self, SettingsPage::Sources, cx))
+            .child(nav_item(self, SettingsPage::Plugins, cx))
             .child(nav_item(self, SettingsPage::Desktop, cx))
             .child(group_label(t!("settings.nav_group_other").into_owned()))
             .child(nav_item(self, SettingsPage::About, cx));
@@ -3517,6 +3537,7 @@ impl Render for SettingsWindow {
                 SettingsPage::Playback => self.render_playback_section(cx),
                 SettingsPage::Equalizer => self.render_peq_section(cx),
                 SettingsPage::Sources => self.render_sources_section(cx),
+                SettingsPage::Plugins => self.plugins.clone().into_any_element(),
                 SettingsPage::Desktop => self.render_desktop_section(cx),
                 SettingsPage::About => self.render_about_and_updates(cx),
             };
@@ -3630,6 +3651,7 @@ mod tests {
         assert_eq!(matching_pages("equalizer"), vec![SettingsPage::Equalizer]);
         assert_eq!(matching_pages("keyboard"), vec![SettingsPage::Desktop]);
         assert_eq!(matching_pages("nightly"), vec![SettingsPage::About]);
+        assert_eq!(matching_pages("插件"), vec![SettingsPage::Plugins]);
     }
 
     #[test]
@@ -3645,11 +3667,11 @@ mod tests {
     }
 
     #[test]
-    fn sources_page_is_not_resettable() {
+    fn sources_and_plugins_are_not_resettable() {
         for page in SettingsPage::ALL {
             assert_eq!(
                 page.resettable(),
-                page != SettingsPage::Sources,
+                !matches!(page, SettingsPage::Sources | SettingsPage::Plugins),
                 "unexpected reset availability for {}",
                 page.key()
             );

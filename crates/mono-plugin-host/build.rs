@@ -1,14 +1,28 @@
-//! Builds the bundled plugins from their crates, so they are never out of
-//! date. They get their own target directory (`target/plugins`).
+//! Builds the plugins that come preinstalled, so they are never out of date,
+//! and puts them next to the app: `target/<profile>/plugins/<id>.monoplugin`,
+//! listed in `preinstalled.json` there. Nothing of them is compiled into the app;
+//! whoever packs it takes that folder along. They are compiled in a target
+//! directory of their own (`target/plugins`).
 
 use std::{
     env,
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, SystemTime},
 };
 
-/// `mono-provider-<name>` becomes `<name>.wasm`.
-const PLUGINS: [&str; 5] = ["applemusic", "bilibili", "netease", "qqmusic", "ytmusic"];
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+
+/// `mono-provider-<name>` becomes `<name>.monoplugin`. The ones that start switched
+/// off aren't ready for everyone.
+const PLUGINS: [(&str, bool); 5] = [
+    ("netease", true),
+    ("qqmusic", false),
+    ("ytmusic", false),
+    ("applemusic", false),
+    ("bilibili", true),
+];
 const TARGET: &str = "wasm32-unknown-unknown";
 
 fn main() {
@@ -33,7 +47,7 @@ fn main() {
     ] {
         println!("cargo::rerun-if-changed={}", root.join(path).display());
     }
-    for name in PLUGINS {
+    for (name, _) in PLUGINS {
         for part in ["src", "locales", "plugin.json", "Cargo.toml"] {
             let path = root.join(format!("crates/mono-provider-{name}/{part}"));
             println!("cargo::rerun-if-changed={}", path.display());
@@ -49,14 +63,48 @@ fn main() {
         .unwrap_or(&out)
         .join("plugins");
 
-    for name in PLUGINS {
+    // `<profile>/build/<crate>/out`
+    let packages = out.ancestors().nth(3).expect("profile").join("plugins");
+    // Build caches keep what cargo knows about, not this folder.
+    println!(
+        "cargo::rerun-if-changed={}",
+        packages.join("preinstalled.json").display()
+    );
+    // Whoever packs the app takes all of it, so nothing old may stay.
+    let _ = std::fs::remove_dir_all(&packages);
+    std::fs::create_dir_all(&packages).expect("the plugin folder");
+
+    let mut index = Vec::new();
+    for (name, enabled) in PLUGINS {
         build(name, &root, &target);
         let built = target
             .join(TARGET)
             .join("plugin")
             .join(format!("mono_provider_{name}.wasm"));
-        std::fs::copy(&built, out.join(format!("{name}.wasm"))).expect("the built plugin");
+        let wasm = std::fs::read(&built).expect("the built plugin");
+        let manifest = root.join(format!("crates/mono-provider-{name}/plugin.json"));
+        let manifest = std::fs::read(manifest).expect("plugin.json");
+        let manifest: Value = serde_json::from_slice(&manifest).expect("a valid plugin.json");
+        assert_eq!(manifest["id"], name);
+        std::fs::write(packages.join(format!("{name}.monoplugin")), &wasm).expect("the plugin");
+        let digest = Sha256::digest(&wasm);
+        let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        index.push(json!({ "sha256": sha256, "enabled": enabled, "manifest": manifest }));
     }
+    let index = serde_json::to_vec_pretty(&index).expect("json");
+    let list = packages.join("preinstalled.json");
+    std::fs::write(&list, index).expect("the plugin list");
+    // Cargo would take a file from now for a change and build again every time.
+    std::fs::File::options()
+        .write(true)
+        .open(&list)
+        .and_then(|f| f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)))
+        .expect("the time of the plugin list");
+    // For tests and examples, which run from other folders.
+    println!(
+        "cargo::rustc-env=MONO_PLUGIN_PACKAGES={}",
+        packages.display()
+    );
 }
 
 fn build(name: &str, root: &Path, target: &Path) {
