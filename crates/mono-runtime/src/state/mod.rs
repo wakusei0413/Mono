@@ -14,7 +14,9 @@ mod lyrics;
 use crate::matching;
 mod navigation;
 mod playback;
+pub mod plugins;
 mod profiles;
+use profiles::Profiles;
 mod search;
 mod settings;
 mod stores;
@@ -92,7 +94,9 @@ pub struct AppState {
     /// Implemented providers. Platforms in `ProviderId::all_enabled` that are
     /// missing here are shown as "coming soon" in settings.
     accounts: BTreeMap<ProviderId, Account>,
-    profiles: BTreeMap<ProviderId, profiles::Profiles>,
+    profiles: BTreeMap<ProviderId, Profiles>,
+    starting: plugins::Starting,
+    starts: u64,
     local: Arc<LocalProvider>,
     /// Disk LRU cache shared with the rodio engine.
     audio_cache: Arc<AudioCache>,
@@ -260,49 +264,9 @@ impl AppState {
         let local_provider: Arc<dyn MusicProvider> = local.clone();
         accounts.insert(ProviderId::LOCAL, Account::new(local_provider));
         for (id, account) in &mut accounts {
-            if !account.provider.capabilities().requires_login {
-                continue;
+            if let Some(list) = load_account(&db, *id, account) {
+                profiles.insert(*id, list);
             }
-            let list = match profiles::Profiles::load(*id, &db, &session_file(*id)) {
-                Ok(list) => list,
-                Err(e) => {
-                    let backup = profiles::Profiles::backup_corrupt(*id);
-                    log::warn!(
-                        "{}: unreadable account store ({e}); backed up to {:?} and reset to empty",
-                        id.key(),
-                        backup
-                    );
-                    profiles::Profiles::default()
-                }
-            };
-            if let Some((user, session)) = list.current() {
-                account.provider.import_session(session);
-                account.user = Some(user.clone());
-                if let Some(user) = db.load_account_profile(*id).filter(|u| u.id == user.id) {
-                    account.user = Some(user);
-                    if let Some(playlists) =
-                        db.load_collection::<Vec<PlaylistSummary>>(*id, "playlists")
-                    {
-                        account.playlists = playlists;
-                    }
-                    if let Some(liked) = db.load_collection::<Vec<String>>(*id, "liked") {
-                        account.liked = liked.into_iter().collect();
-                    }
-                    if let Some(albums) =
-                        db.load_collection::<Vec<AlbumSummary>>(*id, "saved_albums")
-                    {
-                        account.saved_albums = albums;
-                    }
-                    if let Some(artists) =
-                        db.load_collection::<Vec<ArtistSummary>>(*id, "followed_artists")
-                    {
-                        account.followed_artists = artists;
-                    }
-                }
-            } else if let Some(session) = storage::load_secret(&session_file(*id)) {
-                account.provider.import_session(&session);
-            }
-            profiles.insert(*id, list);
         }
 
         let mut settings: Settings = db.kv_get(SETTINGS_KV_KEY).unwrap_or_default();
@@ -415,6 +379,8 @@ impl AppState {
             db,
             accounts,
             profiles,
+            starting: Default::default(),
+            starts: 0,
             local,
             audio_cache,
             playback: PlaybackRuntime::new(
@@ -728,6 +694,45 @@ pub(super) fn sanitize_speed(speed: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Sign a fresh client in with the saved session and show the library as it was
+/// last seen. `None` for platforms without accounts.
+fn load_account(db: &Database, id: ProviderId, account: &mut Account) -> Option<Profiles> {
+    if !account.provider.capabilities().requires_login {
+        return None;
+    }
+    let list = Profiles::load(id, db, &session_file(id)).unwrap_or_else(|e| {
+        let backup = Profiles::backup_corrupt(id);
+        log::warn!(
+            "{}: unreadable account store ({e}); backed up to {backup:?} and reset to empty",
+            id.key(),
+        );
+        Profiles::default()
+    });
+    if let Some((user, session)) = list.current() {
+        account.provider.import_session(session);
+        account.user = Some(user.clone());
+        if let Some(user) = db.load_account_profile(id).filter(|u| u.id == user.id) {
+            account.user = Some(user);
+            if let Some(playlists) = db.load_collection::<Vec<PlaylistSummary>>(id, "playlists") {
+                account.playlists = playlists;
+            }
+            if let Some(liked) = db.load_collection::<Vec<String>>(id, "liked") {
+                account.liked = liked.into_iter().collect();
+            }
+            if let Some(albums) = db.load_collection::<Vec<AlbumSummary>>(id, "saved_albums") {
+                account.saved_albums = albums;
+            }
+            if let Some(artists) = db.load_collection::<Vec<ArtistSummary>>(id, "followed_artists")
+            {
+                account.followed_artists = artists;
+            }
+        }
+    } else if let Some(session) = storage::load_secret(&session_file(id)) {
+        account.provider.import_session(&session);
+    }
+    Some(list)
 }
 
 /// Preserve playback order and report whether the old position still applies.

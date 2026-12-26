@@ -701,3 +701,8 @@ menu_switch = "Switch to this account"
 menu_remove = "Sign Out & Remove"
 add_another = "Add Another Account"
 multi_hint = "You can add multiple accounts per platform and switch between them anytime."
+
+[plugins]
+installed = "%{name} installed"
+change_failed = "Can't change the plugin: %{error}"
+start_failed = "The %{name} plugin doesn't start: %{error}"

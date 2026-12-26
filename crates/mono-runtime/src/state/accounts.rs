@@ -302,7 +302,7 @@ impl AppState {
         cx.notify();
     }
 
-    fn reset_library(&mut self, id: ProviderId, cx: &mut Events) {
+    pub(super) fn reset_library(&mut self, id: ProviderId, cx: &mut Events) {
         self.home.remove(&id);
         self.home_stream.reset();
         if let Err(e) = self.db.clear_provider_cache(id) {

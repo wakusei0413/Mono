@@ -4,12 +4,15 @@ use rust_i18n::t;
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow, bail};
-use mono_core::{LoginChallenge, LoginStatus, QrImage};
-use reqwest::header;
+use mono_core::{LoginChallenge, LoginStatus, QrImage, now_ms};
+use mono_plugin::{
+    http::{Request, Response, TimedOut},
+    random,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{QqMusicProvider, WEB_UA, sign};
+use crate::{QqMusicProvider, WEB_UA, now_secs, sign};
 
 const QQ_APPID: &str = "716027609";
 const QQ_3RD_AID: &str = "100497308";
@@ -135,21 +138,21 @@ pub enum PendingQr {
 
 impl QqMusicProvider {
     pub(crate) async fn create_qq_qr(&self) -> Result<LoginChallenge> {
-        let t: f64 = rand::random();
+        let t = f64::from(random::below(1_000_000_000)) / 1e9;
         let url = format!(
             "https://ssl.ptlogin2.qq.com/ptqrshow?appid={QQ_APPID}&e=2&l=M&s=3&d=72&v=4&t={t}&daid=383&pt_3rd_aid={QQ_3RD_AID}"
         );
         let resp = self
             .http
-            .get(&url)
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://xui.ptlogin2.qq.com/")
-            .send()
+            .send(
+                Request::get(url)
+                    .header("user-agent", WEB_UA)
+                    .header("referer", "https://xui.ptlogin2.qq.com/"),
+            )
             .await?;
         let mut qrsig = None;
-        for val in resp.headers().get_all(header::SET_COOKIE) {
-            if let Ok(s) = val.to_str()
-                && let Some(first) = s.split(';').next()
+        for s in resp.header_all("set-cookie") {
+            if let Some(first) = s.split(';').next()
                 && let Some((k, v)) = first.split_once('=')
                 && k.trim() == "qrsig"
             {
@@ -157,11 +160,11 @@ impl QqMusicProvider {
             }
         }
         let qrsig = qrsig.ok_or_else(|| anyhow!(t!("login.qrsig_missing").into_owned()))?;
-        let png = resp.bytes().await?.to_vec();
+        let png = resp.body;
         if png.is_empty() {
             bail!(t!("login.qr_empty").into_owned());
         }
-        let key = format!("qq:{}", rand::random::<u64>());
+        let key = format!("qq:{}", random::number());
         self.pending_qr
             .lock()
             .insert(key.clone(), PendingQr::Qq { qrsig });
@@ -177,30 +180,30 @@ impl QqMusicProvider {
         );
         let html = self
             .http
-            .get(&page_url)
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://y.qq.com/")
-            .send()
+            .send(
+                Request::get(page_url)
+                    .header("user-agent", WEB_UA)
+                    .header("referer", "https://y.qq.com/"),
+            )
             .await?
             .text()
-            .await?;
+            .into_owned();
         let uuid = extract_wx_uuid(&html)
             .ok_or_else(|| anyhow!(t!("login.wx_uuid_missing").into_owned()))?;
         let qr_url = format!("https://open.weixin.qq.com/connect/qrcode/{uuid}");
         let png = self
             .http
-            .get(&qr_url)
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://open.weixin.qq.com/")
-            .send()
+            .send(
+                Request::get(qr_url)
+                    .header("user-agent", WEB_UA)
+                    .header("referer", "https://open.weixin.qq.com/"),
+            )
             .await?
-            .bytes()
-            .await?
-            .to_vec();
+            .body;
         if png.is_empty() {
             bail!(t!("login.wx_qr_empty").into_owned());
         }
-        let key = format!("wx:{}", rand::random::<u64>());
+        let key = format!("wx:{}", random::number());
         self.pending_qr
             .lock()
             .insert(key.clone(), PendingQr::WeChat { uuid });
@@ -231,20 +234,21 @@ impl QqMusicProvider {
 
     async fn check_qq_qr(&self, key: &str, qrsig: &str) -> Result<LoginStatus> {
         let ptqrtoken = sign::hash33(qrsig);
-        let ts = chrono::Utc::now().timestamp_millis();
+        let ts = now_ms();
         let url = format!(
             "https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fgraph.qq.com%2Foauth2.0%2Flogin_jump&ptqrtoken={ptqrtoken}&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-{ts}&js_ver=20102616&js_type=1&pt_uistyle=40&aid={QQ_APPID}&daid=383&pt_3rd_aid={QQ_3RD_AID}&has_onekey=1"
         );
         let text = self
             .http
-            .get(&url)
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://xui.ptlogin2.qq.com/")
-            .header(header::COOKIE, format!("qrsig={qrsig}"))
-            .send()
+            .send(
+                Request::get(url)
+                    .header("user-agent", WEB_UA)
+                    .header("referer", "https://xui.ptlogin2.qq.com/")
+                    .header("cookie", format!("qrsig={qrsig}")),
+            )
             .await?
             .text()
-            .await?;
+            .into_owned();
 
         let parts = parse_ptui_cb(&text);
         let code = parts.first().map(String::as_str).unwrap_or("");
@@ -280,19 +284,17 @@ impl QqMusicProvider {
     }
 
     async fn finish_qq_oauth(&self, jump_url: &str, nickname: &str) -> Result<()> {
-        let no_redir = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(20))
-            .build()?;
-
         // Step 1: visit check_sig jump_url to collect p_skey / skey / uin cookies.
         let mut cookies = BTreeMap::new();
-        let resp = no_redir
-            .get(jump_url)
-            .header(header::USER_AGENT, WEB_UA)
-            .send()
+        let resp = self
+            .http
+            .send(
+                Request::get(jump_url)
+                    .header("user-agent", WEB_UA)
+                    .no_redirects(),
+            )
             .await?;
-        collect_set_cookies(resp.headers(), &mut cookies);
+        collect_set_cookies(&resp, &mut cookies);
 
         let p_skey = cookies
             .get("p_skey")
@@ -307,7 +309,7 @@ impl QqMusicProvider {
             .join("; ");
 
         // Step 2: authorize OAuth2 to obtain `code` from `Location`.
-        let ts = chrono::Utc::now().timestamp();
+        let ts = now_secs();
         let form = [
             ("response_type", "code".to_string()),
             ("client_id", QQ_3RD_AID.to_string()),
@@ -325,20 +327,24 @@ impl QqMusicProvider {
             ("openapi", "1010_1030".to_string()),
             ("g_tk", gtk.to_string()),
             ("auth_time", ts.to_string()),
-            ("ui", format!("{:032x}", rand::random::<u128>())),
+            (
+                "ui",
+                format!("{:016x}{:016x}", random::number(), random::number()),
+            ),
         ];
-        let auth_resp = no_redir
-            .post("https://graph.qq.com/oauth2.0/authorize")
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://graph.qq.com/oauth2.0/show")
-            .header(header::COOKIE, cookie_hdr)
-            .form(&form)
-            .send()
+        let form: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let auth_resp = self
+            .http
+            .send(
+                Request::form("https://graph.qq.com/oauth2.0/authorize", &form)
+                    .header("user-agent", WEB_UA)
+                    .header("referer", "https://graph.qq.com/oauth2.0/show")
+                    .header("cookie", cookie_hdr)
+                    .no_redirects(),
+            )
             .await?;
         let location = auth_resp
-            .headers()
-            .get(header::LOCATION)
-            .and_then(|v| v.to_str().ok())
+            .header("location")
             .ok_or_else(|| anyhow!(t!("login.oauth_no_code_redirect").into_owned()))?;
         let code = extract_query_param(location, "code")
             .ok_or_else(|| anyhow!(t!("login.oauth_no_code").into_owned()))?;
@@ -349,20 +355,21 @@ impl QqMusicProvider {
     }
 
     async fn check_wechat_qr(&self, key: &str, uuid: &str) -> Result<LoginStatus> {
-        let ts = chrono::Utc::now().timestamp_millis();
+        let ts = now_ms();
         let url = format!("https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid={uuid}&_={ts}");
         // WeChat long-polls for ~25s when idle; keep timeout short so UI stays responsive.
         let resp = self
             .http
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(6))
-            .header(header::USER_AGENT, WEB_UA)
-            .header(header::REFERER, "https://open.weixin.qq.com/")
-            .send()
+            .send(
+                Request::get(url)
+                    .timeout(std::time::Duration::from_secs(6))
+                    .header("user-agent", WEB_UA)
+                    .header("referer", "https://open.weixin.qq.com/"),
+            )
             .await;
         let text = match resp {
-            Ok(r) => r.text().await.unwrap_or_default(),
-            Err(e) if e.is_timeout() => return Ok(LoginStatus::Waiting),
+            Ok(r) => r.text().into_owned(),
+            Err(e) if e.is::<TimedOut>() => return Ok(LoginStatus::Waiting),
             Err(e) => return Ok(LoginStatus::Failed(e.to_string())),
         };
         let errcode = parse_wx_errcode(&text).unwrap_or(408);
@@ -521,7 +528,7 @@ impl QqMusicProvider {
     /// Fails with `SessionExpired` once the key is past its lifetime and the
     /// refresh credential is missing or rejected by QQ Music.
     pub(crate) async fn refresh_if_needed(&self) -> anyhow::Result<()> {
-        let now = chrono::Utc::now().timestamp();
+        let now = now_secs();
         {
             let s = self.session.lock();
             if !s.is_valid() || !s.needs_proactive_refresh(now) {
@@ -529,7 +536,7 @@ impl QqMusicProvider {
             }
         }
         let _guard = self.refresh_lock.lock().await;
-        let now = chrono::Utc::now().timestamp();
+        let now = now_secs();
         let s = self.session.lock().clone();
         if !s.is_valid() || !s.needs_proactive_refresh(now) {
             return Ok(());
@@ -582,7 +589,7 @@ impl QqMusicProvider {
         let res = self
             .musicu_unchecked(comm, "music.login.LoginServer", "Login", param)
             .await;
-        let now = chrono::Utc::now().timestamp();
+        let now = now_secs();
         match res {
             Ok(req0) => {
                 let code = req0["code"].as_i64().unwrap_or(-1);
@@ -811,7 +818,7 @@ fn session_from_login(
         musickey_created_at: data["musickeyCreateTime"]
             .as_i64()
             .filter(|&t| t > 0)
-            .unwrap_or_else(|| chrono::Utc::now().timestamp()),
+            .unwrap_or_else(now_secs),
         key_expires_in: data["keyExpiresIn"]
             .as_i64()
             .filter(|&t| t > 0)
@@ -820,10 +827,9 @@ fn session_from_login(
     })
 }
 
-fn collect_set_cookies(headers: &header::HeaderMap, out: &mut BTreeMap<String, String>) {
-    for val in headers.get_all(header::SET_COOKIE) {
-        if let Ok(s) = val.to_str()
-            && let Some(first) = s.split(';').next()
+fn collect_set_cookies(response: &Response, out: &mut BTreeMap<String, String>) {
+    for s in response.header_all("set-cookie") {
+        if let Some(first) = s.split(';').next()
             && let Some((k, v)) = first.split_once('=')
         {
             let (k, v) = (k.trim(), v.trim());

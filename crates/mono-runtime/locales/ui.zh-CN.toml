@@ -701,3 +701,8 @@ menu_switch = "切换到此账号"
 menu_remove = "退出并移除账号"
 add_another = "添加其他账号"
 multi_hint = "可为同一平台添加多个账号，随时一键切换，数据彼此独立。"
+
+[plugins]
+installed = "已安装 %{name}"
+change_failed = "无法更改插件：%{error}"
+start_failed = "%{name} 插件无法启动：%{error}"

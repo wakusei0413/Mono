@@ -114,6 +114,8 @@ fn test_state() -> (AppState, Arc<MockBackend>) {
         db,
         accounts: BTreeMap::new(),
         profiles: BTreeMap::new(),
+        starting: Default::default(),
+        starts: 0,
         local,
         audio_cache: Arc::new(AudioCache::new(0)),
         playback: PlaybackRuntime::new(engine, None, 0, false, HashMap::new()),
@@ -163,6 +165,36 @@ fn test_state() -> (AppState, Arc<MockBackend>) {
         sleep: SleepTimer::Off,
     };
     (state, backend)
+}
+
+#[test]
+fn a_platform_that_goes_takes_its_pages_and_tracks_along() {
+    let (mut state, backend) = test_state();
+    // Never registered, like a platform whose plugin was just deleted.
+    let gone = ProviderId::from_static("gone-platform");
+    let account = Account::new(state.local.clone());
+    state.accounts.insert(gone, account);
+    let track = |id: &str, provider| {
+        let mut track = sample_track(id, 1000);
+        track.key.provider = provider;
+        track
+    };
+    let tracks = vec![track("a", gone), track("b", ProviderId::LOCAL)];
+    state.queue.replace(tracks, 0);
+    state.route = Route::Album(gone, "x".into());
+    state.pages.back_stack = vec![Route::Home, Route::Artist(gone, "y".into())];
+    state.search_provider = gone;
+    state.chart_provider = gone;
+
+    state.detach_platform(gone, &mut Events::default());
+
+    assert!(!state.accounts.contains_key(&gone));
+    let left: Vec<_> = state.queue.tracks().iter().map(|t| t.id()).collect();
+    assert_eq!(left, ["b"]);
+    assert!(*backend.stopped.lock().unwrap());
+    assert_eq!(state.route, Route::Home);
+    assert_eq!(state.pages.back_stack, [Route::Home]);
+    assert!(state.search_provider != gone && state.chart_provider != gone);
 }
 
 #[test]

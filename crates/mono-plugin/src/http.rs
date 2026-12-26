@@ -17,7 +17,25 @@ pub struct Request {
     pub body: Option<String>,
     /// Fail instead of reading more than this many bytes.
     pub limit: usize,
+    /// Give up ([`TimedOut`]) sooner than the host would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Hand over a redirect as the response instead of following it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stay: bool,
 }
+
+/// A request took longer than its [`Request::timeout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedOut;
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the request timed out")
+    }
+}
+
+impl std::error::Error for TimedOut {}
 
 impl Request {
     pub fn new(method: &str, url: impl Into<String>) -> Self {
@@ -27,6 +45,8 @@ impl Request {
             headers: Vec::new(),
             body: None,
             limit: DEFAULT_LIMIT,
+            timeout_ms: None,
+            stay: false,
         }
     }
 
@@ -57,6 +77,22 @@ impl Request {
         self
     }
 
+    /// A POST with a JSON body.
+    pub fn json(url: impl Into<String>, body: &serde_json::Value) -> Self {
+        Self::post(url, body.to_string()).header("content-type", "application/json")
+    }
+
+    pub fn timeout(mut self, after: std::time::Duration) -> Self {
+        self.timeout_ms = Some(after.as_millis() as u64);
+        self
+    }
+
+    /// See [`Self::stay`].
+    pub fn no_redirects(mut self) -> Self {
+        self.stay = true;
+        self
+    }
+
     pub fn limit(mut self, bytes: usize) -> Self {
         self.limit = bytes;
         self
@@ -80,6 +116,16 @@ pub struct Response {
 impl Response {
     pub fn ok(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// The body, unless the server reported an error.
+    pub fn checked(self) -> Result<Self> {
+        anyhow::ensure!(self.ok(), "HTTP {}", self.status);
+        Ok(self)
+    }
+
+    pub fn json(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&self.body)?)
     }
 
     pub fn header<'a>(&'a self, name: &'a str) -> Option<&'a str> {
@@ -118,6 +164,7 @@ mod imp {
                     headers,
                     body,
                 }),
+                (Outcome::TimedOut, _) => Err(TimedOut.into()),
                 (Outcome::Failed(e), _) => Err(anyhow::anyhow!(e)),
                 (Outcome::Slept, _) => anyhow::bail!("unexpected answer to a request"),
             }
@@ -132,11 +179,16 @@ mod imp {
     use reqwest::{Method, Url, redirect::Policy};
     use std::{sync::Arc, time::Duration};
 
+    /// Longest any request may take.
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
     type Guard = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
 
     #[derive(Clone)]
     pub struct Http {
         client: reqwest::Client,
+        /// For [`Request::stay`].
+        staying: reqwest::Client,
         guard: Option<Guard>,
     }
 
@@ -158,12 +210,15 @@ mod imp {
         }
 
         fn build(guard: Option<Guard>) -> Self {
-            let mut builder = reqwest::Client::builder()
-                .gzip(true)
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(20))
-                .pool_max_idle_per_host(2)
-                .pool_idle_timeout(Duration::from_secs(30));
+            let common = || {
+                reqwest::Client::builder()
+                    .gzip(true)
+                    .connect_timeout(Duration::from_secs(5))
+                    .timeout(TIMEOUT)
+                    .pool_max_idle_per_host(2)
+                    .pool_idle_timeout(Duration::from_secs(30))
+            };
+            let mut builder = common();
             if let Some(allowed) = guard.clone() {
                 builder = builder.redirect(Policy::custom(move |next| {
                     if next.previous().len() >= 10 {
@@ -177,6 +232,10 @@ mod imp {
             }
             Self {
                 client: builder.build().expect("http client"),
+                staying: common()
+                    .redirect(Policy::none())
+                    .build()
+                    .expect("http client"),
                 guard,
             }
         }
@@ -192,14 +251,30 @@ mod imp {
                 );
             }
             let method = Method::from_bytes(request.method.as_bytes())?;
-            let mut builder = self.client.request(method, url);
+            let client = if request.stay {
+                &self.staying
+            } else {
+                &self.client
+            };
+            let mut builder = client.request(method, url);
+            let own_timeout = request.timeout_ms.map(Duration::from_millis);
+            if let Some(after) = own_timeout {
+                builder = builder.timeout(after.min(TIMEOUT));
+            }
+            let failed = |e: reqwest::Error| -> anyhow::Error {
+                if own_timeout.is_some() && e.is_timeout() {
+                    TimedOut.into()
+                } else {
+                    e.into()
+                }
+            };
             for (name, value) in &request.headers {
                 builder = builder.header(name, value);
             }
             if let Some(body) = request.body {
                 builder = builder.body(body);
             }
-            let mut response = builder.send().await?;
+            let mut response = builder.send().await.map_err(failed)?;
             let limit = request.limit;
             if let Some(len) = response.content_length()
                 && len > limit as u64
@@ -213,7 +288,7 @@ mod imp {
                 .filter_map(|(n, v)| Some((n.as_str().into(), v.to_str().ok()?.into())))
                 .collect();
             let mut body = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
+            while let Some(chunk) = response.chunk().await.map_err(failed)? {
                 if body.len().saturating_add(chunk.len()) > limit {
                     bail!("response exceeded the limit of {limit} bytes");
                 }
