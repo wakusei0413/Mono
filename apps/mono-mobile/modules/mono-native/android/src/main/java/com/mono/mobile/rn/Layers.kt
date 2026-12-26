@@ -95,8 +95,8 @@ class SnackbarView(context: Context, appContext: AppContext) : ControlView(conte
 
     @Composable
     override fun Control() = Box(Modifier.fillMaxSize(), Alignment.BottomCenter) {
+        // It fills the width by itself; asked to, it would stretch the button as well.
         Snackbar(
-            Modifier.fillMaxWidth(),
             action = action?.let { { TextButton({ onAction(Unit) }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.inversePrimary)) { Text(it) } } },
         ) { Text(text) }
     }
@@ -111,6 +111,7 @@ class DialogView(context: Context, appContext: AppContext) : ControlView(context
     var lines by mutableIntStateOf(1)
     var action by mutableStateOf("")
     var cancel by mutableStateOf("")
+    var harmless by mutableStateOf(false)
 
     /** Null for no. */
     private val onAnswer by EventDispatcher<Map<String, String?>>()
@@ -131,7 +132,7 @@ class DialogView(context: Context, appContext: AppContext) : ControlView(context
             onDismissRequest = { answer(null) },
             title = { Text(title) },
             text = {
-                if (asked == null) return@AlertDialog Text(detail.orEmpty())
+                if (asked == null) return@AlertDialog Text(detail.orEmpty(), Modifier.verticalScroll(rememberScrollState()))
                 val focus = remember { FocusRequester() }
                 OutlinedTextField(
                     field, { field = it }, Modifier.fillMaxWidth().focusRequester(focus),
@@ -140,7 +141,7 @@ class DialogView(context: Context, appContext: AppContext) : ControlView(context
                 LaunchedEffect(Unit) { focus.requestFocus() }
             },
             confirmButton = {
-                val colors = if (asked == null) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()
+                val colors = if (asked == null && !harmless) ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error) else ButtonDefaults.textButtonColors()
                 TextButton({ answer(text) }, enabled = asked == null || text.isNotEmpty(), colors = colors) { Text(action) }
             },
             dismissButton = { TextButton({ answer(null) }) { Text(cancel) } },
@@ -168,7 +169,13 @@ class OptionsView(context: Context, appContext: AppContext) : ControlView(contex
         val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val scope = rememberCoroutineScope()
         var picked by remember { mutableStateOf(false) }
-        ModalBottomSheet(onDismissRequest = { onClosed(Unit) }, sheetState = sheet) {
+        var closed by remember { mutableStateOf(false) }
+        fun finish() {
+            if (closed) return
+            closed = true
+            onClosed(Unit)
+        }
+        ModalBottomSheet(onDismissRequest = ::finish, sheetState = sheet) {
             Text(title, Modifier.padding(start = 24.dp, end = 24.dp, bottom = 12.dp), style = MaterialTheme.typography.titleLarge)
             Column(
                 Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
@@ -181,7 +188,7 @@ class OptionsView(context: Context, appContext: AppContext) : ControlView(contex
                             if (picked) return@SegmentedListItem
                             picked = true
                             onPick(mapOf("at" to at))
-                            scope.launch { sheet.hide() }.invokeOnCompletion { onClosed(Unit) }
+                            scope.launch { sheet.hide() }.invokeOnCompletion { finish() }
                         },
                         shapes = ListItemDefaults.segmentedShapes(at, options.size),
                         supportingContent = option.detail?.let { { Text(it) } },

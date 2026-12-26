@@ -1,7 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The addresses that open the app from the development server belong to Mono Dev. -->
+<!-- The addresses that open the app from the development server belong to Mono Dev, updates to the released app. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+    <!-- To hand a new version to the system's installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application>
+        <!-- Turns updates on, see Updates.kt. -->
+        <meta-data android:name="com.mono.mobile.RUNTIME" android:value="${monoRuntime}" />
+        <provider
+            android:name="com.mono.mobile.UpdateProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/updates" />
+        </provider>
         <activity android:name="com.mono.mobile.rn.MainActivity">
             <intent-filter tools:node="remove">
                 <action android:name="android.intent.action.VIEW" />

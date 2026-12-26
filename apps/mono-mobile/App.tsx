@@ -3,31 +3,65 @@ import { View } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { ReducedMotionConfig, ReduceMotion } from 'react-native-reanimated';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { native, useMotion } from './src/core';
-import { nav, useNav } from './src/nav';
-import { Player } from './src/Player';
-import { Settings } from './src/Settings';
-import { Layers, Shell, Snackbar } from './src/Shell';
+import { PlayerOverlay } from './src/features/player';
+import { SettingsScreen } from './src/features/settings';
+import { useKeyboardInset, useKeyboardVisible } from './src/hooks/useKeyboard';
+import { announceUpdates } from './src/features/settings/updates';
+import { formatUserError } from './src/i18n';
+import { interfaceWorks, native } from './src/native/module';
+import { Layers, Shell, Snackbar } from './src/navigation';
+import { attachBackHandler } from './src/store/backManager';
+import { initCoreBridge, useMotion } from './src/store/coreStore';
+import { nav, useNavStore } from './src/store/navStore';
+import { ThemeProvider } from './src/theme';
 
 export default function App() {
-  const [size, setSize] = useState<{ width: number; height: number } | null>(null);
-  const settings = useNav((state) => state.settings);
+  const [fullSize, setFullSize] = useState<{ width: number; height: number } | null>(null);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const settings = useNavStore((state) => state.settings);
   const motion = useMotion();
+  const keyboardOpen = useKeyboardVisible();
+  const keyboardInset = useKeyboardInset(viewportHeight, fullSize?.height ?? viewportHeight);
+
   useEffect(() => {
-    const messages = native.addListener('message', ({ text }) => nav.tell(text));
-    return () => messages.remove();
+    const cleanupBridge = initCoreBridge();
+    const cleanupBack = attachBackHandler();
+    const messages = native.addListener('message', ({ text, isError }) => nav.tell(isError ? formatUserError(text) : text));
+    const endUpdates = announceUpdates();
+    const works = setTimeout(interfaceWorks, 3000);
+    return () => {
+      clearTimeout(works);
+      endUpdates();
+      messages.remove();
+      cleanupBack();
+      cleanupBridge();
+    };
   }, []);
+
   return (
-    <GestureHandlerRootView>
+    <GestureHandlerRootView style={{ flex: 1 }}>
       <ReducedMotionConfig mode={motion ? ReduceMotion.System : ReduceMotion.Always} />
       <SafeAreaProvider>
-        <View style={{ flex: 1 }} onLayout={({ nativeEvent: { layout } }) => setSize({ width: layout.width, height: layout.height })}>
-          <Shell />
-          {size && <Player size={size} />}
-          {settings && <Settings />}
-          <Layers />
-          <Snackbar />
-        </View>
+        <ThemeProvider>
+          <View
+            style={{ flex: 1 }}
+            onLayout={({ nativeEvent: { layout } }) => {
+              setViewportHeight(layout.height);
+              if (keyboardOpen) return;
+              setFullSize((prev) =>
+                prev && Math.abs(prev.width - layout.width) < 1 && Math.abs(prev.height - layout.height) < 1
+                  ? prev
+                  : { width: layout.width, height: layout.height },
+              );
+            }}
+          >
+            <Shell keyboardOpen={keyboardOpen} keyboardInset={keyboardInset} />
+            {fullSize && <PlayerOverlay size={fullSize} keyboardOpen={keyboardOpen} keyboardInset={keyboardInset} />}
+            {settings && <SettingsScreen />}
+            <Layers />
+            <Snackbar keyboardOpen={keyboardOpen} keyboardInset={keyboardInset} />
+          </View>
+        </ThemeProvider>
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );

@@ -24,6 +24,7 @@
       "./plugins/memory",
       "./plugins/same-app",
       "./plugins/variants",
+      "./plugins/release",
       ["expo-build-properties", { "android": { "minSdkVersion": 26, "kotlinVersion": "2.4.20", "buildArchs": ["arm64-v8a"], "usesCleartextTraffic": true } }]
     ]
   }

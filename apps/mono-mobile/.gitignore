@@ -43,5 +43,5 @@ yarn-error.*
 # built native parts of local modules
 /modules/*/android/build
 
-# the public half of the key that signs updates
-!/certs/certificate.pem
+# what `npm run release` collects
+/release

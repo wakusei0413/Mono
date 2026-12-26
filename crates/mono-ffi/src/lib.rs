@@ -14,6 +14,7 @@ mod login;
 mod lyrics;
 mod models;
 mod pages;
+mod updates;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -29,6 +30,7 @@ use mono_runtime::state::{AppEvent, AppState, Events, Route, SleepTimer};
 pub use login::{LoginState, QrCode};
 pub use models::*;
 pub use pages::*;
+pub use updates::*;
 
 uniffi::setup_scaffolding!();
 
@@ -76,6 +78,8 @@ pub trait CoreListener: Send + Sync {
     fn on_accounts(&self, accounts: Vec<AccountItem>, source: String);
     fn on_login(&self, state: LoginState);
     fn on_local(&self, local: LocalState);
+    /// Only in an app that updates itself, see [`MonoCore::start_updates`].
+    fn on_update(&self, update: UpdateState);
     fn on_message(&self, text: String, is_error: bool);
 }
 
@@ -632,6 +636,7 @@ struct Session {
     login: login::Login,
     /// `verify_login` runs; its error or the new account ends the sign-in.
     verifying: Option<Arc<dyn MusicProvider>>,
+    updater: Option<updates::Updater>,
 }
 
 fn run(rx: mpsc::Receiver<Message>, waker: Sender<Message>, listener: Arc<dyn CoreListener>) {
@@ -657,6 +662,7 @@ fn run(rx: mpsc::Receiver<Message>, waker: Sender<Message>, listener: Arc<dyn Co
             tx,
             login: Default::default(),
             verifying: None,
+            updater: None,
         };
         session.publish(cx);
         loop {
@@ -713,7 +719,7 @@ impl Session {
                     None => self.listener.on_message(error, true),
                 },
                 AppEvent::SessionExpired(id) => log::warn!("{} session expired", id.key()),
-                // The app navigates by itself and has no updater yet.
+                // The app navigates and updates by itself.
                 AppEvent::Navigated | AppEvent::LanguageChanged | AppEvent::QuitForUpdate => {}
             }
         }
@@ -725,6 +731,7 @@ impl Session {
             // The output opens in its own time and tells nobody.
             self.publish_settings();
         }
+        self.publish_update();
     }
 
     fn publish_account(&mut self) {

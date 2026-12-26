@@ -23,6 +23,7 @@ import com.mono.mobile.core.RepeatMode
 import com.mono.mobile.core.SearchState
 import com.mono.mobile.core.SettingsState
 import com.mono.mobile.core.TrackItem
+import com.mono.mobile.core.UpdateState
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -86,6 +87,7 @@ class MonoPlayer(dataDir: String) : CoreListener {
     private val _local = MutableStateFlow<LocalState?>(null)
     private val _platforms = MutableStateFlow(Platforms())
     private val _login = MutableStateFlow<LoginState>(LoginState.Idle)
+    private val _update = MutableStateFlow<UpdateState?>(null)
     private val _messages =
         MutableSharedFlow<Message>(extraBufferCapacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -110,6 +112,8 @@ class MonoPlayer(dataDir: String) : CoreListener {
     val local: StateFlow<LocalState?> = _local.asStateFlow()
     val platforms: StateFlow<Platforms> = _platforms.asStateFlow()
     val login: StateFlow<LoginState> = _login.asStateFlow()
+    /** Null in an app that doesn't update itself. */
+    val update: StateFlow<UpdateState?> = _update.asStateFlow()
     val messages: SharedFlow<Message> = _messages.asSharedFlow()
 
     val core = MonoCore(dataDir, this)
@@ -216,6 +220,8 @@ class MonoPlayer(dataDir: String) : CoreListener {
     override fun onLogin(state: LoginState) {
         _login.value = state
     }
+
+    override fun onUpdate(update: UpdateState) = Updates.receive(core, update) { _update.value = it }
 
     override fun onMessage(text: String, isError: Boolean) {
         _messages.tryEmit(Message(text, isError))

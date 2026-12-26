@@ -19,6 +19,7 @@ object Mono {
         NativeContext.init(app)
         val player = MonoPlayer(File(app.filesDir, "mono").path)
         started = player
+        Updates.start(app, player.core)
         UsbDac.watch(player.core::outputsChanged)
         UsbDac.watchOutput(player.core::setOutputName)
     }

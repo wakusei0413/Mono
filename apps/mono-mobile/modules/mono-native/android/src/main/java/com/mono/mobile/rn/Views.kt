@@ -130,7 +130,14 @@ private class Poster(private val view: View) {
         view.invalidate()
     }
 
+    fun cancel() {
+        fade?.cancel()
+        fade = null
+        wanted = null
+    }
+
     fun clear() {
+        cancel()
         bitmap = null
         view.invalidate()
     }
@@ -182,6 +189,7 @@ class CrystalView(context: Context, appContext: AppContext) : PartView(context, 
     }
 
     override fun onDetachedFromWindow() {
+        poster.cancel()
         live = false
         super.onDetachedFromWindow()
     }
@@ -221,6 +229,11 @@ class BackdropView(context: Context, appContext: AppContext) : PartView(context,
 
     fun update() {
         if (still) poster.show(url?.let { Posters.backdrop(context, it) })
+    }
+
+    override fun onDetachedFromWindow() {
+        poster.cancel()
+        super.onDetachedFromWindow()
     }
 
     override fun dispatchDraw(canvas: Canvas) {

@@ -16,6 +16,7 @@ import com.mono.mobile.LocalMusic
 import com.mono.mobile.Mono
 import com.mono.mobile.MonoPlayer
 import com.mono.mobile.PlaybackService
+import com.mono.mobile.Updates
 import com.mono.mobile.core.AudioQuality
 import com.mono.mobile.core.LoadStatus
 import com.mono.mobile.core.Loudness
@@ -74,9 +75,8 @@ class MonoModule : Module() {
 
         // JavaScript asks for this once it listens; every flow then starts with its current value.
         AsyncFunction("start") {
-            Mono.start(context)
-            look()
-            mono = Mono.player
+            ensureStarted()
+            Updates.report(mono.core)
             states = states()
             connect()
             scope.cancel()
@@ -124,13 +124,16 @@ class MonoModule : Module() {
             Mono.player.core.setLanguage(key)
         }
         Function("pinyin") { texts: List<String> -> pinyin(texts) }
-        AsyncFunction("fileDetails") { id: String, promise: Promise -> mono.readFileDetails(id) { promise.resolve(it?.let(::plain)) } }
+        AsyncFunction("fileDetails") { id: String, promise: Promise -> readyPlayer().readFileDetails(id) { promise.resolve(it?.let(::plain)) } }
         Function("today") {
             val locale = Locale.getDefault()
             LocalDate.now().format(DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, "MMMd EEE"), locale))
         }
-        Function("version") { context.packageManager.getPackageInfo(context.packageName, 0).versionName }
-        AsyncFunction("cacheSize") { promise: Promise -> mono.readCacheSize { promise.resolve(it.toDouble()) } }
+        Function("version") { Updates.version(context) }
+        // It is on the screen: the next start needs no way back.
+        Function("interfaceWorks") { Updates.confirm() }
+        Function("installUpdate") { path: String -> Updates.install(appContext.currentActivity ?: throw Exceptions.MissingActivity(), path) }
+        AsyncFunction("cacheSize") { promise: Promise -> readyPlayer().readCacheSize { promise.resolve(it.toDouble()) } }
         AsyncFunction("musicFolders") Coroutine { -> LocalMusic.folders(context).map { mapOf("path" to it.path, "songs" to it.songs) } }
 
         // Signing in stays native: camera, web page and passwords never pass through JavaScript.
@@ -150,22 +153,29 @@ class MonoModule : Module() {
         OnActivityEntersForeground {
             look()
             connect()
+            appContext.currentActivity?.let(Updates::resume)
         }
         OnActivityEntersBackground {
             controller?.let(MediaController::releaseFuture)
             controller = null
             if (::mono.isInitialized) mono.core.save()
         }
-        OnDestroy { scope.cancel() }
+        OnDestroy {
+            controller?.let(MediaController::releaseFuture)
+            controller = null
+            verifying?.resolve(false)
+            verifying = null
+            scope.cancel()
+        }
 
         View(CrystalView::class) {
             Events("onReady")
             Prop("url") { view: CrystalView, url: String? -> view.url = url }
-            Prop("playing") { view: CrystalView, on: Boolean -> view.playing = on }
-            Prop("page") { view: CrystalView, on: Boolean -> view.page = on }
-            Prop("round") { view: CrystalView, on: Boolean -> view.round = on }
-            Prop("heart") { view: CrystalView, on: Boolean -> view.heart = on }
-            Prop("upright") { view: CrystalView, on: Boolean -> view.upright = on }
+            Prop("playing") { view: CrystalView, on: Boolean? -> view.playing = on ?: false }
+            Prop("page") { view: CrystalView, on: Boolean? -> view.page = on ?: false }
+            Prop("round") { view: CrystalView, on: Boolean? -> view.round = on ?: false }
+            Prop("heart") { view: CrystalView, on: Boolean? -> view.heart = on ?: false }
+            Prop("upright") { view: CrystalView, on: Boolean? -> view.upright = on ?: false }
             Prop("turn") { view: CrystalView, part: Float? -> view.turn = part ?: 1f }
             Prop("active") { view: CrystalView, on: Boolean -> view.active = on }
             OnViewDidUpdateProps { view: CrystalView -> view.update() }
@@ -173,7 +183,7 @@ class MonoModule : Module() {
         View(BackdropView::class) {
             Prop("url") { view: BackdropView, url: String? -> view.url = url }
             Prop("active") { view: BackdropView, on: Boolean -> view.active = on }
-            Prop("still") { view: BackdropView, on: Boolean -> view.still = on }
+            Prop("still") { view: BackdropView, on: Boolean? -> view.still = on ?: false }
             OnViewDidUpdateProps { view: BackdropView -> view.update() }
         }
         View(LyricsView::class) {
@@ -190,7 +200,7 @@ class MonoModule : Module() {
         View(FadersView::class) {
             Events("onGain")
             Prop("dark") { view: FadersView, on: Boolean -> view.dark = on }
-            Prop("vertical") { view: FadersView, on: Boolean -> view.vertical = on }
+            Prop("vertical") { view: FadersView, on: Boolean? -> view.vertical = on ?: false }
             Prop("values") { view: FadersView, values: List<Double> -> view.values = values }
             Prop("labels") { view: FadersView, labels: List<String> -> view.labels = labels }
         }
@@ -204,7 +214,7 @@ class MonoModule : Module() {
             Prop("dark") { view: ConnectedView, on: Boolean -> view.dark = on }
             Prop("choices") { view: ConnectedView, choices: List<ChoiceRecord> -> view.choices = choices }
             Prop("selected") { view: ConnectedView, at: Int -> view.selected = at }
-            Prop("fill") { view: ConnectedView, on: Boolean -> view.fill = on }
+            Prop("fill") { view: ConnectedView, on: Boolean? -> view.fill = on ?: false }
         }
         View(ButtonView::class) {
             Events("onTap")
@@ -242,10 +252,11 @@ class MonoModule : Module() {
             Prop("title") { view: DialogView, value: String -> view.title = value }
             Prop("detail") { view: DialogView, value: String? -> view.detail = value }
             Prop("label") { view: DialogView, value: String? -> view.label = value }
-            Prop("initial") { view: DialogView, value: String -> view.initial = value }
-            Prop("lines") { view: DialogView, value: Int -> view.lines = value }
+            Prop("initial") { view: DialogView, value: String? -> view.initial = value ?: "" }
+            Prop("lines") { view: DialogView, value: Int? -> view.lines = value ?: 1 }
             Prop("action") { view: DialogView, value: String -> view.action = value }
             Prop("cancel") { view: DialogView, value: String -> view.cancel = value }
+            Prop("harmless") { view: DialogView, value: Boolean? -> view.harmless = value ?: false }
         }
         View(OptionsView::class) {
             Events("onPick", "onClosed")
@@ -272,6 +283,14 @@ class MonoModule : Module() {
             Prop("dark") { view: SpinnerView, on: Boolean -> view.dark = on }
         }
     }
+
+    private fun ensureStarted(): MonoPlayer {
+        Mono.start(context)
+        look()
+        return Mono.player.also { mono = it }
+    }
+
+    private fun readyPlayer(): MonoPlayer = if (::mono.isInitialized) mono else ensureStarted()
 
     private fun look(): Map<String, Any?> = lookOf(context).also { look.value = it }
 
@@ -323,22 +342,24 @@ class MonoModule : Module() {
         "lyricOffset" to mono.lyrics.map { it.offsetMs.toDouble() },
         // Unknown while they load.
         "hasLyrics" to mono.lyrics.map { if (it.status == LoadStatus.Loading) null else it.lines.isNotEmpty() },
+        "update" to mono.update.map(::plain),
         "look" to look,
     )
 
     private fun call(name: String, args: List<Any?>) {
-        val core = Mono.player.core
+        val player = readyPlayer()
+        val core = player.core
         fun text(at: Int) = args[at] as String
         fun number(at: Int) = (args[at] as Number).toDouble()
         fun map(at: Int) = args[at] as Map<*, *>
         when (name) {
-            "togglePlay" -> mono.togglePlay()
-            "play" -> mono.play()
-            "pause" -> mono.pause()
+            "togglePlay" -> player.togglePlay()
+            "play" -> player.play()
+            "pause" -> player.pause()
             "next" -> core.next()
             "previous" -> core.previous()
-            "seek" -> mono.seek(number(0).toLong())
-            "cycleRepeatMode" -> mono.cycleRepeatMode()
+            "seek" -> player.seek(number(0).toLong())
+            "cycleRepeatMode" -> player.cycleRepeatMode()
             "open" -> core.open(route(map(0)))
             "refresh" -> core.refresh()
             "loadMoreHome" -> core.loadMoreHome()
@@ -403,6 +424,11 @@ class MonoModule : Module() {
             "rescanLocal" -> core.rescanLocal()
             "setCacheLimitMb" -> core.setCacheLimitMb(number(0).toLong().toULong())
             "clearCache" -> core.clearCache()
+            "checkUpdate" -> core.checkUpdate()
+            "downloadUpdate" -> core.downloadUpdate()
+            "setNightlyUpdates" -> core.setNightlyUpdates(args[0] as Boolean)
+            "setAutoCheckUpdates" -> core.setAutoCheckUpdates(args[0] as Boolean)
+            "setAutoDownloadUpdates" -> core.setAutoDownloadUpdates(args[0] as Boolean)
             else -> throw IllegalArgumentException("Unknown command $name")
         }
     }

@@ -108,6 +108,12 @@ class SeekBarView(context: Context, appContext: AppContext) : ControlView(contex
         val state = remember { SliderState(0f) }
         var held by remember { mutableStateOf(false) }
         val playing = playback.player.state == PlayState.PLAYING
+        LaunchedEffect(active) {
+            if (!active && held) {
+                held = false
+                onDrag(mapOf("ms" to null))
+            }
+        }
         LaunchedEffect(active, playback, held) {
             if (!active || held) return@LaunchedEffect
             fun show(now: Long) {
@@ -167,7 +173,7 @@ class FadersView(context: Context, appContext: AppContext) : ControlView(context
     var labels by mutableStateOf(emptyList<String>())
     var vertical by mutableStateOf(false)
     private val onGain by EventDispatcher<Map<String, Any>>()
-    override val claims get() = vertical
+    override val claims get() = true
 
     /** Counts the double taps, so that every slider returns to where its value is. */
     private val zeroed = mutableStateOf<Pair<Int, Int>?>(null)

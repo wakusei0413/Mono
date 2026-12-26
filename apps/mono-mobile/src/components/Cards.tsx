@@ -1,0 +1,177 @@
+import { Image } from 'expo-image';
+import { memo, useCallback } from 'react';
+import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { t } from '../i18n';
+import { coverAt } from '../native/module';
+import { prepareCoverForPage } from '../store/coreStore';
+import { nav } from '../store/navStore';
+import { useTheme } from '../theme';
+import type { Card } from '../types/core';
+import { dots } from '../utils/format';
+import type { Pair } from '../utils/list';
+import { Icon, type IconName } from './Icon';
+import { appearing, Cover } from './Primitives';
+
+/** A playlist, album or artist as a list row, with the brand of its platform in a mixed list. */
+export const CardRow = memo(function CardRow({
+  card,
+  brand,
+  onPress,
+}: {
+  card: Card;
+  brand?: IconName;
+  onPress?: (card: Card) => void;
+}) {
+  const theme = useTheme();
+  const detail = dots(card.trackCount > 0 && t('track_count', card.trackCount), card.subtitle);
+  const handlePressIn = useCallback(
+    () => prepareCoverForPage(card.coverUrl, card.route.type === 'Artist'),
+    [card.coverUrl, card.route.type],
+  );
+  const handlePress = useCallback(() => (onPress ? onPress(card) : nav.open(card.route)), [onPress, card]);
+  return (
+    <Pressable style={styles.card} android_ripple={theme.ripple} onPressIn={handlePressIn} onPress={handlePress}>
+      <Cover url={card.coverUrl} size={48} radius={card.route.type === 'Artist' ? 24 : theme.controlRadius} />
+      <View style={styles.cardBody}>
+        <Text numberOfLines={1} style={[styles.cardTitle, { color: theme.foreground }]}>
+          {card.title}
+        </Text>
+        <View style={styles.line}>
+          {brand && <Icon name={brand} size={12} color={theme.muted} />}
+          {!!detail && (
+            <Text numberOfLines={1} style={[styles.cardDetail, { color: theme.muted }]}>
+              {detail}
+            </Text>
+          )}
+        </View>
+      </View>
+    </Pressable>
+  );
+});
+
+export const CoverPair = memo(
+  function CoverPair({ pair, brandOf }: Pair & { brandOf?: (card: Card) => IconName | undefined }) {
+    const { width } = useWindowDimensions();
+    const tileWidth = (width - 32 - 12) / 2;
+    return (
+      <View style={styles.pair}>
+        {pair.map((card) => (
+          <Tile
+            key={card.id}
+            width={tileWidth}
+            title={card.title}
+            detail={dots(card.trackCount > 0 && t('track_count', card.trackCount), card.subtitle)}
+            cover={card.coverUrl}
+            playCount={card.playCount}
+            brand={brandOf?.(card)}
+            onPressIn={() => prepareCoverForPage(card.coverUrl)}
+            onPress={() => nav.open(card.route)}
+          />
+        ))}
+      </View>
+    );
+  },
+  // The pairs are made anew each time, the cards in them are not.
+  (a, b) => a.brandOf === b.brandOf && a.pair.length === b.pair.length && a.pair.every((card, at) => card === b.pair[at]),
+);
+
+export const Tile = memo(function Tile({
+  title,
+  cover,
+  playCount,
+  brand,
+  detail,
+  fixedTitleHeight = detail === undefined,
+  width,
+  onPressIn,
+  onPress,
+  onLongPress,
+}: {
+  title: string;
+  cover: string | null;
+  playCount?: string | null;
+  /** Marks the platform in a mixed wall. */
+  brand?: IconName;
+  /** A second line; when provided the tile sizes to its text unless `fixedTitleHeight` is set. */
+  detail?: string;
+  fixedTitleHeight?: boolean;
+  width: number;
+  onPressIn?: () => void;
+  onPress: () => void;
+  onLongPress?: () => void;
+}) {
+  const theme = useTheme();
+  return (
+    <Pressable onPressIn={onPressIn} onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => [styles.tile, { width, opacity: pressed ? 0.7 : 1 }]}>
+      <View
+        style={[
+          styles.tileCover,
+          { width, height: width, borderRadius: theme.coverRadius, backgroundColor: theme.surface },
+        ]}
+      >
+        {/* Some charts have no cover of their own. */}
+        {cover ? (
+          <Image {...appearing(coverAt(cover, width))} recyclingKey={cover} style={StyleSheet.absoluteFill} />
+        ) : (
+          <Icon name="flame" size={34} color={theme.accent} />
+        )}
+        {brand && (
+          <View style={styles.brand}>
+            <Icon name={brand} size={13} color="#fff" />
+          </View>
+        )}
+        {playCount && (
+          <View style={styles.count}>
+            <Icon name="play" size={9} color="#fff" />
+            <Text style={styles.countText}>{playCount}</Text>
+          </View>
+        )}
+      </View>
+      <Text numberOfLines={2} style={[styles.tileTitle, { color: theme.foreground, height: fixedTitleHeight ? 34 : undefined }]}>
+        {title}
+      </Text>
+      {!!detail && (
+        <Text numberOfLines={1} style={[styles.tileDetail, { color: theme.muted }]}>
+          {detail}
+        </Text>
+      )}
+    </Pressable>
+  );
+});
+
+const styles = StyleSheet.create({
+  card: { height: 62, flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16 },
+  cardBody: { flex: 1 },
+  cardTitle: { fontSize: 16 },
+  cardDetail: { flexShrink: 1, fontSize: 13 },
+  line: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  pair: { flexDirection: 'row', gap: 12, paddingHorizontal: 16, paddingBottom: 14 },
+  tile: { gap: 6 },
+  tileCover: { overflow: 'hidden', alignItems: 'center', justifyContent: 'center' },
+  tileTitle: { fontSize: 13, lineHeight: 17 },
+  tileDetail: { fontSize: 12, marginTop: -3 },
+  brand: {
+    position: 'absolute',
+    top: 5,
+    left: 5,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#00000073',
+  },
+  count: {
+    position: 'absolute',
+    top: 5,
+    right: 5,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    borderRadius: 9,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    backgroundColor: '#00000073',
+  },
+  countText: { color: '#fff', fontSize: 11, lineHeight: 14 },
+});
