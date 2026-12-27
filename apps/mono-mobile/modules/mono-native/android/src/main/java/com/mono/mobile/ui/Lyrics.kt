@@ -150,7 +150,13 @@ private fun Stage(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     BoxWithConstraints(modifier.fillMaxSize()) {
-        val width = constraints.maxWidth - 2 * with(density) { MARGIN.dp.roundToPx() }
+        // Hidden behind the comments the view is nothing wide, and text cannot be laid out in less than
+        // nothing. The lines stay as they were, and are there at once when the lyrics return.
+        val room = remember { intArrayOf(0) }
+        val free = constraints.maxWidth - 2 * with(density) { MARGIN.dp.roundToPx() }
+        if (free > 0) room[0] = free
+        val width = room[0]
+        if (width == 0) return@BoxWithConstraints
         val viewport = maxHeight.value
         val edges = remember(constraints.maxHeight, density) { Edges(density, constraints.maxHeight.toFloat()) }
         val sheet by produceState<LyricSheet?>(null, lines, width, translation, romaji) {
