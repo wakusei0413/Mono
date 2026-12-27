@@ -28,6 +28,7 @@ export const SearchResults = memo(function SearchResults({
   again,
   head,
   Scroll,
+  before,
 }: {
   state: SearchState | null;
   shown: boolean;
@@ -36,8 +37,15 @@ export const SearchResults = memo(function SearchResults({
   again: () => void;
   head: number;
   Scroll: (props: ScrollViewProps) => React.JSX.Element;
+  /** Scrolls with the results, above them. */
+  before?: React.JSX.Element;
 }) {
-  const clear = (part: React.ReactNode) => <View style={{ flex: 1, paddingTop: head }}>{part}</View>;
+  const clear = (part: React.ReactNode) => (
+    <View style={{ flex: 1, paddingTop: head }}>
+      {before}
+      {part}
+    </View>
+  );
   if (!state || state.sections.every(({ status }) => status.type === 'Loading')) return clear(<Loading retry={again} />);
   if (state.sections.every((section) => section.status.type === 'Ready' && isSectionEmpty(section))) {
     return clear(<Hint title={t('search_no_results')} detail={state.keyword} />);
@@ -54,6 +62,7 @@ export const SearchResults = memo(function SearchResults({
       again={again}
       head={head}
       Scroll={Scroll}
+      before={before}
     />
   );
 });
@@ -66,6 +75,7 @@ const ResultsList = memo(function ResultsList({
   again,
   head,
   Scroll,
+  before,
 }: {
   state: SearchState;
   only: SearchSection | null;
@@ -74,6 +84,7 @@ const ResultsList = memo(function ResultsList({
   again: () => void;
   head: number;
   Scroll: (props: ScrollViewProps) => React.JSX.Element;
+  before?: React.JSX.Element;
 }) {
   const theme = useTheme();
   const { keyword, sections: found } = state;
@@ -163,6 +174,7 @@ const ResultsList = memo(function ResultsList({
       getItemType={getItemType}
       onEndReachedThreshold={1}
       onEndReached={onEndReached}
+      ListHeaderComponent={before}
       ListFooterComponent={listFooter}
       renderItem={renderItem}
     />

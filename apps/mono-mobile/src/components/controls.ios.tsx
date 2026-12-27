@@ -1,6 +1,6 @@
 /**
  * The same exports as `controls.android.tsx`, as Apple's own components: SwiftUI's through
- * `@expo/ui`, the system's tab bar through `TabBarView.swift`.
+ * `@expo/ui`. The tab bar is not here: `Shell.ios.tsx` has the system's controllers.
  */
 import { Button, Host, HStack, Image, Label, Picker, Rectangle, Slider, Text as SystemText } from '@expo/ui/swift-ui';
 import {
@@ -21,7 +21,6 @@ import {
   tag,
   tint,
 } from '@expo/ui/swift-ui/modifiers';
-import { requireNativeView } from 'expo';
 import { useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator,
@@ -245,40 +244,6 @@ export function Actions({ items, onPress }: { items: { icon: OwnIcon; label: str
         ))}
       </HStack>
     </Host>
-  );
-}
-
-const TabBar = requireNativeView<
-  ViewProps & {
-    tabs: { symbol: string; chosen: string; label: string }[];
-    selected: number;
-    tint: string;
-    dark: boolean;
-    onSelect: (e: { nativeEvent: { at: number } }) => void;
-  }
->('Mono', 'TabBarView');
-
-export function NavBar({
-  tabs,
-  selected,
-  onSelect,
-  style,
-}: {
-  tabs: { icon: OwnIcon; filled: OwnIcon; label: string }[];
-  selected: number;
-  onSelect: (at: number) => void;
-  style?: StyleProp<ViewStyle>;
-}) {
-  const theme = useTheme();
-  return (
-    <TabBar
-      style={style}
-      tabs={tabs.map(({ icon, filled, label }) => ({ symbol: SYMBOLS[icon], chosen: SYMBOLS[filled], label }))}
-      selected={selected}
-      tint={theme.accent}
-      dark={theme.dark}
-      onSelect={({ nativeEvent: { at } }) => onSelect(at)}
-    />
   );
 }
 

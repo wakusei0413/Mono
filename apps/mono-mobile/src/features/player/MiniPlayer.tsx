@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef } from 'react';
+import { memo, useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { PixelRatio, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureDetector, usePanGesture, useSimultaneousGestures, type PanGesture } from 'react-native-gesture-handler';
 import Animated, {
@@ -77,8 +77,8 @@ export const MiniPlayer = memo(function MiniPlayer({
   player,
   track,
   miniTop,
-  side,
-  sideEnd,
+  side = 0,
+  sideEnd = 0,
   width,
   visible,
   gesture,
@@ -86,12 +86,14 @@ export const MiniPlayer = memo(function MiniPlayer({
   buttonsStyle,
   pressable,
   onOpen,
+  front,
 }: {
   player: Player;
   track: Track;
-  miniTop: number;
-  side: number;
-  sideEnd: number;
+  /** Left out where the system places it. */
+  miniTop?: number;
+  side?: number;
+  sideEnd?: number;
   width: number;
   visible: boolean;
   gesture: PanGesture;
@@ -101,6 +103,8 @@ export const MiniPlayer = memo(function MiniPlayer({
   /** Not while its buttons are out of sight. */
   pressable: boolean;
   onOpen: () => void;
+  /** The cover and the names, where it does not lie on those of the page. */
+  front?: ReactNode;
 }) {
   const theme = useTheme();
   /** The finger's way from where it took the name, and whether letting go changes the song. */
@@ -175,10 +179,10 @@ export const MiniPlayer = memo(function MiniPlayer({
   return (
     <GestureDetector gesture={combined}>
       {/* Around the button: its corners cut off the ripple as well. */}
-      <View style={[styles.mini, styles.bare, { top: miniTop, left: side, right: sideEnd }]}>
+      <View style={miniTop === undefined ? StyleSheet.absoluteFill : [styles.mini, styles.bare, { top: miniTop, left: side, right: sideEnd }]}>
         <Animated.View pointerEvents={pressable ? 'auto' : 'none'} style={[styles.inside, buttonsStyle]}>
           <Pressable onPress={onOpen} android_ripple={theme.ripple} accessibilityLabel={t('open_player')} style={styles.row}>
-            <View style={styles.names} />
+            {front ?? <View style={styles.names} />}
             <View style={styles.buttons}>
               <PlayButton bare active={isActive(player)} size={41} icon={21} color={theme.foreground} background={`${theme.foreground}14`} />
               <IconButton name="next" label={t('next')} onPress={() => core.next()} color={theme.foreground} />

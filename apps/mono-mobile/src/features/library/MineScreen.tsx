@@ -2,7 +2,7 @@ import { memo, useEffect, useMemo } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Tile } from '../../components/Cards';
-import { Actions, brandIcon, Cover, Icon, Press, SectionTitle, Segment, Segments, TextButton, type IconName } from '../../components/Primitives';
+import { brandIcon, Cover, Icon, Press, SectionTitle, Segment, Segments, TextButton, type IconName } from '../../components/Primitives';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
 import { useMargin, usePageRoom } from '../../hooks/useWide';
@@ -19,6 +19,8 @@ import { chooseFolders } from './FoldersSheet';
 
 const EMPTY_ACCOUNTS: Account[] = [];
 const EMPTY_LIBRARIES: Record<string, Library> = {};
+
+const SETTINGS = [{ icon: 'settings_2' as const, label: t('settings'), onPress: () => nav.settings(true) }];
 
 const GAP = 12;
 /** So many liked lists share the width; more of them run off the edge of the screen. */
@@ -43,7 +45,6 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
   const ready = !!local?.folders.length;
   const { width } = usePageRoom();
   const margin = useMargin();
-  const settingsAction = useMemo(() => [{ icon: 'settings_2' as const, label: t('settings') }], []);
 
   const counts = useMemo(() => {
     const all = [HYBRID, ...signedInProviders, LOCAL].flatMap((provider) => libraries[provider] ?? []);
@@ -160,9 +161,7 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
         </Segments>
       </Scroll>
       <View pointerEvents="box-none" style={barStyle}>
-        <TopBar large margin={margin} back={false} y={y} title={t('mine')}>
-          <Actions items={settingsAction} onPress={() => nav.settings(true)} />
-        </TopBar>
+        <TopBar large margin={margin} back={false} y={y} title={t('mine')} items={SETTINGS} />
       </View>
     </View>
   );

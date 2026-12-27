@@ -16,7 +16,7 @@ import { core, currentCore, prepareCoverForPage, useAccountName, useCoreStore, u
 import { nav, subscribeTabReselect } from '../../store/navStore';
 import { useTheme } from '../../theme';
 import type { Account, Card, HomeDaily, HomeItem, Library, Status, Track } from '../../types/core';
-import { AccountButton } from '../accounts';
+import { AccountButton, useAccountItems } from '../accounts';
 import { showTrackMenu } from '../tracks';
 
 const SHELF = 124;
@@ -44,6 +44,7 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
   const noSources = useCoreStore((s) => s.accounts?.length === 0);
   const libraries = useCoreStore((s) => s.libraries) ?? EMPTY_LIBRARIES;
   const refresh = useRefreshControl(insets.top + BAR);
+  const accountItems = useAccountItems();
   const { y, Scroll } = useCollapse('tab');
   const listRef = useRef<FlashListRef<HomeItem>>(null);
 
@@ -154,7 +155,7 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
         renderItem={renderItem}
       />
       <View pointerEvents="box-none" style={barStyle}>
-        <TopBar large back={false} y={y} title="Mono" leading={<Image source={require('../../../assets/mono.png')} style={{ width: 40, height: 40 }} />}>
+        <TopBar large back={false} y={y} title="Mono" items={accountItems} leading={<Image source={require('../../../assets/mono.png')} style={{ width: 40, height: 40 }} />}>
           <AccountButton />
         </TopBar>
       </View>

@@ -1,13 +1,11 @@
-import { useCallback, useEffect, useMemo, type ReactNode } from 'react';
-import { StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import Animated from 'react-native-reanimated';
+import { useCallback, useEffect, type ReactNode } from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Actions, Logo, Segment, Segments, Spinner, Switch, TextButton } from '../../components/Primitives';
-import { ask, confirm, Menu } from '../../components/Sheet';
+import { Logo, Segment, Segments, Spinner, Switch, TextButton } from '../../components/Primitives';
+import { ask, confirm } from '../../components/Sheet';
 import { barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
-import { SwipeBack } from '../../components/SwipeBack';
+import type { BarItem } from '../../components/topBarProps';
 import { useMargin } from '../../hooks/useWide';
-import { pageMotion } from '../../hooks/useOwnTouch';
 import { t } from '../../i18n';
 import { pickPlugin } from '../../native/module';
 import { Level, useBack } from '../../store/backManager';
@@ -45,6 +43,22 @@ const addAddress = () =>
     },
   });
 
+/** The two ways to add a plugin. */
+const ADD: BarItem[] = [
+  {
+    icon: 'plus',
+    label: t('plugin_add'),
+    menu: {
+      groups: [
+        [
+          { icon: 'folder', text: t('plugin_add_file'), run: addFile },
+          { icon: 'share_2', text: t('plugin_add_address'), run: addAddress },
+        ],
+      ],
+    },
+  },
+];
+
 const askToInstall = ({ name, version, current, source, hosts, takesOver }: FoundPlugin) =>
   confirm({
     title: t('plugin_install_title', name),
@@ -78,8 +92,6 @@ function useOutcome(search: Plugins['search'] | undefined) {
 export function PluginsScreen() {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
-  const motion = useMemo(() => pageMotion(width), [width]);
   const state = useCoreStore((s) => s.plugins);
   const { y, Scroll } = useCollapse('page');
   const margin = useMargin();
@@ -90,54 +102,37 @@ export function PluginsScreen() {
   const busy = state?.search.type === 'Busy';
   const all = state?.plugins ?? [];
   return (
-    <Animated.View {...motion} style={StyleSheet.absoluteFill}>
-      <SwipeBack onBack={close}>
-        <View style={{ flex: 1, backgroundColor: theme.sheet }}>
-          {!state ? (
-            <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
-              <Spinner />
-            </View>
-          ) : (
-            <Scroll contentContainerStyle={{ paddingHorizontal: margin, paddingBottom: insets.bottom + 20 }}>
-              <LargeTitle back />
-              <Text style={{ color: theme.muted, fontSize: 14, marginHorizontal: 24 }}>{t(busy ? 'plugin_reading' : 'plugins_hint')}</Text>
-              {KINDS.map(({ kind, title }) => (
-                <Rows key={kind} title={title}>
-                  {all
-                    .filter((plugin) => plugin.kind === kind)
-                    .map((plugin) => (
-                      <PluginRow key={plugin.id} plugin={plugin} />
-                    ))}
-                </Rows>
-              ))}
-              <Rows title={t('plugins_available')}>
-                {state.available.map((offer) => (
-                  <Row key={offer.id} plugin={offer} detail={offer.version} dimmed>
-                    <TextButton text={t('plugin_install')} onPress={() => core.restorePlugin(offer.id)} />
-                  </Row>
-                ))}
-              </Rows>
-            </Scroll>
-          )}
-          <View pointerEvents="box-none" style={barStyle}>
-            <TopBar large margin={margin} y={y} title={t('plugins')} onBack={close}>
-              {state && !busy && (
-                <Menu
-                  groups={[
-                    [
-                      { icon: 'folder', text: t('plugin_add_file'), run: addFile },
-                      { icon: 'share_2', text: t('plugin_add_address'), run: addAddress },
-                    ],
-                  ]}
-                >
-                  {(open) => <Actions items={[{ icon: 'plus', label: t('plugin_add') }]} onPress={open} />}
-                </Menu>
-              )}
-            </TopBar>
-          </View>
+    <View style={{ flex: 1, backgroundColor: theme.sheet }}>
+      {!state ? (
+        <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
+          <Spinner />
         </View>
-      </SwipeBack>
-    </Animated.View>
+      ) : (
+        <Scroll contentContainerStyle={{ paddingHorizontal: margin, paddingBottom: insets.bottom + 20 }}>
+          <LargeTitle back />
+          <Text style={{ color: theme.muted, fontSize: 14, marginHorizontal: 24 }}>{t(busy ? 'plugin_reading' : 'plugins_hint')}</Text>
+          {KINDS.map(({ kind, title }) => (
+            <Rows key={kind} title={title}>
+              {all
+                .filter((plugin) => plugin.kind === kind)
+                .map((plugin) => (
+                  <PluginRow key={plugin.id} plugin={plugin} />
+                ))}
+            </Rows>
+          ))}
+          <Rows title={t('plugins_available')}>
+            {state.available.map((offer) => (
+              <Row key={offer.id} plugin={offer} detail={offer.version} dimmed>
+                <TextButton text={t('plugin_install')} onPress={() => core.restorePlugin(offer.id)} />
+              </Row>
+            ))}
+          </Rows>
+        </Scroll>
+      )}
+      <View pointerEvents="box-none" style={barStyle}>
+        <TopBar large margin={margin} y={y} title={t('plugins')} onBack={close} items={state && !busy ? ADD : undefined} />
+      </View>
+    </View>
   );
 }
 

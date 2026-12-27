@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import { Pressable, StyleSheet, Text, useWindowDimensions, View, type TextStyle } from 'react-native';
+import { Pressable, StyleSheet, Text, View, type TextStyle } from 'react-native';
 import { GestureDetector, type PanGesture } from 'react-native-gesture-handler';
 import { useShallow } from 'zustand/react/shallow';
 import { Icon, IconButton, Marquee, PlayButton, Press, SeekTrack } from '../../components/Primitives';
@@ -19,7 +19,7 @@ import { chooseSleep, qualityName, showSound, sleepLabel, speedLabel } from '../
 import { showTrackMenu } from '../tracks';
 import { ChapterBadge } from './ChaptersSheet';
 import { Fly, type Opening } from './Flight';
-import { BUTTONS, HEADER, META, MINI_AT, MINI_SIDE, MINI_WIDE, NAMES, SEEK, type Flight } from './layout';
+import { BUTTONS, HEADER, META, NAMES, SEEK, type Flight } from './layout';
 
 export const PlayerCoverPane = memo(function PlayerCoverPane({
   player,
@@ -189,12 +189,12 @@ function Meta({
   return (
     <View style={[styles.meta, style]} pointerEvents="box-none">
       <View style={{ flex: 1, gap: NAMES.page.gap }}>
-        <Fly opening={opening} from={flights.title} origin="left center" stays was={<Was text={track.name} color={theme.foreground} style={styles.title} from={flights.title} />}>
+        <Fly opening={opening} from={flights.title} origin="left center" stays was={<Was text={track.name} color={theme.foreground} style={styles.title} from={flights.title} width={opening.namesWidth} />}>
           <Pressable onPress={openAlbum}>
             <Marquee text={track.name} running={running} style={styles.title} />
           </Pressable>
         </Fly>
-        <Fly opening={opening} from={flights.artist} origin="left center" stays was={<Was text={track.artists} color={theme.muted} style={styles.artist} from={flights.artist} />}>
+        <Fly opening={opening} from={flights.artist} origin="left center" stays was={<Was text={track.artists} color={theme.muted} style={styles.artist} from={flights.artist} width={opening.namesWidth} />}>
           <Text numberOfLines={1} style={styles.artist}>
             <Text
               onPress={() => {
@@ -230,10 +230,9 @@ function Meta({
 }
 
 /** A name as the mini player shows it, cut off where it is there. */
-function Was({ text, color, style, from }: { text: string; color: string; style: TextStyle; from: Flight }) {
-  const { width } = useWindowDimensions();
+function Was({ text, color, style, from, width }: { text: string; color: string; style: TextStyle; from: Flight; width: number }) {
   return (
-    <Text numberOfLines={1} style={[style, { color, width: (Math.min(width, MINI_WIDE + 2 * MINI_SIDE) - MINI_AT.names - MINI_AT.namesEnd) / from.scale }]}>
+    <Text numberOfLines={1} style={[style, { color, width: width / from.scale }]}>
       {text}
     </Text>
   );

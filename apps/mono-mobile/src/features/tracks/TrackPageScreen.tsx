@@ -6,9 +6,10 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 import { CoverPair } from '../../components/Cards';
 import { Actions, Connected, Cover, EmptyState, Icon, Loading, PillButton, SearchField, Spinner } from '../../components/Primitives';
-import { ask, choose, confirm, Menu } from '../../components/Sheet';
+import { ask, choose, confirm, type MenuItem } from '../../components/Sheet';
 import { useSwipeTabs } from '../../components/SwipeTabs';
-import { BAR, TopBar, useCollapse } from '../../components/TopBar';
+import { BAR, SYSTEM_BAR, TopBar, useCollapse } from '../../components/TopBar';
+import type { BarItem } from '../../components/topBarProps';
 import { TrackRow } from '../../components/TrackRow';
 import { Appearing, FirstRows, Stage, useArrival } from '../../hooks/useArrival';
 import { useRefreshControl } from '../../hooks/useRefresh';
@@ -344,6 +345,76 @@ export const TrackPageScreen = memo(function TrackPageScreen({
     [tabbed, swiped, draw],
   );
 
+  const editable = !!page?.editable;
+  const barItems = useMemo((): BarItem[] => {
+    if (!ready) return [];
+    const edit: MenuItem[] = [
+      {
+        icon: 'pencil',
+        text: t('rename'),
+        run: () =>
+          ask({
+            title: t('rename'),
+            label: t('playlist_name'),
+            action: t('save'),
+            initial: title,
+            run: (name) => core.renamePlaylist(route, name),
+          }),
+      },
+      {
+        icon: 'trash',
+        text: t('delete_playlist'),
+        destructive: true,
+        run: () =>
+          confirm({
+            title: t('delete_playlist'),
+            detail: t('delete_playlist_detail'),
+            action: t('delete'),
+            run: () => {
+              evictPage(route);
+              nav.back();
+              core.deletePlaylist(route);
+            },
+          }),
+      },
+    ];
+    const clear: MenuItem[] = [
+      {
+        icon: 'trash',
+        text: t('clear_recent'),
+        destructive: true,
+        run: () =>
+          confirm({
+            title: t('clear_recent'),
+            detail: t('clear_recent_detail'),
+            action: t('clear'),
+            run: () => core.clearRecent(),
+          }),
+      },
+    ];
+    return [
+      {
+        icon: 'ellipsis_vertical',
+        label: t('more'),
+        menu: {
+          groups: [
+            [
+              { icon: 'sliders_horizontal', text: t('sort'), run: chooseSort },
+              { icon: 'refresh_cw', text: t('refresh'), run: () => core.refresh() },
+            ],
+            editable ? edit : [],
+            route.type === 'Recent' ? clear : [],
+          ],
+        },
+      },
+    ];
+  }, [ready, editable, title, route, chooseSort]);
+  const barSearch = useMemo(
+    () =>
+      ready ? { value: filter ?? '', hint: t('filter_hint'), onOpen: () => setFilter(''), onChange: setFilter, onClose: () => setFilter(null) } : undefined,
+    [ready, filter],
+  );
+
   return (
     <FirstRows.Provider value={!filled}>
       <View style={{ flex: 1 }}>
@@ -374,85 +445,21 @@ export const TrackPageScreen = memo(function TrackPageScreen({
         )}
         {ready && panels}
         <View pointerEvents="box-none" style={styles.bar}>
-          {filtering ? (
+          {filtering && !SYSTEM_BAR ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', height: top + BAR, paddingTop: top, paddingHorizontal: 16, backgroundColor: theme.sheet, gap: 12 }}>
               <Actions items={[{ icon: 'arrow_left', label: t('back') }]} onPress={() => setFilter(null)} />
-              <SearchField autoFocus value={filter} onChange={setFilter} hint={t('filter_hint')} />
+              <SearchField autoFocus value={filter ?? ''} onChange={setFilter} hint={t('filter_hint')} />
             </View>
           ) : (
-            <TopBar title={title} y={y} under={wide ? BESIDE.top : CRYSTAL} place={wide ? BESIDE : undefined} width={titleWidth}>
-              {ready && (
-                <Menu
-                  groups={[
-                    [
-                      { icon: 'sliders_horizontal', text: t('sort'), run: chooseSort },
-                      { icon: 'refresh_cw', text: t('refresh'), run: () => core.refresh() },
-                    ],
-                    !page?.editable
-                      ? []
-                      : [
-                          {
-                            icon: 'pencil',
-                            text: t('rename'),
-                            run: () =>
-                              ask({
-                                title: t('rename'),
-                                label: t('playlist_name'),
-                                action: t('save'),
-                                initial: page.title,
-                                run: (name) => core.renamePlaylist(route, name),
-                              }),
-                          },
-                          {
-                            icon: 'trash',
-                            text: t('delete_playlist'),
-                            destructive: true,
-                            run: () =>
-                              confirm({
-                                title: t('delete_playlist'),
-                                detail: t('delete_playlist_detail'),
-                                action: t('delete'),
-                                run: () => {
-                                  evictPage(route);
-                                  nav.back();
-                                  core.deletePlaylist(route);
-                                },
-                              }),
-                          },
-                        ],
-                    route.type !== 'Recent'
-                      ? []
-                      : [
-                          {
-                            icon: 'trash',
-                            text: t('clear_recent'),
-                            destructive: true,
-                            run: () =>
-                              confirm({
-                                title: t('clear_recent'),
-                                detail: t('clear_recent_detail'),
-                                action: t('clear'),
-                                run: () => core.clearRecent(),
-                              }),
-                          },
-                        ],
-                  ]}
-                >
-                  {(open) => (
-                    <Actions
-                      items={[
-                        { icon: 'search', label: t('filter_hint') },
-                        { icon: 'ellipsis_vertical', label: t('more') },
-                      ]}
-                      onPress={(at) => {
-                        if (at === 1) return open();
-                        setFilter('');
-                      }}
-                    />
-                  )}
-                </Menu>
-              )}
-            </TopBar>
+            <TopBar
+              title={title}
+              y={y}
+              under={filtering ? undefined : wide ? BESIDE.top : CRYSTAL}
+              place={wide ? BESIDE : undefined}
+              width={titleWidth}
+              items={barItems}
+              search={barSearch}
+            />
           )}
         </View>
       </View>
@@ -534,14 +541,15 @@ const Header = memo(function Header({
         )}
       </View>
       <View style={wide ? styles.words : styles.above}>
-        {/* Keeps the title's place and measures it; `TopBar` draws it, and takes it along. */}
+        {/* Without the system's bar this only keeps the title's place and measures it: `TopBar` draws it, and takes it along. */}
         <Text
           numberOfLines={1}
           onTextLayout={({ nativeEvent: { lines } }) => {
             if (lines[0]) onTitleWidth(lines[0].width);
           }}
           style={{
-            opacity: 0,
+            opacity: SYSTEM_BAR ? 1 : 0,
+            color: theme.foreground,
             fontSize: wide ? BESIDE.size : 21,
             lineHeight: wide ? BESIDE.line : 27,
             fontWeight: '700',

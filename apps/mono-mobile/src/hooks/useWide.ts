@@ -8,14 +8,14 @@ const READABLE = 720;
 /** Roughly the width of a cover in a wall. */
 const COVER = 190;
 
-/** The room of a page: how wide it is, and whether the tabs stand in the middle of its bar or beside it. */
-export type Room = { width: number; tabs: boolean; beside: boolean };
+/** The room of a page: how wide it is, whether a sidebar stands beside it, and what bars cover of its lower end. */
+export type Room = { width: number; beside: boolean; bottom: number };
 export const PageRoom = createContext<Room | null>(null);
 
-/** A page beside a column is narrower than the screen. */
+/** A page beside a sidebar is narrower than the screen. */
 export function usePageRoom(): Room {
   const screen = useWindowDimensions().width;
-  return useContext(PageRoom) ?? { width: screen, tabs: false, beside: false };
+  return useContext(PageRoom) ?? { width: screen, beside: false, bottom: 0 };
 }
 
 export const useWide = (): boolean => usePageRoom().width >= WIDE;

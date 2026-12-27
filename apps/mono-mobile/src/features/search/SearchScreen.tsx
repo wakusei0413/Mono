@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { Keyboard, Platform, StyleSheet, View } from 'react-native';
+import { Keyboard, StyleSheet, View } from 'react-native';
 import PagerView from 'react-native-pager-view';
 import Animated, {
   Extrapolation,
@@ -13,7 +13,6 @@ import Animated, {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Connected, SearchField } from '../../components/Primitives';
 import { useCollapse } from '../../components/TopBar';
-import { usePageRoom } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { Level, useBack } from '../../store/backManager';
 import { core, useCoreStore, useSignInTo } from '../../store/coreStore';
@@ -30,8 +29,6 @@ const TABS: { key: SearchTab; label: string }[] = [
   { key: 'ARTISTS', label: t('artists') },
 ];
 
-/** Apple's segments let through what is below them. */
-const SOLID = Platform.OS === 'ios';
 /** Height of the large title, which scrolls away from above the field. */
 const TITLE = 54;
 
@@ -152,13 +149,11 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
     [state, searchCache, keyword],
   );
 
-  // Beside the tabs at the top of a tablet the title has a place where it can stay.
-  const { tabs: stays } = usePageRoom();
   const rise = useAnimatedStyle(() => ({
-    transform: [{ translateY: stays ? 0 : -interpolate(y.get(), [0, TITLE], [0, TITLE], Extrapolation.CLAMP) }],
+    transform: [{ translateY: -interpolate(y.get(), [0, TITLE], [0, TITLE], Extrapolation.CLAMP) }],
   }));
   const gone = useAnimatedStyle(() => ({
-    opacity: stays ? 1 : interpolate(y.get(), [0, TITLE * 0.7], [1, 0], Extrapolation.CLAMP),
+    opacity: interpolate(y.get(), [0, TITLE * 0.7], [1, 0], Extrapolation.CLAMP),
   }));
 
   return (
@@ -209,7 +204,7 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
             top: 0,
             paddingTop: top,
             paddingBottom: 14,
-            experimental_backgroundImage: `linear-gradient(to bottom, ${theme.sheet} 0%, ${SOLID ? `${theme.sheet} 88%` : `${theme.sheet}f2 60%, ${theme.sheet}c0 86%`}, ${theme.sheet}00 100%)`,
+            experimental_backgroundImage: `linear-gradient(to bottom, ${theme.sheet} 0%, ${theme.sheet}f2 60%, ${theme.sheet}c0 86%, ${theme.sheet}00 100%)`,
           },
           rise,
         ]}

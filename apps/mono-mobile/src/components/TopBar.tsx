@@ -22,9 +22,15 @@ import { nav } from '../store/navStore';
 import { useTheme } from '../theme';
 import { Actions } from './controls';
 import { Floating } from './Floating';
+import { Menu } from './Sheet';
+import type { BarItem, BarSearch, TopBarProps } from './topBarProps';
+
+export type { TitlePlace } from './topBarProps';
 
 /** Height of the bar below the status bar. */
 export const BAR = 64;
+/** Pages lie below the bar and make room for it themselves. */
+export const SYSTEM_BAR = false;
 /** How far below the bar the content has faded back in. */
 const FADE = 20;
 /** Height of what floats around a title in the bar. */
@@ -36,16 +42,11 @@ const SIZE = 19;
 /** Room of the back button and of two buttons on the right, gaps included. */
 const BEFORE = 76;
 const AFTER = 126;
-/** Width of the tabs where they stand in the middle of this bar. */
-export const TABS_WIDTH = 380;
 /** Extra room above a large title beside a back button, so that it can step aside before it passes it. */
 const ASIDE = 40;
 
 /** Where a title rests in its page; `top` counts from below the status bar. */
 type Rest = { left: number; top: number; width?: number; size: number; line: number };
-/** Where the title rests that is not in the middle of its page. */
-export type TitlePlace = { left: number; size: number; line: number };
-
 /**
  * There is no bar: buttons and the title float over the content, which fades out towards the edge of
  * the screen like over the edge of a curved one. Buttons stand in circles of their own. A page with a title has one of it, which travels from its place
@@ -65,27 +66,12 @@ export function TopBar({
   margin = 0,
   width: textWidth = 0,
   children,
-}: {
-  title: string;
-  /** A tab's own screen has nowhere to go back to. */
-  back?: boolean;
-  onBack?: () => void;
-  /** How far the page is scrolled. */
-  y?: SharedValue<number>;
-  large?: boolean;
-  /** Before the large title, and it goes along. */
-  leading?: ReactNode;
-  under?: number;
-  place?: TitlePlace;
-  /** What stays free beside the page. */
-  margin?: number;
-  /** Of the text of an `under` title, as the page measured it. */
-  width?: number;
-  children?: ReactNode;
-}) {
+  items,
+  search,
+}: TopBarProps) {
   const theme = useTheme();
   const { top } = useSafeAreaInsets();
-  const { width: screen, tabs } = usePageRoom();
+  const { width: screen } = usePageRoom();
   const still = useSharedValue(0);
   const scrolled = y ?? still;
 
@@ -93,8 +79,7 @@ export function TopBar({
     opacity: under === undefined ? 1 : interpolate(scrolled.get(), [under - BAR, under], [0, 1], Extrapolation.CLAMP),
   }));
 
-  // With the tabs in the middle, a title has only what is left of them.
-  const room = tabs ? (screen - TABS_WIDTH) / 2 - BEFORE : screen - BEFORE - AFTER;
+  const room = screen - BEFORE - AFTER;
 
   const rest: Rest | null = large
     ? { left: 20 + margin, top: BAR + 2 + (back ? ASIDE : 0), size: 32, line: 40 }
@@ -124,7 +109,7 @@ export function TopBar({
       {/* A finger beside the buttons scrolls what is below. */}
       <View pointerEvents="box-none" style={[styles.row, { marginTop: top }]}>
         {back && <Actions items={[{ icon: 'arrow_left', label: t('back') }]} onPress={onBack} />}
-        <View pointerEvents="none" style={[{ flex: 1 }, tabs && { maxWidth: room }]}>
+        <View pointerEvents="none" style={{ flex: 1 }}>
           {!large && under === undefined && (
             <Animated.Text numberOfLines={1} style={[styles.title, { color: theme.foreground }]}>
               {title}
@@ -136,8 +121,7 @@ export function TopBar({
             </Animated.Text>
           )}
         </View>
-        {tabs && <View pointerEvents="none" style={{ flex: 1 }} />}
-        {children}
+        {children ?? <Items items={items} search={search} />}
       </View>
       {rest && (
         <Traveller
@@ -148,10 +132,24 @@ export function TopBar({
           y={scrolled}
           status={top}
           room={room}
-          aside={tabs}
         />
       )}
     </View>
+  );
+}
+
+/** The buttons share one frame, also with the one that opens a menu. */
+function Items({ items = [], search }: { items?: BarItem[]; search?: BarSearch }) {
+  const all: BarItem[] = search ? [{ icon: 'search', label: search.hint, onPress: search.onOpen }, ...items] : items;
+  if (all.length === 0) return null;
+  const menu = all.find((item) => item.menu)?.menu;
+  const buttons = (open?: () => void) => <Actions items={all} onPress={(at) => (all[at].menu ? open?.() : all[at].onPress?.())} />;
+  return menu ? (
+    <Menu title={menu.title} groups={menu.groups}>
+      {buttons}
+    </Menu>
+  ) : (
+    buttons()
   );
 }
 
@@ -163,7 +161,6 @@ function Traveller({
   y,
   status,
   room,
-  aside: atSide,
 }: {
   title: string;
   leading?: ReactNode;
@@ -172,8 +169,6 @@ function Traveller({
   y: SharedValue<number>;
   status: number;
   room: number;
-  /** It has no place in the middle. */
-  aside: boolean;
 }) {
   const theme = useTheme();
   const { left, top, width, size, line } = rest;
@@ -189,7 +184,7 @@ function Traveller({
   // A title in the middle stays there, unless it is so long that the buttons push it aside.
   const wide = endWidth === undefined ? 0 : endWidth * scale;
   const endLeft =
-    width === undefined || atSide ? (back ? BEFORE + 12 : 32) : Math.max(BEFORE + 12, Math.min((screen - wide) / 2, BEFORE + room - 12 - wide));
+    width === undefined ? (back ? BEFORE + 12 : 32) : Math.max(BEFORE + 12, Math.min((screen - wide) / 2, BEFORE + room - 12 - wide));
   // In the title's own size, which shrinks on the way.
   const height = CAPSULE / scale;
   const side = 16 / scale;

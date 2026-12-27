@@ -3,7 +3,7 @@ import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useSta
 import { View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CardRow, CoverPair } from '../../components/Cards';
-import { Actions, brandIcon, Connected, EmptyState, type IconName } from '../../components/Primitives';
+import { brandIcon, Connected, EmptyState, type IconName } from '../../components/Primitives';
 import { useSwipeTabs } from '../../components/SwipeTabs';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
@@ -115,7 +115,7 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
     [measure, top],
   );
   const onCreate = useCallback(() => newPlaylist(mixed ? [HYBRID, ...shown] : shown), [mixed, shown]);
-  const newPlaylistAction = useMemo(() => [{ icon: 'plus' as const, label: t('new_playlist') }], []);
+  const barItems = useMemo(() => (canCreate ? [{ icon: 'plus' as const, label: t('new_playlist'), onPress: onCreate }] : []), [canCreate, onCreate]);
 
   const header = useMemo(
     () => (
@@ -168,9 +168,7 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
       )}
       {panels}
       <View pointerEvents="box-none" style={barStyle}>
-        <TopBar large back={false} y={y} title={t('library')}>
-          {canCreate && <Actions items={newPlaylistAction} onPress={onCreate} />}
-        </TopBar>
+        <TopBar large back={false} y={y} title={t('library')} items={barItems} />
       </View>
     </View>
   );

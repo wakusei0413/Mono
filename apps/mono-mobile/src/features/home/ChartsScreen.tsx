@@ -4,7 +4,7 @@ import { View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Tile } from '../../components/Cards';
 import { brandIcon, Connected, Loading } from '../../components/Primitives';
-import { BAR, TopBar } from '../../components/TopBar';
+import { BAR, SYSTEM_BAR, TopBar } from '../../components/TopBar';
 import { Stage, useArrival } from '../../hooks/useArrival';
 import { useRefreshControl } from '../../hooks/useRefresh';
 import { usePageRoom } from '../../hooks/useWide';
@@ -60,23 +60,27 @@ export const ChartsScreen = memo(function ChartsScreen({ bottom }: { bottom: num
     [bottom],
   );
 
+  const sources = charts && platforms.length > 1 && (
+    <Connected
+      fill
+      style={{ marginHorizontal: SYSTEM_BAR ? 6 : 16, marginBottom: SYSTEM_BAR ? 14 : 6 }}
+      selected={charts.provider}
+      onSelect={(key) => core.setChartSource(key)}
+      choices={choices}
+    />
+  );
+
   return (
     <View style={{ flex: 1 }}>
-      <TopBar title={t('charts')} />
-      {charts && platforms.length > 1 && (
-        <Connected
-          fill
-          style={{ marginHorizontal: 16, marginBottom: 6 }}
-          selected={charts.provider}
-          onSelect={(key) => core.setChartSource(key)}
-          choices={choices}
-        />
-      )}
+      <TopBar large={SYSTEM_BAR} title={t('charts')} />
+      {!SYSTEM_BAR && sources}
       {!arrived ? null : charts?.status.type !== 'Ready' ? (
         <Loading status={charts?.status} provider={signIn} retry={() => core.open({ type: 'Charts' })} />
       ) : (
         <FlashList
           key={`cols-${columns}`}
+          contentInsetAdjustmentBehavior="automatic"
+          ListHeaderComponent={SYSTEM_BAR && sources ? sources : undefined}
           data={charts.charts}
           drawDistance={600}
           keyExtractor={keyExtractor}

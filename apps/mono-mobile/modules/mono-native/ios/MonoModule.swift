@@ -83,14 +83,6 @@ public final class MonoModule: Module {
       host.present(view, animated: true)
     }.runOnQueue(.main)
 
-    View(TabBarView.self) {
-      Events("onSelect")
-      Prop("tabs") { (view: TabBarView, tabs: [TabBarItem]) in view.show(tabs) }
-      Prop("selected") { (view: TabBarView, at: Int) in view.selected = at }
-      Prop("tint") { (view: TabBarView, tint: UIColor) in view.color(tint) }
-      Prop("dark") { (view: TabBarView, dark: Bool) in view.overrideUserInterfaceStyle = dark ? .dark : .light }
-    }
-
     OnAppEntersBackground { MonoPlayer.shared.core.save() }
     OnDestroy { MonoPlayer.shared.detach() }
   }
