@@ -1,10 +1,10 @@
 import { Image, type ImageStyle } from 'expo-image';
 import { memo, useMemo, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, TextInput, View, type StyleProp, type TextInputProps, type ViewStyle } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
 import { formatUserError, t } from '../i18n';
 import { coverAt, openSignIn, openVerify } from '../native/module';
-import { LIFT, useTheme } from '../theme';
+import { useTheme } from '../theme';
 import { tuning } from '../tuning';
 import type { Status } from '../types/core';
 import { Segment, Spinner, TextButton } from './controls';
@@ -12,6 +12,8 @@ import { Icon, type IconName } from './Icon';
 
 export * from './controls';
 export * from './Icon';
+export { IconButton } from './IconButton';
+export { SearchField } from './SearchField';
 export { Marquee } from './Marquee';
 
 /** Shrinks under the finger on the UI thread, whatever JavaScript is busy with. */
@@ -52,31 +54,6 @@ export function Press({
     >
       <Animated.View style={[styles.center, style, motion]}>{children}</Animated.View>
     </Pressable>
-  );
-}
-
-export function IconButton({
-  name,
-  label,
-  onPress,
-  size = 48,
-  icon = 20,
-  color,
-  style,
-}: {
-  name: IconName;
-  label: string;
-  onPress: () => void;
-  size?: number;
-  icon?: number;
-  color?: string;
-  style?: StyleProp<ViewStyle>;
-}) {
-  const theme = useTheme();
-  return (
-    <Press onPress={onPress} label={label} style={[{ width: size, height: size, borderRadius: size / 2 }, style]}>
-      <Icon name={name} size={icon} color={color ?? theme.foreground} />
-    </Press>
   );
 }
 
@@ -168,7 +145,7 @@ export function SectionTitle({ text }: { text: string }) {
   const theme = useTheme();
   return (
     <View style={styles.sectionTitle}>
-      <View style={{ width: 3.5, height: 16, borderRadius: 2, backgroundColor: theme.accent }} />
+      {Platform.OS !== 'ios' && <View style={{ width: 3.5, height: 16, borderRadius: 2, backgroundColor: theme.accent }} />}
       <Text style={{ color: theme.foreground, fontSize: 17, fontWeight: '700' }}>{text}</Text>
     </View>
   );
@@ -275,40 +252,12 @@ export function Verify({ status, retry }: { status: Status; retry: () => void })
   );
 }
 
-export function SearchField({
-  value,
-  onChange,
-  hint,
-  ...rest
-}: { value: string; onChange: (text: string) => void; hint: string } & Omit<TextInputProps, 'value' | 'onChange'>) {
-  const theme = useTheme();
-  return (
-    <View style={[styles.search, { backgroundColor: theme.raised, boxShadow: LIFT }]}>
-      <Icon name="search" size={19} color={theme.muted} />
-      <TextInput
-        style={[styles.input, { color: theme.foreground }]}
-        value={value}
-        onChangeText={onChange}
-        placeholder={hint}
-        placeholderTextColor={theme.muted}
-        cursorColor={theme.accent}
-        selectionColor={`${theme.accent}66`}
-        returnKeyType="search"
-        {...rest}
-      />
-      {value !== '' && <IconButton name="close" label={t('clear')} onPress={() => onChange('')} size={46} icon={18} color={theme.muted} />}
-    </View>
-  );
-}
-
 const styles = StyleSheet.create({
   center: { alignItems: 'center', justifyContent: 'center' },
-  sectionTitle: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 6 },
+  sectionTitle: { paddingLeft: Platform.OS === 'ios' ? 4 : 0, flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 6 },
   hint: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 4 },
   emptyState: { alignItems: 'center', justifyContent: 'center', paddingVertical: 48, paddingHorizontal: 32, gap: 8 },
   emptyBadge: { width: 56, height: 56, borderRadius: 28, alignItems: 'center', justifyContent: 'center', marginBottom: 4 },
   emptyTitle: { fontSize: 16, fontWeight: '600', textAlign: 'center' },
   emptyDetail: { fontSize: 13.5, textAlign: 'center' },
-  search: { flex: 1, height: 46, borderRadius: 23, flexDirection: 'row', alignItems: 'center', paddingLeft: 14 },
-  input: { flex: 1, fontSize: 16, paddingVertical: 0, paddingHorizontal: 10 },
 });

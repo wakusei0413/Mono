@@ -6,12 +6,14 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 import { CoverPair } from '../../components/Cards';
 import { Actions, Connected, Cover, EmptyState, Icon, Loading, PillButton, SearchField, Spinner } from '../../components/Primitives';
-import { ask, choose, confirm, Menu } from '../../components/Sheet';
+import { ask, choose, confirm, type MenuItem } from '../../components/Sheet';
 import { useSwipeTabs } from '../../components/SwipeTabs';
-import { BAR, TopBar, useCollapse } from '../../components/TopBar';
+import { BAR, SYSTEM_BAR, TopBar, useCollapse } from '../../components/TopBar';
+import type { BarItem } from '../../components/topBarProps';
 import { TrackRow } from '../../components/TrackRow';
 import { Appearing, FirstRows, Stage, useArrival } from '../../hooks/useArrival';
 import { useRefreshControl } from '../../hooks/useRefresh';
+import { useAbreast, usePageRoom, useWide } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { pinyin } from '../../native/module';
 import { Backdrop, Crystal, PAGE_CRYSTAL as CRYSTAL } from '../../native/parts';
@@ -32,6 +34,9 @@ const NO_TRACKS: Track[] = [];
 const NO_CARDS: Card[] = [];
 const NO_NOTES: Note[] = [];
 const NO_ITEMS: Item[] = [];
+
+/** The title beside the cover, on a screen with room for it: from the side of the page, and below the bar. */
+const BESIDE = { left: 16 + CRYSTAL + 28, top: 44, size: 28, line: 36 };
 
 /** What the filter searches in, kept for as long as the list of songs is. */
 const searchTexts = new WeakMap<Track[], SearchTexts>();
@@ -65,6 +70,7 @@ export const TrackPageScreen = memo(function TrackPageScreen({
   const [albums, setAlbums] = useState(false);
   const [filter, setFilter] = useState<string | null>(null);
   const { y, Scroll } = useCollapse();
+  const wide = useWide();
   const turnTo = useCallback((at: number) => setAlbums(at === 1), []);
   const [titleMeasure, setTitleMeasure] = useState<{ title: string; width: number }>({ title: '', width: 0 });
   const [sort, setSort] = useState<Sort>(UNSORTED);
@@ -106,7 +112,8 @@ export const TrackPageScreen = memo(function TrackPageScreen({
     return indices.map((at) => ({ track: tracks[at], at, note: notes.get(at) }));
   }, [tracks, noted, word, hasLatin, order]);
 
-  const covers = useMemo(() => paired(cards), [cards]);
+  const abreast = useAbreast();
+  const covers = useMemo(() => paired(cards, abreast), [cards, abreast]);
   // First the page slides in with its head alone; then the rows in sight come, then those beyond them.
   const stage = useArrival();
   const arrived = stage >= Stage.Rows;
@@ -338,6 +345,76 @@ export const TrackPageScreen = memo(function TrackPageScreen({
     [tabbed, swiped, draw],
   );
 
+  const editable = !!page?.editable;
+  const barItems = useMemo((): BarItem[] => {
+    if (!ready) return [];
+    const edit: MenuItem[] = [
+      {
+        icon: 'pencil',
+        text: t('rename'),
+        run: () =>
+          ask({
+            title: t('rename'),
+            label: t('playlist_name'),
+            action: t('save'),
+            initial: title,
+            run: (name) => core.renamePlaylist(route, name),
+          }),
+      },
+      {
+        icon: 'trash',
+        text: t('delete_playlist'),
+        destructive: true,
+        run: () =>
+          confirm({
+            title: t('delete_playlist'),
+            detail: t('delete_playlist_detail'),
+            action: t('delete'),
+            run: () => {
+              evictPage(route);
+              nav.back();
+              core.deletePlaylist(route);
+            },
+          }),
+      },
+    ];
+    const clear: MenuItem[] = [
+      {
+        icon: 'trash',
+        text: t('clear_recent'),
+        destructive: true,
+        run: () =>
+          confirm({
+            title: t('clear_recent'),
+            detail: t('clear_recent_detail'),
+            action: t('clear'),
+            run: () => core.clearRecent(),
+          }),
+      },
+    ];
+    return [
+      {
+        icon: 'ellipsis_vertical',
+        label: t('more'),
+        menu: {
+          groups: [
+            [
+              { icon: 'sliders_horizontal', text: t('sort'), run: chooseSort },
+              { icon: 'refresh_cw', text: t('refresh'), run: () => core.refresh() },
+            ],
+            editable ? edit : [],
+            route.type === 'Recent' ? clear : [],
+          ],
+        },
+      },
+    ];
+  }, [ready, editable, title, route, chooseSort]);
+  const barSearch = useMemo(
+    () =>
+      ready ? { value: filter ?? '', hint: t('filter_hint'), onOpen: () => setFilter(''), onChange: setFilter, onClose: () => setFilter(null) } : undefined,
+    [ready, filter],
+  );
+
   return (
     <FirstRows.Provider value={!filled}>
       <View style={{ flex: 1 }}>
@@ -368,85 +445,21 @@ export const TrackPageScreen = memo(function TrackPageScreen({
         )}
         {ready && panels}
         <View pointerEvents="box-none" style={styles.bar}>
-          {filtering ? (
+          {filtering && !SYSTEM_BAR ? (
             <View style={{ flexDirection: 'row', alignItems: 'center', height: top + BAR, paddingTop: top, paddingHorizontal: 16, backgroundColor: theme.sheet, gap: 12 }}>
               <Actions items={[{ icon: 'arrow_left', label: t('back') }]} onPress={() => setFilter(null)} />
-              <SearchField autoFocus value={filter} onChange={setFilter} hint={t('filter_hint')} />
+              <SearchField autoFocus value={filter ?? ''} onChange={setFilter} hint={t('filter_hint')} />
             </View>
           ) : (
-            <TopBar title={title} y={y} under={CRYSTAL} width={titleWidth}>
-              {ready && (
-                <Menu
-                  groups={[
-                    [
-                      { icon: 'sliders_horizontal', text: t('sort'), run: chooseSort },
-                      { icon: 'refresh_cw', text: t('refresh'), run: () => core.refresh() },
-                    ],
-                    !page?.editable
-                      ? []
-                      : [
-                          {
-                            icon: 'pencil',
-                            text: t('rename'),
-                            run: () =>
-                              ask({
-                                title: t('rename'),
-                                label: t('playlist_name'),
-                                action: t('save'),
-                                initial: page.title,
-                                run: (name) => core.renamePlaylist(route, name),
-                              }),
-                          },
-                          {
-                            icon: 'trash',
-                            text: t('delete_playlist'),
-                            destructive: true,
-                            run: () =>
-                              confirm({
-                                title: t('delete_playlist'),
-                                detail: t('delete_playlist_detail'),
-                                action: t('delete'),
-                                run: () => {
-                                  evictPage(route);
-                                  nav.back();
-                                  core.deletePlaylist(route);
-                                },
-                              }),
-                          },
-                        ],
-                    route.type !== 'Recent'
-                      ? []
-                      : [
-                          {
-                            icon: 'trash',
-                            text: t('clear_recent'),
-                            destructive: true,
-                            run: () =>
-                              confirm({
-                                title: t('clear_recent'),
-                                detail: t('clear_recent_detail'),
-                                action: t('clear'),
-                                run: () => core.clearRecent(),
-                              }),
-                          },
-                        ],
-                  ]}
-                >
-                  {(open) => (
-                    <Actions
-                      items={[
-                        { icon: 'search', label: t('filter_hint') },
-                        { icon: 'ellipsis_vertical', label: t('more') },
-                      ]}
-                      onPress={(at) => {
-                        if (at === 1) return open();
-                        setFilter('');
-                      }}
-                    />
-                  )}
-                </Menu>
-              )}
-            </TopBar>
+            <TopBar
+              title={title}
+              y={y}
+              under={filtering ? undefined : wide ? BESIDE.top : CRYSTAL}
+              place={wide ? BESIDE : undefined}
+              width={titleWidth}
+              items={barItems}
+              search={barSearch}
+            />
           )}
         </View>
       </View>
@@ -494,8 +507,11 @@ const Header = memo(function Header({
     },
   );
   const artist = route.type === 'Artist';
+  const wide = useWide();
+  const { beside } = usePageRoom();
+  const size = wide ? CRYSTAL : CRYSTAL * 0.8;
   return (
-    <View style={{ alignItems: 'center', paddingTop: top + BAR, paddingHorizontal: 20, paddingBottom: 12 }}>
+    <View style={[{ paddingTop: top + BAR, paddingHorizontal: 20, paddingBottom: 12 }, wide ? styles.beside : styles.above]}>
       <Backdrop still style={StyleSheet.absoluteFill} pointerEvents="none" url={coverUrl} active={false} />
       <View
         style={[
@@ -503,12 +519,14 @@ const Header = memo(function Header({
           { experimental_backgroundImage: `linear-gradient(to bottom, ${theme.sheet}${theme.dark ? '40' : '8c'}, ${theme.sheet})` },
         ]}
       />
+      {/* No edge towards the column. */}
+      {beside && <View style={[StyleSheet.absoluteFill, { experimental_backgroundImage: `linear-gradient(to right, ${theme.sheet}, ${theme.sheet}00 45%)` }]} />}
       <View style={{ width: CRYSTAL, height: CRYSTAL, alignItems: 'center', justifyContent: 'center' }}>
         {!effects ? (
           route.type === 'Liked' ? (
             <Icon name="heart_filled" size={CRYSTAL * 0.5} color={theme.heart} />
           ) : (
-            <Cover url={coverUrl} size={CRYSTAL * 0.8} radius={artist ? CRYSTAL : theme.coverRadius} />
+            <Cover url={coverUrl} size={size} radius={artist ? CRYSTAL : theme.coverRadius} />
           )
         ) : (
           <Crystal
@@ -522,33 +540,43 @@ const Header = memo(function Header({
           />
         )}
       </View>
-      {/* Keeps the title's place and measures it; `TopBar` draws it, and takes it along. */}
-      <Text
-        numberOfLines={1}
-        onTextLayout={({ nativeEvent: { lines } }) => {
-          if (lines[0]) onTitleWidth(lines[0].width);
-        }}
-        style={{ opacity: 0, fontSize: 21, lineHeight: 27, fontWeight: '700', textAlign: 'center', alignSelf: 'stretch' }}
-      >
-        {title}
-      </Text>
-      <Text numberOfLines={2} style={{ color: theme.muted, fontSize: 13, minHeight: 18, textAlign: 'center', marginTop: 4, marginBottom: 14 }}>
-        {subtitle}
-      </Text>
-      <View style={{ flexDirection: 'row', gap: 10, minHeight: 40 }}>
-        {ready && (
-          <>
-            <PillButton filled icon="play" text={t('play_all')} disabled={empty} onPress={onPlay} />
-            <PillButton icon="shuffle" text={t('shuffle')} disabled={empty} onPress={() => core.shufflePage(route)} />
-            {collected !== null && (
-              <PillButton
-                icon={collected ? 'check' : 'plus'}
-                onPress={() => core.toggleCollect(route)}
-                text={t(artist ? (collected ? 'following' : 'follow') : collected ? 'collected' : 'collect')}
-              />
-            )}
-          </>
-        )}
+      <View style={wide ? styles.words : styles.above}>
+        {/* Without the system's bar this only keeps the title's place and measures it: `TopBar` draws it, and takes it along. */}
+        <Text
+          numberOfLines={1}
+          onTextLayout={({ nativeEvent: { lines } }) => {
+            if (lines[0]) onTitleWidth(lines[0].width);
+          }}
+          style={{
+            opacity: SYSTEM_BAR ? 1 : 0,
+            color: theme.foreground,
+            fontSize: wide ? BESIDE.size : 21,
+            lineHeight: wide ? BESIDE.line : 27,
+            fontWeight: '700',
+            textAlign: wide ? 'left' : 'center',
+            alignSelf: 'stretch',
+          }}
+        >
+          {title}
+        </Text>
+        <Text numberOfLines={2} style={{ color: theme.muted, fontSize: 13, minHeight: 18, textAlign: wide ? 'left' : 'center', marginTop: 4, marginBottom: 14 }}>
+          {subtitle}
+        </Text>
+        <View style={{ flexDirection: 'row', gap: 10, minHeight: 40 }}>
+          {ready && (
+            <>
+              <PillButton filled icon="play" text={t('play_all')} disabled={empty} onPress={onPlay} />
+              <PillButton icon="shuffle" text={t('shuffle')} disabled={empty} onPress={() => core.shufflePage(route)} />
+              {collected !== null && (
+                <PillButton
+                  icon={collected ? 'check' : 'plus'}
+                  onPress={() => core.toggleCollect(route)}
+                  text={t(artist ? (collected ? 'following' : 'follow') : collected ? 'collected' : 'collect')}
+                />
+              )}
+            </>
+          )}
+        </View>
       </View>
     </View>
   );
@@ -556,6 +584,9 @@ const Header = memo(function Header({
 
 const styles = StyleSheet.create({
   bar: { position: 'absolute', left: 0, right: 0, top: 0 },
+  above: { alignItems: 'center', alignSelf: 'stretch' },
+  beside: { flexDirection: 'row', gap: 28, paddingLeft: 16, paddingBottom: 24 },
+  words: { flex: 1, paddingTop: BESIDE.top },
   filterCount: { fontSize: 13, paddingHorizontal: 16, paddingTop: 6, paddingBottom: 4 },
   sortRow: { flexDirection: 'row', justifyContent: 'center', paddingBottom: 8 },
   sortChip: { flexDirection: 'row', alignItems: 'center', borderRadius: 16, overflow: 'hidden', height: 32 },

@@ -1,7 +1,6 @@
-import { forwardRef, useCallback, useMemo, useRef, type ReactNode } from 'react';
+import { forwardRef, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
 import {
   StyleSheet,
-  useWindowDimensions,
   View,
   type ScrollViewInstance,
   type ScrollViewProps,
@@ -16,13 +15,22 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { usePageRoom } from '../hooks/useWide';
 import { t } from '../i18n';
+import { Front } from '../hooks/useFront';
 import { nav } from '../store/navStore';
-import { LIFT, useTheme } from '../theme';
+import { useTheme } from '../theme';
 import { Actions } from './controls';
+import { Floating } from './Floating';
+import { Menu } from './Sheet';
+import type { BarItem, BarSearch, TopBarProps } from './topBarProps';
+
+export type { TitlePlace } from './topBarProps';
 
 /** Height of the bar below the status bar. */
 export const BAR = 64;
+/** Pages lie below the bar and make room for it themselves. */
+export const SYSTEM_BAR = false;
 /** How far below the bar the content has faded back in. */
 const FADE = 20;
 /** Height of what floats around a title in the bar. */
@@ -39,13 +47,12 @@ const ASIDE = 40;
 
 /** Where a title rests in its page; `top` counts from below the status bar. */
 type Rest = { left: number; top: number; width?: number; size: number; line: number };
-
 /**
  * There is no bar: buttons and the title float over the content, which fades out towards the edge of
  * the screen like over the edge of a curved one. Buttons stand in circles of their own. A page with a title has one of it, which travels from its place
  * in the page into the bar with the finger, on the UI thread: never a second one that takes over.
  * - `large`: the title a page starts with;
- * - `under`: the centered title below a picture that high, and the bar is clear until that has gone.
+ * - `under`: the title that far below the bar, centered or in its `place`, and the bar is clear until that has gone.
  */
 export function TopBar({
   title,
@@ -55,26 +62,16 @@ export function TopBar({
   large,
   leading,
   under,
+  place,
+  margin = 0,
   width: textWidth = 0,
   children,
-}: {
-  title: string;
-  /** A tab's own screen has nowhere to go back to. */
-  back?: boolean;
-  onBack?: () => void;
-  /** How far the page is scrolled. */
-  y?: SharedValue<number>;
-  large?: boolean;
-  /** Before the large title, and it goes along. */
-  leading?: ReactNode;
-  under?: number;
-  /** Of the text of an `under` title, as the page measured it. */
-  width?: number;
-  children?: ReactNode;
-}) {
+  items,
+  search,
+}: TopBarProps) {
   const theme = useTheme();
   const { top } = useSafeAreaInsets();
-  const screen = useWindowDimensions().width;
+  const { width: screen } = usePageRoom();
   const still = useSharedValue(0);
   const scrolled = y ?? still;
 
@@ -82,10 +79,12 @@ export function TopBar({
     opacity: under === undefined ? 1 : interpolate(scrolled.get(), [under - BAR, under], [0, 1], Extrapolation.CLAMP),
   }));
 
+  const room = screen - BEFORE - AFTER;
+
   const rest: Rest | null = large
-    ? { left: 20, top: BAR + 2 + (back ? ASIDE : 0), size: 32, line: 40 }
+    ? { left: 20 + margin, top: BAR + 2 + (back ? ASIDE : 0), size: 32, line: 40 }
     : under !== undefined && textWidth > 0
-      ? { left: (screen - textWidth) / 2, top: BAR + under, width: textWidth + 2, size: 21, line: 27 }
+      ? { left: (screen - textWidth) / 2, size: 21, line: 27, ...place, top: BAR + under, width: textWidth + 2 }
       : null;
 
   // Fallback header title before `under` text measurement arrives so users never see an empty bar when scrolled.
@@ -122,7 +121,7 @@ export function TopBar({
             </Animated.Text>
           )}
         </View>
-        {children}
+        {children ?? <Items items={items} search={search} />}
       </View>
       {rest && (
         <Traveller
@@ -132,10 +131,25 @@ export function TopBar({
           back={back}
           y={scrolled}
           status={top}
-          room={screen - BEFORE - AFTER}
+          room={room}
         />
       )}
     </View>
+  );
+}
+
+/** The buttons share one frame, also with the one that opens a menu. */
+function Items({ items = [], search }: { items?: BarItem[]; search?: BarSearch }) {
+  const all: BarItem[] = search ? [{ icon: 'search', label: search.hint, onPress: search.onOpen }, ...items] : items;
+  if (all.length === 0) return null;
+  const menu = all.find((item) => item.menu)?.menu;
+  const buttons = (open?: () => void) => <Actions items={all} onPress={(at) => (all[at].menu ? open?.() : all[at].onPress?.())} />;
+  return menu ? (
+    <Menu title={menu.title} groups={menu.groups}>
+      {buttons}
+    </Menu>
+  ) : (
+    buttons()
   );
 }
 
@@ -162,7 +176,7 @@ function Traveller({
   const travel = top - endTop;
   // Beside a back button it has to be out of the way before it comes level with it.
   const aside = !back ? [0, travel] : [Math.max(0, top - BAR - 80), Math.max(34, top - BAR)];
-  const screen = useWindowDimensions().width;
+  const screen = usePageRoom().width;
   const scale = SIZE / size;
   const endWidth = width === undefined ? undefined : Math.min(width, (room - 24) / scale);
   // Changing it means a new layout in every frame, so only for what does not fit.
@@ -201,13 +215,12 @@ function Traveller({
             right: -side,
             top: (line - height) / 2,
             height,
-            borderRadius: height / 2,
-            backgroundColor: theme.raised,
-            boxShadow: LIFT,
           },
           capsule,
         ]}
-      />
+      >
+        <Floating radius={height / 2} />
+      </Animated.View>
       {leading}
       <Animated.Text numberOfLines={1} style={{ flexShrink: 1, color: theme.foreground, fontSize: size, lineHeight: line, fontWeight: '700' }}>
         {title}
@@ -242,6 +255,7 @@ export function useCollapse(large?: 'tab' | 'page') {
       ref,
     ) {
       const own = useAnimatedRef<Animated.ScrollView>();
+      const front = useContext(Front);
       useScrollOffset(own, y);
       const both = useCallback(
         (node: ScrollViewInstance | null) => {
@@ -262,6 +276,7 @@ export function useCollapse(large?: 'tab' | 'page') {
       };
       return (
         <Animated.ScrollView
+          scrollsToTop={front}
           {...props}
           ref={both as never}
           onScrollBeginDrag={(e) => {

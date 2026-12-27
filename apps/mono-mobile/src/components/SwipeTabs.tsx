@@ -9,6 +9,7 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { scheduleOnRN, scheduleOnUI } from 'react-native-worklets';
+import { usePageRoom } from '../hooks/useWide';
 import { swift, tuning } from '../tuning';
 import { project, soft } from '../utils/fluid';
 import { whenIdle } from '../utils/idle';
@@ -52,7 +53,8 @@ export function useSwipeTabs({
   /** The first `rows` rows of a tab. */
   panel: (at: number, rows: number) => ReactNode;
 }) {
-  const { width, height } = useWindowDimensions();
+  const { width } = usePageRoom();
+  const { height } = useWindowDimensions();
   /** Between which tabs the view stands: 1.5 is halfway from the second to the third. */
   const pos = useSharedValue(current);
   /** The tab it is on its way to, or has come to. */
@@ -385,7 +387,7 @@ function Panel({
   pin: SharedValue<number>;
   children: ReactNode;
 }) {
-  const { width } = useWindowDimensions();
+  const { width } = usePageRoom();
   const place = useAnimatedStyle(() => {
     const off = slot(tab, guest.get(), guestAt.get()) - pos.get();
     if (tab === at.get() || Math.abs(off) >= 1) return { opacity: 0, transform: [{ translateX: width }, { translateY: 0 }] };

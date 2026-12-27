@@ -1,43 +1,17 @@
 import { memo, useMemo } from 'react';
 import { View } from 'react-native';
-import Svg, { parse, Path, SvgAst, type JsxAST } from 'react-native-svg';
+import { parse, SvgAst, type JsxAST } from 'react-native-svg';
 import icons from '../shared/icons.json';
 import { useCoreStore } from '../store/coreStore';
 import { HYBRID, LOCAL, type Account } from '../types/core';
-import { joined } from '../utils/icon';
+import { Drawing } from './Drawing';
 
 export type OwnIcon = keyof typeof icons;
 export type IconName = OwnIcon | `brand:${string}`;
 
-const drawings = new Map<OwnIcon, (typeof icons)[OwnIcon]>();
-
-function drawingOf(name: OwnIcon) {
-  let paths = drawings.get(name);
-  if (!paths) {
-    paths = joined(icons[name]);
-    drawings.set(name, paths);
-  }
-  return paths;
-}
-
 export const Icon = memo(function Icon({ name, size, color }: { name: IconName; size: number; color: string }) {
   if (name.startsWith('brand:')) return <BrandIcon provider={name.slice(6)} size={size} color={color} />;
-  return (
-    <Svg width={size} height={size} viewBox="0 0 24 24">
-      {drawingOf(name as OwnIcon).map((path, at) => (
-        <Path
-          key={at}
-          d={path.d}
-          transform={path.transform || undefined}
-          fill={path.fill ? color : 'none'}
-          stroke={path.stroke ? color : 'none'}
-          strokeWidth={path.stroke}
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      ))}
-    </Svg>
-  );
+  return <Drawing name={name as OwnIcon} size={size} color={color} />;
 });
 
 const svgs = new Map<string, string>();

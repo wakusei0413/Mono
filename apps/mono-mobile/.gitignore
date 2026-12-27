@@ -45,3 +45,6 @@ yarn-error.*
 
 # what `npm run release` collects
 /release
+
+# what `scripts/ios-core.sh` makes
+/modules/*/ios/generated

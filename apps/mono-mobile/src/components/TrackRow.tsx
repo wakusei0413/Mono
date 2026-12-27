@@ -1,10 +1,11 @@
 import { memo, useCallback } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { useWide } from '../hooks/useWide';
 import { t } from '../i18n';
 import { useCoreStore, useLiked } from '../store/coreStore';
 import { useTheme } from '../theme';
 import type { Note, Track, Trend } from '../types/core';
-import { dots } from '../utils/format';
+import { dots, time } from '../utils/format';
 import { Icon } from './Icon';
 import { Cover } from './Primitives';
 
@@ -27,6 +28,7 @@ export const TrackRow = memo(function TrackRow({
   const liked = useLiked(track.likeKey);
   const handlePlay = useCallback(() => onPlay(track), [onPlay, track]);
   const more = useCallback(() => onMore(track), [onMore, track]);
+  const wide = useWide();
   const top = number !== undefined && number <= 3;
   return (
     <Pressable style={styles.track} android_ripple={theme.ripple} onPress={handlePlay} onLongPress={more}>
@@ -55,10 +57,18 @@ export const TrackRow = memo(function TrackRow({
         <View style={styles.line}>
           {liked && <Icon name="heart_filled" size={12} color={theme.heart} />}
           <Text numberOfLines={1} style={[styles.subtitle, { color: theme.muted }]}>
-            {dots(note?.progress && t('heard', note.progress), track.artists, track.album)}
+            {dots(note?.progress && t('heard', note.progress), track.artists, !wide && track.album)}
           </Text>
         </View>
       </View>
+      {wide && (
+        <>
+          <Text numberOfLines={1} style={[styles.album, { color: theme.muted }]}>
+            {track.album}
+          </Text>
+          <Text style={[styles.length, { color: theme.muted }]}>{track.durationMs > 0 ? time(track.durationMs) : ''}</Text>
+        </>
+      )}
       <Pressable
         onPress={more}
         accessibilityRole="button"
@@ -98,7 +108,9 @@ const styles = StyleSheet.create({
   playingBg: { position: 'absolute', left: 8, right: 8, top: 2, bottom: 2, borderRadius: 14 },
   rank: { width: 38, alignItems: 'center' },
   rankNum: { fontSize: 16 },
-  body: { flex: 1 },
+  body: { flex: 3 },
+  album: { flex: 2, fontSize: 14 },
+  length: { width: 48, textAlign: 'right', fontSize: 14, fontVariant: ['tabular-nums'] },
   title: { flexShrink: 1, fontSize: 16 },
   subtitle: { flexShrink: 1, fontSize: 13 },
   trendText: { fontSize: 10, lineHeight: 13 },

@@ -1,12 +1,11 @@
 import { reloadAppAsync } from 'expo';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { StyleSheet, useWindowDimensions, View } from 'react-native';
-import Animated from 'react-native-reanimated';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Segments, Spinner, Toggle, Value } from '../../components/Primitives';
 import { choose, confirm } from '../../components/Sheet';
 import { barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
-import { pageMotion } from '../../hooks/useOwnTouch';
+import { useMargin } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import {
   fileSize,
@@ -70,14 +69,13 @@ const applyLanguage = (key: LanguageKey) => {
 export function SettingsScreen() {
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
-  const motion = useMemo(() => pageMotion(width), [width]);
   const settings = useCoreStore((s) => s.settings);
   const accounts = useCoreStore((s) => s.accounts) ?? [];
   const plugins = useCoreStore((s) => s.plugins);
   const look = useCoreStore((s) => s.look);
   const [cache, setCache] = useState('');
   const { y, Scroll } = useCollapse('page');
+  const margin = useMargin();
   const mountedRef = useRef(true);
 
   const measure = useCallback(() => {
@@ -105,13 +103,13 @@ export function SettingsScreen() {
   const offLabel = t('off');
 
   return (
-    <Animated.View {...motion} style={[StyleSheet.absoluteFill, { backgroundColor: theme.sheet }]}>
+    <View style={{ flex: 1, backgroundColor: theme.sheet }}>
       {!settings ? (
         <View style={{ flex: 1, justifyContent: 'center', alignItems: 'center' }}>
           <Spinner />
         </View>
       ) : (
-        <Scroll contentContainerStyle={{ paddingBottom: insets.bottom + 20 }}>
+        <Scroll contentContainerStyle={{ paddingHorizontal: margin, paddingBottom: insets.bottom + 20 }}>
           <LargeTitle back />
           <Group title={t('display')} />
           <Segments>
@@ -232,8 +230,8 @@ export function SettingsScreen() {
         </Scroll>
       )}
       <View pointerEvents="box-none" style={barStyle}>
-        <TopBar large y={y} title={t('settings')} onBack={close} />
+        <TopBar large margin={margin} y={y} title={t('settings')} onBack={close} />
       </View>
-    </Animated.View>
+    </View>
   );
 }

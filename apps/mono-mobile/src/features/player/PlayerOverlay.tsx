@@ -25,10 +25,21 @@ import { useTheme } from '../../theme';
 import { LOCAL, type Player as PlayerState, type Track } from '../../types/core';
 import { spring, tuning } from '../../tuning';
 import { endOf, soft, under } from '../../utils/fluid';
-import { computeFlights, computePlayerLayout, MINI, MINI_COVER, MINI_RADIUS, MINI_SIDE, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
+import { DOCKED, useDock } from './dock';
+import { computeFlights, computePlayerLayout, HEADER, MINI_AT, MINI_SIDE, SONG_COVER, type Dock, type PlayerLayout, type ViewportSize } from './layout';
+import { Box } from './Box';
 import { LyricsPane } from './LyricsPane';
-import { EmptyMiniPlayer, GONE, groundOf, MiniPlayer, MiniShadow } from './MiniPlayer';
+import { EmptyMiniPlayer, GONE, MiniPlayer, MiniShadow } from './MiniPlayer';
+import { BoxGround } from './MiniGround';
+import { SidePane, type Shown } from './SidePane';
+import { showQueue } from './QueueSheet';
 import { PlayerCoverPane } from './PlayerCoverPane';
+
+/** So wide a screen that lies has room for something beside the cover. */
+const HALVES = 1000;
+
+const layoutOf = (size: ViewportSize, insets: { top: number; bottom: number }, dock: Dock | null): PlayerLayout =>
+  computePlayerLayout(size, insets, { dock, halves: DOCKED && size.width >= HALVES && size.width > size.height });
 
 const FlyingCrystal = Animated.createAnimatedComponent(Crystal);
 
@@ -53,7 +64,7 @@ export function PlayerOverlay({
     <>
       <StatusBar style={theme.dark ? 'light' : 'dark'} />
       {/* Not before the core has told what plays. */}
-      {player && !keyboardOpen && <EmptyMiniPlayer miniTop={computePlayerLayout(size, insets).miniTop} />}
+      {player && !keyboardOpen && !DOCKED && <EmptyMiniPlayer {...layoutOf(size, insets, null)} />}
     </>
   );
 }
@@ -69,13 +80,13 @@ function between(mini: number, full: number, top: number, at: number, turned: nu
 }
 
 /** Where the cover is on its way, for a view of `stageSize`. */
-function place({ from, inset, cover, coverTop, song }: PlayerLayout, stageSize: number, at: number, turned: number) {
+function place({ from, inset, cover, coverTop, song, miniCover }: PlayerLayout, stageSize: number, at: number, turned: number) {
   'worklet';
   // Pulled past the first or the last side, it gives way together with the rest of the page.
   const past = (turned - Math.min(1, Math.max(0, turned))) * (cover + 2 * inset);
-  const x = between(from.x + MINI_COVER / 2, inset + cover / 2, song.x + SONG_COVER / 2, at, turned) - past;
-  const y = between(from.y + MINI_COVER / 2, coverTop + cover / 2, song.y + SONG_COVER / 2, at, turned);
-  return [{ translateX: x - stageSize / 2 }, { translateY: y - stageSize / 2 }, { scale: between(MINI_COVER, cover, SONG_COVER, at, turned) / cover }];
+  const x = between(from.x + miniCover / 2, inset + cover / 2, song.x + SONG_COVER / 2, at, turned) - past;
+  const y = between(from.y + miniCover / 2, coverTop + cover / 2, song.y + SONG_COVER / 2, at, turned);
+  return [{ translateX: x - stageSize / 2 }, { translateY: y - stageSize / 2 }, { scale: between(miniCover, cover, SONG_COVER, at, turned) / cover }];
 }
 
 function through(value: number, over: number[]) {
@@ -91,10 +102,10 @@ function mix(at: number, turned: number, there: number) {
 }
 
 /** Holds the crystal where the flat cover is while one takes over from the other. */
-function raised(cover: number, at: number, turned: number) {
+function raised({ cover, miniCover }: PlayerLayout, at: number, turned: number) {
   'worklet';
   const free = through(at, [tuning.swap[1], 1]) * (1 - through(turned, tuning.turnAway));
-  return -tuning.hang * between(MINI_COVER, cover, SONG_COVER, at, turned) * (1 - free);
+  return -tuning.hang * between(miniCover, cover, SONG_COVER, at, turned) * (1 - free);
 }
 
 function LoadedPlayer({
@@ -110,17 +121,19 @@ function LoadedPlayer({
   keyboardOpen: boolean;
   keyboardInset: number;
 }) {
-  const { width, height } = size;
+  const { width } = size;
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const layout = useMemo(() => computePlayerLayout(size, insets), [size, insets]);
+  const dock = useDock((s) => s.place);
+  const layout = useMemo(() => layoutOf(size, insets, dock), [size, insets, dock]);
   /** 0 is the mini player, 1 the full page. */
   const open = useSharedValue(0);
   /** 0 is the cover, 1 the lyrics. */
   const page = useSharedValue(0);
   /** Where the names in the mini player are while a finger changes the song. */
   const shift = useSharedValue(0);
-  const settingsOpen = useNavStore((s) => s.settings || s.plugins);
+  // On iOS they are pages like any other, below the player.
+  const settingsOpen = useNavStore((s) => !DOCKED && (s.settings || s.plugins));
   const motion = useMotion();
   const effects = useVisualEffects();
   const [target, setTarget] = useState(0);
@@ -130,6 +143,10 @@ function LoadedPlayer({
   const [side, setSide] = useState(0);
   const [sides, setSides] = useState({ cover: true, lyrics: false });
   const [comments, setComments] = useState(false);
+  const { split } = layout;
+  const halves = split !== null;
+  /** What the user has beside the cover. */
+  const [pane, setPane] = useState<Shown | null>(null);
   /** Fades the crystal in once it is drawn. */
   const drawn = useSharedValue(0);
   // Without lyrics the comments take their place.
@@ -167,6 +184,11 @@ function LoadedPlayer({
     },
     [page, pageGoal, pageCaught],
   );
+
+  // Both sides stand beside each other there.
+  useEffect(() => {
+    if (halves) turn(0);
+  }, [halves, turn]);
 
   useEffect(() => {
     sideRef.current = side;
@@ -261,6 +283,8 @@ function LoadedPlayer({
     failOffsetY: target === 1 ? [-10, 10000] : [-10000, 10000],
     failOffsetX: [-14, 14],
     enabled: (target === 1 || visible) && side === 0,
+    // What is beside the cover scrolls.
+    hitSlop: split === null ? undefined : { left: 0, width: split },
     onBegin: grab,
     onActivate: take,
     onUpdate: pull,
@@ -269,7 +293,7 @@ function LoadedPlayer({
   });
   const swipe = usePanGesture({
     // `pointerEvents` does not hold it back: it would take every sideways swipe from the pages below.
-    enabled: target === 1,
+    enabled: target === 1 && !halves,
     activeOffsetX: [-12, 12],
     failOffsetY: [-14, 14],
     onBegin: () => {
@@ -300,14 +324,14 @@ function LoadedPlayer({
     },
   });
   const tapCover = useTapGesture({
-    enabled: target === 1 && side === 0,
+    enabled: target === 1 && side === 0 && !halves,
     onActivate: () => {
       'worklet';
       turn(1);
     },
   });
 
-  const { cover, inset, free, coverTop, metaTop, seekTop, miniTop, stage } = layout;
+  const { cover, inset, free, coverTop, metaTop, seekTop, miniTop, miniCover, stage } = layout;
 
   const unwind = useAnimatedProps(() => ({
     turn: through(open.get(), tuning.turn) * (1 - through(page.get(), tuning.turnAway)),
@@ -315,12 +339,13 @@ function LoadedPlayer({
   const flat = useAnimatedStyle(() => ({
     opacity: Math.min(1, (1 - mix(open.get(), page.get(), drawn.get())) / 0.3),
     transform: place(layout, cover, open.get(), page.get()),
-    borderRadius: (tuning.coverRadius * cover) / between(MINI_COVER, cover, SONG_COVER, open.get(), page.get()),
+    borderRadius: (tuning.coverRadius * cover) / between(miniCover, cover, SONG_COVER, open.get(), page.get()),
   }));
   // As small as in the mini player the large picture would flicker: there it is the small one.
   // The small one stays behind it as the rim while it shrinks.
   const large = useAnimatedStyle(() => {
-    const part = through(open.get(), tuning.shrink) * (1 - through(page.get(), tuning.shrinkAway));
+    // Only for the crystal that takes over.
+    const part = !effects ? 0 : through(open.get(), tuning.shrink) * (1 - through(page.get(), tuning.shrinkAway));
     const [x, y] = tuning.glass;
     return {
       opacity: interpolate(open.get(), [0.005, 0.03], [0, 1], Extrapolation.CLAMP),
@@ -329,35 +354,8 @@ function LoadedPlayer({
   });
   const solid = useAnimatedStyle(() => ({
     opacity: mix(open.get(), page.get(), drawn.get()),
-    transform: [{ translateY: raised(layout.cover, open.get(), page.get()) }, ...place(layout, stage, open.get(), page.get())],
+    transform: [{ translateY: raised(layout, open.get(), page.get()) }, ...place(layout, stage, open.get(), page.get())],
   }));
-  // The box grows on all sides without a new layout in every frame: two views as large as the screen, of
-  // which the outer one cuts off what is above the box and the inner one what is below. Being narrower is
-  // a scale. What they hold is moved back, and so stands still. Every corner is round and equally so, also
-  // those out of sight: only then the GPU cuts them out without a mask of the whole screen.
-  const upper = useAnimatedStyle(() => {
-    const at = open.get();
-    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
-    return {
-      borderRadius: at < 1 ? (MINI_RADIUS + (tuning.box.corner - MINI_RADIUS) * at) / scale : 0,
-      transform: [{ translateY: (1 - at) * miniTop }, { scale }],
-    };
-  });
-  const lower = useAnimatedStyle(() => {
-    const at = open.get();
-    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
-    return {
-      borderRadius: at < 1 ? (MINI_RADIUS + (tuning.box.corner - MINI_RADIUS) * at) / scale : 0,
-      transform: [{ translateY: (MINI + (height - MINI) * at) / scale - height }],
-    };
-  });
-  const still = useAnimatedStyle(() => {
-    const at = open.get();
-    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
-    return {
-      transform: [{ translateY: height - (MINI + (height - MINI) * at + (1 - at) * miniTop) / scale }, { scale: 1 / scale }],
-    };
-  });
   const shadow = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), [0, 0.06], [1, 0], Extrapolation.CLAMP) }));
   const dark = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), tuning.box.dark, [0, 1], Extrapolation.CLAMP) }));
   const shade = useAnimatedStyle(() => ({ opacity: open.get() * 0.7 }));
@@ -368,6 +366,10 @@ function LoadedPlayer({
   const second = useAnimatedStyle(() => ({
     opacity: interpolate(open.get(), tuning.box.appear, [0, 1], Extrapolation.CLAMP) * interpolate(page.get(), [0.3, 0.9], [0, 1], Extrapolation.CLAMP),
     transform: [{ translateX: (1 - page.get()) * width }, { translateY: (1 - open.get()) * miniTop }],
+  }));
+  const beside = useAnimatedStyle(() => ({
+    opacity: interpolate(open.get(), tuning.box.appear, [0, 1], Extrapolation.CLAMP),
+    transform: [{ translateY: (1 - open.get()) * miniTop }],
   }));
   // The buttons are the system's own in the mini player, and stand up to a pixel beside those that fly. Changed
   // at once that would show as a jerk; so one fades into the other in the last bit of the way.
@@ -380,42 +382,51 @@ function LoadedPlayer({
   }));
   const arriving = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), tuning.box.turn, [0, 1], Extrapolation.CLAMP) }));
   const opening = useMemo(
-    () => ({ open, flights: computeFlights(size, layout), leaving, staying, arriving, shift }),
-    [open, size, layout, leaving, staying, arriving, shift],
+    () => ({ open, flights: computeFlights(size, layout), namesWidth: width - layout.side - layout.sideEnd - layout.names - (MINI_AT.namesEnd - MINI_SIDE), leaving, staying, arriving, shift }),
+    [open, size, width, layout, leaving, staying, arriving, shift],
   );
   const outerGestures = useMemo(() => [swipe, down], [swipe, down]);
   /** While it closes, only what is still there of it can be touched. */
   const reach = target === 1 ? 'auto' : near ? 'box-none' : 'none';
   const activeNow = visible && !settingsOpen;
   const openPlayer = useCallback(() => settle(1), [settle]);
+  useEffect(() => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    if (process.env.EXPO_PUBLIC_TOUR) (require('../../tour') as typeof import('../../tour')).stops.openPlayer = openPlayer;
+  }, [openPlayer]);
   const collapsePlayer = useCallback(() => settle(0), [settle]);
   const showCover = useCallback(() => turn(0), [turn]);
   const openComments = useCallback(() => {
+    if (halves) return setPane('comments');
     setComments(true);
     turn(1);
-  }, [turn]);
+  }, [turn, halves]);
+  // The system holds the mini player there; what shows here starts out as its picture.
+  const shownHere = useAnimatedStyle(() => ({ opacity: DOCKED && open.get() <= 0 ? 0 : 1 }));
+  useEffect(() => {
+    if (DOCKED) useDock.setState({ handle: { gesture: up, open, shift, buttons, pressable: !near, visible: !visible, onOpen: openPlayer } });
+  }, [up, open, shift, buttons, near, visible, openPlayer]);
+
+  const openQueue = useCallback(() => (halves ? setPane('queue') : showQueue()), [halves]);
 
   return (
     <>
       <StatusBar style={(target === 1 && !settingsOpen) || theme.dark ? 'light' : 'dark'} />
-      {!keyboardOpen && <MiniShadow miniTop={miniTop} style={shadow} />}
+      {!keyboardOpen && !DOCKED && <MiniShadow miniTop={miniTop} side={layout.side} sideEnd={layout.sideEnd} style={shadow} />}
       <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: '#000' }, shade]} />
       <GestureDetector gesture={swipe}>
         {/* With the keyboard the mini player is gone, and what this holds of it. */}
-        <View style={[StyleSheet.absoluteFill, keyboardOpen && target === 0 && { opacity: 0 }]} pointerEvents={reach}>
+        <Animated.View style={[StyleSheet.absoluteFill, shownHere, keyboardOpen && target === 0 && { opacity: 0 }]} pointerEvents={reach}>
           <GestureDetector gesture={down}>
             <View style={StyleSheet.absoluteFill} pointerEvents={reach}>
-              <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.clip, styles.top, upper]}>
-                <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.clip, styles.top, lower]}>
-                  <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.top, still]}>
-                    {/* Never see-through: it is the box of the mini player as well. */}
-                    <View style={[StyleSheet.absoluteFill, { backgroundColor: groundOf(theme) }]} />
+              <Box open={open} size={size} layout={layout}>
+                    <BoxGround />
                     <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: '#1c1d21' }, dark]}>
                       <Backdrop style={StyleSheet.absoluteFill} url={track.coverUrl} active={activeNow && motion} />
                     </Animated.View>
 
                     <Animated.View pointerEvents="none" style={[styles.flight, { width: cover, height: cover, overflow: 'hidden' }, flat]}>
-                      <Image cachePolicy="memory-disk" style={StyleSheet.absoluteFill} source={coverAt(track.coverUrl, MINI_COVER)} />
+                      <Image cachePolicy="memory-disk" style={StyleSheet.absoluteFill} source={coverAt(track.coverUrl, miniCover)} />
                       <Animated.View style={[StyleSheet.absoluteFill, large]}>
                         <Image cachePolicy="memory-disk" style={StyleSheet.absoluteFill} source={coverAt(track.coverUrl, cover)} />
                       </Animated.View>
@@ -461,9 +472,11 @@ function LoadedPlayer({
                         opening={opening}
                         onCollapse={collapsePlayer}
                         onComments={openComments}
+                        onQueue={openQueue}
                       />
                     </Animated.View>
 
+                    {split === null ? (
                     <Animated.View pointerEvents={target === 1 && side === 1 ? 'auto' : 'none'} style={[StyleSheet.absoluteFill, { paddingTop: insets.top }, second]}>
                       <LyricsPane
                         player={player}
@@ -476,21 +489,39 @@ function LoadedPlayer({
                         onCover={showCover}
                       />
                     </Animated.View>
-                  </Animated.View>
-                </Animated.View>
-              </Animated.View>
+                    ) : (
+                    visible && (
+                      <Animated.View
+                        pointerEvents={target === 1 ? 'auto' : 'none'}
+                        style={[StyleSheet.absoluteFill, { left: split, top: insets.top + HEADER }, beside]}
+                      >
+                        <SidePane
+                          shown={pane}
+                          onShow={setPane}
+                          local={track.provider === LOCAL}
+                          active={activeNow}
+                          bottom={insets.bottom}
+                          keyboardOpen={keyboardOpen}
+                          keyboardInset={keyboardInset}
+                        />
+                      </Animated.View>
+                    )
+                    )}
+              </Box>
             </View>
           </GestureDetector>
-        </View>
+        </Animated.View>
       </GestureDetector>
 
       {/* On top. The finger that pulls the player open started on it: to take its touches before that is lifted would end the pull. */}
-      {(!keyboardOpen || target === 1) && (
+      {!DOCKED && (!keyboardOpen || target === 1) && (
         <View style={StyleSheet.absoluteFill} pointerEvents={target === 1 ? 'none' : 'box-none'}>
           <MiniPlayer
             player={player}
             track={track}
             miniTop={miniTop}
+            side={layout.side}
+            sideEnd={layout.sideEnd}
             width={width}
             visible={!visible && !keyboardOpen}
             gesture={up}
@@ -506,7 +537,5 @@ function LoadedPlayer({
 }
 
 const styles = StyleSheet.create({
-  clip: { overflow: 'hidden' },
-  top: { transformOrigin: 'center top' },
   flight: { position: 'absolute', left: 0, top: 0 },
 });

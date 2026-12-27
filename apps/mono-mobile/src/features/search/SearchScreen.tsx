@@ -212,7 +212,7 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
         <Animated.Text style={[{ height: TITLE, color: theme.foreground, fontSize: 32, lineHeight: 40, fontWeight: '700', paddingHorizontal: 20, paddingTop: 14 }, gone]}>
           {t('search')}
         </Animated.Text>
-        <View style={{ flexDirection: 'row', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 4 }}>
+        <View style={[styles.middle, { flexDirection: 'row', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 4 }]}>
           <SearchField
             value={query}
             onChange={handleQueryChange}
@@ -223,7 +223,7 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
           />
         </View>
         {!suggesting && (
-          <View style={{ paddingTop: 10 }}>
+          <View style={[styles.middle, { paddingTop: 10 }]}>
             <Connected fill style={{ marginHorizontal: 16 }} choices={TABS} selected={tab} onSelect={tap} />
           </View>
         )}
@@ -265,3 +265,5 @@ function SuggestionsPage({
   const Scroll = useFollowed(header, true);
   return <SuggestionsList query={query} bottom={bottom} onPick={onPick} head={head} Scroll={Scroll} />;
 }
+
+const styles = StyleSheet.create({ middle: { width: '100%', maxWidth: 592, alignSelf: 'center' } });

@@ -3,10 +3,11 @@ import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useSta
 import { View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CardRow, CoverPair } from '../../components/Cards';
-import { Actions, brandIcon, Connected, EmptyState, type IconName } from '../../components/Primitives';
+import { brandIcon, Connected, EmptyState, type IconName } from '../../components/Primitives';
 import { useSwipeTabs } from '../../components/SwipeTabs';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
+import { useAbreast } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { useCoreStore, useSource } from '../../store/coreStore';
 import { nav, subscribeTabReselect, useNavStore } from '../../store/navStore';
@@ -71,9 +72,10 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
     [],
   );
 
+  const abreast = useAbreast();
   const rowsByTab = useMemo(
-    () => groups.map((group, idx): (Card | Pair)[] => (idx in COVERS ? paired(group.cards) : group.cards)),
-    [groups],
+    () => groups.map((group, idx): (Card | Pair)[] => (idx in COVERS ? paired(group.cards, abreast) : group.cards)),
+    [groups, abreast],
   );
   const rows = rowsByTab[tab];
   // Another tab starts with the rows in sight; those beyond them follow when there is time.
@@ -113,7 +115,7 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
     [measure, top],
   );
   const onCreate = useCallback(() => newPlaylist(mixed ? [HYBRID, ...shown] : shown), [mixed, shown]);
-  const newPlaylistAction = useMemo(() => [{ icon: 'plus' as const, label: t('new_playlist') }], []);
+  const barItems = useMemo(() => (canCreate ? [{ icon: 'plus' as const, label: t('new_playlist'), onPress: onCreate }] : []), [canCreate, onCreate]);
 
   const header = useMemo(
     () => (
@@ -166,9 +168,7 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
       )}
       {panels}
       <View pointerEvents="box-none" style={barStyle}>
-        <TopBar large back={false} y={y} title={t('library')}>
-          {canCreate && <Actions items={newPlaylistAction} onPress={onCreate} />}
-        </TopBar>
+        <TopBar large back={false} y={y} title={t('library')} items={barItems} />
       </View>
     </View>
   );

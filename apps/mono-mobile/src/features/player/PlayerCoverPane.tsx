@@ -1,5 +1,5 @@
 import { memo, useState } from 'react';
-import { Pressable, StyleSheet, Text, useWindowDimensions, View, type TextStyle } from 'react-native';
+import { Pressable, StyleSheet, Text, View, type TextStyle } from 'react-native';
 import { GestureDetector, type PanGesture } from 'react-native-gesture-handler';
 import { useShallow } from 'zustand/react/shallow';
 import { Icon, IconButton, Marquee, PlayButton, Press, SeekTrack } from '../../components/Primitives';
@@ -19,8 +19,7 @@ import { chooseSleep, qualityName, showSound, sleepLabel, speedLabel } from '../
 import { showTrackMenu } from '../tracks';
 import { ChapterBadge } from './ChaptersSheet';
 import { Fly, type Opening } from './Flight';
-import { BUTTONS, HEADER, META, MINI_AT, NAMES, SEEK, type Flight } from './layout';
-import { showQueue } from './QueueSheet';
+import { BUTTONS, HEADER, META, NAMES, SEEK, type Flight } from './layout';
 
 export const PlayerCoverPane = memo(function PlayerCoverPane({
   player,
@@ -38,6 +37,7 @@ export const PlayerCoverPane = memo(function PlayerCoverPane({
   opening,
   onCollapse,
   onComments,
+  onQueue,
 }: {
   player: Player;
   track: Track;
@@ -55,22 +55,23 @@ export const PlayerCoverPane = memo(function PlayerCoverPane({
   opening: Opening;
   onCollapse: () => void;
   onComments: () => void;
+  onQueue: () => void;
 }) {
   const { flights } = opening;
   return (
     <>
       <Fly opening={opening} from={flights.header} style={[styles.header, { top: insetTop }]}>
-        <IconButton name="chevron_down" label={t('collapse')} onPress={onCollapse} icon={23} color="#fff" />
+        <IconButton glass name="chevron_down" label={t('collapse')} onPress={onCollapse} icon={23} color="#fff" />
         <View style={{ flex: 1 }} />
         <SleepIndicator />
-        <IconButton name="ellipsis_vertical" label={t('more')} onPress={() => showTrackMenu(track)} icon={19} color="#fff" />
+        <IconButton glass name="ellipsis_vertical" label={t('more')} onPress={() => showTrackMenu(track)} icon={19} color="#fff" />
       </Fly>
       <Meta
         opening={opening}
         track={track}
         player={player}
         running={visible && motion && opened}
-        style={{ top: metaTop, paddingHorizontal: inset }}
+        style={{ top: metaTop, left: inset, width: cover }}
         onComments={onComments}
       />
       <View style={{ position: 'absolute', left: inset, top: seekTop, width: cover }}>
@@ -78,7 +79,7 @@ export const PlayerCoverPane = memo(function PlayerCoverPane({
           <ChapterBadge player={player} visible={visible} />
           <SeekBar player={player} visible={visible} motion={motion} outer={outerGestures} />
         </Fly>
-        <Controls player={player} opening={opening} style={{ marginTop: freeButtons }} />
+        <Controls player={player} opening={opening} onQueue={onQueue} style={{ marginTop: freeButtons }} />
       </View>
     </>
   );
@@ -188,12 +189,12 @@ function Meta({
   return (
     <View style={[styles.meta, style]} pointerEvents="box-none">
       <View style={{ flex: 1, gap: NAMES.page.gap }}>
-        <Fly opening={opening} from={flights.title} origin="left center" stays was={<Was text={track.name} color={theme.foreground} style={styles.title} from={flights.title} />}>
+        <Fly opening={opening} from={flights.title} origin="left center" stays was={<Was text={track.name} color={theme.foreground} style={styles.title} from={flights.title} width={opening.namesWidth} />}>
           <Pressable onPress={openAlbum}>
             <Marquee text={track.name} running={running} style={styles.title} />
           </Pressable>
         </Fly>
-        <Fly opening={opening} from={flights.artist} origin="left center" stays was={<Was text={track.artists} color={theme.muted} style={styles.artist} from={flights.artist} />}>
+        <Fly opening={opening} from={flights.artist} origin="left center" stays was={<Was text={track.artists} color={theme.muted} style={styles.artist} from={flights.artist} width={opening.namesWidth} />}>
           <Text numberOfLines={1} style={styles.artist}>
             <Text
               onPress={() => {
@@ -229,16 +230,15 @@ function Meta({
 }
 
 /** A name as the mini player shows it, cut off where it is there. */
-function Was({ text, color, style, from }: { text: string; color: string; style: TextStyle; from: Flight }) {
-  const { width } = useWindowDimensions();
+function Was({ text, color, style, from, width }: { text: string; color: string; style: TextStyle; from: Flight; width: number }) {
   return (
-    <Text numberOfLines={1} style={[style, { color, width: (width - MINI_AT.names - MINI_AT.namesEnd) / from.scale }]}>
+    <Text numberOfLines={1} style={[style, { color, width: width / from.scale }]}>
       {text}
     </Text>
   );
 }
 
-function Controls({ player, opening, style }: { player: Player; opening: Opening; style: object }) {
+function Controls({ player, opening, onQueue, style }: { player: Player; opening: Opening; onQueue: () => void; style: object }) {
   const theme = useTheme();
   const { flights } = opening;
   const active = isActive(player);
@@ -285,7 +285,7 @@ function Controls({ player, opening, style }: { player: Player; opening: Opening
         <IconButton name="next" label={t('next')} onPress={() => core.next()} size={BUTTONS.step} icon={26} color="#fff" />
       </Fly>
       <Fly opening={opening} from={flights.queue}>
-        <IconButton name="list_music" label={t('queue')} onPress={showQueue} size={BUTTONS.queue} color="#ffffffb3" />
+        <IconButton name="list_music" label={t('queue')} onPress={onQueue} size={BUTTONS.queue} color="#ffffffb3" />
       </Fly>
     </View>
   );
@@ -293,7 +293,7 @@ function Controls({ player, opening, style }: { player: Player; opening: Opening
 
 const styles = StyleSheet.create({
   header: { position: 'absolute', left: 12, right: 12, height: HEADER, flexDirection: 'row', alignItems: 'center' },
-  meta: { position: 'absolute', left: 0, right: 0, height: META, flexDirection: 'row', gap: 16, paddingVertical: NAMES.page.top },
+  meta: { position: 'absolute', height: META, flexDirection: 'row', gap: 16, paddingVertical: NAMES.page.top },
   title: { color: '#ffffffeb', fontSize: NAMES.page.title, fontWeight: '600', lineHeight: NAMES.page.titleLine },
   artist: { color: '#ffffffb8', fontSize: NAMES.page.artist, lineHeight: NAMES.page.artistLine },
   wasButton: { flex: 1, alignItems: 'center', justifyContent: 'center' },

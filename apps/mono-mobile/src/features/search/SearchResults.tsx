@@ -4,6 +4,7 @@ import { Text, View, type ScrollViewProps } from 'react-native';
 import { CardRow, CoverPair } from '../../components/Cards';
 import { brandIcon, Hint, Icon, Loading, Spinner, TextButton, Verify } from '../../components/Primitives';
 import { TrackRow } from '../../components/TrackRow';
+import { useAbreast } from '../../hooks/useWide';
 import { formatUserError, t } from '../../i18n';
 import { core } from '../../store/coreStore';
 import { useTheme } from '../../theme';
@@ -27,6 +28,7 @@ export const SearchResults = memo(function SearchResults({
   again,
   head,
   Scroll,
+  before,
 }: {
   state: SearchState | null;
   shown: boolean;
@@ -35,8 +37,15 @@ export const SearchResults = memo(function SearchResults({
   again: () => void;
   head: number;
   Scroll: (props: ScrollViewProps) => React.JSX.Element;
+  /** Scrolls with the results, above them. */
+  before?: React.JSX.Element;
 }) {
-  const clear = (part: React.ReactNode) => <View style={{ flex: 1, paddingTop: head }}>{part}</View>;
+  const clear = (part: React.ReactNode) => (
+    <View style={{ flex: 1, paddingTop: head }}>
+      {before}
+      {part}
+    </View>
+  );
   if (!state || state.sections.every(({ status }) => status.type === 'Loading')) return clear(<Loading retry={again} />);
   if (state.sections.every((section) => section.status.type === 'Ready' && isSectionEmpty(section))) {
     return clear(<Hint title={t('search_no_results')} detail={state.keyword} />);
@@ -53,6 +62,7 @@ export const SearchResults = memo(function SearchResults({
       again={again}
       head={head}
       Scroll={Scroll}
+      before={before}
     />
   );
 });
@@ -65,6 +75,7 @@ const ResultsList = memo(function ResultsList({
   again,
   head,
   Scroll,
+  before,
 }: {
   state: SearchState;
   only: SearchSection | null;
@@ -73,6 +84,7 @@ const ResultsList = memo(function ResultsList({
   again: () => void;
   head: number;
   Scroll: (props: ScrollViewProps) => React.JSX.Element;
+  before?: React.JSX.Element;
 }) {
   const theme = useTheme();
   const { keyword, sections: found } = state;
@@ -82,6 +94,7 @@ const ResultsList = memo(function ResultsList({
   // Artists stay rows; albums and playlists are covers.
   const covers = state.tab === 'PLAYLISTS' || state.tab === 'ALBUMS';
 
+  const abreast = useAbreast();
   const items = useMemo((): ResultItem[] => {
     const sections = only ? [only] : found;
     // Nothing is shown below a platform that is still searching: results arriving later would push it down.
@@ -95,11 +108,11 @@ const ResultsList = memo(function ResultsList({
         // Later pages of results can repeat a song.
         ...section.tracks.map((track, at) => ({ track, key: `${section.provider}:${at}:${track.id}` })),
         ...(covers
-          ? paired(section.cards).map(({ pair }, at) => ({ pair, key: `${section.provider}:pair:${at}:${pair[0]?.id ?? ''}` }))
+          ? paired(section.cards, abreast).map(({ pair }, at) => ({ pair, key: `${section.provider}:pair:${at}:${pair[0]?.id ?? ''}` }))
           : section.cards.map((card, at) => ({ card, key: `${section.provider}:card:${at}:${card.id}` }))),
       ];
     });
-  }, [only, found, covers]);
+  }, [only, found, covers, abreast]);
 
   const contentContainerStyle = useMemo(() => ({ paddingTop: head, paddingBottom: bottom }), [head, bottom]);
   const keyExtractor = useCallback(
@@ -161,6 +174,7 @@ const ResultsList = memo(function ResultsList({
       getItemType={getItemType}
       onEndReachedThreshold={1}
       onEndReached={onEndReached}
+      ListHeaderComponent={before}
       ListFooterComponent={listFooter}
       renderItem={renderItem}
     />

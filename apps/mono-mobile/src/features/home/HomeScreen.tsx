@@ -1,13 +1,14 @@
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { Image } from 'expo-image';
 import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
-import { FlatList, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Tile } from '../../components/Cards';
 import { brandIcon, Cover, EmptyState, Icon, Loading, PillButton, SectionTitle, TextButton, type OwnIcon } from '../../components/Primitives';
 import { choose } from '../../components/Sheet';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
+import { usePageRoom, useWide } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { today } from '../../native/module';
 import { Backdrop } from '../../native/parts';
@@ -15,13 +16,15 @@ import { core, currentCore, prepareCoverForPage, useAccountName, useCoreStore, u
 import { nav, subscribeTabReselect } from '../../store/navStore';
 import { useTheme } from '../../theme';
 import type { Account, Card, HomeDaily, HomeItem, Library, Status, Track } from '../../types/core';
-import { AccountButton } from '../accounts';
+import { AccountButton, useAccountItems } from '../accounts';
 import { showTrackMenu } from '../tracks';
 
 const SHELF = 124;
 const HERO = 95;
 const HERO_HEIGHT = 168;
 const GUTTER = 12;
+/** Width of the shortcuts beside the day's songs. */
+const SHORTCUTS = 220;
 
 const EMPTY_ACCOUNTS: Account[] = [];
 const EMPTY_LIBRARIES: Record<string, Library> = {};
@@ -33,13 +36,15 @@ const retryHome = () => core.open({ type: 'Home' });
 
 export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number }) {
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const { width } = usePageRoom();
+  const wide = useWide();
   const home = useCoreStore((s) => s.home);
   const accounts = useCoreStore((s) => s.accounts) ?? EMPTY_ACCOUNTS;
   /** Every music source is switched off or deleted. */
   const noSources = useCoreStore((s) => s.accounts?.length === 0);
   const libraries = useCoreStore((s) => s.libraries) ?? EMPTY_LIBRARIES;
   const refresh = useRefreshControl(insets.top + BAR);
+  const accountItems = useAccountItems();
   const { y, Scroll } = useCollapse('tab');
   const listRef = useRef<FlashListRef<HomeItem>>(null);
 
@@ -76,7 +81,8 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
     return fallbackProviders.map((provider) => ({ provider, tracks: [] as Track[] }));
   }, [homeDaily, platforms, signedIn, accounts]);
   // With more than one, the next hero peeks in from the edge.
-  const hero = daily.length > 1 ? width - 56 : width - 32;
+  // On a tablet two of them stand beside each other, or a single one beside the shortcuts.
+  const hero = daily.length > 1 ? (wide ? (width - 44) / 2 : width - 56) : wide ? width - 32 - 12 - SHORTCUTS : width - 32;
   const radios = useMemo(
     () => platforms.filter((key) => accounts.find(({ provider }) => provider === key)?.hasRadio),
     [platforms, accounts],
@@ -149,7 +155,7 @@ export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number 
         renderItem={renderItem}
       />
       <View pointerEvents="box-none" style={barStyle}>
-        <TopBar large back={false} y={y} title="Mono" leading={<Image source={require('../../../assets/mono.png')} style={{ width: 40, height: 40 }} />}>
+        <TopBar large back={false} y={y} title="Mono" items={accountItems} leading={<Image source={require('../../../assets/mono.png')} style={{ width: 40, height: 40 }} />}>
           <AccountButton />
         </TopBar>
       </View>
@@ -216,12 +222,25 @@ const HomeHeader = memo(function HomeHeader({
   liked: string[];
   created: Card[];
 }) {
+  const beside = useWide() && daily.length === 1;
+  const shortcuts = (
+    <View style={beside ? styles.shortcutsBeside : styles.shortcuts}>
+      {radios.length > 0 && (
+        <Shortcut icon="radio" text={t('radio')} onPress={() => pickPlatform(t('radio'), radios, (provider) => nav.open({ type: 'Radio', provider }))} />
+      )}
+      {liked.length > 0 && (
+        <Shortcut icon="heart_filled" text={t('liked_short')} onPress={() => pickPlatform(t('liked_short'), liked, (provider) => nav.open({ type: 'Liked', provider }))} />
+      )}
+      <Shortcut icon="flame" text={t('charts')} onPress={() => nav.open({ type: 'Charts' })} />
+    </View>
+  );
   return (
     <View style={{ gap: 14, marginHorizontal: -GUTTER / 2, paddingBottom: 14 }}>
       <LargeTitle />
       {daily.length === 1 && (
         <View style={styles.heroSingle}>
           <DailyCard width={hero} provider={daily[0].provider} tracks={daily[0].tracks} brand={several} />
+          {beside && shortcuts}
         </View>
       )}
       {daily.length > 1 && (
@@ -239,15 +258,7 @@ const HomeHeader = memo(function HomeHeader({
           ))}
         </ScrollView>
       )}
-      <View style={{ flexDirection: 'row', gap: 10, paddingHorizontal: 16 }}>
-        {radios.length > 0 && (
-          <Shortcut icon="radio" text={t('radio')} onPress={() => pickPlatform(t('radio'), radios, (provider) => nav.open({ type: 'Radio', provider }))} />
-        )}
-        {liked.length > 0 && (
-          <Shortcut icon="heart_filled" text={t('liked_short')} onPress={() => pickPlatform(t('liked_short'), liked, (provider) => nav.open({ type: 'Liked', provider }))} />
-        )}
-        <Shortcut icon="flame" text={t('charts')} onPress={() => nav.open({ type: 'Charts' })} />
-      </View>
+      {!beside && shortcuts}
       {created.length > 0 && <Shelf title={t('my_playlists')} cards={created} />}
     </View>
   );
@@ -381,13 +392,15 @@ function DailyCard({ provider, tracks, width, brand }: { provider: string; track
 
 function Shortcut({ icon, text, onPress }: { icon: OwnIcon; text: string; onPress: () => void }) {
   const theme = useTheme();
-  return <PillButton icon={icon} text={text} color={theme.foreground} background={theme.surface} style={{ flex: 1, height: 48 }} onPress={onPress} />;
+  return <PillButton icon={icon} text={text} color={theme.foreground} background={theme.surface} style={{ flex: 1, height: 48, maxHeight: 48 }} onPress={onPress} />;
 }
 
 const styles = StyleSheet.create({
   wallItem: { alignItems: 'center', paddingBottom: 14 },
   shelfHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingLeft: 16, paddingRight: 4 },
-  heroSingle: { paddingHorizontal: 16 },
+  heroSingle: { paddingHorizontal: 16, flexDirection: 'row', gap: 12 },
+  shortcuts: { flexDirection: 'row', gap: 10, paddingHorizontal: 16 },
+  shortcutsBeside: { flex: 1, gap: 10, justifyContent: 'center' },
   heroScroll: { height: HERO_HEIGHT, flexGrow: 0 },
   heroScrollContent: { paddingHorizontal: 16, gap: 12 },
   hero: {

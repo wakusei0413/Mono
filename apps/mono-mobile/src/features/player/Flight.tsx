@@ -8,6 +8,8 @@ import { offsetOf, type Flight, type Flights } from './layout';
 export type Opening = {
   open: SharedValue<number>;
   flights: Flights;
+  /** Room of the names in the mini player. */
+  namesWidth: number;
   /** For what looks as in the mini player, and for what looks as on the page. */
   leaving: AnimatedStyle<{ opacity: number }>;
   /** The same for the names, which the mini player has from here, also while it is closed. */
