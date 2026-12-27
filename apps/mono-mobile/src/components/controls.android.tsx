@@ -21,7 +21,9 @@ import { useTurn } from '../hooks/useArrival';
 import { useCoreStore } from '../store/coreStore';
 import { LIFT, useTheme } from '../theme';
 import { Icon, svgOf, type IconName, type OwnIcon } from './Icon';
+import { Segment } from './Segments';
 
+export * from './Segments';
 export { NativeFaders as Faders, NativeSeekBar as SeekTrack } from '../native/material';
 
 const argb = (color?: string) => (color ? (processColor(color) as number) : undefined);
@@ -206,27 +208,6 @@ export function Connected<T>({
   );
 }
 
-/** Rows that belong together: hairline gaps between them, round corners around the group. */
-export function Segments({ children, style }: { children: ReactNode; style?: StyleProp<ViewStyle> }) {
-  return <View style={[styles.segments, style]}>{children}</View>;
-}
-
-/** One row of `Segments`. */
-export function Segment({ onPress, tint, children }: { onPress?: () => void; tint?: string; children: ReactNode }) {
-  const theme = useTheme();
-  return (
-    <Pressable
-      onPress={onPress}
-      disabled={!onPress}
-      android_ripple={theme.ripple}
-      style={[styles.segment, { backgroundColor: theme.surface }]}
-    >
-      {tint && <View style={[StyleSheet.absoluteFill, { backgroundColor: tint }]} />}
-      {children}
-    </Pressable>
-  );
-}
-
 export function Toggle({
   title,
   detail,
@@ -375,7 +356,5 @@ const styles = StyleSheet.create({
   measure: { opacity: 0, fontSize: 14, fontWeight: '500', letterSpacing: 0.1 },
   textButton: { height: 40, paddingHorizontal: 13, justifyContent: 'center', alignItems: 'center' },
   connected: { height: 40, flexDirection: 'row', alignItems: 'center' },
-  segments: { marginHorizontal: 16, gap: 2, borderRadius: 20, overflow: 'hidden' },
-  segment: { minHeight: 50, borderRadius: 5, overflow: 'hidden', flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 9 },
   snack: { flexDirection: 'row', alignItems: 'center', minHeight: 48, paddingVertical: 14, paddingLeft: 16, paddingRight: 16 },
 });

@@ -1,0 +1,122 @@
+# The iOS app, for trying it out: a development build to sign and install by hand (Sideloadly,
+# AltStore), and a start in the simulator with screenshots. Nothing here is released.
+name: iOS
+
+on:
+  push:
+    branches: ["feat/ios*"]
+    paths:
+      - "crates/**"
+      - "design/tokens.json"
+      - "Cargo.*"
+      - "apps/mono-mobile/modules/**"
+      - "apps/mono-mobile/plugins/**"
+      - "apps/mono-mobile/scripts/ios-core.sh"
+      - "apps/mono-mobile/app.json"
+      - "apps/mono-mobile/package-lock.json"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Development build
+            target: aarch64-apple-ios
+            sdk: iphoneos
+            configuration: Debug
+          - name: Simulator
+            target: aarch64-apple-ios-sim
+            sdk: iphonesimulator
+            configuration: Release
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/mono-mobile
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/mono-mobile/package-lock.json
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add ${{ matrix.target }} wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "mono-ios-${{ matrix.target }}"
+          cache-on-failure: true
+
+      - name: Compile the core
+        run: scripts/ios-core.sh ${{ matrix.target }}
+
+      - name: Install packages
+        run: npm ci --no-audit --no-fund
+
+      - name: Generate the Xcode project
+        env:
+          CI: "1"
+        run: npx expo prebuild --platform ios
+
+      - name: Build the app
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild -workspace ios/Mono.xcworkspace -scheme Mono -configuration ${{ matrix.configuration }} \
+            -sdk ${{ matrix.sdk }} -destination 'generic/platform=${{ matrix.sdk == 'iphoneos' && 'iOS' || 'iOS Simulator' }}' \
+            -derivedDataPath build ARCHS=arm64 ONLY_ACTIVE_ARCH=NO ENABLE_DEBUG_DYLIB=NO \
+            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO > build.log 2>&1 \
+            || { grep -E "error:|Undefined symbol|ld: |BUILD FAILED" build.log | sort -u | head -80; tail -40 build.log; exit 1; }
+
+      - name: Pack the app
+        if: matrix.sdk == 'iphoneos'
+        run: |
+          mkdir -p out/Payload
+          cp -R build/Build/Products/Debug-iphoneos/Mono.app out/Payload/
+          (cd out && zip -qry MonoDev-unsigned.ipa Payload && rm -r Payload)
+          ls -lh out
+
+      - name: Start it in the simulator
+        if: matrix.sdk == 'iphonesimulator'
+        run: |
+          mkdir -p out
+          device=$(xcrun simctl list devices available -j | jq -r '[.devices[][] | select(.name | startswith("iPad"))][0].udid')
+          xcrun simctl boot "$device"
+          xcrun simctl bootstatus "$device" -b
+          xcrun simctl install "$device" build/Build/Products/Release-iphonesimulator/Mono.app
+          xcrun simctl launch --console-pty --terminate-running-process "$device" com.mono.mobile.dev > out/console.log 2>&1 &
+          for at in 10 25 45; do
+            sleep 15
+            xcrun simctl io "$device" screenshot "out/after-$at.png" || true
+          done
+          xcrun simctl spawn "$device" launchctl list | grep com.mono.mobile.dev > out/running.txt || echo "not running" > out/running.txt
+          cat out/running.txt
+          cp ~/Library/Logs/DiagnosticReports/Mono* out/ 2>/dev/null || true
+          tail -60 out/console.log
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ios-${{ matrix.sdk }}
+          path: |
+            apps/mono-mobile/out
+            apps/mono-mobile/build.log
+          retention-days: 7
+          if-no-files-found: ignore

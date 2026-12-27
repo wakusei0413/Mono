@@ -113,6 +113,12 @@ impl MonoCore {
         packages: Arc<dyn PluginPackages>,
         listener: Arc<dyn CoreListener>,
     ) -> Arc<Self> {
+        // Shown by Xcode and `simctl launch --console`.
+        #[cfg(target_os = "ios")]
+        let _ = env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Info)
+            .parse_default_env()
+            .try_init();
         static DATA_DIR: Once = Once::new();
         // SAFETY: the first core sets it before any Mono thread exists.
         DATA_DIR.call_once(|| unsafe { std::env::set_var("MONO_DATA_DIR", &data_dir) });

@@ -8,6 +8,20 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
     "backgroundColor": "#1c1d21",
+    "ios": {
+      "bundleIdentifier": "com.mono.mobile.dev",
+      "supportsTablet": true,
+      "infoPlist": {
+        "CFBundleDisplayName": "Mono Dev",
+        "UIBackgroundModes": ["audio"],
+        "UIFileSharingEnabled": true,
+        "LSSupportsOpeningDocumentsInPlace": true,
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSCameraUsageDescription": "Mono scans the sync code of your computer. / 扫描电脑版 Mono 的同步码。",
+        "NSLocalNetworkUsageDescription": "Mono Dev loads its interface from your computer. / 开发版从你的电脑加载界面。",
+        "NSAppTransportSecurity": { "NSAllowsArbitraryLoads": true, "NSAllowsLocalNetworking": true }
+      }
+    },
     "android": {
       "package": "com.mono.mobile.rn",
       "allowBackup": false,

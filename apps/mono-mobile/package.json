@@ -29,7 +29,7 @@
   "scripts": {
     "start": "node scripts/start.mjs",
     "release": "node scripts/release.mjs",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && tsc --noEmit -p tsconfig.ios.json",
     "lint": "eslint .",
     "test": "vitest run",
     "perf": "node scripts/perf.mjs"
