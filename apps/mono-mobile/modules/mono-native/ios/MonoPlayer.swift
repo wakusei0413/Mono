@@ -193,6 +193,7 @@ final class MonoPlayer: CoreListener, @unchecked Sendable {
 
   func onLyrics(lyrics: LyricsState) {
     set("lyricOffset", Double(lyrics.offsetMs))
+    set("lyrics", plain(lyrics.lines))
     // Unknown while they load.
     if case .loading = lyrics.status { set("hasLyrics", NSNull()) } else { set("hasLyrics", !lyrics.lines.isEmpty) }
   }

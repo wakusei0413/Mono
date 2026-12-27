@@ -1,7 +1,6 @@
 import { forwardRef, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
 import {
   StyleSheet,
-  useWindowDimensions,
   View,
   type ScrollViewInstance,
   type ScrollViewProps,
@@ -16,13 +15,13 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { usePageRoom } from '../hooks/useWide';
 import { t } from '../i18n';
 import { Front } from '../hooks/useFront';
 import { nav } from '../store/navStore';
 import { useTheme } from '../theme';
 import { Actions } from './controls';
 import { Floating } from './Floating';
-import { navOnTop } from './navPlace';
 
 /** Height of the bar below the status bar. */
 export const BAR = 64;
@@ -86,7 +85,7 @@ export function TopBar({
 }) {
   const theme = useTheme();
   const { top } = useSafeAreaInsets();
-  const screen = useWindowDimensions().width;
+  const { width: screen, tabs } = usePageRoom();
   const still = useSharedValue(0);
   const scrolled = y ?? still;
 
@@ -95,7 +94,6 @@ export function TopBar({
   }));
 
   // With the tabs in the middle, a title has only what is left of them.
-  const tabs = navOnTop(screen);
   const room = tabs ? (screen - TABS_WIDTH) / 2 - BEFORE : screen - BEFORE - AFTER;
 
   const rest: Rest | null = large
@@ -183,7 +181,7 @@ function Traveller({
   const travel = top - endTop;
   // Beside a back button it has to be out of the way before it comes level with it.
   const aside = !back ? [0, travel] : [Math.max(0, top - BAR - 80), Math.max(34, top - BAR)];
-  const screen = useWindowDimensions().width;
+  const screen = usePageRoom().width;
   const scale = SIZE / size;
   const endWidth = width === undefined ? undefined : Math.min(width, (room - 24) / scale);
   // Changing it means a new layout in every frame, so only for what does not fit.

@@ -304,6 +304,7 @@ export function __resetCoreBridgeForTests() {
     local: undefined,
     settings: undefined,
     lyricOffset: undefined,
+    lyrics: undefined,
     hasLyrics: undefined,
     update: undefined,
     plugins: undefined,

@@ -20,7 +20,6 @@ import { showTrackMenu } from '../tracks';
 import { ChapterBadge } from './ChaptersSheet';
 import { Fly, type Opening } from './Flight';
 import { BUTTONS, HEADER, META, MINI_AT, MINI_SIDE, MINI_WIDE, NAMES, SEEK, type Flight } from './layout';
-import { showQueue } from './QueueSheet';
 
 export const PlayerCoverPane = memo(function PlayerCoverPane({
   player,
@@ -38,6 +37,7 @@ export const PlayerCoverPane = memo(function PlayerCoverPane({
   opening,
   onCollapse,
   onComments,
+  onQueue,
 }: {
   player: Player;
   track: Track;
@@ -55,6 +55,7 @@ export const PlayerCoverPane = memo(function PlayerCoverPane({
   opening: Opening;
   onCollapse: () => void;
   onComments: () => void;
+  onQueue: () => void;
 }) {
   const { flights } = opening;
   return (
@@ -70,7 +71,7 @@ export const PlayerCoverPane = memo(function PlayerCoverPane({
         track={track}
         player={player}
         running={visible && motion && opened}
-        style={{ top: metaTop, paddingHorizontal: inset }}
+        style={{ top: metaTop, left: inset, width: cover }}
         onComments={onComments}
       />
       <View style={{ position: 'absolute', left: inset, top: seekTop, width: cover }}>
@@ -78,7 +79,7 @@ export const PlayerCoverPane = memo(function PlayerCoverPane({
           <ChapterBadge player={player} visible={visible} />
           <SeekBar player={player} visible={visible} motion={motion} outer={outerGestures} />
         </Fly>
-        <Controls player={player} opening={opening} style={{ marginTop: freeButtons }} />
+        <Controls player={player} opening={opening} onQueue={onQueue} style={{ marginTop: freeButtons }} />
       </View>
     </>
   );
@@ -238,7 +239,7 @@ function Was({ text, color, style, from }: { text: string; color: string; style:
   );
 }
 
-function Controls({ player, opening, style }: { player: Player; opening: Opening; style: object }) {
+function Controls({ player, opening, onQueue, style }: { player: Player; opening: Opening; onQueue: () => void; style: object }) {
   const theme = useTheme();
   const { flights } = opening;
   const active = isActive(player);
@@ -285,7 +286,7 @@ function Controls({ player, opening, style }: { player: Player; opening: Opening
         <IconButton name="next" label={t('next')} onPress={() => core.next()} size={BUTTONS.step} icon={26} color="#fff" />
       </Fly>
       <Fly opening={opening} from={flights.queue}>
-        <IconButton name="list_music" label={t('queue')} onPress={showQueue} size={BUTTONS.queue} color="#ffffffb3" />
+        <IconButton name="list_music" label={t('queue')} onPress={onQueue} size={BUTTONS.queue} color="#ffffffb3" />
       </Fly>
     </View>
   );
@@ -293,7 +294,7 @@ function Controls({ player, opening, style }: { player: Player; opening: Opening
 
 const styles = StyleSheet.create({
   header: { position: 'absolute', left: 12, right: 12, height: HEADER, flexDirection: 'row', alignItems: 'center' },
-  meta: { position: 'absolute', left: 0, right: 0, height: META, flexDirection: 'row', gap: 16, paddingVertical: NAMES.page.top },
+  meta: { position: 'absolute', height: META, flexDirection: 'row', gap: 16, paddingVertical: NAMES.page.top },
   title: { color: '#ffffffeb', fontSize: NAMES.page.title, fontWeight: '600', lineHeight: NAMES.page.titleLine },
   artist: { color: '#ffffffb8', fontSize: NAMES.page.artist, lineHeight: NAMES.page.artistLine },
   wasButton: { flex: 1, alignItems: 'center', justifyContent: 'center' },

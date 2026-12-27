@@ -1,2 +1,4 @@
-/** Whether the bar with the tabs stands at the top of a screen this wide, where Apple has it on an iPad. */
-export const navOnTop = (_width: number): boolean => false;
+/** Where the tabs are: a bar below or above the pages, or a column beside them. */
+export type NavPlace = 'bottom' | 'top' | 'side';
+
+export const navPlace = (_width: number, _height: number): NavPlace => 'bottom';

@@ -30,7 +30,7 @@ export const GONE = 90;
 const SAME_AFTER = 320;
 
 /** What is around the box while it is closed: its shadow, and its edge as a ring outside of it. */
-export function MiniShadow({ miniTop, side, style }: { miniTop: number; side: number; style: AnimatedStyle<{ opacity: number }> }) {
+export function MiniShadow({ miniTop, side, sideEnd, style }: { miniTop: number; side: number; sideEnd: number; style: AnimatedStyle<{ opacity: number }> }) {
   const theme = useTheme();
   return (
     <Animated.View
@@ -38,7 +38,7 @@ export function MiniShadow({ miniTop, side, style }: { miniTop: number; side: nu
       style={[
         styles.mini,
         styles.bare,
-        { top: miniTop, left: side, right: side },
+        { top: miniTop, left: side, right: sideEnd },
         miniRing(theme),
         style,
       ]}
@@ -49,10 +49,10 @@ export function MiniShadow({ miniTop, side, style }: { miniTop: number; side: nu
 }
 
 /** Keeps the place of the mini player while there is no song, as on the desktop. */
-export function EmptyMiniPlayer({ miniTop, side }: { miniTop: number; side: number }) {
+export function EmptyMiniPlayer({ miniTop, side, sideEnd }: { miniTop: number; side: number; sideEnd: number }) {
   const theme = useTheme();
   return (
-    <View accessible accessibilityLabel={`${t('nothing_playing')}, ${t('choose_track')}`} style={[styles.mini, styles.row, miniLook(theme), { top: miniTop, left: side, right: side }]}>
+    <View accessible accessibilityLabel={`${t('nothing_playing')}, ${t('choose_track')}`} style={[styles.mini, styles.row, miniLook(theme), { top: miniTop, left: side, right: sideEnd }]}>
       <MiniGlass />
       <View style={[styles.empty, { backgroundColor: `${theme.foreground}14` }]}>
         <Icon name="disc_3" size={21} color={theme.muted} />
@@ -78,6 +78,7 @@ export const MiniPlayer = memo(function MiniPlayer({
   track,
   miniTop,
   side,
+  sideEnd,
   width,
   visible,
   gesture,
@@ -90,6 +91,7 @@ export const MiniPlayer = memo(function MiniPlayer({
   track: Track;
   miniTop: number;
   side: number;
+  sideEnd: number;
   width: number;
   visible: boolean;
   gesture: PanGesture;
@@ -173,7 +175,7 @@ export const MiniPlayer = memo(function MiniPlayer({
   return (
     <GestureDetector gesture={combined}>
       {/* Around the button: its corners cut off the ripple as well. */}
-      <View style={[styles.mini, styles.bare, { top: miniTop, left: side, right: side }]}>
+      <View style={[styles.mini, styles.bare, { top: miniTop, left: side, right: sideEnd }]}>
         <Animated.View pointerEvents={pressable ? 'auto' : 'none'} style={[styles.inside, buttonsStyle]}>
           <Pressable onPress={onOpen} android_ripple={theme.ripple} accessibilityLabel={t('open_player')} style={styles.row}>
             <View style={styles.names} />
@@ -181,7 +183,7 @@ export const MiniPlayer = memo(function MiniPlayer({
               <PlayButton bare active={isActive(player)} size={41} icon={21} color={theme.foreground} background={`${theme.foreground}14`} />
               <IconButton name="next" label={t('next')} onPress={() => core.next()} color={theme.foreground} />
             </View>
-            <MiniProgress player={player} width={width - 2 * side} color={theme.accent} visible={visible} />
+            <MiniProgress player={player} width={width - side - sideEnd} color={theme.accent} visible={visible} />
           </Pressable>
         </Animated.View>
       </View>

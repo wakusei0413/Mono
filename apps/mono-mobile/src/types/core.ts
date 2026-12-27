@@ -4,6 +4,16 @@ export const LOCAL = 'local';
 export const HYBRID = 'mono';
 
 /** The records of `crates/mono-ffi`; enums arrive as their names. */
+export type LyricLine = {
+  startMs: number;
+  text: string;
+  translation: string | null;
+  romaji: string | null;
+  background: string | null;
+  /** The second voice of a duet. */
+  alignEnd: boolean;
+};
+
 export type Track = {
   provider: string;
   id: string;
@@ -285,6 +295,8 @@ export type CoreStates = {
   local: { all: Route; folders: string[]; trackCount: number; scanning: boolean } | null;
   settings: Settings | null;
   lyricOffset: number;
+  /** Only on iOS, whose lyrics React Native draws for now. */
+  lyrics: LyricLine[];
   /** Null while they load. */
   hasLyrics: boolean | null;
   look: Look;

@@ -8,13 +8,13 @@ import { cornerOf, MINI } from './layout';
  * of a scaled view that cuts off is drawn at its scaled size first. What it holds has a size of its own, so
  * only the box itself is laid out anew.
  */
-export function Box({ open, size: { width, height }, layout: { miniTop, side }, children }: BoxProps) {
+export function Box({ open, size: { width, height }, layout: { miniTop, side, sideEnd }, children }: BoxProps) {
   const box = useAnimatedStyle(() => {
     const at = open.get();
     return {
       left: (1 - at) * side,
       top: (1 - at) * miniTop,
-      width: width - (1 - at) * 2 * side,
+      width: width - (1 - at) * (side + sideEnd),
       height: MINI + (height - MINI) * at,
       borderRadius: cornerOf(at),
     };

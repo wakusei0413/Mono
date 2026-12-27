@@ -1,12 +1,13 @@
 import { FlashList } from '@shopify/flash-list';
 import { memo, useCallback, useMemo } from 'react';
-import { useWindowDimensions, View } from 'react-native';
+import { View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Tile } from '../../components/Cards';
 import { brandIcon, Connected, Loading } from '../../components/Primitives';
 import { BAR, TopBar } from '../../components/TopBar';
 import { Stage, useArrival } from '../../hooks/useArrival';
 import { useRefreshControl } from '../../hooks/useRefresh';
+import { usePageRoom } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { core, prepareCoverForPage, useCoreStore, useSignInTo } from '../../store/coreStore';
 import { nav } from '../../store/navStore';
@@ -15,7 +16,7 @@ import type { Card } from '../../types/core';
 const EMPTY_PLATFORMS: string[] = [];
 
 export const ChartsScreen = memo(function ChartsScreen({ bottom }: { bottom: number }) {
-  const { width } = useWindowDimensions();
+  const { width } = usePageRoom();
   const { top } = useSafeAreaInsets();
   const arrived = useArrival() >= Stage.Rows;
   const charts = useCoreStore((s) => s.charts);

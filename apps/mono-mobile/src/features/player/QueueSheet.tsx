@@ -100,7 +100,7 @@ function ClearQueueButton() {
   );
 }
 
-function QueueList() {
+export function QueueList() {
   const insets = useSafeAreaInsets();
   const queue = useCoreStore((s) => s.queue) ?? NO_QUEUE;
   // After a drop the new order shows at once; the core answers a moment later.

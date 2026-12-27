@@ -12,7 +12,7 @@ import { BAR, TopBar, useCollapse } from '../../components/TopBar';
 import { TrackRow } from '../../components/TrackRow';
 import { Appearing, FirstRows, Stage, useArrival } from '../../hooks/useArrival';
 import { useRefreshControl } from '../../hooks/useRefresh';
-import { useAbreast, useWide } from '../../hooks/useWide';
+import { useAbreast, usePageRoom, useWide } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { pinyin } from '../../native/module';
 import { Backdrop, Crystal, PAGE_CRYSTAL as CRYSTAL } from '../../native/parts';
@@ -501,6 +501,7 @@ const Header = memo(function Header({
   );
   const artist = route.type === 'Artist';
   const wide = useWide();
+  const { beside } = usePageRoom();
   const size = wide ? CRYSTAL : CRYSTAL * 0.8;
   return (
     <View style={[{ paddingTop: top + BAR, paddingHorizontal: 20, paddingBottom: 12 }, wide ? styles.beside : styles.above]}>
@@ -511,6 +512,8 @@ const Header = memo(function Header({
           { experimental_backgroundImage: `linear-gradient(to bottom, ${theme.sheet}${theme.dark ? '40' : '8c'}, ${theme.sheet})` },
         ]}
       />
+      {/* No edge towards the column. */}
+      {beside && <View style={[StyleSheet.absoluteFill, { experimental_backgroundImage: `linear-gradient(to right, ${theme.sheet}, ${theme.sheet}00 45%)` }]} />}
       <View style={{ width: CRYSTAL, height: CRYSTAL, alignItems: 'center', justifyContent: 'center' }}>
         {!effects ? (
           route.type === 'Liked' ? (

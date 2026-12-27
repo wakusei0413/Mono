@@ -16,7 +16,8 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
-import { navOnTop } from '../../components/navPlace';
+import { navPlace, type NavPlace } from '../../components/navPlace';
+import { SIDE_BAR } from '../../components/SideBar';
 import { coverAt } from '../../native/module';
 import { Backdrop, Crystal } from '../../native/parts';
 import { Level, useBack } from '../../store/backManager';
@@ -26,12 +27,19 @@ import { useTheme } from '../../theme';
 import { LOCAL, type Player as PlayerState, type Track } from '../../types/core';
 import { spring, tuning } from '../../tuning';
 import { endOf, soft, under } from '../../utils/fluid';
-import { computeFlights, computePlayerLayout, MINI_COVER, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
+import { computeFlights, computePlayerLayout, HEADER, MINI_COVER, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
 import { Box } from './Box';
 import { LyricsPane } from './LyricsPane';
 import { EmptyMiniPlayer, GONE, MiniPlayer, MiniShadow } from './MiniPlayer';
 import { BoxGround } from './MiniGround';
+import { SidePane, type Shown } from './SidePane';
+import { showQueue } from './QueueSheet';
 import { PlayerCoverPane } from './PlayerCoverPane';
+
+function layoutOf(size: ViewportSize, insets: { top: number; bottom: number }): PlayerLayout {
+  const place: NavPlace = navPlace(size.width, size.height);
+  return computePlayerLayout(size, insets, place === 'bottom' ? tuning.nav : 0, place === 'side' ? SIDE_BAR : 0);
+}
 
 const FlyingCrystal = Animated.createAnimatedComponent(Crystal);
 
@@ -56,7 +64,7 @@ export function PlayerOverlay({
     <>
       <StatusBar style={theme.dark ? 'light' : 'dark'} />
       {/* Not before the core has told what plays. */}
-      {player && !keyboardOpen && <EmptyMiniPlayer {...computePlayerLayout(size, insets, navOnTop(size.width) ? 0 : tuning.nav)} />}
+      {player && !keyboardOpen && <EmptyMiniPlayer {...layoutOf(size, insets)} />}
     </>
   );
 }
@@ -116,7 +124,7 @@ function LoadedPlayer({
   const { width } = size;
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const layout = useMemo(() => computePlayerLayout(size, insets, navOnTop(size.width) ? 0 : tuning.nav), [size, insets]);
+  const layout = useMemo(() => layoutOf(size, insets), [size, insets]);
   /** 0 is the mini player, 1 the full page. */
   const open = useSharedValue(0);
   /** 0 is the cover, 1 the lyrics. */
@@ -133,6 +141,10 @@ function LoadedPlayer({
   const [side, setSide] = useState(0);
   const [sides, setSides] = useState({ cover: true, lyrics: false });
   const [comments, setComments] = useState(false);
+  const { split } = layout;
+  const halves = split !== null;
+  /** What the user has beside the cover. */
+  const [pane, setPane] = useState<Shown | null>(null);
   /** Fades the crystal in once it is drawn. */
   const drawn = useSharedValue(0);
   // Without lyrics the comments take their place.
@@ -170,6 +182,11 @@ function LoadedPlayer({
     },
     [page, pageGoal, pageCaught],
   );
+
+  // Both sides stand beside each other there.
+  useEffect(() => {
+    if (halves) turn(0);
+  }, [halves, turn]);
 
   useEffect(() => {
     sideRef.current = side;
@@ -264,6 +281,8 @@ function LoadedPlayer({
     failOffsetY: target === 1 ? [-10, 10000] : [-10000, 10000],
     failOffsetX: [-14, 14],
     enabled: (target === 1 || visible) && side === 0,
+    // What is beside the cover scrolls.
+    hitSlop: split === null ? undefined : { left: 0, width: split },
     onBegin: grab,
     onActivate: take,
     onUpdate: pull,
@@ -272,7 +291,7 @@ function LoadedPlayer({
   });
   const swipe = usePanGesture({
     // `pointerEvents` does not hold it back: it would take every sideways swipe from the pages below.
-    enabled: target === 1,
+    enabled: target === 1 && !halves,
     activeOffsetX: [-12, 12],
     failOffsetY: [-14, 14],
     onBegin: () => {
@@ -303,7 +322,7 @@ function LoadedPlayer({
     },
   });
   const tapCover = useTapGesture({
-    enabled: target === 1 && side === 0,
+    enabled: target === 1 && side === 0 && !halves,
     onActivate: () => {
       'worklet';
       turn(1);
@@ -345,6 +364,10 @@ function LoadedPlayer({
     opacity: interpolate(open.get(), tuning.box.appear, [0, 1], Extrapolation.CLAMP) * interpolate(page.get(), [0.3, 0.9], [0, 1], Extrapolation.CLAMP),
     transform: [{ translateX: (1 - page.get()) * width }, { translateY: (1 - open.get()) * miniTop }],
   }));
+  const beside = useAnimatedStyle(() => ({
+    opacity: interpolate(open.get(), tuning.box.appear, [0, 1], Extrapolation.CLAMP),
+    transform: [{ translateY: (1 - open.get()) * miniTop }],
+  }));
   // The buttons are the system's own in the mini player, and stand up to a pixel beside those that fly. Changed
   // at once that would show as a jerk; so one fades into the other in the last bit of the way.
   const buttons = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), [0, tuning.box.hand], [1, 0], Extrapolation.CLAMP) }));
@@ -371,14 +394,16 @@ function LoadedPlayer({
   const collapsePlayer = useCallback(() => settle(0), [settle]);
   const showCover = useCallback(() => turn(0), [turn]);
   const openComments = useCallback(() => {
+    if (halves) return setPane('comments');
     setComments(true);
     turn(1);
-  }, [turn]);
+  }, [turn, halves]);
+  const openQueue = useCallback(() => (halves ? setPane('queue') : showQueue()), [halves]);
 
   return (
     <>
       <StatusBar style={(target === 1 && !settingsOpen) || theme.dark ? 'light' : 'dark'} />
-      {!keyboardOpen && <MiniShadow miniTop={miniTop} side={layout.side} style={shadow} />}
+      {!keyboardOpen && <MiniShadow miniTop={miniTop} side={layout.side} sideEnd={layout.sideEnd} style={shadow} />}
       <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: '#000' }, shade]} />
       <GestureDetector gesture={swipe}>
         {/* With the keyboard the mini player is gone, and what this holds of it. */}
@@ -438,9 +463,11 @@ function LoadedPlayer({
                         opening={opening}
                         onCollapse={collapsePlayer}
                         onComments={openComments}
+                        onQueue={openQueue}
                       />
                     </Animated.View>
 
+                    {split === null ? (
                     <Animated.View pointerEvents={target === 1 && side === 1 ? 'auto' : 'none'} style={[StyleSheet.absoluteFill, { paddingTop: insets.top }, second]}>
                       <LyricsPane
                         player={player}
@@ -453,6 +480,24 @@ function LoadedPlayer({
                         onCover={showCover}
                       />
                     </Animated.View>
+                    ) : (
+                    visible && (
+                      <Animated.View
+                        pointerEvents={target === 1 ? 'auto' : 'none'}
+                        style={[StyleSheet.absoluteFill, { left: split, top: insets.top + HEADER }, beside]}
+                      >
+                        <SidePane
+                          shown={pane}
+                          onShow={setPane}
+                          local={track.provider === LOCAL}
+                          active={activeNow}
+                          bottom={insets.bottom}
+                          keyboardOpen={keyboardOpen}
+                          keyboardInset={keyboardInset}
+                        />
+                      </Animated.View>
+                    )
+                    )}
               </Box>
             </View>
           </GestureDetector>
@@ -467,6 +512,7 @@ function LoadedPlayer({
             track={track}
             miniTop={miniTop}
             side={layout.side}
+            sideEnd={layout.sideEnd}
             width={width}
             visible={!visible && !keyboardOpen}
             gesture={up}

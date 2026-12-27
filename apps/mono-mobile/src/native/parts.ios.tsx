@@ -37,25 +37,21 @@ export function Crystal({
 }
 
 /** The blurred cover, until the Rust core draws the flowing colors here too. */
-export function Backdrop({ url, style, pointerEvents }: Common & { url: string | null; still?: boolean }) {
+export function Backdrop({ url, still, style, pointerEvents }: Common & { url: string | null; still?: boolean }) {
   return (
     <View style={[style, styles.dark]} pointerEvents={pointerEvents}>
       <Image style={[StyleSheet.absoluteFill, { opacity: 0.6 }]} blurRadius={60} source={coverAt(url, 128)} />
+      {/* White text lies on it, whatever the cover. */}
+      {!still && <View style={[StyleSheet.absoluteFill, styles.shade]} />}
     </View>
   );
 }
 
-export function Lyrics({ style }: Common) {
-  return (
-    <View style={style}>
-      <ToBePorted file="Lyrics.kt" style={styles.lyrics} />
-    </View>
-  );
-}
+export { Lyrics } from './Lyrics';
 
 const styles = StyleSheet.create({
   center: { alignItems: 'center', justifyContent: 'center' },
   cover: { width: '76%', height: '76%', overflow: 'hidden' },
+  shade: { backgroundColor: '#00000059' },
   dark: { backgroundColor: '#1c1d21', overflow: 'hidden' },
-  lyrics: { flex: 1, margin: 24 },
 });

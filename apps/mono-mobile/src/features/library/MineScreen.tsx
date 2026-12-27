@@ -1,11 +1,11 @@
 import { memo, useEffect, useMemo } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Tile } from '../../components/Cards';
 import { Actions, brandIcon, Cover, Icon, Press, SectionTitle, Segment, Segments, TextButton, type IconName } from '../../components/Primitives';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
-import { useMargin } from '../../hooks/useWide';
+import { useMargin, usePageRoom } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { openSignIn } from '../../native/module';
 import { prepareCoverForPage, useCoreStore, useSource } from '../../store/coreStore';
@@ -41,7 +41,7 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
   const signedInProviders = useMemo(() => signedIn.map(({ provider }) => provider), [signedIn]);
   const primary = signedIn[0] ?? source ?? accounts[0];
   const ready = !!local?.folders.length;
-  const { width } = useWindowDimensions();
+  const { width } = usePageRoom();
   const margin = useMargin();
   const settingsAction = useMemo(() => [{ icon: 'settings_2' as const, label: t('settings') }], []);
 

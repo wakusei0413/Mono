@@ -4,7 +4,8 @@ import { GestureDetector, usePanGesture } from 'react-native-gesture-handler';
 import Animated, { FadeInDown, FadeOutDown, useAnimatedStyle, useSharedValue, withDelay, withSpring, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
-import { navOnTop } from '../components/navPlace';
+import { navPlace } from '../components/navPlace';
+import { SIDE_BAR, SideBar } from '../components/SideBar';
 import { NavBar, SnackCard, type OwnIcon } from '../components/Primitives';
 import { SwipeBack, type Pull } from '../components/SwipeBack';
 import { BAR } from '../components/TopBar';
@@ -14,6 +15,7 @@ import { SearchScreen } from '../features/search';
 import { TrackPageScreen } from '../features/tracks';
 import { Arrival } from '../hooks/useArrival';
 import { Front } from '../hooks/useFront';
+import { PageRoom, usePageRoom, WIDE, type Room } from '../hooks/useWide';
 import { pageMotion } from '../hooks/useOwnTouch';
 import { t } from '../i18n';
 import { Level, useBack } from '../store/backManager';
@@ -66,9 +68,12 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
 
   useBack(Level.Page, stacks[tab].length > 0 || tab !== 'Home', () => (stacks[tab].length ? nav.back() : nav.select('Home')));
 
-  const { width } = useWindowDimensions();
-  const onTop = navOnTop(width);
-  const navRoom = onTop ? 0 : tuning.nav;
+  const { width: screen, height } = useWindowDimensions();
+  const place = navPlace(screen, height);
+  const beside = place === 'side' ? SIDE_BAR : 0;
+  const width = screen - beside;
+  const room = useMemo((): Room => ({ width, tabs: place === 'top', beside: place === 'side' }), [width, place]);
+  const navRoom = place === 'bottom' ? tuning.nav : 0;
   const resting = insets.bottom + navRoom + tuning.mini + 20;
   // Only what is in front makes room for the keyboard: the rest would lay out all its rows again, unseen.
   const front = keyboardOpen ? keyboardInset + 16 : resting;
@@ -87,6 +92,9 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
   return (
     // Isolated, or the `zIndex` of the tabs would lift them above the player and the sheets.
     <View style={{ flex: 1, backgroundColor: theme.sheet, isolation: 'isolate' }}>
+      {place === 'side' && <SideBar {...bar} />}
+      <PageRoom.Provider value={room}>
+      <View style={[StyleSheet.absoluteFill, { left: beside, overflow: 'hidden' }]}>
       {TABS.map(({ tab: name }) => {
         if (!visitedTabs.includes(name) && !ahead.includes(name)) return null;
         const stack = stacks[name];
@@ -119,10 +127,12 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
           </TabView>
         );
       })}
-      {onTop && (
+      </View>
+      </PageRoom.Provider>
+      {place === 'top' && (
         <NavBar style={[styles.navOnTop, { top: insets.top + (BAR - 44) / 2, left: (width - NAV_ON_TOP.width) / 2 }]} {...bar} />
       )}
-      {!keyboardOpen && !onTop && (
+      {!keyboardOpen && place === 'bottom' && (
         <View
           pointerEvents="box-none"
           style={[styles.bottom, { zIndex: 2, height: insets.bottom + tuning.nav + tuning.mini + 8 }]}
@@ -191,7 +201,7 @@ function Screen({
   children: ReactNode;
 }) {
   const theme = useTheme();
-  const { width } = useWindowDimensions();
+  const { width } = usePageRoom();
   const motion = useMemo(() => pageMotion(width), [width]);
   const visibility = useSharedValue(1);
 
@@ -228,6 +238,9 @@ function Screen({
   );
 }
 
+/** Width of a message on a tablet. */
+const SNACK = 480;
+
 /** What is above every page: sheets, dialogs, menus. */
 export function Layers() {
   const layers = useNavStore((s) => s.layers);
@@ -240,7 +253,9 @@ export function Layers() {
 
 export function Snackbar({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpen?: boolean; keyboardInset?: number }) {
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const { width, height } = useWindowDimensions();
+  const place = navPlace(width, height);
+  const left = place === 'side' ? SIDE_BAR : 0;
   const snack = useNavStore((s) => s.snack);
 
   useEffect(() => {
@@ -250,9 +265,9 @@ export function Snackbar({ keyboardOpen = false, keyboardInset = 0 }: { keyboard
   }, [snack]);
 
   if (!snack) return null;
-  const bottom = keyboardOpen ? keyboardInset + 16 : insets.bottom + (navOnTop(width) ? 0 : tuning.nav) + tuning.mini + 16;
+  const bottom = keyboardOpen ? keyboardInset + 16 : insets.bottom + (place === 'bottom' ? tuning.nav : 0) + tuning.mini + 16;
   return (
-    <Animated.View key={snack.key} entering={FadeInDown.duration(180)} exiting={FadeOutDown.duration(160)} style={[styles.snack, { bottom }]}>
+    <Animated.View key={snack.key} entering={FadeInDown.duration(180)} exiting={FadeOutDown.duration(160)} style={[styles.snack, { bottom }, width >= WIDE && { left: left + (width - left - SNACK) / 2, right: undefined, width: SNACK }]}>
       <Dismissable snack={snack} />
     </Animated.View>
   );

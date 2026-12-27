@@ -21,11 +21,11 @@ export const LIFT = '0 3px 14px rgba(0,0,0,0.13)';
 
 const ThemeContext = createContext<Theme | null>(null);
 
-/** Computes the active theme once at the app root instead of per list row. */
-export function ThemeProvider({ children }: { children: ReactNode }) {
+/** Computes the active theme once at the app root instead of per list row. `night`: for what lies on something dark by day as well. */
+export function ThemeProvider({ night = false, children }: { night?: boolean; children: ReactNode }) {
   const look = useCoreStore((s) => s.look);
   const system = useColorScheme();
-  const dark = look.appearance === 'System' ? system !== 'light' : look.appearance === 'Dark';
+  const dark = night || (look.appearance === 'System' ? system !== 'light' : look.appearance === 'Dark');
   const palette = dark ? look.dark : look.light;
   const theme = useMemo<Theme>(() => {
     const rippleColor = `${palette.foreground}1f`;
@@ -38,8 +38,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       vipBg: `${palette.accent}29`,
       playingBg: `${palette.accent}14`,
       hairline: `${palette.foreground}14`,
+      // On a picture of any color only white can be read.
+      ...(night && { muted: '#ffffffa8', accent: '#ffffff', playingBg: '#ffffff24' }),
     };
-  }, [palette, dark]);
+  }, [palette, dark, night]);
 
   return <ThemeContext.Provider value={theme}>{children}</ThemeContext.Provider>;
 }

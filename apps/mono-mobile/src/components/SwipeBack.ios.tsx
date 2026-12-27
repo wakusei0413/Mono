@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react';
-import { StyleSheet, useWindowDimensions } from 'react-native';
+import { StyleSheet } from 'react-native';
 import { GestureDetector, usePanGesture } from 'react-native-gesture-handler';
 import Animated, { useAnimatedStyle, useSharedValue, withSpring, type SharedValue } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
+import { usePageRoom } from '../hooks/useWide';
 import { spring } from '../tuning';
 import { project } from '../utils/fluid';
 
@@ -15,7 +16,7 @@ const EDGE = 36;
 
 /** A page that a finger from the left edge of the screen pulls away, as everywhere on iOS. */
 export function SwipeBack({ onBack, enabled = true, pull, children }: SwipeBackProps) {
-  const { width } = useWindowDimensions();
+  const { width } = usePageRoom();
   const x = useSharedValue(0);
   const gone = useSharedValue(false);
 

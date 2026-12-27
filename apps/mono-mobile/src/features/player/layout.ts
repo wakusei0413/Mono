@@ -76,6 +76,10 @@ export type PlayerLayout = {
   miniTop: number;
   /** From the sides of the screen to the mini player. */
   side: number;
+  /** The same on the right: beside a column it stands in the middle of what is left. */
+  sideEnd: number;
+  /** On a screen that lies: where the part beside the cover starts. */
+  split: number | null;
   from: { x: number; y: number };
   song: { x: number; y: number };
   stage: number;
@@ -85,8 +89,11 @@ export type PlayerLayout = {
  * Pure layout calculation for the player overlay and cover flight.
  * Clamps `cover` to at least 120dp so compact split-screen heights never yield negative sizes or NaN.
  */
-export function computePlayerLayout(size: ViewportSize, insets: Insets, nav: number = tuning.nav): PlayerLayout {
-  const { width, height } = size;
+export function computePlayerLayout(size: ViewportSize, insets: Insets, nav: number = tuning.nav, column = 0): PlayerLayout {
+  const { height } = size;
+  // With a column beside the pages, the cover has the left part of the page and what it plays the right one.
+  const split = column > 0 ? Math.round(size.width * 0.48) : null;
+  const width = split ?? size.width;
   const maxByHeight = height - insets.top - insets.bottom - 340;
   const cover = Math.max(120, Math.min(width * tuning.cover, COVER_MOST, maxByHeight));
   const inset = (width - cover) / 2;
@@ -96,26 +103,29 @@ export function computePlayerLayout(size: ViewportSize, insets: Insets, nav: num
   const metaTop = coverTop + cover + free * room.title;
   const seekTop = metaTop + META + free * room.seek;
   const miniTop = height - insets.bottom - nav - 4 - MINI;
-  const side = Math.max(MINI_SIDE, (width - MINI_WIDE) / 2);
+  const sideEnd = Math.max(MINI_SIDE, (size.width - column - MINI_WIDE) / 2);
+  const side = column + sideEnd;
   const from = { x: side + 8, y: miniTop + (MINI - MINI_COVER) / 2 };
   const song = { x: SONG.left, y: insets.top + SONG.top };
   const stage = cover * CRYSTAL_SCALE;
-  return { cover, inset, free, coverTop, metaTop, seekTop, miniTop, side, from, song, stage };
+  return { cover, inset, free, coverTop, metaTop, seekTop, miniTop, side, sideEnd, split, from, song, stage };
 }
 
 /**
  * The way of everything on the page out of the mini player. What belongs together moves together: the likes
  * with the names, the progress bar with the buttons below it, so that nothing crosses on the way.
  */
-export function computeFlights({ width }: ViewportSize, { inset, cover, coverTop, metaTop, seekTop, miniTop, side: miniSide, free, from }: PlayerLayout): Flights {
+export function computeFlights({ width }: ViewportSize, { inset, cover, coverTop, metaTop, seekTop, miniTop, side: miniSide, sideEnd, free, from }: PlayerLayout): Flights {
   const middle = miniTop + MINI / 2;
   const row = seekTop + SEEK.track + SEEK.labels + free * tuning.room.buttons + BUTTONS.play / 2;
   const gap = (cover + 2 * BUTTONS.beyond - BUTTONS.mode - BUTTONS.queue - BUTTONS.play - 2 * BUTTONS.step) / 4;
   const side = BUTTONS.play / 2 + gap + BUTTONS.step / 2;
   const edge = side + BUTTONS.step / 2 + gap + BUTTONS.mode / 2;
   const beyond = miniSide - MINI_SIDE;
-  const play = width - beyond - MINI_AT.play.right - MINI_AT.play.size / 2;
-  const next = width - beyond - MINI_AT.next.right - MINI_AT.next.size / 2;
+  const end = width - (sideEnd - MINI_SIDE);
+  const center = inset + cover / 2;
+  const play = end - MINI_AT.play.right - MINI_AT.play.size / 2;
+  const next = end - MINI_AT.next.right - MINI_AT.next.size / 2;
   const y = middle - row;
 
   const { mini, page } = NAMES;
@@ -138,10 +148,10 @@ export function computeFlights({ width }: ViewportSize, { inset, cover, coverTop
     likes: { x: 0, y: miniTitle - title, scale: 1, under: names.under },
     seek: { x: 0, y, scale: 1 },
     // The buttons that the mini player lacks come out from under those it has.
-    mode: { x: play - (width / 2 - edge), y, scale: playScale },
-    previous: { x: play - (width / 2 - side), y, scale: playScale },
-    play: { x: play - width / 2, y, scale: playScale },
-    next: { x: next - (width / 2 + side), y, scale: 20 / 26 },
-    queue: { x: next - (width / 2 + edge), y, scale: 20 / 26 },
+    mode: { x: play - (center - edge), y, scale: playScale },
+    previous: { x: play - (center - side), y, scale: playScale },
+    play: { x: play - center, y, scale: playScale },
+    next: { x: next - (center + side), y, scale: 20 / 26 },
+    queue: { x: next - (center + edge), y, scale: 20 / 26 },
   };
 }

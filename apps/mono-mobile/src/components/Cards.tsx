@@ -1,8 +1,8 @@
 import { Image } from 'expo-image';
 import { memo, useCallback } from 'react';
-import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 import Animated from 'react-native-reanimated';
-import { useAbreast } from '../hooks/useWide';
+import { useAbreast, usePageRoom } from '../hooks/useWide';
 import { t } from '../i18n';
 import { coverAt } from '../native/module';
 import { prepareCoverForPage } from '../store/coreStore';
@@ -54,7 +54,7 @@ export const CardRow = memo(function CardRow({
 
 export const CoverPair = memo(
   function CoverPair({ pair, brandOf }: Pair & { brandOf?: (card: Card) => IconName | undefined }) {
-    const { width } = useWindowDimensions();
+    const { width } = usePageRoom();
     const abreast = useAbreast();
     const tileWidth = (width - 32 - 12 * (abreast - 1)) / abreast;
     return (

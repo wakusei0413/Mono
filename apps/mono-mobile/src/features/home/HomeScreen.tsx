@@ -1,14 +1,14 @@
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import { Image } from 'expo-image';
 import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
-import { FlatList, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { FlatList, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Tile } from '../../components/Cards';
 import { brandIcon, Cover, EmptyState, Icon, Loading, PillButton, SectionTitle, TextButton, type OwnIcon } from '../../components/Primitives';
 import { choose } from '../../components/Sheet';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
-import { useWide } from '../../hooks/useWide';
+import { usePageRoom, useWide } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { today } from '../../native/module';
 import { Backdrop } from '../../native/parts';
@@ -36,7 +36,7 @@ const retryHome = () => core.open({ type: 'Home' });
 
 export const HomeScreen = memo(function HomeScreen({ bottom }: { bottom: number }) {
   const insets = useSafeAreaInsets();
-  const { width } = useWindowDimensions();
+  const { width } = usePageRoom();
   const wide = useWide();
   const home = useCoreStore((s) => s.home);
   const accounts = useCoreStore((s) => s.accounts) ?? EMPTY_ACCOUNTS;

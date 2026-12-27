@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { Keyboard, Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Keyboard, Platform, StyleSheet, View } from 'react-native';
 import PagerView from 'react-native-pager-view';
 import Animated, {
   Extrapolation,
@@ -12,8 +12,8 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Connected, SearchField } from '../../components/Primitives';
-import { navOnTop } from '../../components/navPlace';
 import { useCollapse } from '../../components/TopBar';
+import { usePageRoom } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { Level, useBack } from '../../store/backManager';
 import { core, useCoreStore, useSignInTo } from '../../store/coreStore';
@@ -153,8 +153,7 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
   );
 
   // Beside the tabs at the top of a tablet the title has a place where it can stay.
-  const { width } = useWindowDimensions();
-  const stays = navOnTop(width);
+  const { tabs: stays } = usePageRoom();
   const rise = useAnimatedStyle(() => ({
     transform: [{ translateY: stays ? 0 : -interpolate(y.get(), [0, TITLE], [0, TITLE], Extrapolation.CLAMP) }],
   }));
