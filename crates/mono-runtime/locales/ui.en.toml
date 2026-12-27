@@ -708,9 +708,3 @@ removed = "%{name} removed"
 file_refused = "Can't use %{file} in the plugins folder: %{error}"
 change_failed = "Can't change the plugin: %{error}"
 start_failed = "The %{name} plugin doesn't start: %{error}"
-
-[lx_sources]
-imported = "Imported LX source %{name}"
-import_failed = "Failed to import LX source: %{error}"
-change_failed = "Failed to update LX source: %{error}"
-removed = "Removed LX source"

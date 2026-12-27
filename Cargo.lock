@@ -6071,6 +6071,7 @@ version = "0.1.2"
 dependencies = [
  "aes",
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "boa_engine",
  "cbc",

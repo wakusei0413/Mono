@@ -39,6 +39,14 @@ impl AppState {
                 list.push(pid);
             }
         }
+        for (&pid, account) in &self.accounts {
+            if pid != ProviderId::LOCAL
+                && !list.contains(&pid)
+                && !account.provider.capabilities().requires_login
+            {
+                list.push(pid);
+            }
+        }
         if primary != ProviderId::LOCAL && self.accounts.contains_key(&ProviderId::LOCAL) {
             list.push(ProviderId::LOCAL);
         }

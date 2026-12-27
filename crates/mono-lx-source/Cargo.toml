@@ -15,6 +15,7 @@ tokio.workspace = true
 reqwest.workspace = true
 log.workspace = true
 parking_lot.workspace = true
+async-trait = "0.1"
 
 boa_engine = "0.22"
 aes = "0.8"
