@@ -917,7 +917,7 @@ fn platform_mark(id: ProviderId) -> impl IntoElement {
         .justify_center()
         .rounded_full()
         .bg(white().opacity(0.9))
-        .child(provider_icon(id).size(sz(15.)))
+        .child(provider_icon(id).size(sz(15.)).text_color(rgb(id.color())))
 }
 
 /// Round accent play button that fades in with the card's hover.
