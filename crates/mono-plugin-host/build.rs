@@ -16,12 +16,13 @@ use sha2::{Digest as _, Sha256};
 
 /// `mono-provider-<name>` becomes `<name>.monoplugin`. The ones that start switched
 /// off aren't ready for everyone.
-const PLUGINS: [(&str, bool); 5] = [
+const PLUGINS: [(&str, bool); 6] = [
     ("netease", true),
     ("qqmusic", false),
     ("ytmusic", false),
     ("applemusic", false),
     ("bilibili", true),
+    ("lxmusic", true),
 ];
 const TARGET: &str = "wasm32-unknown-unknown";
 

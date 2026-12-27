@@ -25,10 +25,6 @@ pub fn refresh() {
             None => log::error!("invalid platform {:?}", plugin.id()),
         }
     }
-    // Register the built-in experimental LX Music provider (zero-config, login-free).
-    if let Some(id) = register(mono_lx_source::platform_descriptor(), true) {
-        offered.push(id);
-    }
     // Deleted ones lend their name to what the library still has of them.
     for plugin in mono_plugin_host::available() {
         register(plugin.platform, false);
@@ -76,9 +72,6 @@ pub fn client(id: ProviderId) -> Option<Arc<dyn MusicProvider>> {
     init();
     if id == ProviderId::LOCAL || !id.enabled() {
         return None;
-    }
-    if id == mono_lx_source::PROVIDER_ID {
-        return Some(Arc::new(mono_lx_source::LxMusicProvider::new()));
     }
     let client: Arc<dyn MusicProvider> = match mono_plugin_host::open(id.key()) {
         Ok(plugin) => Arc::new(plugin),

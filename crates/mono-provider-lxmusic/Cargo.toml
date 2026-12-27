@@ -1,0 +1,22 @@
+[package]
+name = "mono-provider-lxmusic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Experimental LX Music provider plugin for Mono (powered by pdone/lx-music-source endpoints)."
+
+[dependencies]
+mono-core = { path = "../mono-core", default-features = false }
+mono-plugin.workspace = true
+anyhow.workspace = true
+rust-i18n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+async-trait = "0.1"
+
+[dev-dependencies]
+mono-core.workspace = true
+tokio.workspace = true
+env_logger.workspace = true
