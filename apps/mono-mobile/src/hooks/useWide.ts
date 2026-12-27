@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import { useWindowDimensions } from 'react-native';
+import { Platform, useWindowDimensions } from 'react-native';
 
 /** From here on a page has room for things beside each other: on a tablet, or a phone unfolded. */
 export const WIDE = 700;
@@ -20,8 +20,11 @@ export function usePageRoom(): Room {
 
 export const useWide = (): boolean => usePageRoom().width >= WIDE;
 
-/** What stays free on both sides of a page of settings. */
-export const useMargin = (): number => Math.max(0, (usePageRoom().width - READABLE) / 2);
+/** What stays free on both sides of a page of settings. On iOS nothing: the system's title stands at the side, and its own settings line up with it. */
+export function useMargin(): number {
+  const { width } = usePageRoom();
+  return Platform.OS === 'ios' ? 0 : Math.max(0, (width - READABLE) / 2);
+}
 
 /** How many covers stand beside each other. */
 export function useAbreast(): number {

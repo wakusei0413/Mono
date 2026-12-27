@@ -94,7 +94,7 @@ function Song({ track, size, handle: { shift } }: { track: Track; size: number; 
         <Text numberOfLines={1} style={[styles.title, { color: theme.foreground }]}>
           {track.name}
         </Text>
-        <Text numberOfLines={1} style={[styles.artist, { color: theme.muted }]}>
+        <Text numberOfLines={1} style={[styles.artist, { color: `${theme.foreground}b3` }]}>
           {track.artists}
         </Text>
       </Animated.View>

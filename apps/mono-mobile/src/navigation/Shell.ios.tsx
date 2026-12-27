@@ -36,8 +36,8 @@ const NAV_BAR = 54;
 
 const symbol = (name: string) => ({ type: 'sfSymbol' as const, name });
 
-/** The inline one of a system tab bar that got small is only on iPhones, and holds the same. */
-const accessory = () => <DockedPlayer />;
+/** The system asks for a second one, for beside a tab bar that got small; ours never does, and the player has its gestures only once. */
+const accessory = (environment: 'regular' | 'inline') => (environment === 'regular' ? <DockedPlayer /> : null);
 
 /**
  * The tabs and their pages in the system's own controllers: its tab bar, which is a sidebar on an iPad, its
@@ -72,6 +72,7 @@ export function Shell(_: { keyboardOpen?: boolean; keyboardInset?: number }) {
       ios={{
         tabBarControllerMode: 'tabSidebar',
         tabBarSidebarPreferredPlacement: 'sidebar',
+        tabBarMinimizeBehavior: 'never',
         tabBarTintColor: theme.accent,
         bottomAccessory: accessory,
       }}
@@ -182,7 +183,14 @@ function Page({ id, front, onGone, children }: { id: string; front: boolean; onG
         title: wish.title,
         largeTitle: wish.large,
         translucent: true,
+        // Clear, for the system to blur what scrolls below it.
+        backgroundColor: 'transparent',
+        largeTitleBackgroundColor: 'transparent',
+        hideShadow: true,
+        largeTitleHideShadow: true,
         color: theme.foreground,
+        titleColor: theme.foreground,
+        largeTitleColor: theme.foreground,
         backButtonDisplayMode: 'minimal',
         headerRightBarButtonItems: wish.items.map(buttonOf),
         experimental_userInterfaceStyle: theme.dark ? 'dark' : 'light',

@@ -344,7 +344,8 @@ function LoadedPlayer({
   // As small as in the mini player the large picture would flicker: there it is the small one.
   // The small one stays behind it as the rim while it shrinks.
   const large = useAnimatedStyle(() => {
-    const part = through(open.get(), tuning.shrink) * (1 - through(page.get(), tuning.shrinkAway));
+    // Only for the crystal that takes over.
+    const part = !effects ? 0 : through(open.get(), tuning.shrink) * (1 - through(page.get(), tuning.shrinkAway));
     const [x, y] = tuning.glass;
     return {
       opacity: interpolate(open.get(), [0.005, 0.03], [0, 1], Extrapolation.CLAMP),
