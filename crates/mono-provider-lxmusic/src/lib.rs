@@ -69,10 +69,13 @@ const CHARTS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Resolved `(url, quality_tag, fetched_at_ms)` keyed by `(mid, quality_tag)`.
+type StreamCache = HashMap<(String, &'static str), (String, &'static str, u64)>;
+
 pub struct LxMusicProvider {
     http: Http,
-    /// Short-lived cache of resolved `(url, quality_tag, fetched_at_ms)` keyed by `(mid, quality_tag)`.
-    stream_cache: Mutex<HashMap<(String, &'static str), (String, &'static str, u64)>>,
+    /// Short-lived.
+    stream_cache: Mutex<StreamCache>,
     /// Lyrics piggybacked from `yuafeng` responses so `lyrics()` is often instant.
     lyrics_cache: Mutex<HashMap<String, String>>,
 }
