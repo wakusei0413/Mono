@@ -5,6 +5,7 @@ import { Tile } from '../../components/Cards';
 import { Actions, brandIcon, Cover, Icon, Press, SectionTitle, Segment, Segments, TextButton, type IconName } from '../../components/Primitives';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
+import { useMargin } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { openSignIn } from '../../native/module';
 import { prepareCoverForPage, useCoreStore, useSource } from '../../store/coreStore';
@@ -41,6 +42,7 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
   const primary = signedIn[0] ?? source ?? accounts[0];
   const ready = !!local?.folders.length;
   const { width } = useWindowDimensions();
+  const margin = useMargin();
   const settingsAction = useMemo(() => [{ icon: 'settings_2' as const, label: t('settings') }], []);
 
   const counts = useMemo(() => {
@@ -62,14 +64,21 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
     ],
     [signedIn, libraries],
   );
-  const likedWidth = liked.length > ABREAST ? 124 : (width - 32 - GAP * (ABREAST - 1)) / ABREAST;
+  const likedWidth = liked.length > ABREAST ? 124 : (width - 2 * margin - 32 - GAP * (ABREAST - 1)) / ABREAST;
 
   return (
     <View style={styles.screen}>
-      <Scroll refreshControl={refresh} contentContainerStyle={{ paddingBottom: bottom }}>
+      <Scroll refreshControl={refresh} contentContainerStyle={{ paddingHorizontal: margin, paddingBottom: bottom }}>
         <LargeTitle />
         <Press onPress={showPlatforms} label={t('account')} depth={tuning.pressWide} style={styles.profile}>
-          <Cover url={primary?.user?.avatarUrl} size={60} radius={30} />
+          <View style={styles.avatar}>
+            <Cover url={primary?.user?.avatarUrl} size={60} radius={30} />
+            {!primary?.user?.avatarUrl && (
+              <View style={styles.nobody}>
+                <Icon name="user" size={26} color={theme.muted} />
+              </View>
+            )}
+          </View>
           <View style={styles.profileText}>
             <Text numberOfLines={1} style={[styles.nickname, { color: theme.foreground }]}>
               {primary?.user?.nickname ?? t('not_signed_in')}
@@ -151,7 +160,7 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
         </Segments>
       </Scroll>
       <View pointerEvents="box-none" style={barStyle}>
-        <TopBar large back={false} y={y} title={t('mine')}>
+        <TopBar large margin={margin} back={false} y={y} title={t('mine')}>
           <Actions items={settingsAction} onPress={() => nav.settings(true)} />
         </TopBar>
       </View>
@@ -199,6 +208,8 @@ function EntryRow({ icon, color, text, detail, onPress }: { icon: IconName; colo
 const styles = StyleSheet.create({
   screen: { flex: 1 },
   profile: { flexDirection: 'row', gap: 16, paddingLeft: 20, paddingRight: 24, paddingVertical: 6 },
+  avatar: { width: 60, height: 60 },
+  nobody: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center' },
   profileText: { flex: 1, gap: 3 },
   nickname: { fontSize: 21, fontWeight: '700' },
   profileSub: { fontSize: 13 },

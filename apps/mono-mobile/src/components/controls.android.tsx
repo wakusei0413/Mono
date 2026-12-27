@@ -169,6 +169,8 @@ export function Connected<T>({
   onSelect: (key: T) => void;
   /** All share the width equally. */
   fill?: boolean;
+  /** Only Apple's menu says something while nothing is selected. */
+  none?: string;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();

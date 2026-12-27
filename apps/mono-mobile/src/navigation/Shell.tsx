@@ -4,12 +4,16 @@ import { GestureDetector, usePanGesture } from 'react-native-gesture-handler';
 import Animated, { FadeInDown, FadeOutDown, useAnimatedStyle, useSharedValue, withDelay, withSpring, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
+import { navOnTop } from '../components/navPlace';
 import { NavBar, SnackCard, type OwnIcon } from '../components/Primitives';
+import { SwipeBack, type Pull } from '../components/SwipeBack';
+import { BAR } from '../components/TopBar';
 import { ChartsScreen, HomeScreen } from '../features/home';
 import { LibraryScreen, MineScreen } from '../features/library';
 import { SearchScreen } from '../features/search';
 import { TrackPageScreen } from '../features/tracks';
 import { Arrival } from '../hooks/useArrival';
+import { Front } from '../hooks/useFront';
 import { pageMotion } from '../hooks/useOwnTouch';
 import { t } from '../i18n';
 import { Level, useBack } from '../store/backManager';
@@ -19,6 +23,9 @@ import { useTheme } from '../theme';
 import { spring, tuning } from '../tuning';
 import { project, rubber } from '../utils/fluid';
 import { whenIdle } from '../utils/idle';
+
+/** The bar at the top of a tablet: the system stands it at the top of this room, in its middle. */
+const NAV_ON_TOP = { width: 560, height: 64 };
 
 const TABS: { tab: Tab; icon: OwnIcon; filled: OwnIcon; label: string }[] = [
   { tab: 'Home', icon: 'house', filled: 'house_filled', label: t('home') },
@@ -59,9 +66,23 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
 
   useBack(Level.Page, stacks[tab].length > 0 || tab !== 'Home', () => (stacks[tab].length ? nav.back() : nav.select('Home')));
 
-  const resting = insets.bottom + tuning.nav + tuning.mini + 20;
+  const { width } = useWindowDimensions();
+  const onTop = navOnTop(width);
+  const navRoom = onTop ? 0 : tuning.nav;
+  const resting = insets.bottom + navRoom + tuning.mini + 20;
   // Only what is in front makes room for the keyboard: the rest would lay out all its rows again, unseen.
   const front = keyboardOpen ? keyboardInset + 16 : resting;
+
+  const bar = { tabs: TABS, selected: TABS.findIndex((entry) => entry.tab === tab), onSelect: (at: number) => nav.select(TABS[at].tab) };
+
+  // The page below the one a finger pulls away comes along.
+  const part = useSharedValue(0);
+  const on = useSharedValue(false);
+  const pull = useMemo((): Pull => ({ part, on }), [part, on]);
+  useEffect(() => {
+    // Not before the page that is left is in sight for good.
+    on.set(false);
+  }, [stacks, on]);
 
   return (
     // Isolated, or the `zIndex` of the tabs would lift them above the player and the sheets.
@@ -73,7 +94,7 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
         const bottom = shown && !stack.length ? front : resting;
         return (
           <TabView key={name} shown={shown}>
-            <Screen covered={stack.length > 0} first>
+            <Screen covered={stack.length > 0} below={shown && stack.length === 1} front={shown && !covered && !stack.length} pull={pull} first>
               {name === 'Home' ? (
                 <HomeScreen bottom={bottom} />
               ) : name === 'Search' ? (
@@ -85,14 +106,23 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
               )}
             </Screen>
             {stack.map((entry, at) => (
-              <Screen key={entry.key} covered={at < stack.length - 1}>
+              <Screen
+                key={entry.key}
+                covered={at < stack.length - 1}
+                below={shown && at === stack.length - 2}
+                front={shown && !covered && at === stack.length - 1}
+                pull={pull}
+              >
                 <PageView entry={entry} bottom={shown && at === stack.length - 1 ? front : resting} front={shown && !covered && at === stack.length - 1} />
               </Screen>
             ))}
           </TabView>
         );
       })}
-      {!keyboardOpen && (
+      {onTop && (
+        <NavBar style={[styles.navOnTop, { top: insets.top + (BAR - 44) / 2, left: (width - NAV_ON_TOP.width) / 2 }]} {...bar} />
+      )}
+      {!keyboardOpen && !onTop && (
         <View
           pointerEvents="box-none"
           style={[styles.bottom, { zIndex: 2, height: insets.bottom + tuning.nav + tuning.mini + 8 }]}
@@ -109,9 +139,7 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
           )}
           <NavBar
             style={[styles.nav, { bottom: insets.bottom }]}
-            tabs={TABS}
-            selected={TABS.findIndex((entry) => entry.tab === tab)}
-            onSelect={(at) => nav.select(TABS[at].tab)}
+            {...bar}
           />
         </View>
       )}
@@ -146,7 +174,22 @@ function TabView({ shown, children }: { shown: boolean; children: ReactNode }) {
 }
 
 /** Slides in over the page before it, which then stops being drawn on the UI thread after transition. */
-function Screen({ covered, first, children }: { covered: boolean; first?: boolean; children: ReactNode }) {
+function Screen({
+  covered,
+  below,
+  front,
+  first,
+  pull,
+  children,
+}: {
+  covered: boolean;
+  /** It comes to light when the page in front is pulled away. */
+  below: boolean;
+  front: boolean;
+  first?: boolean;
+  pull: Pull;
+  children: ReactNode;
+}) {
   const theme = useTheme();
   const { width } = useWindowDimensions();
   const motion = useMemo(() => pageMotion(width), [width]);
@@ -156,7 +199,14 @@ function Screen({ covered, first, children }: { covered: boolean; first?: boolea
     visibility.set(covered ? withDelay(400, withTiming(0, { duration: 0 })) : 1);
   }, [covered, visibility]);
 
-  const hiddenStyle = useAnimatedStyle(() => ({ opacity: visibility.get() }));
+  const hiddenStyle = useAnimatedStyle(() => {
+    const seen = below && pull.on.get();
+    return {
+      opacity: seen ? 1 : visibility.get(),
+      transform: [{ translateX: seen ? (pull.part.get() - 1) * width * tuning.page.under : 0 }],
+    };
+  });
+  const page = <Animated.View style={[{ flex: 1, backgroundColor: theme.sheet }, hiddenStyle]}>{first ? children : <Arrival>{children}</Arrival>}</Animated.View>;
 
   return (
     <Animated.View
@@ -165,7 +215,15 @@ function Screen({ covered, first, children }: { covered: boolean; first?: boolea
       importantForAccessibility={covered ? 'no-hide-descendants' : 'auto'}
       style={StyleSheet.absoluteFill}
     >
-      <Animated.View style={[{ flex: 1, backgroundColor: theme.sheet }, hiddenStyle]}>{first ? children : <Arrival>{children}</Arrival>}</Animated.View>
+      <Front.Provider value={front}>
+        {first ? (
+          page
+        ) : (
+          <SwipeBack enabled={front} pull={pull} onBack={nav.back}>
+            {page}
+          </SwipeBack>
+        )}
+      </Front.Provider>
     </Animated.View>
   );
 }
@@ -182,6 +240,7 @@ export function Layers() {
 
 export function Snackbar({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpen?: boolean; keyboardInset?: number }) {
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
   const snack = useNavStore((s) => s.snack);
 
   useEffect(() => {
@@ -191,7 +250,7 @@ export function Snackbar({ keyboardOpen = false, keyboardInset = 0 }: { keyboard
   }, [snack]);
 
   if (!snack) return null;
-  const bottom = keyboardOpen ? keyboardInset + 16 : insets.bottom + tuning.nav + tuning.mini + 16;
+  const bottom = keyboardOpen ? keyboardInset + 16 : insets.bottom + (navOnTop(width) ? 0 : tuning.nav) + tuning.mini + 16;
   return (
     <Animated.View key={snack.key} entering={FadeInDown.duration(180)} exiting={FadeOutDown.duration(160)} style={[styles.snack, { bottom }]}>
       <Dismissable snack={snack} />
@@ -240,5 +299,6 @@ function Dismissable({ snack }: { snack: Snack }) {
 const styles = StyleSheet.create({
   bottom: { position: 'absolute', left: 0, right: 0, bottom: 0 },
   nav: { position: 'absolute', left: 16, right: 16, height: tuning.nav },
+  navOnTop: { position: 'absolute', zIndex: 2, ...NAV_ON_TOP },
   snack: { position: 'absolute', left: 12, right: 12 },
 });

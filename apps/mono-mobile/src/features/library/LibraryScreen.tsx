@@ -7,6 +7,7 @@ import { Actions, brandIcon, Connected, EmptyState, type IconName } from '../../
 import { useSwipeTabs } from '../../components/SwipeTabs';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
+import { useAbreast } from '../../hooks/useWide';
 import { t } from '../../i18n';
 import { useCoreStore, useSource } from '../../store/coreStore';
 import { nav, subscribeTabReselect, useNavStore } from '../../store/navStore';
@@ -71,9 +72,10 @@ export const LibraryScreen = memo(function LibraryScreen({ bottom }: { bottom: n
     [],
   );
 
+  const abreast = useAbreast();
   const rowsByTab = useMemo(
-    () => groups.map((group, idx): (Card | Pair)[] => (idx in COVERS ? paired(group.cards) : group.cards)),
-    [groups],
+    () => groups.map((group, idx): (Card | Pair)[] => (idx in COVERS ? paired(group.cards, abreast) : group.cards)),
+    [groups, abreast],
   );
   const rows = rowsByTab[tab];
   // Another tab starts with the rows in sight; those beyond them follow when there is time.

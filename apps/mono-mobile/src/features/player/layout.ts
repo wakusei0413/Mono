@@ -5,7 +5,11 @@ export const MINI_COVER = 43;
 /** Its distance from the sides of the screen, and its corners. */
 export const MINI_SIDE = 8;
 export const MINI_RADIUS = 20;
+/** It gets no wider than this, and stands in the middle of a larger screen. */
+export const MINI_WIDE = 600;
 export const HEADER = 56;
+/** The cover gets no larger than this on a tablet. */
+export const COVER_MOST = 600;
 /** The cover above the lyrics, and its place there. */
 export const SONG_COVER = 48;
 export const SONG = { left: 24, top: 10 };
@@ -24,7 +28,7 @@ export const NAMES = {
   mini: { title: 15, titleLine: 20, artist: 12.5, artistLine: 17, gap: 1 },
   page: { title: tuning.titleSize, titleLine: 30, artist: 13.5, artistLine: 22, gap: 8, top: 12 },
 };
-/** What the mini player holds, from the sides of the screen. */
+/** What the mini player holds, from the sides of a screen that it fills. */
 export const MINI_AT = { names: 71, namesEnd: 125, play: { size: 41, right: 72 }, next: { size: 48, right: 12 } };
 
 /**
@@ -53,6 +57,12 @@ export function offsetOf(at: number, { x, y, beside = 0, under, push = 0 }: Flig
   };
 }
 
+/** How round the box is on its way from the mini player to the page. */
+export function cornerOf(at: number): number {
+  'worklet';
+  return at < 1 ? MINI_RADIUS + (tuning.box.corner - MINI_RADIUS) * at : 0;
+}
+
 export type ViewportSize = { width: number; height: number };
 export type Insets = { top: number; bottom: number };
 
@@ -64,6 +74,8 @@ export type PlayerLayout = {
   metaTop: number;
   seekTop: number;
   miniTop: number;
+  /** From the sides of the screen to the mini player. */
+  side: number;
   from: { x: number; y: number };
   song: { x: number; y: number };
   stage: number;
@@ -73,35 +85,37 @@ export type PlayerLayout = {
  * Pure layout calculation for the player overlay and cover flight.
  * Clamps `cover` to at least 120dp so compact split-screen heights never yield negative sizes or NaN.
  */
-export function computePlayerLayout(size: ViewportSize, insets: Insets): PlayerLayout {
+export function computePlayerLayout(size: ViewportSize, insets: Insets, nav: number = tuning.nav): PlayerLayout {
   const { width, height } = size;
   const maxByHeight = height - insets.top - insets.bottom - 340;
-  const cover = Math.max(120, Math.min(width * tuning.cover, maxByHeight));
+  const cover = Math.max(120, Math.min(width * tuning.cover, COVER_MOST, maxByHeight));
   const inset = (width - cover) / 2;
   const free = Math.max(0, height - insets.top - insets.bottom - HEADER - cover - META - CONTROLS);
   const { room } = tuning;
   const coverTop = insets.top + HEADER + free * room.cover;
   const metaTop = coverTop + cover + free * room.title;
   const seekTop = metaTop + META + free * room.seek;
-  const miniTop = height - insets.bottom - tuning.nav - 4 - MINI;
-  const from = { x: 16, y: miniTop + (MINI - MINI_COVER) / 2 };
+  const miniTop = height - insets.bottom - nav - 4 - MINI;
+  const side = Math.max(MINI_SIDE, (width - MINI_WIDE) / 2);
+  const from = { x: side + 8, y: miniTop + (MINI - MINI_COVER) / 2 };
   const song = { x: SONG.left, y: insets.top + SONG.top };
   const stage = cover * CRYSTAL_SCALE;
-  return { cover, inset, free, coverTop, metaTop, seekTop, miniTop, from, song, stage };
+  return { cover, inset, free, coverTop, metaTop, seekTop, miniTop, side, from, song, stage };
 }
 
 /**
  * The way of everything on the page out of the mini player. What belongs together moves together: the likes
  * with the names, the progress bar with the buttons below it, so that nothing crosses on the way.
  */
-export function computeFlights({ width }: ViewportSize, { inset, cover, coverTop, metaTop, seekTop, miniTop, free, from }: PlayerLayout): Flights {
+export function computeFlights({ width }: ViewportSize, { inset, cover, coverTop, metaTop, seekTop, miniTop, side: miniSide, free, from }: PlayerLayout): Flights {
   const middle = miniTop + MINI / 2;
   const row = seekTop + SEEK.track + SEEK.labels + free * tuning.room.buttons + BUTTONS.play / 2;
   const gap = (cover + 2 * BUTTONS.beyond - BUTTONS.mode - BUTTONS.queue - BUTTONS.play - 2 * BUTTONS.step) / 4;
   const side = BUTTONS.play / 2 + gap + BUTTONS.step / 2;
   const edge = side + BUTTONS.step / 2 + gap + BUTTONS.mode / 2;
-  const play = width - MINI_AT.play.right - MINI_AT.play.size / 2;
-  const next = width - MINI_AT.next.right - MINI_AT.next.size / 2;
+  const beyond = miniSide - MINI_SIDE;
+  const play = width - beyond - MINI_AT.play.right - MINI_AT.play.size / 2;
+  const next = width - beyond - MINI_AT.next.right - MINI_AT.next.size / 2;
   const y = middle - row;
 
   const { mini, page } = NAMES;
@@ -111,8 +125,8 @@ export function computeFlights({ width }: ViewportSize, { inset, cover, coverTop
   const title = metaTop + page.top + page.titleLine / 2;
   const artist = metaTop + page.top + page.titleLine + page.gap + page.artistLine / 2;
   const names = {
-    x: MINI_AT.names - inset,
-    beside: MINI_AT.names - from.x,
+    x: beyond + MINI_AT.names - inset,
+    beside: beyond + MINI_AT.names - from.x,
     push: cover - MINI_COVER,
     under: [from.y + MINI_COVER - (miniTitle - mini.titleLine / 2) + 4, metaTop + page.top - coverTop - cover] as [number, number],
   };

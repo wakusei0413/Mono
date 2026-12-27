@@ -160,6 +160,7 @@ export function Connected<T>({
   selected,
   onSelect,
   fill,
+  none = '–',
   style,
 }: {
   choices: Choice<T>[];
@@ -167,13 +168,15 @@ export function Connected<T>({
   onSelect: (key: T) => void;
   /** All share the width equally. */
   fill?: boolean;
+  /** What a menu says while nothing is selected. */
+  none?: string;
   style?: StyleProp<ViewStyle>;
 }) {
   const theme = useTheme();
   const at = choices.findIndex(({ key }) => key === selected);
   const many = choices.length > MOST_SEGMENTS;
   return (
-    <Host style={style} matchContents={fill ? { vertical: true } : true} colorScheme={useScheme()}>
+    <Host style={[fill && styles.segmentsWide, style]} matchContents={fill ? { vertical: true } : true} colorScheme={useScheme()}>
       <Picker
         selection={at}
         onSelectionChange={(to) => {
@@ -182,7 +185,7 @@ export function Connected<T>({
         }}
         modifiers={[pickerStyle(many ? 'menu' : 'segmented'), labelsHidden(), controlSize('large'), tint(theme.accent), ...(fill ? [] : [fixedSize()])]}
       >
-        {many && at < 0 && <SystemText modifiers={[tag(-1)]}>–</SystemText>}
+        {many && at < 0 && <SystemText modifiers={[tag(-1)]}>{none}</SystemText>}
         {choices.map(({ key, label }, index) => (
           <SystemText key={String(key)} modifiers={[tag(index)]}>
             {label}
@@ -336,11 +339,14 @@ function Seek({
           setDragged(null);
           onDrag({ nativeEvent: { ms: null } });
         }}
-        modifiers={[tint('#ffffff'), accessibilityLabel(label)]}
+        modifiers={[MIDDLE, tint('#ffffff'), accessibilityLabel(label)]}
       />
     </Host>
   );
 }
+
+/** A slider is lower than its place, and would stand at the top of it. */
+const MIDDLE = frame({ maxWidth: Infinity, maxHeight: Infinity });
 
 /** Of the equalizer's bands, like `MAX_GAIN_DB` in the core. */
 const MOST_DB = 12;
@@ -381,7 +387,7 @@ function Fader({ vertical, db, label, onChange }: { vertical: boolean; db: numbe
     <View style={{ flex: 1, justifyContent: 'center' }} onLayout={({ nativeEvent: { layout } }) => setSize({ width: layout.width, height: layout.height })}>
       {height > 0 && (
         <Host style={place} colorScheme={scheme}>
-          <Slider min={-MOST_DB} max={MOST_DB} step={0.5} value={db} onValueChange={onChange} modifiers={[tint(theme.accent), accessibilityLabel(label)]} />
+          <Slider min={-MOST_DB} max={MOST_DB} step={0.5} value={db} onValueChange={onChange} modifiers={[MIDDLE, tint(theme.accent), accessibilityLabel(label)]} />
         </Host>
       )}
     </View>
@@ -390,6 +396,7 @@ function Fader({ vertical, db, label, onChange }: { vertical: boolean; db: numbe
 
 const styles = StyleSheet.create({
   center: { alignItems: 'center', justifyContent: 'center' },
+  segmentsWide: { maxWidth: 560 },
   segments: { marginHorizontal: 16, gap: StyleSheet.hairlineWidth, borderRadius: 26, borderCurve: 'continuous', overflow: 'hidden' },
   segment: { minHeight: 52, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingVertical: 9 },
   textButton: { marginHorizontal: 12, marginVertical: 8 },

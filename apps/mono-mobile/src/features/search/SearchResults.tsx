@@ -4,6 +4,7 @@ import { Text, View, type ScrollViewProps } from 'react-native';
 import { CardRow, CoverPair } from '../../components/Cards';
 import { brandIcon, Hint, Icon, Loading, Spinner, TextButton, Verify } from '../../components/Primitives';
 import { TrackRow } from '../../components/TrackRow';
+import { useAbreast } from '../../hooks/useWide';
 import { formatUserError, t } from '../../i18n';
 import { core } from '../../store/coreStore';
 import { useTheme } from '../../theme';
@@ -82,6 +83,7 @@ const ResultsList = memo(function ResultsList({
   // Artists stay rows; albums and playlists are covers.
   const covers = state.tab === 'PLAYLISTS' || state.tab === 'ALBUMS';
 
+  const abreast = useAbreast();
   const items = useMemo((): ResultItem[] => {
     const sections = only ? [only] : found;
     // Nothing is shown below a platform that is still searching: results arriving later would push it down.
@@ -95,11 +97,11 @@ const ResultsList = memo(function ResultsList({
         // Later pages of results can repeat a song.
         ...section.tracks.map((track, at) => ({ track, key: `${section.provider}:${at}:${track.id}` })),
         ...(covers
-          ? paired(section.cards).map(({ pair }, at) => ({ pair, key: `${section.provider}:pair:${at}:${pair[0]?.id ?? ''}` }))
+          ? paired(section.cards, abreast).map(({ pair }, at) => ({ pair, key: `${section.provider}:pair:${at}:${pair[0]?.id ?? ''}` }))
           : section.cards.map((card, at) => ({ card, key: `${section.provider}:card:${at}:${card.id}` }))),
       ];
     });
-  }, [only, found, covers]);
+  }, [only, found, covers, abreast]);
 
   const contentContainerStyle = useMemo(() => ({ paddingTop: head, paddingBottom: bottom }), [head, bottom]);
   const keyExtractor = useCallback(

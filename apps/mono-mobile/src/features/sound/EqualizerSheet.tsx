@@ -51,6 +51,7 @@ function EqualizerContent({
         <Connected
           choices={presetChoices}
           selected={sound.eqOn ? sound.eqPreset ?? '' : ''}
+          none={t(sound.eqOn ? 'eq_custom' : 'off')}
           onSelect={(id) => core.applyEqPreset(id)}
         />
       </ScrollView>

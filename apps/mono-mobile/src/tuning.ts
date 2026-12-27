@@ -56,7 +56,8 @@ export const tuning = {
   /** How far something gives way past its end at the most, as a part of the screen. */
   give: 0.4,
   /** Pages slide in from this part of the screen, fading for `fade` ms. */
-  page: { shift: 1 / 8, fade: 160 },
+  /** `under`: how far the page below lags behind while a finger pulls the one in front away. */
+  page: { shift: 1 / 8, fade: 160, under: 0.28 },
   /** Shapes that answer the finger: buttons, tabs, switches. */
   snap: { mass: 1, stiffness: 420, damping: 36 },
   /** Height of the mini player and of the tab bar below it. */

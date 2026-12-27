@@ -1,6 +1,6 @@
 import { Image, type ImageStyle } from 'expo-image';
 import { memo, useMemo, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 import Animated, { useAnimatedStyle, useSharedValue, withSpring, withTiming } from 'react-native-reanimated';
 import { formatUserError, t } from '../i18n';
 import { coverAt, openSignIn, openVerify } from '../native/module';
@@ -145,7 +145,7 @@ export function SectionTitle({ text }: { text: string }) {
   const theme = useTheme();
   return (
     <View style={styles.sectionTitle}>
-      <View style={{ width: 3.5, height: 16, borderRadius: 2, backgroundColor: theme.accent }} />
+      {Platform.OS !== 'ios' && <View style={{ width: 3.5, height: 16, borderRadius: 2, backgroundColor: theme.accent }} />}
       <Text style={{ color: theme.foreground, fontSize: 17, fontWeight: '700' }}>{text}</Text>
     </View>
   );
@@ -254,7 +254,7 @@ export function Verify({ status, retry }: { status: Status; retry: () => void })
 
 const styles = StyleSheet.create({
   center: { alignItems: 'center', justifyContent: 'center' },
-  sectionTitle: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 6 },
+  sectionTitle: { paddingLeft: Platform.OS === 'ios' ? 4 : 0, flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 6 },
   hint: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, gap: 4 },
   emptyState: { alignItems: 'center', justifyContent: 'center', paddingVertical: 48, paddingHorizontal: 32, gap: 8 },
   emptyBadge: { width: 56, height: 56, borderRadius: 28, alignItems: 'center', justifyContent: 'center', marginBottom: 4 },

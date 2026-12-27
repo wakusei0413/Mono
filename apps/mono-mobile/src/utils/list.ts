@@ -1,12 +1,12 @@
 import type { Card, Track } from '../types/core';
 
-/** Two covers side by side: one row of a wall of them, so that a list can change between rows and covers. */
+/** Covers side by side, two or on a tablet more: one row of a wall of them, so that a list can change between rows and covers. */
 export type Pair = { pair: Card[] };
 
-export const paired = (cards: Card[]): Pair[] => {
+export const paired = (cards: Card[], abreast = 2): Pair[] => {
   const out: Pair[] = [];
-  for (let at = 0; at < cards.length; at += 2) {
-    out.push({ pair: cards.slice(at, at + 2) });
+  for (let at = 0; at < cards.length; at += abreast) {
+    out.push({ pair: cards.slice(at, at + abreast) });
   }
   return out;
 };

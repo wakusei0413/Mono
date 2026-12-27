@@ -3,7 +3,7 @@
  * presents one thing at a time, so what is asked for while another one leaves waits for it.
  */
 import { BottomSheet, Button, Group, Host, Menu as SystemMenu, Rectangle, RNHostView, Section } from '@expo/ui/swift-ui';
-import { accessibilityLabel, contentShape, foregroundStyle, presentationDetents, presentationDragIndicator, shapes } from '@expo/ui/swift-ui/modifiers';
+import { accessibilityLabel, contentShape, foregroundStyle, presentationBackground, presentationDetents, presentationDragIndicator, shapes } from '@expo/ui/swift-ui/modifiers';
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActionSheetIOS, Alert, ScrollView, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type ViewStyle } from 'react-native';
 import { GestureHandlerRootView, useNativeGesture, type NativeGesture, type PanGesture } from 'react-native-gesture-handler';
@@ -102,7 +102,7 @@ export function Sheet({
   return (
     <Host style={styles.anchor} colorScheme={theme.dark ? 'dark' : 'light'}>
       <BottomSheet isPresented={shown} onIsPresentedChange={(on) => !on && close()} onDismiss={gone} fitToContents={!list}>
-        <Group modifiers={[...(list ? [presentationDetents(['medium', 'large'])] : []), presentationDragIndicator('visible')]}>
+        <Group modifiers={[...(list ? [presentationDetents(['medium', 'large'])] : []), presentationDragIndicator('visible'), presentationBackground(theme.elevated)]}>
           <RNHostView matchContents={list ? false : { vertical: true }}>
             <GestureHandlerRootView style={list ? { flex: 1 } : { flex: 0, maxHeight: window.height * 0.85 }}>
               <CloseContext.Provider value={close}>

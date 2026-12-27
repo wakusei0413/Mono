@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { Keyboard, StyleSheet, View } from 'react-native';
+import { Keyboard, Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
 import PagerView from 'react-native-pager-view';
 import Animated, {
   Extrapolation,
@@ -12,6 +12,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Connected, SearchField } from '../../components/Primitives';
+import { navOnTop } from '../../components/navPlace';
 import { useCollapse } from '../../components/TopBar';
 import { t } from '../../i18n';
 import { Level, useBack } from '../../store/backManager';
@@ -29,6 +30,8 @@ const TABS: { key: SearchTab; label: string }[] = [
   { key: 'ARTISTS', label: t('artists') },
 ];
 
+/** Apple's segments let through what is below them. */
+const SOLID = Platform.OS === 'ios';
 /** Height of the large title, which scrolls away from above the field. */
 const TITLE = 54;
 
@@ -149,11 +152,14 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
     [state, searchCache, keyword],
   );
 
+  // Beside the tabs at the top of a tablet the title has a place where it can stay.
+  const { width } = useWindowDimensions();
+  const stays = navOnTop(width);
   const rise = useAnimatedStyle(() => ({
-    transform: [{ translateY: -interpolate(y.get(), [0, TITLE], [0, TITLE], Extrapolation.CLAMP) }],
+    transform: [{ translateY: stays ? 0 : -interpolate(y.get(), [0, TITLE], [0, TITLE], Extrapolation.CLAMP) }],
   }));
   const gone = useAnimatedStyle(() => ({
-    opacity: interpolate(y.get(), [0, TITLE * 0.7], [1, 0], Extrapolation.CLAMP),
+    opacity: stays ? 1 : interpolate(y.get(), [0, TITLE * 0.7], [1, 0], Extrapolation.CLAMP),
   }));
 
   return (
@@ -204,7 +210,7 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
             top: 0,
             paddingTop: top,
             paddingBottom: 14,
-            experimental_backgroundImage: `linear-gradient(to bottom, ${theme.sheet} 0%, ${theme.sheet}f2 60%, ${theme.sheet}c0 86%, ${theme.sheet}00 100%)`,
+            experimental_backgroundImage: `linear-gradient(to bottom, ${theme.sheet} 0%, ${SOLID ? `${theme.sheet} 88%` : `${theme.sheet}f2 60%, ${theme.sheet}c0 86%`}, ${theme.sheet}00 100%)`,
           },
           rise,
         ]}
@@ -212,7 +218,7 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
         <Animated.Text style={[{ height: TITLE, color: theme.foreground, fontSize: 32, lineHeight: 40, fontWeight: '700', paddingHorizontal: 20, paddingTop: 14 }, gone]}>
           {t('search')}
         </Animated.Text>
-        <View style={{ flexDirection: 'row', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 4 }}>
+        <View style={[styles.middle, { flexDirection: 'row', paddingHorizontal: 16, paddingTop: 10, paddingBottom: 4 }]}>
           <SearchField
             value={query}
             onChange={handleQueryChange}
@@ -223,7 +229,7 @@ export const SearchScreen = memo(function SearchScreen({ bottom, front }: { bott
           />
         </View>
         {!suggesting && (
-          <View style={{ paddingTop: 10 }}>
+          <View style={[styles.middle, { paddingTop: 10 }]}>
             <Connected fill style={{ marginHorizontal: 16 }} choices={TABS} selected={tab} onSelect={tap} />
           </View>
         )}
@@ -265,3 +271,5 @@ function SuggestionsPage({
   const Scroll = useFollowed(header, true);
   return <SuggestionsList query={query} bottom={bottom} onPick={onPick} head={head} Scroll={Scroll} />;
 }
+
+const styles = StyleSheet.create({ middle: { width: '100%', maxWidth: 592, alignSelf: 'center' } });

@@ -16,6 +16,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
+import { navOnTop } from '../../components/navPlace';
 import { coverAt } from '../../native/module';
 import { Backdrop, Crystal } from '../../native/parts';
 import { Level, useBack } from '../../store/backManager';
@@ -25,7 +26,8 @@ import { useTheme } from '../../theme';
 import { LOCAL, type Player as PlayerState, type Track } from '../../types/core';
 import { spring, tuning } from '../../tuning';
 import { endOf, soft, under } from '../../utils/fluid';
-import { computeFlights, computePlayerLayout, MINI, MINI_COVER, MINI_RADIUS, MINI_SIDE, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
+import { computeFlights, computePlayerLayout, MINI_COVER, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
+import { Box } from './Box';
 import { LyricsPane } from './LyricsPane';
 import { EmptyMiniPlayer, GONE, MiniPlayer, MiniShadow } from './MiniPlayer';
 import { BoxGround } from './MiniGround';
@@ -54,7 +56,7 @@ export function PlayerOverlay({
     <>
       <StatusBar style={theme.dark ? 'light' : 'dark'} />
       {/* Not before the core has told what plays. */}
-      {player && !keyboardOpen && <EmptyMiniPlayer miniTop={computePlayerLayout(size, insets).miniTop} />}
+      {player && !keyboardOpen && <EmptyMiniPlayer {...computePlayerLayout(size, insets, navOnTop(size.width) ? 0 : tuning.nav)} />}
     </>
   );
 }
@@ -111,10 +113,10 @@ function LoadedPlayer({
   keyboardOpen: boolean;
   keyboardInset: number;
 }) {
-  const { width, height } = size;
+  const { width } = size;
   const theme = useTheme();
   const insets = useSafeAreaInsets();
-  const layout = useMemo(() => computePlayerLayout(size, insets), [size, insets]);
+  const layout = useMemo(() => computePlayerLayout(size, insets, navOnTop(size.width) ? 0 : tuning.nav), [size, insets]);
   /** 0 is the mini player, 1 the full page. */
   const open = useSharedValue(0);
   /** 0 is the cover, 1 the lyrics. */
@@ -332,33 +334,6 @@ function LoadedPlayer({
     opacity: mix(open.get(), page.get(), drawn.get()),
     transform: [{ translateY: raised(layout.cover, open.get(), page.get()) }, ...place(layout, stage, open.get(), page.get())],
   }));
-  // The box grows on all sides without a new layout in every frame: two views as large as the screen, of
-  // which the outer one cuts off what is above the box and the inner one what is below. Being narrower is
-  // a scale. What they hold is moved back, and so stands still. Every corner is round and equally so, also
-  // those out of sight: only then the GPU cuts them out without a mask of the whole screen.
-  const upper = useAnimatedStyle(() => {
-    const at = open.get();
-    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
-    return {
-      borderRadius: at < 1 ? (MINI_RADIUS + (tuning.box.corner - MINI_RADIUS) * at) / scale : 0,
-      transform: [{ translateY: (1 - at) * miniTop }, { scale }],
-    };
-  });
-  const lower = useAnimatedStyle(() => {
-    const at = open.get();
-    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
-    return {
-      borderRadius: at < 1 ? (MINI_RADIUS + (tuning.box.corner - MINI_RADIUS) * at) / scale : 0,
-      transform: [{ translateY: (MINI + (height - MINI) * at) / scale - height }],
-    };
-  });
-  const still = useAnimatedStyle(() => {
-    const at = open.get();
-    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
-    return {
-      transform: [{ translateY: height - (MINI + (height - MINI) * at + (1 - at) * miniTop) / scale }, { scale: 1 / scale }],
-    };
-  });
   const shadow = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), [0, 0.06], [1, 0], Extrapolation.CLAMP) }));
   const dark = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), tuning.box.dark, [0, 1], Extrapolation.CLAMP) }));
   const shade = useAnimatedStyle(() => ({ opacity: open.get() * 0.7 }));
@@ -403,16 +378,14 @@ function LoadedPlayer({
   return (
     <>
       <StatusBar style={(target === 1 && !settingsOpen) || theme.dark ? 'light' : 'dark'} />
-      {!keyboardOpen && <MiniShadow miniTop={miniTop} style={shadow} />}
+      {!keyboardOpen && <MiniShadow miniTop={miniTop} side={layout.side} style={shadow} />}
       <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: '#000' }, shade]} />
       <GestureDetector gesture={swipe}>
         {/* With the keyboard the mini player is gone, and what this holds of it. */}
         <View style={[StyleSheet.absoluteFill, keyboardOpen && target === 0 && { opacity: 0 }]} pointerEvents={reach}>
           <GestureDetector gesture={down}>
             <View style={StyleSheet.absoluteFill} pointerEvents={reach}>
-              <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.clip, styles.top, upper]}>
-                <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.clip, styles.top, lower]}>
-                  <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.top, still]}>
+              <Box open={open} size={size} layout={layout}>
                     <BoxGround />
                     <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: '#1c1d21' }, dark]}>
                       <Backdrop style={StyleSheet.absoluteFill} url={track.coverUrl} active={activeNow && motion} />
@@ -480,9 +453,7 @@ function LoadedPlayer({
                         onCover={showCover}
                       />
                     </Animated.View>
-                  </Animated.View>
-                </Animated.View>
-              </Animated.View>
+              </Box>
             </View>
           </GestureDetector>
         </View>
@@ -495,6 +466,7 @@ function LoadedPlayer({
             player={player}
             track={track}
             miniTop={miniTop}
+            side={layout.side}
             width={width}
             visible={!visible && !keyboardOpen}
             gesture={up}
@@ -510,7 +482,5 @@ function LoadedPlayer({
 }
 
 const styles = StyleSheet.create({
-  clip: { overflow: 'hidden' },
-  top: { transformOrigin: 'center top' },
   flight: { position: 'absolute', left: 0, top: 0 },
 });

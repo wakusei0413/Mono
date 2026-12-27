@@ -19,7 +19,7 @@ import { chooseSleep, qualityName, showSound, sleepLabel, speedLabel } from '../
 import { showTrackMenu } from '../tracks';
 import { ChapterBadge } from './ChaptersSheet';
 import { Fly, type Opening } from './Flight';
-import { BUTTONS, HEADER, META, MINI_AT, NAMES, SEEK, type Flight } from './layout';
+import { BUTTONS, HEADER, META, MINI_AT, MINI_SIDE, MINI_WIDE, NAMES, SEEK, type Flight } from './layout';
 import { showQueue } from './QueueSheet';
 
 export const PlayerCoverPane = memo(function PlayerCoverPane({
@@ -232,7 +232,7 @@ function Meta({
 function Was({ text, color, style, from }: { text: string; color: string; style: TextStyle; from: Flight }) {
   const { width } = useWindowDimensions();
   return (
-    <Text numberOfLines={1} style={[style, { color, width: (width - MINI_AT.names - MINI_AT.namesEnd) / from.scale }]}>
+    <Text numberOfLines={1} style={[style, { color, width: (Math.min(width, MINI_WIDE + 2 * MINI_SIDE) - MINI_AT.names - MINI_AT.namesEnd) / from.scale }]}>
       {text}
     </Text>
   );

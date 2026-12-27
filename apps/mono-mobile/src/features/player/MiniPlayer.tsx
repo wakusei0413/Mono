@@ -20,7 +20,7 @@ import type { Player, Track } from '../../types/core';
 import { spring, tuning } from '../../tuning';
 import { rubber } from '../../utils/fluid';
 import { isActive, positionOf, progressStep } from '../../utils/playback';
-import { MINI, MINI_COVER, MINI_RADIUS, MINI_SIDE, NAMES } from './layout';
+import { MINI, MINI_COVER, MINI_RADIUS, NAMES } from './layout';
 import { MiniGlass, miniLook, miniRing } from './MiniGround';
 
 /** So far the finger goes to change the song, and so far away its name is gone. */
@@ -30,7 +30,7 @@ export const GONE = 90;
 const SAME_AFTER = 320;
 
 /** What is around the box while it is closed: its shadow, and its edge as a ring outside of it. */
-export function MiniShadow({ miniTop, style }: { miniTop: number; style: AnimatedStyle<{ opacity: number }> }) {
+export function MiniShadow({ miniTop, side, style }: { miniTop: number; side: number; style: AnimatedStyle<{ opacity: number }> }) {
   const theme = useTheme();
   return (
     <Animated.View
@@ -38,7 +38,7 @@ export function MiniShadow({ miniTop, style }: { miniTop: number; style: Animate
       style={[
         styles.mini,
         styles.bare,
-        { top: miniTop },
+        { top: miniTop, left: side, right: side },
         miniRing(theme),
         style,
       ]}
@@ -49,10 +49,10 @@ export function MiniShadow({ miniTop, style }: { miniTop: number; style: Animate
 }
 
 /** Keeps the place of the mini player while there is no song, as on the desktop. */
-export function EmptyMiniPlayer({ miniTop }: { miniTop: number }) {
+export function EmptyMiniPlayer({ miniTop, side }: { miniTop: number; side: number }) {
   const theme = useTheme();
   return (
-    <View accessible accessibilityLabel={`${t('nothing_playing')}, ${t('choose_track')}`} style={[styles.mini, styles.row, miniLook(theme), { top: miniTop }]}>
+    <View accessible accessibilityLabel={`${t('nothing_playing')}, ${t('choose_track')}`} style={[styles.mini, styles.row, miniLook(theme), { top: miniTop, left: side, right: side }]}>
       <MiniGlass />
       <View style={[styles.empty, { backgroundColor: `${theme.foreground}14` }]}>
         <Icon name="disc_3" size={21} color={theme.muted} />
@@ -77,6 +77,7 @@ export const MiniPlayer = memo(function MiniPlayer({
   player,
   track,
   miniTop,
+  side,
   width,
   visible,
   gesture,
@@ -88,6 +89,7 @@ export const MiniPlayer = memo(function MiniPlayer({
   player: Player;
   track: Track;
   miniTop: number;
+  side: number;
   width: number;
   visible: boolean;
   gesture: PanGesture;
@@ -110,9 +112,9 @@ export const MiniPlayer = memo(function MiniPlayer({
   const arrive = useCallback(() => {
     clearTimeout(timer.current);
     if (due.current === 0) return;
-    const side = due.current * GONE;
+    const start = due.current * GONE;
     due.current = 0;
-    shiftX.set(withSequence(withTiming(side, { duration: 0 }), withSpring(0, spring())));
+    shiftX.set(withSequence(withTiming(start, { duration: 0 }), withSpring(0, spring())));
   }, [shiftX]);
 
   const skipTrack = useCallback(
@@ -151,13 +153,13 @@ export const MiniPlayer = memo(function MiniPlayer({
     },
     onDeactivate: (e) => {
       'worklet';
-      const side = Math.sign(hand.get());
+      const way = Math.sign(hand.get());
       // A flick back takes it back.
-      const go = Math.abs(e.velocityX) > tuning.flick ? Math.sign(e.velocityX) === side : armed.get();
-      if (!go || side === 0) return;
+      const go = Math.abs(e.velocityX) > tuning.flick ? Math.sign(e.velocityX) === way : armed.get();
+      if (!go || way === 0) return;
       sent.set(true);
-      shiftX.set(withSpring(side * GONE, spring(e.velocityX)));
-      scheduleOnRN(skipTrack, side < 0 ? 1 : -1);
+      shiftX.set(withSpring(way * GONE, spring(e.velocityX)));
+      scheduleOnRN(skipTrack, way < 0 ? 1 : -1);
     },
     onFinalize: () => {
       'worklet';
@@ -171,7 +173,7 @@ export const MiniPlayer = memo(function MiniPlayer({
   return (
     <GestureDetector gesture={combined}>
       {/* Around the button: its corners cut off the ripple as well. */}
-      <View style={[styles.mini, styles.bare, { top: miniTop }]}>
+      <View style={[styles.mini, styles.bare, { top: miniTop, left: side, right: side }]}>
         <Animated.View pointerEvents={pressable ? 'auto' : 'none'} style={[styles.inside, buttonsStyle]}>
           <Pressable onPress={onOpen} android_ripple={theme.ripple} accessibilityLabel={t('open_player')} style={styles.row}>
             <View style={styles.names} />
@@ -179,7 +181,7 @@ export const MiniPlayer = memo(function MiniPlayer({
               <PlayButton bare active={isActive(player)} size={41} icon={21} color={theme.foreground} background={`${theme.foreground}14`} />
               <IconButton name="next" label={t('next')} onPress={() => core.next()} color={theme.foreground} />
             </View>
-            <MiniProgress player={player} width={width - 16} color={theme.accent} visible={visible} />
+            <MiniProgress player={player} width={width - 2 * side} color={theme.accent} visible={visible} />
           </Pressable>
         </Animated.View>
       </View>
@@ -214,8 +216,6 @@ function MiniProgress({ player, width, color, visible }: { player: Player; width
 const styles = StyleSheet.create({
   mini: {
     position: 'absolute',
-    left: MINI_SIDE,
-    right: MINI_SIDE,
     height: MINI,
     borderRadius: MINI_RADIUS,
     borderWidth: StyleSheet.hairlineWidth,

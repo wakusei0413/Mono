@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useMemo, useRef, type ReactNode } from 'react';
+import { forwardRef, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
 import {
   StyleSheet,
   useWindowDimensions,
@@ -17,10 +17,12 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { t } from '../i18n';
+import { Front } from '../hooks/useFront';
 import { nav } from '../store/navStore';
 import { useTheme } from '../theme';
 import { Actions } from './controls';
 import { Floating } from './Floating';
+import { navOnTop } from './navPlace';
 
 /** Height of the bar below the status bar. */
 export const BAR = 64;
@@ -35,18 +37,22 @@ const SIZE = 19;
 /** Room of the back button and of two buttons on the right, gaps included. */
 const BEFORE = 76;
 const AFTER = 126;
+/** Width of the tabs where they stand in the middle of this bar. */
+export const TABS_WIDTH = 380;
 /** Extra room above a large title beside a back button, so that it can step aside before it passes it. */
 const ASIDE = 40;
 
 /** Where a title rests in its page; `top` counts from below the status bar. */
 type Rest = { left: number; top: number; width?: number; size: number; line: number };
+/** Where the title rests that is not in the middle of its page. */
+export type TitlePlace = { left: number; size: number; line: number };
 
 /**
  * There is no bar: buttons and the title float over the content, which fades out towards the edge of
  * the screen like over the edge of a curved one. Buttons stand in circles of their own. A page with a title has one of it, which travels from its place
  * in the page into the bar with the finger, on the UI thread: never a second one that takes over.
  * - `large`: the title a page starts with;
- * - `under`: the centered title below a picture that high, and the bar is clear until that has gone.
+ * - `under`: the title that far below the bar, centered or in its `place`, and the bar is clear until that has gone.
  */
 export function TopBar({
   title,
@@ -56,6 +62,8 @@ export function TopBar({
   large,
   leading,
   under,
+  place,
+  margin = 0,
   width: textWidth = 0,
   children,
 }: {
@@ -69,6 +77,9 @@ export function TopBar({
   /** Before the large title, and it goes along. */
   leading?: ReactNode;
   under?: number;
+  place?: TitlePlace;
+  /** What stays free beside the page. */
+  margin?: number;
   /** Of the text of an `under` title, as the page measured it. */
   width?: number;
   children?: ReactNode;
@@ -83,10 +94,14 @@ export function TopBar({
     opacity: under === undefined ? 1 : interpolate(scrolled.get(), [under - BAR, under], [0, 1], Extrapolation.CLAMP),
   }));
 
+  // With the tabs in the middle, a title has only what is left of them.
+  const tabs = navOnTop(screen);
+  const room = tabs ? (screen - TABS_WIDTH) / 2 - BEFORE : screen - BEFORE - AFTER;
+
   const rest: Rest | null = large
-    ? { left: 20, top: BAR + 2 + (back ? ASIDE : 0), size: 32, line: 40 }
+    ? { left: 20 + margin, top: BAR + 2 + (back ? ASIDE : 0), size: 32, line: 40 }
     : under !== undefined && textWidth > 0
-      ? { left: (screen - textWidth) / 2, top: BAR + under, width: textWidth + 2, size: 21, line: 27 }
+      ? { left: (screen - textWidth) / 2, size: 21, line: 27, ...place, top: BAR + under, width: textWidth + 2 }
       : null;
 
   // Fallback header title before `under` text measurement arrives so users never see an empty bar when scrolled.
@@ -111,7 +126,7 @@ export function TopBar({
       {/* A finger beside the buttons scrolls what is below. */}
       <View pointerEvents="box-none" style={[styles.row, { marginTop: top }]}>
         {back && <Actions items={[{ icon: 'arrow_left', label: t('back') }]} onPress={onBack} />}
-        <View pointerEvents="none" style={{ flex: 1 }}>
+        <View pointerEvents="none" style={[{ flex: 1 }, tabs && { maxWidth: room }]}>
           {!large && under === undefined && (
             <Animated.Text numberOfLines={1} style={[styles.title, { color: theme.foreground }]}>
               {title}
@@ -123,6 +138,7 @@ export function TopBar({
             </Animated.Text>
           )}
         </View>
+        {tabs && <View pointerEvents="none" style={{ flex: 1 }} />}
         {children}
       </View>
       {rest && (
@@ -133,7 +149,8 @@ export function TopBar({
           back={back}
           y={scrolled}
           status={top}
-          room={screen - BEFORE - AFTER}
+          room={room}
+          aside={tabs}
         />
       )}
     </View>
@@ -148,6 +165,7 @@ function Traveller({
   y,
   status,
   room,
+  aside: atSide,
 }: {
   title: string;
   leading?: ReactNode;
@@ -156,6 +174,8 @@ function Traveller({
   y: SharedValue<number>;
   status: number;
   room: number;
+  /** It has no place in the middle. */
+  aside: boolean;
 }) {
   const theme = useTheme();
   const { left, top, width, size, line } = rest;
@@ -171,7 +191,7 @@ function Traveller({
   // A title in the middle stays there, unless it is so long that the buttons push it aside.
   const wide = endWidth === undefined ? 0 : endWidth * scale;
   const endLeft =
-    width === undefined ? (back ? BEFORE + 12 : 32) : Math.max(BEFORE + 12, Math.min((screen - wide) / 2, BEFORE + room - 12 - wide));
+    width === undefined || atSide ? (back ? BEFORE + 12 : 32) : Math.max(BEFORE + 12, Math.min((screen - wide) / 2, BEFORE + room - 12 - wide));
   // In the title's own size, which shrinks on the way.
   const height = CAPSULE / scale;
   const side = 16 / scale;
@@ -242,6 +262,7 @@ export function useCollapse(large?: 'tab' | 'page') {
       ref,
     ) {
       const own = useAnimatedRef<Animated.ScrollView>();
+      const front = useContext(Front);
       useScrollOffset(own, y);
       const both = useCallback(
         (node: ScrollViewInstance | null) => {
@@ -262,6 +283,7 @@ export function useCollapse(large?: 'tab' | 'page') {
       };
       return (
         <Animated.ScrollView
+          scrollsToTop={front}
           {...props}
           ref={both as never}
           onScrollBeginDrag={(e) => {
