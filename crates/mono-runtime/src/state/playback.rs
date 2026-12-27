@@ -1166,7 +1166,9 @@ impl AppState {
             .filter(|pid| *pid != track.key.provider)
             .filter_map(|pid| {
                 let a = self.accounts.get(&pid)?;
-                (a.user.is_some() && !a.expired).then(|| (pid, a.provider.clone()))
+                let ready =
+                    (a.user.is_some() && !a.expired) || !a.provider.capabilities().requires_login;
+                ready.then(|| (pid, a.provider.clone()))
             })
             .collect();
         if candidates.is_empty() {

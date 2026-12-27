@@ -1,0 +1,7 @@
+[lxmusic]
+no_stream = "LX Music found no playable stream for this track"
+daily_title = "Daily Mix"
+daily_subtitle = "Randomized picks from LX Music"
+home_random_tracks = "Discover Tracks"
+home_charts = "Popular Charts"
+chart_update_daily = "Updated daily"
