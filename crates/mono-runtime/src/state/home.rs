@@ -119,6 +119,15 @@ impl AppState {
             .map(|(id, _)| id)
             .filter(has_home)
             .collect();
+        for (&id, account) in &self.accounts {
+            if id != ProviderId::LOCAL
+                && !platforms.contains(&id)
+                && !account.provider.capabilities().requires_login
+                && has_home(&id)
+            {
+                platforms.push(id);
+            }
+        }
         if platforms.is_empty() {
             platforms.extend(Some(self.primary()).filter(has_home));
         }

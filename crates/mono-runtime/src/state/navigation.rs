@@ -19,6 +19,14 @@ impl AppState {
     fn feed_platforms(&self) -> Vec<(ProviderId, &Account)> {
         let primary = self.primary();
         let mut platforms = self.signed_in();
+        for (&pid, account) in &self.accounts {
+            if pid != ProviderId::LOCAL
+                && !account.provider.capabilities().requires_login
+                && !platforms.iter().any(|(id, _)| *id == pid)
+            {
+                platforms.push((pid, account));
+            }
+        }
         platforms.sort_by_key(|(pid, _)| *pid != primary);
         if let Some(local) = self.account(ProviderId::LOCAL) {
             platforms.push((ProviderId::LOCAL, local));
