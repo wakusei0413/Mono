@@ -18,8 +18,9 @@ import Animated, {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { t } from '../i18n';
 import { nav } from '../store/navStore';
-import { LIFT, useTheme } from '../theme';
+import { useTheme } from '../theme';
 import { Actions } from './controls';
+import { Floating } from './Floating';
 
 /** Height of the bar below the status bar. */
 export const BAR = 64;
@@ -201,13 +202,12 @@ function Traveller({
             right: -side,
             top: (line - height) / 2,
             height,
-            borderRadius: height / 2,
-            backgroundColor: theme.raised,
-            boxShadow: LIFT,
           },
           capsule,
         ]}
-      />
+      >
+        <Floating radius={height / 2} />
+      </Animated.View>
       {leading}
       <Animated.Text numberOfLines={1} style={{ flexShrink: 1, color: theme.foreground, fontSize: size, lineHeight: line, fontWeight: '700' }}>
         {title}

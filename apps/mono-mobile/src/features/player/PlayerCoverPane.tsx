@@ -60,10 +60,10 @@ export const PlayerCoverPane = memo(function PlayerCoverPane({
   return (
     <>
       <Fly opening={opening} from={flights.header} style={[styles.header, { top: insetTop }]}>
-        <IconButton name="chevron_down" label={t('collapse')} onPress={onCollapse} icon={23} color="#fff" />
+        <IconButton glass name="chevron_down" label={t('collapse')} onPress={onCollapse} icon={23} color="#fff" />
         <View style={{ flex: 1 }} />
         <SleepIndicator />
-        <IconButton name="ellipsis_vertical" label={t('more')} onPress={() => showTrackMenu(track)} icon={19} color="#fff" />
+        <IconButton glass name="ellipsis_vertical" label={t('more')} onPress={() => showTrackMenu(track)} icon={19} color="#fff" />
       </Fly>
       <Meta
         opening={opening}

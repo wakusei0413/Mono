@@ -27,7 +27,8 @@ import { spring, tuning } from '../../tuning';
 import { endOf, soft, under } from '../../utils/fluid';
 import { computeFlights, computePlayerLayout, MINI, MINI_COVER, MINI_RADIUS, MINI_SIDE, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
 import { LyricsPane } from './LyricsPane';
-import { EmptyMiniPlayer, GONE, groundOf, MiniPlayer, MiniShadow } from './MiniPlayer';
+import { EmptyMiniPlayer, GONE, MiniPlayer, MiniShadow } from './MiniPlayer';
+import { BoxGround } from './MiniGround';
 import { PlayerCoverPane } from './PlayerCoverPane';
 
 const FlyingCrystal = Animated.createAnimatedComponent(Crystal);
@@ -412,8 +413,7 @@ function LoadedPlayer({
               <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.clip, styles.top, upper]}>
                 <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.clip, styles.top, lower]}>
                   <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.top, still]}>
-                    {/* Never see-through: it is the box of the mini player as well. */}
-                    <View style={[StyleSheet.absoluteFill, { backgroundColor: groundOf(theme) }]} />
+                    <BoxGround />
                     <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: '#1c1d21' }, dark]}>
                       <Backdrop style={StyleSheet.absoluteFill} url={track.coverUrl} active={activeNow && motion} />
                     </Animated.View>

@@ -15,12 +15,13 @@ import { Icon, IconButton, PlayButton } from '../../components/Primitives';
 import { t } from '../../i18n';
 import { feel } from '../../native/haptics';
 import { core } from '../../store/coreStore';
-import { useTheme, type Theme } from '../../theme';
+import { useTheme } from '../../theme';
 import type { Player, Track } from '../../types/core';
 import { spring, tuning } from '../../tuning';
 import { rubber } from '../../utils/fluid';
 import { isActive, positionOf, progressStep } from '../../utils/playback';
 import { MINI, MINI_COVER, MINI_RADIUS, MINI_SIDE, NAMES } from './layout';
+import { MiniGlass, miniLook, miniRing } from './MiniGround';
 
 /** So far the finger goes to change the song, and so far away its name is gone. */
 const SKIP = 56;
@@ -28,29 +29,22 @@ export const GONE = 90;
 /** A song that has not changed by then comes back (ms). */
 const SAME_AFTER = 320;
 
-/** Its ground, from which the player opens. */
-export const groundOf = (theme: Theme) => (theme.dark ? theme.surface : theme.canvas);
-
-const look = (theme: Theme) => ({
-  backgroundColor: groundOf(theme),
-  borderColor: theme.hairline,
-  boxShadow: '0 4px 18px rgba(0,0,0,0.14)',
-});
-
 /** What is around the box while it is closed: its shadow, and its edge as a ring outside of it. */
 export function MiniShadow({ miniTop, style }: { miniTop: number; style: AnimatedStyle<{ opacity: number }> }) {
   const theme = useTheme();
-  const { hairlineWidth } = StyleSheet;
   return (
     <Animated.View
       pointerEvents="none"
       style={[
         styles.mini,
         styles.bare,
-        { top: miniTop, boxShadow: `0 0 0 ${hairlineWidth}px ${theme.hairline}, 0 4px 18px rgba(0,0,0,0.14)` },
+        { top: miniTop },
+        miniRing(theme),
         style,
       ]}
-    />
+    >
+      <MiniGlass />
+    </Animated.View>
   );
 }
 
@@ -58,7 +52,8 @@ export function MiniShadow({ miniTop, style }: { miniTop: number; style: Animate
 export function EmptyMiniPlayer({ miniTop }: { miniTop: number }) {
   const theme = useTheme();
   return (
-    <View accessible accessibilityLabel={`${t('nothing_playing')}, ${t('choose_track')}`} style={[styles.mini, styles.row, look(theme), { top: miniTop }]}>
+    <View accessible accessibilityLabel={`${t('nothing_playing')}, ${t('choose_track')}`} style={[styles.mini, styles.row, miniLook(theme), { top: miniTop }]}>
+      <MiniGlass />
       <View style={[styles.empty, { backgroundColor: `${theme.foreground}14` }]}>
         <Icon name="disc_3" size={21} color={theme.muted} />
       </View>
@@ -181,7 +176,7 @@ export const MiniPlayer = memo(function MiniPlayer({
           <Pressable onPress={onOpen} android_ripple={theme.ripple} accessibilityLabel={t('open_player')} style={styles.row}>
             <View style={styles.names} />
             <View style={styles.buttons}>
-              <PlayButton active={isActive(player)} size={41} icon={21} color={theme.foreground} background={`${theme.foreground}14`} />
+              <PlayButton bare active={isActive(player)} size={41} icon={21} color={theme.foreground} background={`${theme.foreground}14`} />
               <IconButton name="next" label={t('next')} onPress={() => core.next()} color={theme.foreground} />
             </View>
             <MiniProgress player={player} width={width - 16} color={theme.accent} visible={visible} />

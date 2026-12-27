@@ -1,15 +1,14 @@
 import { useShallow } from 'zustand/react/shallow';
+import { Floating } from '../../components/Floating';
 import { Menu } from '../../components/Sheet';
 import { brandIcon, Cover, Press, TextButton } from '../../components/Primitives';
 import { t } from '../../i18n';
 import { useCoreStore, useSource } from '../../store/coreStore';
 import { nav } from '../../store/navStore';
-import { LIFT, useTheme } from '../../theme';
 import { showPlatforms } from './AccountSheets';
 
 /** "Sign in", or the avatar with a small account menu. */
 export function AccountButton() {
-  const theme = useTheme();
   const source = useSource();
   const signedIn = useCoreStore(
     useShallow((s) => s.accounts?.filter(({ user, expired }) => user && !expired) ?? []),
@@ -31,8 +30,9 @@ export function AccountButton() {
         <Press
           onPress={open}
           label={t('account')}
-          style={{ width: 48, height: 48, borderRadius: 24, backgroundColor: theme.raised, boxShadow: LIFT }}
+          style={{ width: 48, height: 48, borderRadius: 24 }}
         >
+          <Floating radius={24} />
           <Cover url={user.avatarUrl} size={32} radius={16} />
         </Press>
       )}

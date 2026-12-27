@@ -73,7 +73,8 @@ export function Segment({ onPress, tint: over, children }: { onPress?: () => voi
   );
 }
 
-export function PlayButton({ active, size, icon, color, background }: { active: boolean; size: number; icon: number; color: string; background: string }) {
+/** `bare`: on something that is of glass itself. */
+export function PlayButton({ active, bare, size, icon, color, background }: { active: boolean; bare?: boolean; size: number; icon: number; color: string; background: string }) {
   return (
     <Host style={{ width: size, height: size }} colorScheme={useScheme()}>
       <Button
@@ -87,7 +88,7 @@ export function PlayButton({ active, size, icon, color, background }: { active: 
           modifiers={[
             frame({ width: size, height: size }),
             contentShape(shapes.circle()),
-            glassEffect({ glass: { variant: 'regular', interactive: true, tint: background }, shape: 'circle' }),
+            ...(bare ? [] : [glassEffect({ glass: { variant: 'regular', interactive: true, tint: background }, shape: 'circle' })]),
           ]}
         />
       </Button>

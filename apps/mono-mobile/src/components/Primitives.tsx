@@ -12,6 +12,7 @@ import { Icon, type IconName } from './Icon';
 
 export * from './controls';
 export * from './Icon';
+export { IconButton } from './IconButton';
 export { SearchField } from './SearchField';
 export { Marquee } from './Marquee';
 
@@ -53,31 +54,6 @@ export function Press({
     >
       <Animated.View style={[styles.center, style, motion]}>{children}</Animated.View>
     </Pressable>
-  );
-}
-
-export function IconButton({
-  name,
-  label,
-  onPress,
-  size = 48,
-  icon = 20,
-  color,
-  style,
-}: {
-  name: IconName;
-  label: string;
-  onPress: () => void;
-  size?: number;
-  icon?: number;
-  color?: string;
-  style?: StyleProp<ViewStyle>;
-}) {
-  const theme = useTheme();
-  return (
-    <Press onPress={onPress} label={label} style={[{ width: size, height: size, borderRadius: size / 2 }, style]}>
-      <Icon name={name} size={icon} color={color ?? theme.foreground} />
-    </Press>
   );
 }
 
