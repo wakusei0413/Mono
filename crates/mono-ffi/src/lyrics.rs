@@ -10,8 +10,11 @@ use mono_runtime::lyrics_engine::{
     eval_edge_fade, eval_lyric_line_render_blur, eval_lyrics_reveal_params,
 };
 
-/// Lyrics of the current track, bound by the stage when it draws.
-pub(crate) static CURRENT: Mutex<Option<Arc<PreparedLyrics>>> = Mutex::new(None);
+/// The current track and its lyrics, bound by the stage when it draws.
+pub(crate) static CURRENT: Mutex<Option<(String, Arc<PreparedLyrics>)>> = Mutex::new(None);
+
+/// How far the blur of a line reaches beyond it.
+const LINE_HALO_DP: f32 = 32.0;
 
 /// Floats per line in a frame, in the order of [`LineFrame`].
 const LINE_FLOATS: usize = 10;
@@ -37,7 +40,6 @@ pub(crate) struct Stage {
     lyrics: Option<Arc<PreparedLyrics>>,
     animator: LyricsAnimator,
     reveal: f32,
-    viewport: f32,
     /// Lines change places at once.
     pub reduce_motion: bool,
 }
@@ -50,25 +52,15 @@ impl Default for Stage {
             lyrics: None,
             animator,
             reveal: 0.0,
-            viewport: 0.0,
             reduce_motion: false,
         }
     }
 }
 
 impl Stage {
-    /// The finger moved the lines down by `dy` dp. Neither the first nor the
-    /// last line can leave the place of the sung one.
+    /// The finger moved the lines down by `dy` dp.
     pub fn scroll(&mut self, dy: f32) {
-        let animator = &mut self.animator;
-        animator.on_user_wheel(dy, false);
-        let rest = animator.stack.anchor_y(self.viewport);
-        if let [first, .., last] = animator.line_states.as_slice() {
-            let top = (first.y_spring.target - rest).min(0.0);
-            let bottom = (last.y_spring.target - rest).max(0.0);
-            animator.user_scroll_offset = animator.user_scroll_offset.clamp(top, bottom);
-            animator.user_scroll_target = animator.user_scroll_offset;
-        }
+        self.animator.on_user_wheel(dy, false);
     }
 
     pub fn press(&mut self, line: Option<usize>) {
@@ -92,21 +84,20 @@ impl Stage {
         heights: &[f32],
         out: &mut Vec<f32>,
     ) -> Option<bool> {
-        let lyrics = CURRENT.lock().unwrap().clone()?;
+        let (track, lyrics) = CURRENT.lock().unwrap().clone()?;
         if lyrics.lines.len() != heights.len() || lyrics.lines.is_empty() {
             return None;
         }
-        if !self
+        if self
             .lyrics
             .as_ref()
-            .is_some_and(|bound| Arc::ptr_eq(bound, &lyrics))
+            .is_none_or(|bound| bound.content_hash != lyrics.content_hash)
         {
             self.reveal = 0.0;
         }
-        self.viewport = viewport;
         let reduce_motion = self.reduce_motion;
         let animator = &mut self.animator;
-        animator.bind("track", &lyrics);
+        animator.bind(&track, &lyrics);
         for (state, height) in animator.line_states.iter_mut().zip(heights) {
             state.measured_height = *height;
         }
@@ -119,7 +110,7 @@ impl Stage {
 
         let (_, reveal_blur, reveal_alpha, reveal_dy) =
             eval_lyrics_reveal_params(self.reveal, reduce_motion);
-        let scrolling = animator.is_user_scrolling();
+        let scrolling = animator.is_user_scrolling() || !lyrics.synced;
         let scroll = animator.user_scroll_offset;
         let sweep_at = position_sec + SWEEP_HEADSTART_SEC;
 
@@ -132,18 +123,11 @@ impl Stage {
                 Some(i) => states[i].y_spring.value + states[i].measured_height + 16.0,
             };
         out.push(dots_y + 18.0);
-        let dots_fade = eval_edge_fade(
-            dots_y + 14.0,
-            0.0,
-            viewport,
-            LYRIC_TOP_FADE_DIP,
-            LYRIC_BOT_FADE_DIP,
-        );
         for dot in 0..3 {
             let t = (interlude.progress * 3.0 - dot as f32).clamp(0.0, 1.0);
             let fill = t * t * (3.0 - 2.0 * t);
             out.push(if interlude.visible {
-                (0.30 + 0.62 * fill) * interlude.scale_alpha * reveal_alpha * dots_fade
+                (0.30 + 0.62 * fill) * interlude.scale_alpha * reveal_alpha
             } else {
                 0.0
             });
@@ -160,17 +144,20 @@ impl Stage {
         for (i, (line, state)) in lyrics.lines.iter().zip(states).enumerate() {
             let y = state.y_spring.value - scroll + reveal_dy;
             let height = state.measured_height;
+            // The painter fades the edges of the screen itself: a line of several
+            // rows would be cut off if it had one opacity.
+            if y + height < -LINE_HALO_DP || y > viewport + LINE_HALO_DP {
+                out.extend([0.0; LINE_FLOATS]);
+                continue;
+            }
+            // Of the part closest to the middle, which is the easiest to see.
             let fade = eval_edge_fade(
-                y + height * 0.5,
+                (viewport * 0.5).clamp(y, y + height.max(0.0)),
                 0.0,
                 viewport,
                 LYRIC_TOP_FADE_DIP + 12.0,
                 LYRIC_BOT_FADE_DIP + 12.0,
             );
-            if y + height < -96.0 || y > viewport + 96.0 || fade <= 0.01 {
-                out.extend([0.0; LINE_FLOATS]);
-                continue;
-            }
             let active = state.active_blend.value.clamp(0.0, 1.0);
             let previewed = i == preview && preview_alpha > 0.0;
             let background_live =
@@ -206,7 +193,7 @@ impl Stage {
             if previewed {
                 rest = f32::max(rest, preview_alpha);
             }
-            let blend = |from: f32, to: f32| (from + (to - from) * active) * reveal_alpha * fade;
+            let blend = |from: f32, to: f32| (from + (to - from) * active) * reveal_alpha;
             let words = sharp && (line.has_word_sync || !line.bg_units.is_empty());
             let frame = LineFrame {
                 mode: if words { 2.0 } else { 1.0 },
@@ -218,7 +205,7 @@ impl Stage {
                 detail: blend(rest * 0.88, 0.98),
                 background_sung: blend(rest * 0.74, 0.78),
                 background_upcoming: blend(rest * 0.74, 0.26),
-                clickable: f32::from(fade >= LYRIC_HIT_MIN_EDGE_FADE),
+                clickable: f32::from(lyrics.synced && fade >= LYRIC_HIT_MIN_EDGE_FADE),
             };
             out.extend([
                 frame.mode,
@@ -238,7 +225,8 @@ impl Stage {
             let words = line.units.iter().chain(&line.bg_units);
             out.extend(words.map(|unit| unit.sweep_progress(at)));
         }
-        let moving = self.reveal < 1.0 || animator.has_animating_springs() || scrolling;
+        let moving =
+            self.reveal < 1.0 || animator.has_animating_springs() || animator.is_user_scrolling();
         self.lyrics = Some(lyrics);
         Some(moving)
     }
@@ -259,7 +247,7 @@ mod tests {
         let prepared = Arc::new(PreparedLyrics::from_core(&lyrics));
         let words = prepared.lines[0].units.len();
         assert!(words >= 2);
-        *CURRENT.lock().unwrap() = Some(prepared);
+        *CURRENT.lock().unwrap() = Some(("t".into(), prepared));
         let mut stage = Stage::default();
         let mut out = Vec::new();
         assert!(stage.frame(1.5, 0.0, 600.0, &[], &mut out).is_none());
@@ -283,7 +271,7 @@ mod tests {
             .collect();
         let prepared = Arc::new(PreparedLyrics::from_core(&Lyrics::from_lrc(&text, None)));
         let heights = vec![40.0; prepared.lines.len()];
-        *CURRENT.lock().unwrap() = Some(prepared);
+        *CURRENT.lock().unwrap() = Some(("t".into(), prepared));
         let mut stage = Stage::default();
         let mut out = Vec::new();
         stage.frame(10.0, 0.0, 600.0, &heights, &mut out).unwrap();

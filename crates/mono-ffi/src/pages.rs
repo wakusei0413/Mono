@@ -1463,7 +1463,11 @@ impl Session {
             .flat_map(|l| &l.lines)
             .map(LyricLineItem::from)
             .collect();
-        *crate::lyrics::CURRENT.lock().unwrap() = prepared;
+        *crate::lyrics::CURRENT.lock().unwrap() = prepared.map(|lyrics| {
+            let key = self.app.current_track().map(|t| &t.key);
+            let track = key.map_or_else(String::new, |k| format!("{}:{}", k.provider.key(), k.id));
+            (track, lyrics)
+        });
         self.listener.on_lyrics(LyricsState {
             status: status.clone(),
             lines,

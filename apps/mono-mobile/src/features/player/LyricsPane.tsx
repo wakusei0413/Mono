@@ -65,7 +65,7 @@ export const LyricsPane = memo(function LyricsPane({
         />
       </View>
       {comments && <CommentsPane bottom={bottom} keyboardOpen={keyboardOpen} keyboardInset={keyboardInset} />}
-      <Lyrics style={{ flex: 1, marginHorizontal: 24, display: comments ? 'none' : 'flex' }} active={active && !comments} />
+      <Lyrics style={{ flex: 1, display: comments ? 'none' : 'flex' }} active={active && !comments} />
     </>
   );
 });
