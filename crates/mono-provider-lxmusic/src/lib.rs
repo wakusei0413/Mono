@@ -12,23 +12,28 @@ pub const ID: mono_core::ProviderId = mono_core::ProviderId::from_static("lxmusi
 pub const MANIFEST: &str = include_str!("../plugin.json");
 mono_plugin::export_provider!(crate::LxMusicProvider::new(), "../plugin.json");
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
+use futures::FutureExt as _;
+use futures::future::select_ok;
 use mono_core::{
     Album, Artist, Capabilities, Capability, Chart, ChartEntry, ChartSummary, HomeSection, Lyrics,
     MusicProvider, PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities, ProviderId,
     Quality, SearchKind, SearchPage, SearchResults, StreamSource, Track, TrackKey, clean_keywords,
 };
 use mono_plugin::http::{Http, Request};
+use parking_lot::Mutex;
 use rust_i18n::t;
 use serde_json::{Value, json};
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
 const CYAPI_KEY: &str = "1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1";
 const YUAFENG_KEY: &str = "3ff23523e47465224a3f48579acf41f241540ce04b6cc0b94164f37a5b6299d5";
-const RESOLVE_TIMEOUT: Duration = Duration::from_millis(4500);
+const RESOLVE_TIMEOUT: Duration = Duration::from_millis(3000);
+const STREAM_CACHE_TTL_MS: u64 = 3 * 60 * 1000;
 
 /// Public QQ Music charts used for Home discovery, Daily Mix, Radio, and Charts.
 const CHARTS: &[(&str, &str, &str)] = &[
@@ -66,6 +71,10 @@ const CHARTS: &[(&str, &str, &str)] = &[
 
 pub struct LxMusicProvider {
     http: Http,
+    /// Short-lived cache of resolved `(url, quality_tag, fetched_at_ms)` keyed by `(mid, quality_tag)`.
+    stream_cache: Mutex<HashMap<(String, &'static str), (String, &'static str, u64)>>,
+    /// Lyrics piggybacked from `yuafeng` responses so `lyrics()` is often instant.
+    lyrics_cache: Mutex<HashMap<String, String>>,
 }
 
 impl Default for LxMusicProvider {
@@ -76,7 +85,11 @@ impl Default for LxMusicProvider {
 
 impl LxMusicProvider {
     pub fn new() -> Self {
-        Self { http: Http::new() }
+        Self {
+            http: Http::new(),
+            stream_cache: Mutex::new(HashMap::new()),
+            lyrics_cache: Mutex::new(HashMap::new()),
+        }
     }
 
     async fn fetch_toplist(
@@ -213,29 +226,24 @@ impl LxMusicProvider {
         Ok((name, cover, desc, tracks))
     }
 
+    /// Race all fast HTTPS resolvers concurrently; the first valid URL wins immediately.
     async fn resolve_tx(&self, mid: &str, lx_quality: &str) -> Option<String> {
-        // 1. cyapi.top (fast, supports 128k/320k/flac)
-        if let Ok(url) = self.resolve_cyapi(mid).await {
+        let fast = vec![
+            self.resolve_yuafeng(mid, lx_quality).boxed(),
+            self.resolve_cyapi(mid).boxed(),
+            self.resolve_vkeys(mid, lx_quality).boxed(),
+        ];
+        if let Ok((url, _)) = select_ok(fast).await {
             return Some(url);
         }
-        // 2. api-v2.yuafeng.cn
-        if let Ok(url) = self.resolve_yuafeng(mid, lx_quality).await {
-            return Some(url);
-        }
-        // 3. api.vkeys.cn
-        if let Ok(url) = self.resolve_vkeys(mid, lx_quality).await {
-            return Some(url);
-        }
-        // 4. xinghai (yy.kxwa.top / yy.zddyr.top)
-        for base in [
-            "https://yy.kxwa.top/lx/api/",
-            "https://yy.zddyr.top/lx/api/",
-        ] {
-            if let Ok(url) = self.resolve_xinghai(base, "tx", mid, lx_quality).await {
-                return Some(url);
-            }
-        }
-        None
+        // Last-resort concurrent fallback on Xinghai mirrors.
+        let fallback = vec![
+            self.resolve_xinghai("https://yy.kxwa.top/lx/api/", "tx", mid, lx_quality)
+                .boxed(),
+            self.resolve_xinghai("https://yy.zddyr.top/lx/api/", "tx", mid, lx_quality)
+                .boxed(),
+        ];
+        select_ok(fallback).await.ok().map(|(url, _)| url)
     }
 
     async fn resolve_cyapi(&self, mid: &str) -> Result<String> {
@@ -263,6 +271,18 @@ impl LxMusicProvider {
             .timeout(RESOLVE_TIMEOUT);
         let resp = self.http.send(req).await?.checked()?;
         let body: Value = resp.json()?;
+        if let Some(lrc) = body
+            .pointer("/data/lyric")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut cache = self.lyrics_cache.lock();
+            if cache.len() > 200 {
+                cache.clear();
+            }
+            cache.insert(mid.to_string(), lrc.to_string());
+        }
         pick_url(
             &body,
             &[&["data", "music"], &["music"], &["url"], &["data", "url"]],
@@ -469,12 +489,41 @@ fn pick_url(body: &Value, paths: &[&[&str]]) -> Option<String> {
     None
 }
 
-fn quality_candidates(quality: Quality) -> &'static [&'static str] {
-    match quality {
-        Quality::HiRes => &["flac", "320k", "128k"],
-        Quality::Lossless => &["flac", "320k", "128k"],
-        Quality::Higher => &["320k", "128k"],
-        Quality::Standard => &["128k"],
+fn build_stream_source(url: String, q: &str) -> StreamSource {
+    let path_lower = url.split('?').next().unwrap_or(&url).to_ascii_lowercase();
+    let format = if path_lower.ends_with(".flac") {
+        "flac"
+    } else if path_lower.ends_with(".m4a") {
+        "m4a"
+    } else if path_lower.ends_with(".ogg") {
+        "ogg"
+    } else {
+        "mp3"
+    };
+    let (bitrate, delivered) = match (format, q) {
+        ("flac", _) => (999_000, Some(Quality::Lossless)),
+        (_, "320k") | (_, "flac") => (320_000, Some(Quality::Higher)),
+        _ => (128_000, Some(Quality::Standard)),
+    };
+    StreamSource {
+        url,
+        headers: Vec::new(),
+        expires_at: None,
+        bitrate,
+        size: 0,
+        format: format.into(),
+        trial: false,
+        quality: delivered,
+        range_start_ms: None,
+        range_end_ms: None,
+        duration_ms: None,
+        gain_mb: None,
+        album_gain_mb: None,
+        sample_rate: None,
+        bit_depth: None,
+        channels: None,
+        decrypt: None,
+        body_offset: 0,
     }
 }
 
@@ -551,11 +600,15 @@ impl MusicProvider for LxMusicProvider {
 
     async fn home(&self) -> Result<Vec<HomeSection>> {
         let offset = mono_plugin::random::below(40);
+        let (hot_res, new_res) = futures::join!(
+            self.fetch_toplist("26", offset, 30),
+            self.fetch_toplist("27", 0, 20),
+        );
         let mut tracks = Vec::new();
-        if let Ok((_, _, _, mut hot)) = self.fetch_toplist("26", offset, 30).await {
+        if let Ok((_, _, _, mut hot)) = hot_res {
             tracks.append(&mut hot);
         }
-        if let Ok((_, _, _, mut new_songs)) = self.fetch_toplist("27", 0, 20).await {
+        if let Ok((_, _, _, mut new_songs)) = new_res {
             tracks.append(&mut new_songs);
         }
         shuffle(&mut tracks);
@@ -607,11 +660,15 @@ impl MusicProvider for LxMusicProvider {
 
     async fn daily_tracks(&self) -> Result<Vec<Track>> {
         let offset = mono_plugin::random::below(50);
+        let (hot_res, surge_res) = futures::join!(
+            self.fetch_toplist("26", offset, 25),
+            self.fetch_toplist("62", 0, 25),
+        );
         let mut tracks = Vec::new();
-        if let Ok((_, _, _, mut hot)) = self.fetch_toplist("26", offset, 25).await {
+        if let Ok((_, _, _, mut hot)) = hot_res {
             tracks.append(&mut hot);
         }
-        if let Ok((_, _, _, mut surge)) = self.fetch_toplist("62", 0, 25).await {
+        if let Ok((_, _, _, mut surge)) = surge_res {
             tracks.append(&mut surge);
         }
         shuffle(&mut tracks);
@@ -836,40 +893,47 @@ impl MusicProvider for LxMusicProvider {
 
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<PlaybackRoute> {
         let (_source, mid) = parse_track_id(track_id);
-        for &q in quality_candidates(quality) {
-            if let Some(url) = self.resolve_tx(mid, q).await {
-                let (bitrate, format, delivered) = match q {
-                    "flac" => (999_000, "flac", Some(Quality::Lossless)),
-                    "320k" => (320_000, "mp3", Some(Quality::Higher)),
-                    _ => (128_000, "mp3", Some(Quality::Standard)),
-                };
-                return Ok(PlaybackRoute::Stream(StreamSource {
-                    url,
-                    headers: Vec::new(),
-                    expires_at: None,
-                    bitrate,
-                    size: 0,
-                    format: format.into(),
-                    trial: false,
-                    quality: delivered,
-                    range_start_ms: None,
-                    range_end_ms: None,
-                    duration_ms: None,
-                    gain_mb: None,
-                    album_gain_mb: None,
-                    sample_rate: None,
-                    bit_depth: None,
-                    channels: None,
-                    decrypt: None,
-                    body_offset: 0,
-                }));
+        let primary_q = match quality {
+            Quality::HiRes | Quality::Lossless => "flac",
+            Quality::Higher => "320k",
+            Quality::Standard => "128k",
+        };
+        let now = mono_core::now_ms();
+        if let Some((url, q, at)) = self
+            .stream_cache
+            .lock()
+            .get(&(mid.to_string(), primary_q))
+            .cloned()
+            && now.saturating_sub(at) < STREAM_CACHE_TTL_MS
+        {
+            return Ok(PlaybackRoute::Stream(build_stream_source(url, q)));
+        }
+
+        // Try the requested quality first; if lossless fails, fall back once to 320k.
+        let resolved = if let Some(url) = self.resolve_tx(mid, primary_q).await {
+            Some((url, primary_q))
+        } else if primary_q == "flac" {
+            self.resolve_tx(mid, "320k").await.map(|u| (u, "320k"))
+        } else {
+            None
+        };
+
+        if let Some((url, q)) = resolved {
+            let mut cache = self.stream_cache.lock();
+            if cache.len() > 200 {
+                cache.clear();
             }
+            cache.insert((mid.to_string(), primary_q), (url.clone(), q, now));
+            return Ok(PlaybackRoute::Stream(build_stream_source(url, q)));
         }
         bail!("{}", t!("lxmusic.no_stream"))
     }
 
     async fn lyrics(&self, track_id: &str) -> Result<Lyrics> {
         let (_source, mid) = parse_track_id(track_id);
+        if let Some(lrc) = self.lyrics_cache.lock().get(mid).cloned() {
+            return Ok(Lyrics::from_lrc(&lrc, None));
+        }
         let req = Request::get("https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg")
             .query(&[
                 ("songmid", mid),
