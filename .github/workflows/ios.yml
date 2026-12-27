@@ -1,22 +1,9 @@
 # The iOS app, for trying it out: a development build to sign and install by hand (Sideloadly,
-# AltStore), and a start in the simulator with screenshots. Nothing here is released.
+# iloader), and a start in the simulator with screenshots. Nothing here is released. The iOS app is an
+# experiment on hold until there is a Mac, so this only runs when started by hand.
 name: iOS
 
 on:
-  push:
-    branches: ["feat/ios*"]
-    paths:
-      - "crates/**"
-      - "design/tokens.json"
-      - "Cargo.*"
-      - "apps/mono-mobile/modules/**"
-      - "apps/mono-mobile/plugins/**"
-      - "apps/mono-mobile/scripts/ios-core.sh"
-      - "apps/mono-mobile/app.json"
-      - "apps/mono-mobile/package-lock.json"
-      - "apps/mono-mobile/src/tour.ts"
-      - "apps/mono-mobile/src/**/*.ios.ts*"
-      - ".github/workflows/ios.yml"
   workflow_dispatch:
 
 permissions:
