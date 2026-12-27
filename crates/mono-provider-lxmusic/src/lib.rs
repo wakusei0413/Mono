@@ -1,8 +1,9 @@
 //! Experimental LX Music provider plugin for Mono (`lxmusic.monoplugin`).
 //!
 //! Compiles to WebAssembly (`wasm32-unknown-unknown`) like every other Mono
-//! platform plugin, requires no login and no manual configuration, and resolves
-//! audio streams using the upstream HTTPS resolvers from `pdone/lx-music-source`.
+//! platform plugin, requires no login and no manual configuration, and works
+//! standalone (Home, Daily Mix, Radio, Charts, Playlists, Search, Hot Searches,
+//! Stream, Lyrics) as well as a fallback substitute for other platforms.
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -16,9 +17,9 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use mono_core::{
-    Album, Artist, Capabilities, Capability, Lyrics, MusicProvider, PlaybackRoute, Playlist,
-    ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage, SearchResults, StreamSource,
-    Track, TrackKey, unsupported,
+    Album, Artist, Capabilities, Capability, Chart, ChartEntry, ChartSummary, HomeSection, Lyrics,
+    MusicProvider, PlaybackRoute, Playlist, PlaylistSummary, ProviderCapabilities, ProviderId,
+    Quality, SearchKind, SearchPage, SearchResults, StreamSource, Track, TrackKey, clean_keywords,
 };
 use mono_plugin::http::{Http, Request};
 use rust_i18n::t;
@@ -28,6 +29,40 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const CYAPI_KEY: &str = "1ffdf5733f5d538760e63d7e46ba17438d9f7b9dfc18c51be1109386fd74c3a1";
 const YUAFENG_KEY: &str = "3ff23523e47465224a3f48579acf41f241540ce04b6cc0b94164f37a5b6299d5";
 const RESOLVE_TIMEOUT: Duration = Duration::from_millis(4500);
+
+/// Public QQ Music charts used for Home discovery, Daily Mix, Radio, and Charts.
+const CHARTS: &[(&str, &str, &str)] = &[
+    (
+        "26",
+        "巅峰榜·热歌",
+        "https://y.gtimg.cn/music/photo_new/T003R300x300M0000009J6z53razCu.jpg",
+    ),
+    (
+        "27",
+        "巅峰榜·新歌",
+        "https://y.gtimg.cn/music/photo_new/T003R300x300M000003ylUCq1G11r3.jpg",
+    ),
+    (
+        "4",
+        "巅峰榜·流行指数",
+        "https://y.gtimg.cn/music/photo_new/T003R300x300M000002i6bEo2y8kOI.jpg",
+    ),
+    (
+        "62",
+        "飙升榜",
+        "https://y.gtimg.cn/music/photo_new/T003R300x300M000000UHmtt3vrZiQ.jpg",
+    ),
+    (
+        "3",
+        "巅峰榜·欧美",
+        "https://y.gtimg.cn/music/photo_new/T003R300x300M000000U6lDw3FSUQE.jpg",
+    ),
+    (
+        "17",
+        "巅峰榜·日本",
+        "https://y.gtimg.cn/music/photo_new/T003R300x300M000000tWJQQ17UcPw.jpg",
+    ),
+];
 
 pub struct LxMusicProvider {
     http: Http,
@@ -42,6 +77,140 @@ impl Default for LxMusicProvider {
 impl LxMusicProvider {
     pub fn new() -> Self {
         Self { http: Http::new() }
+    }
+
+    async fn fetch_toplist(
+        &self,
+        topid: &str,
+        begin: u32,
+        num: u32,
+    ) -> Result<(String, Option<String>, Option<String>, Vec<Track>)> {
+        let begin_s = begin.to_string();
+        let num_s = num.to_string();
+        let req = Request::get("https://c.y.qq.com/v8/fcg-bin/fcg_v8_toplist_cp.fcg")
+            .query(&[
+                ("topid", topid),
+                ("format", "json"),
+                ("song_begin", &begin_s),
+                ("song_num", &num_s),
+            ])
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", USER_AGENT)
+            .timeout(Duration::from_secs(10));
+        let resp = self.http.send(req).await?.checked()?;
+        let body: Value = resp.json().context("toplist JSON parse failed")?;
+
+        let name = body
+            .pointer("/topinfo/ListName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("热门榜单")
+            .to_string();
+        let cover = body
+            .pointer("/topinfo/pic_v12")
+            .or_else(|| body.pointer("/topinfo/pic_album"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().replace("http://", "https://"))
+            .filter(|s| s.starts_with("https://"));
+        let desc = body
+            .pointer("/topinfo/info")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let list = body
+            .get("songlist")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut tracks = Vec::with_capacity(list.len());
+        for entry in list {
+            let Some(data) = entry.get("data") else {
+                continue;
+            };
+            let mid = data
+                .get("songmid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let title = data
+                .get("songname")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if mid.is_empty() || title.is_empty() {
+                continue;
+            }
+            let artists: Vec<Artist> = data
+                .get("singer")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|s| {
+                            let sname = s.get("name")?.as_str()?.trim();
+                            if sname.is_empty() {
+                                return None;
+                            }
+                            let sid = s
+                                .get("mid")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            Some(Artist {
+                                id: sid,
+                                name: sname.to_string(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let album_mid = data
+                .get("albummid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let album_name = data
+                .get("albumname")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let cover_url = (!album_mid.is_empty()).then(|| {
+                format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg")
+            });
+            let duration_ms = data
+                .get("interval")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .saturating_mul(1000);
+            let alias = data
+                .get("albumdesc")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            tracks.push(Track {
+                key: TrackKey {
+                    provider: ID,
+                    id: format!("tx:{mid}"),
+                },
+                name: title.to_string(),
+                alias,
+                artists,
+                album: Album {
+                    id: album_mid.to_string(),
+                    name: album_name,
+                    cover_url,
+                },
+                duration_ms,
+                vip: false,
+            });
+        }
+        Ok((name, cover, desc, tracks))
     }
 
     async fn resolve_tx(&self, mid: &str, lx_quality: &str) -> Option<String> {
@@ -220,7 +389,7 @@ impl LxMusicProvider {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| s.starts_with("http"))
-                .map(ToString::to_string);
+                .map(|s| s.replace("http://", "https://"));
             let alias = item
                 .get("subtitle")
                 .and_then(|v| v.as_str())
@@ -258,8 +427,15 @@ impl LxMusicProvider {
     }
 }
 
+fn shuffle<T>(items: &mut [T]) {
+    let n = items.len();
+    for i in (1..n).rev() {
+        let j = mono_plugin::random::below((i + 1) as u32) as usize;
+        items.swap(i, j);
+    }
+}
+
 fn parse_cn_interval_ms(s: &str) -> u64 {
-    // Handles formats like "4分29秒" or "04:29"
     if let Some((m, rest)) = s.split_once('分') {
         let mins = m.trim().parse::<u64>().unwrap_or(0);
         let secs = rest
@@ -319,8 +495,176 @@ impl MusicProvider for LxMusicProvider {
         ProviderCapabilities {
             requires_login: false,
             login_methods: &[],
-            features: Capabilities::of(&[Capability::Lyrics]),
+            features: Capabilities::of(&[
+                Capability::Home,
+                Capability::Daily,
+                Capability::Radio,
+                Capability::Charts,
+                Capability::Lyrics,
+            ]),
         }
+    }
+
+    async fn hot_searches(&self) -> Result<Vec<String>> {
+        let req = Request::get("https://c.y.qq.com/splcloud/fcgi-bin/gethotkey.fcg")
+            .query(&[("format", "json")])
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", USER_AGENT)
+            .timeout(Duration::from_secs(6));
+        let resp = self.http.send(req).await?.checked()?;
+        let body: Value = resp.json()?;
+        let items = body
+            .pointer("/data/hotkey")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.get("k").and_then(|v| v.as_str()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Ok(clean_keywords(items, 12))
+    }
+
+    async fn search_suggestions(&self, keyword: &str) -> Result<Vec<String>> {
+        let req = Request::get("https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg")
+            .query(&[("key", keyword), ("format", "json")])
+            .header("Referer", "https://y.qq.com/")
+            .header("User-Agent", USER_AGENT)
+            .timeout(Duration::from_secs(5));
+        let resp = self.http.send(req).await?.checked()?;
+        let body: Value = resp.json()?;
+        let mut raw = Vec::new();
+        for section in ["song", "singer", "album"] {
+            if let Some(arr) = body
+                .pointer(&format!("/data/{section}/itemlist"))
+                .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        raw.push(name.to_string());
+                    }
+                }
+            }
+        }
+        Ok(clean_keywords(raw, 10))
+    }
+
+    async fn home(&self) -> Result<Vec<HomeSection>> {
+        let offset = mono_plugin::random::below(40);
+        let mut tracks = Vec::new();
+        if let Ok((_, _, _, mut hot)) = self.fetch_toplist("26", offset, 30).await {
+            tracks.append(&mut hot);
+        }
+        if let Ok((_, _, _, mut new_songs)) = self.fetch_toplist("27", 0, 20).await {
+            tracks.append(&mut new_songs);
+        }
+        shuffle(&mut tracks);
+        tracks.truncate(20);
+
+        let playlists: Vec<PlaylistSummary> = CHARTS
+            .iter()
+            .map(|&(id, name, cover)| PlaylistSummary {
+                id: format!("chart:{id}"),
+                name: name.to_string(),
+                cover_url: Some(cover.to_string()),
+                play_count: 0,
+                track_count: 100,
+                creator: None,
+                is_liked: false,
+            })
+            .collect();
+
+        let mut sections = vec![HomeSection::DailyHero {
+            title: t!("lxmusic.daily_title").into_owned(),
+            subtitle: t!("lxmusic.daily_subtitle").into_owned(),
+        }];
+        if !tracks.is_empty() {
+            sections.push(HomeSection::TrackGrid {
+                title: t!("lxmusic.home_random_tracks").into_owned(),
+                items: tracks,
+            });
+        }
+        sections.push(HomeSection::PlaylistGrid {
+            title: t!("lxmusic.home_charts").into_owned(),
+            items: playlists,
+        });
+        Ok(sections)
+    }
+
+    async fn home_more(&self, page: u32) -> Result<Vec<HomeSection>> {
+        let &(topid, _, _) = &CHARTS[(page as usize) % CHARTS.len()];
+        let offset = ((page / CHARTS.len() as u32) * 20) % 80;
+        let (_, _, _, mut tracks) = self.fetch_toplist(topid, offset, 20).await?;
+        shuffle(&mut tracks);
+        if tracks.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![HomeSection::TrackGrid {
+            title: t!("lxmusic.home_random_tracks").into_owned(),
+            items: tracks,
+        }])
+    }
+
+    async fn daily_tracks(&self) -> Result<Vec<Track>> {
+        let offset = mono_plugin::random::below(50);
+        let mut tracks = Vec::new();
+        if let Ok((_, _, _, mut hot)) = self.fetch_toplist("26", offset, 25).await {
+            tracks.append(&mut hot);
+        }
+        if let Ok((_, _, _, mut surge)) = self.fetch_toplist("62", 0, 25).await {
+            tracks.append(&mut surge);
+        }
+        shuffle(&mut tracks);
+        tracks.truncate(30);
+        Ok(tracks)
+    }
+
+    async fn radio(&self, _seed: Option<&str>) -> Result<Vec<Track>> {
+        let idx = mono_plugin::random::below(CHARTS.len() as u32) as usize;
+        let &(topid, _, _) = &CHARTS[idx];
+        let offset = mono_plugin::random::below(60);
+        let (_, _, _, mut tracks) = self.fetch_toplist(topid, offset, 20).await?;
+        shuffle(&mut tracks);
+        Ok(tracks)
+    }
+
+    async fn charts(&self) -> Result<Vec<ChartSummary>> {
+        let hint = t!("lxmusic.chart_update_daily").into_owned();
+        Ok(CHARTS
+            .iter()
+            .map(|&(id, name, cover)| ChartSummary {
+                id: id.to_string(),
+                name: name.to_string(),
+                cover_url: Some(cover.to_string()),
+                update_hint: Some(hint.clone()),
+                play_count: 0,
+            })
+            .collect())
+    }
+
+    async fn chart(&self, id: &str) -> Result<Chart> {
+        let topid = id.strip_prefix("chart:").unwrap_or(id);
+        let (name, cover, description, tracks) = self.fetch_toplist(topid, 0, 100).await?;
+        let entries = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| ChartEntry {
+                rank: (i + 1) as u32,
+                trend: None,
+                track,
+            })
+            .collect();
+        Ok(Chart {
+            summary: ChartSummary {
+                id: topid.to_string(),
+                name,
+                cover_url: cover,
+                update_hint: Some(t!("lxmusic.chart_update_daily").into_owned()),
+                play_count: 0,
+            },
+            description,
+            entries,
+        })
     }
 
     async fn search(
@@ -364,116 +708,130 @@ impl MusicProvider for LxMusicProvider {
             .header("Referer", "https://y.qq.com/")
             .header("User-Agent", USER_AGENT)
             .timeout(Duration::from_secs(10));
-        let resp = self.http.send(req).await?.checked()?;
-        let body: Value = resp.json().context("LX search JSON parse failed")?;
-
-        let total = body
-            .pointer("/req/data/meta/sum")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let list = body
-            .pointer("/req/data/body/item_song")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-        if list.is_empty() {
-            return self.search_vkeys(keyword, page_num, per_page).await;
-        }
-
-        let mut tracks = Vec::with_capacity(list.len());
-        for item in list {
-            let mid = item
-                .get("mid")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if mid.is_empty() || name.is_empty() {
-                continue;
-            }
-
-            let artists: Vec<Artist> = item
-                .get("singer")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|s| {
-                            let sname = s.get("name")?.as_str()?.trim();
-                            if sname.is_empty() {
-                                return None;
-                            }
-                            let sid = s
-                                .get("mid")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            Some(Artist {
-                                id: sid,
-                                name: sname.to_string(),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let album_mid = item
-                .pointer("/album/mid")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let album_name = item
-                .pointer("/album/name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let cover_url = (!album_mid.is_empty()).then(|| {
-                format!("https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg")
-            });
-
-            let duration_ms = item
-                .get("interval")
+        if let Ok(resp) = self.http.send(req).await
+            && let Ok(resp) = resp.checked()
+            && let Ok(body) = resp.json()
+        {
+            let total = body
+                .pointer("/req/data/meta/sum")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .saturating_mul(1000);
+                .unwrap_or(0);
+            let list = body
+                .pointer("/req/data/body/item_song")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if !list.is_empty() {
+                let mut tracks = Vec::with_capacity(list.len());
+                for item in list {
+                    let mid = item
+                        .get("mid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let name = item
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if mid.is_empty() || name.is_empty() {
+                        continue;
+                    }
+                    let artists: Vec<Artist> = item
+                        .get("singer")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|s| {
+                                    let sname = s.get("name")?.as_str()?.trim();
+                                    if sname.is_empty() {
+                                        return None;
+                                    }
+                                    let sid = s
+                                        .get("mid")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    Some(Artist {
+                                        id: sid,
+                                        name: sname.to_string(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let album_mid = item
+                        .pointer("/album/mid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let album_name = item
+                        .pointer("/album/name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let cover_url = (!album_mid.is_empty()).then(|| {
+                        format!(
+                            "https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg"
+                        )
+                    });
+                    let duration_ms = item
+                        .get("interval")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        .saturating_mul(1000);
+                    let alias = item
+                        .get("subtitle")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
 
-            let alias = item
-                .get("subtitle")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-
-            tracks.push(Track {
-                key: TrackKey {
-                    provider: ID,
-                    id: format!("tx:{mid}"),
-                },
-                name: name.to_string(),
-                alias,
-                artists,
-                album: Album {
-                    id: album_mid.to_string(),
-                    name: album_name,
-                    cover_url,
-                },
-                duration_ms,
-                vip: false,
-            });
+                    tracks.push(Track {
+                        key: TrackKey {
+                            provider: ID,
+                            id: format!("tx:{mid}"),
+                        },
+                        name: name.to_string(),
+                        alias,
+                        artists,
+                        album: Album {
+                            id: album_mid.to_string(),
+                            name: album_name,
+                            cover_url,
+                        },
+                        duration_ms,
+                        vip: false,
+                    });
+                }
+                return Ok(SearchPage {
+                    total: total.max(tracks.len() as u64),
+                    results: SearchResults::Tracks(tracks),
+                });
+            }
         }
 
-        Ok(SearchPage {
-            total: total.max(tracks.len() as u64),
-            results: SearchResults::Tracks(tracks),
-        })
+        self.search_vkeys(keyword, page_num, per_page).await
     }
 
-    async fn playlist(&self, _id: &str) -> Result<Playlist> {
-        unsupported("unsupported.playlist")
+    async fn playlist(&self, id: &str) -> Result<Playlist> {
+        let topid = id.strip_prefix("chart:").unwrap_or(id);
+        let (name, cover, description, tracks) = self.fetch_toplist(topid, 0, 100).await?;
+        let track_count = tracks.len() as u64;
+        Ok(Playlist {
+            summary: PlaylistSummary {
+                id: id.to_string(),
+                name,
+                cover_url: cover,
+                play_count: 0,
+                track_count,
+                creator: None,
+                is_liked: false,
+            },
+            description,
+            tracks,
+        })
     }
 
     async fn stream(&self, track_id: &str, quality: Quality) -> Result<PlaybackRoute> {
