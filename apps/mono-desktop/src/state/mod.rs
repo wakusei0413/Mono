@@ -325,6 +325,9 @@ forward! {
     set_plugin_enabled(id: &str, enabled: bool);
     remove_plugin(id: &str, with_data: bool);
     restore_plugin(id: &str);
+    import_lx_source(from: String);
+    set_lx_source_enabled(id: &str, enabled: bool);
+    remove_lx_source(id: &str);
     verify_login(id: ProviderId, client: Arc<dyn MusicProvider>, expected: Option<String>);
     select_chart_provider(pid: ProviderId);
     select_chart(pid: ProviderId, chart_id: String);

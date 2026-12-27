@@ -10,6 +10,7 @@ mod home;
 mod imports;
 mod library;
 mod local;
+pub mod lx_sources;
 mod lyrics;
 use crate::matching;
 mod navigation;
@@ -98,6 +99,7 @@ pub struct AppState {
     starting: plugins::Starting,
     starts: u64,
     local: Arc<LocalProvider>,
+    lx_sources: mono_lx_source::LxSourceManager,
     /// Disk LRU cache shared with the rodio engine.
     audio_cache: Arc<AudioCache>,
 
@@ -385,6 +387,7 @@ impl AppState {
             starting: Default::default(),
             starts: 0,
             local,
+            lx_sources: mono_lx_source::LxSourceManager::open_default(),
             audio_cache,
             playback: PlaybackRuntime::new(
                 engine,

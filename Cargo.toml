@@ -10,6 +10,7 @@ members = [
     "crates/mono-core",
     "crates/mono-plugin",
     "crates/mono-plugin-host",
+    "crates/mono-lx-source",
     "crates/mono-audio",
     "crates/mono-provider-netease",
     "crates/mono-provider-qqmusic",
@@ -35,6 +36,7 @@ mono-runtime = { path = "crates/mono-runtime" }
 mono-core = { path = "crates/mono-core" }
 mono-plugin = { path = "crates/mono-plugin" }
 mono-plugin-host = { path = "crates/mono-plugin-host" }
+mono-lx-source = { path = "crates/mono-lx-source" }
 mono-audio = { path = "crates/mono-audio" }
 mono-provider-netease = { path = "crates/mono-provider-netease" }
 mono-provider-qqmusic = { path = "crates/mono-provider-qqmusic" }

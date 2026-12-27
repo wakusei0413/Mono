@@ -26,6 +26,18 @@ use super::{
 use crate::progress::RESUME_WINDOW_MS;
 use crate::progress::{reached_end, resume_is_fresh};
 
+enum SubstituteOutcome {
+    LxSource {
+        source_name: String,
+        stream: StreamSource,
+    },
+    Platform {
+        alt: Track,
+        route: PlaybackRoute,
+    },
+    None,
+}
+
 impl AppState {
     fn playback_position(&self) -> SavedPosition {
         SavedPosition {
@@ -1169,7 +1181,10 @@ impl AppState {
                 (a.user.is_some() && !a.expired).then(|| (pid, a.provider.clone()))
             })
             .collect();
-        if candidates.is_empty() {
+        let lx_sources = self.lx_sources.clone();
+        let lx_enabled = lx_sources.has_enabled()
+            && mono_lx_source::mono_provider_to_lx_source(track.key.provider).is_some();
+        if candidates.is_empty() && !lx_enabled {
             self.settle_without_substitute(track, fallback, start_at, autoplay, cx);
             return;
         }
@@ -1177,36 +1192,74 @@ impl AppState {
         let target = track.clone();
         self.io(
             cx,
-            async move { anyhow::Ok(find_substitute(&target, candidates, quality).await) },
+            async move {
+                if lx_enabled
+                    && let Some((source_name, stream)) =
+                        lx_sources.resolve_track(&target, quality).await
+                {
+                    return anyhow::Ok(SubstituteOutcome::LxSource {
+                        source_name,
+                        stream,
+                    });
+                }
+                if let Some((alt, route)) = find_substitute(&target, candidates, quality).await {
+                    return anyhow::Ok(SubstituteOutcome::Platform { alt, route });
+                }
+                anyhow::Ok(SubstituteOutcome::None)
+            },
             move |this, found, cx| {
                 if this.playback.play_token != token {
                     return;
                 }
-                let Some((alt, route)) = found.ok().flatten() else {
-                    this.settle_without_substitute(track, fallback, start_at, autoplay, cx);
-                    return;
-                };
-                log::info!(
-                    "playing {} from {} instead of {}",
-                    track.name,
-                    alt.key.provider.name(),
-                    track.key.provider.name()
-                );
-                this.current_substitute = Some((alt.key.provider, fallback.is_ok()));
-                this.playback.current_substitute_track = Some(alt);
-                match route {
-                    // No disk cache: the cache key names the original platform.
-                    PlaybackRoute::Stream(info) => this.load_into_engine(
-                        &track,
-                        info,
-                        start_at,
-                        autoplay,
-                        LoadKind::Fresh,
-                        None,
-                        cx,
-                    ),
-                    PlaybackRoute::Delegated(d) => {
-                        this.load_delegated(&track, d, start_at, autoplay, cx)
+                match found.ok().unwrap_or(SubstituteOutcome::None) {
+                    SubstituteOutcome::LxSource {
+                        source_name,
+                        stream,
+                    } => {
+                        log::info!(
+                            "playing {} via LX Music source ({})",
+                            track.name,
+                            source_name
+                        );
+                        this.current_substitute = None;
+                        this.playback.current_substitute_track = None;
+                        this.load_into_engine(
+                            &track,
+                            stream,
+                            start_at,
+                            autoplay,
+                            LoadKind::Fresh,
+                            None,
+                            cx,
+                        );
+                    }
+                    SubstituteOutcome::Platform { alt, route } => {
+                        log::info!(
+                            "playing {} from {} instead of {}",
+                            track.name,
+                            alt.key.provider.name(),
+                            track.key.provider.name()
+                        );
+                        this.current_substitute = Some((alt.key.provider, fallback.is_ok()));
+                        this.playback.current_substitute_track = Some(alt);
+                        match route {
+                            // No disk cache: the cache key names the original platform.
+                            PlaybackRoute::Stream(info) => this.load_into_engine(
+                                &track,
+                                info,
+                                start_at,
+                                autoplay,
+                                LoadKind::Fresh,
+                                None,
+                                cx,
+                            ),
+                            PlaybackRoute::Delegated(d) => {
+                                this.load_delegated(&track, d, start_at, autoplay, cx)
+                            }
+                        }
+                    }
+                    SubstituteOutcome::None => {
+                        this.settle_without_substitute(track, fallback, start_at, autoplay, cx);
                     }
                 }
             },

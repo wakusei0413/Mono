@@ -15,6 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mono_core::ProviderId;
+use mono_runtime::state::lx_sources::LxSourceEntry;
 use mono_runtime::state::plugins::{
     Candidate, Manifest, Plugin, PluginKind, PluginOrigin, fetch_plugin, plugins_folder,
 };
@@ -464,6 +465,232 @@ impl PluginsPanel {
             })
     }
 
+    fn pick_lx_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t!("lx_sources.pick_file").into()),
+        });
+        let state = self.state.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = state.update(cx, |s, cx| {
+                    s.import_lx_source(path.to_string_lossy().into_owned(), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn ask_lx_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const PDONE_ALLINONE: &str =
+            "https://raw.githubusercontent.com/pdone/lx-music-source/main/allinone/latest.js";
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(PDONE_ALLINONE));
+        let focus = input.clone();
+        let state = self.state.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let state = state.clone();
+            let submitted = input.clone();
+            let fill_input = input.clone();
+            let submit = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                let raw = submitted.read(cx).value().trim().to_string();
+                if raw.is_empty() {
+                    return;
+                }
+                window.close_dialog(cx);
+                state.update(cx, |s, cx| s.import_lx_source(raw, cx));
+            });
+            let entered = submit.clone();
+            let dialog = dialog.on_ok(move |_, window, cx| {
+                entered(window, cx);
+                false
+            });
+            dialog.title(t!("lx_sources.add_url")).w(sz(500.)).child(
+                v_flex()
+                    .gap_4()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("lx_sources.url_hint")),
+                    )
+                    .child(Input::new(&input))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Button::new("lx-fill-allinone")
+                                    .label(t!("lx_sources.use_allinone"))
+                                    .ghost()
+                                    .on_click(move |_, window, cx| {
+                                        fill_input.update(cx, |s, cx| {
+                                            s.set_value(PDONE_ALLINONE, window, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("lx-url-cancel")
+                                            .label(t!("common.cancel"))
+                                            .outline()
+                                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                                    )
+                                    .child(
+                                        Button::new("lx-url-ok")
+                                            .label(t!("lx_sources.import"))
+                                            .primary()
+                                            .on_click(move |_, window, cx| submit(window, cx)),
+                                    ),
+                            ),
+                    ),
+            )
+        });
+        focus.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn render_lx_source(&self, entry: &LxSourceEntry, cx: &mut Context<Self>) -> AnyElement {
+        let id = entry.id.clone();
+        let enabled = entry.enabled;
+        let platforms = entry.platforms_summary();
+        let state_toggle = self.state.clone();
+        let state_remove = self.state.clone();
+        let id_toggle = id.clone();
+        let id_remove = id.clone();
+
+        let mut subtitle_parts = Vec::new();
+        if !entry.meta.author.is_empty() {
+            subtitle_parts.push(entry.meta.author.clone());
+        }
+        if !platforms.is_empty() {
+            subtitle_parts.push(t!("lx_sources.platforms", list = platforms).into_owned());
+        }
+        let subtitle = subtitle_parts.join(" · ");
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .truncate()
+                                    .child(entry.meta.name.clone()),
+                            )
+                            .when(!entry.meta.version.is_empty(), |row| {
+                                row.child(
+                                    Tag::secondary().small().child(entry.meta.version.clone()),
+                                )
+                            }),
+                    )
+                    .when(!subtitle.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .truncate()
+                                .child(subtitle),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Switch::new(SharedString::from(format!("lx-toggle-{id}")))
+                            .checked(enabled)
+                            .on_click(move |checked, _, cx| {
+                                state_toggle.update(cx, |s, cx| {
+                                    s.set_lx_source_enabled(&id_toggle, *checked, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("lx-remove-{id}")))
+                            .ghost()
+                            .small()
+                            .icon(lucide("trash"))
+                            .tooltip(t!("lx_sources.remove"))
+                            .on_click(move |_, _, cx| {
+                                state_remove.update(cx, |s, cx| s.remove_lx_source(&id_remove, cx));
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_lx_section(&self, entries: &[LxSourceEntry], cx: &mut Context<Self>) -> AnyElement {
+        let this_url = cx.entity().downgrade();
+        let this_file = cx.entity().downgrade();
+        let actions = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .child(
+                Button::new("lx-add-url")
+                    .outline()
+                    .small()
+                    .icon(lucide("external-link"))
+                    .label(t!("lx_sources.add_url"))
+                    .on_click(move |_, window, cx| {
+                        let _ = this_url.update(cx, |this, cx| this.ask_lx_url(window, cx));
+                    }),
+            )
+            .child(
+                Button::new("lx-add-file")
+                    .outline()
+                    .small()
+                    .icon(lucide("folder-open"))
+                    .label(t!("lx_sources.add_file"))
+                    .on_click(move |_, window, cx| {
+                        let _ = this_file.update(cx, |this, cx| this.pick_lx_file(window, cx));
+                    }),
+            )
+            .into_any_element();
+
+        let mut rows: Vec<AnyElement> = vec![actions];
+        if entries.is_empty() {
+            rows.push(
+                div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("lx_sources.empty"))
+                    .into_any_element(),
+            );
+        } else {
+            rows.extend(entries.iter().map(|e| self.render_lx_source(e, cx)));
+        }
+
+        let title = t!("lx_sources.title").into_owned();
+        let hint = t!("lx_sources.hint").into_owned();
+        section_group(&title, Some(&hint), rows_card(rows, cx), cx).into_any_element()
+    }
+
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         h_flex()
@@ -531,7 +758,11 @@ fn show_details(plugin: Plugin, window: &mut Window, cx: &mut App) {
 impl Render for PluginsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
-        let (plugins, available) = (state.plugins(), state.available_plugins());
+        let (plugins, available, lx_sources) = (
+            state.plugins(),
+            state.available_plugins(),
+            state.lx_sources(),
+        );
         let mut groups: Vec<(String, Vec<AnyElement>)> = Vec::new();
         for kind in KINDS {
             let of_kind = plugins.iter().filter(|p| p.manifest.kind == kind);
@@ -541,12 +772,19 @@ impl Render for PluginsPanel {
         let rows = available.iter().map(|m| self.render_available(m, cx));
         groups.push((t!("plugins.available").into_owned(), rows.collect()));
         let actions = self.render_actions(cx).into_any_element();
+        let lx_section = self.render_lx_section(&lx_sources, cx);
 
-        v_flex().w_full().min_w_0().gap_7().child(actions).children(
-            groups
-                .into_iter()
-                .filter(|(_, rows)| !rows.is_empty())
-                .map(|(title, rows)| section_group(&title, None, rows_card(rows, cx), cx)),
-        )
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_7()
+            .child(actions)
+            .children(
+                groups
+                    .into_iter()
+                    .filter(|(_, rows)| !rows.is_empty())
+                    .map(|(title, rows)| section_group(&title, None, rows_card(rows, cx), cx)),
+            )
+            .child(lx_section)
     }
 }

@@ -708,3 +708,9 @@ removed = "已移除 %{name}"
 file_refused = "无法使用插件文件夹里的 %{file}：%{error}"
 change_failed = "无法更改插件：%{error}"
 start_failed = "%{name} 插件无法启动：%{error}"
+
+[lx_sources]
+imported = "已导入落雪音源 %{name}"
+import_failed = "无法导入落雪音源：%{error}"
+change_failed = "无法更改落雪音源：%{error}"
+removed = "已移除落雪音源"

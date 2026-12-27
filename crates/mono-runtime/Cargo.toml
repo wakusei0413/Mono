@@ -16,6 +16,7 @@ roxmltree = "0.21"
 log.workspace = true
 mono-plugin.workspace = true
 mono-plugin-host.workspace = true
+mono-lx-source.workspace = true
 mono-core.workspace = true
 mono-audio.workspace = true
 anyhow.workspace = true
