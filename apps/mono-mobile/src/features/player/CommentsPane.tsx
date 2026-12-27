@@ -1,8 +1,9 @@
 import { FlashList } from '@shopify/flash-list';
 import { memo, useCallback, useMemo, useState } from 'react';
-import { Keyboard, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { Cover, Icon, IconButton, Spinner } from '../../components/Primitives';
+import { Keyboard, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Cover, Icon, IconButton, Press, Spinner } from '../../components/Primitives';
 import { formatUserError, t } from '../../i18n';
+import { feel } from '../../native/haptics';
 import { relativeTime } from '../../native/module';
 import { core, useCoreStore } from '../../store/coreStore';
 import { useTheme } from '../../theme';
@@ -123,14 +124,17 @@ const CommentRow = memo(function CommentRow({ comment }: { comment: Comment }) {
             </Text>
             <Text style={{ color: DIM, fontSize: 11 }}>{dots(relativeTime(comment.timeMs), comment.location)}</Text>
           </View>
-          <Pressable
-            accessibilityLabel={t('like')}
-            onPress={() => core.toggleCommentLike(comment.id)}
+          <Press
+            label={t('like')}
+            onPress={() => {
+              feel(comment.liked ? 'tick' : 'confirm');
+              core.toggleCommentLike(comment.id);
+            }}
             style={{ flexDirection: 'row', alignItems: 'center', gap: 4, padding: 8 }}
           >
             {comment.likedCount > 0 && <Text style={{ color, fontSize: 13 }}>{comment.likedCount}</Text>}
             <Icon name="thumbs_up" size={14} color={color} />
-          </Pressable>
+          </Press>
         </View>
         <Text style={{ color: '#fff', fontSize: 15, lineHeight: 21.5 }}>{comment.content}</Text>
         {comment.replyTo && (

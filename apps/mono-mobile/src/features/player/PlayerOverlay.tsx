@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { GestureDetector, usePanGesture, useTapGesture } from 'react-native-gesture-handler';
 import Animated, {
+  cancelAnimation,
   Extrapolation,
   interpolate,
   useAnimatedProps,
@@ -23,14 +24,15 @@ import { nav, subscribeCollapsePlayer, useNavStore } from '../../store/navStore'
 import { useTheme } from '../../theme';
 import { LOCAL, type Player as PlayerState, type Track } from '../../types/core';
 import { spring, tuning } from '../../tuning';
-import { computePlayerLayout, MINI_COVER, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
+import { endOf, soft, under } from '../../utils/fluid';
+import { computeFlights, computePlayerLayout, MINI, MINI_COVER, MINI_RADIUS, MINI_SIDE, SONG_COVER, type PlayerLayout, type ViewportSize } from './layout';
 import { LyricsPane } from './LyricsPane';
-import { EmptyMiniPlayer, MiniPlayer } from './MiniPlayer';
+import { EmptyMiniPlayer, GONE, groundOf, MiniPlayer, MiniShadow } from './MiniPlayer';
 import { PlayerCoverPane } from './PlayerCoverPane';
 
 const FlyingCrystal = Animated.createAnimatedComponent(Crystal);
 
-/** The mini player, the full page, and the cover that flies between them. */
+/** The mini player, the full page that its box grows into, and the cover that flies between them. */
 export function PlayerOverlay({
   size,
   keyboardOpen = false,
@@ -62,14 +64,16 @@ export function PlayerOverlay({
 /** From the mini player to the page, and from there to the place above the lyrics. */
 function between(mini: number, full: number, top: number, at: number, turned: number) {
   'worklet';
-  const to = full + (top - full) * turned;
+  const to = full + (top - full) * Math.min(1, Math.max(0, turned));
   return mini + (to - mini) * at;
 }
 
 /** Where the cover is on its way, for a view of `stageSize`. */
 function place({ from, inset, cover, coverTop, song }: PlayerLayout, stageSize: number, at: number, turned: number) {
   'worklet';
-  const x = between(from.x + MINI_COVER / 2, inset + cover / 2, song.x + SONG_COVER / 2, at, turned);
+  // Pulled past the first or the last side, it gives way together with the rest of the page.
+  const past = (turned - Math.min(1, Math.max(0, turned))) * (cover + 2 * inset);
+  const x = between(from.x + MINI_COVER / 2, inset + cover / 2, song.x + SONG_COVER / 2, at, turned) - past;
   const y = between(from.y + MINI_COVER / 2, coverTop + cover / 2, song.y + SONG_COVER / 2, at, turned);
   return [{ translateX: x - stageSize / 2 }, { translateY: y - stageSize / 2 }, { scale: between(MINI_COVER, cover, SONG_COVER, at, turned) / cover }];
 }
@@ -86,10 +90,11 @@ function mix(at: number, turned: number, there: number) {
   return there * through(at, tuning.swap) * (1 - through(turned, tuning.swapAway));
 }
 
-/** How much of the texts and buttons shows. */
-function arrive(at: number) {
+/** Holds the crystal where the flat cover is while one takes over from the other. */
+function raised(cover: number, at: number, turned: number) {
   'worklet';
-  return interpolate(at, [tuning.contentFrom, 0.95], [0, 1], Extrapolation.CLAMP);
+  const free = through(at, [tuning.swap[1], 1]) * (1 - through(turned, tuning.turnAway));
+  return -tuning.hang * between(MINI_COVER, cover, SONG_COVER, at, turned) * (1 - free);
 }
 
 function LoadedPlayer({
@@ -108,15 +113,20 @@ function LoadedPlayer({
   const { width, height } = size;
   const theme = useTheme();
   const insets = useSafeAreaInsets();
+  const layout = useMemo(() => computePlayerLayout(size, insets), [size, insets]);
   /** 0 is the mini player, 1 the full page. */
   const open = useSharedValue(0);
   /** 0 is the cover, 1 the lyrics. */
   const page = useSharedValue(0);
+  /** Where the names in the mini player are while a finger changes the song. */
+  const shift = useSharedValue(0);
   const settingsOpen = useNavStore((s) => s.settings || s.plugins);
   const motion = useMotion();
   const effects = useVisualEffects();
   const [target, setTarget] = useState(0);
   const [visible, setVisible] = useState(false);
+  /** Far enough open to be caught; in its last bit the mini player below has the touches again. */
+  const [near, setNear] = useState(false);
   const [side, setSide] = useState(0);
   const [sides, setSides] = useState({ cover: true, lyrics: false });
   const [comments, setComments] = useState(false);
@@ -126,22 +136,36 @@ function LoadedPlayer({
   const mute = useCoreStore((s) => s.hasLyrics === false) && track.provider !== LOCAL;
 
   const sideRef = useRef(0);
+  /** Where both were sent last: what a finger caught on the way goes on to when it is let go. */
+  const openGoal = useSharedValue(0);
+  const pageGoal = useSharedValue(0);
+  /** Stopped by a finger that has not moved it yet. */
+  const openCaught = useSharedValue(false);
+  const pageCaught = useSharedValue(false);
+  /** What the finger asks for, also past the ends. */
+  const openHand = useSharedValue(0);
+  const pageHand = useSharedValue(0);
+
   const settle = useCallback(
     (to: number, velocity = 0) => {
       'worklet';
-      open.set(withSpring(to, spring(velocity)));
+      openCaught.set(false);
+      openGoal.set(to);
+      open.set(withSpring(to, spring(velocity, tuning.box.response)));
       scheduleOnRN(setTarget, to);
     },
-    [open],
+    [open, openGoal, openCaught],
   );
 
   const turn = useCallback(
     (to: number, velocity = 0) => {
       'worklet';
+      pageCaught.set(false);
+      pageGoal.set(to);
       page.set(withSpring(to, spring(velocity)));
       scheduleOnRN(setSide, to);
     },
-    [page],
+    [page, pageGoal, pageCaught],
   );
 
   useEffect(() => {
@@ -171,9 +195,18 @@ function LoadedPlayer({
     () => open.get() > 0,
     (on, before) => {
       if (on !== before) {
-        if (!on) page.set(0);
+        if (!on) {
+          page.set(0);
+          pageGoal.set(0);
+        }
         scheduleOnRN(onVisibleChange, on);
       }
+    },
+  );
+  useAnimatedReaction(
+    () => open.get() > 0.03,
+    (on, before) => {
+      if (on !== before) scheduleOnRN(setNear, on);
     },
   );
   useAnimatedReaction(
@@ -191,39 +224,79 @@ function LoadedPlayer({
 
   useBack(Level.Player, target === 1, () => (side === 1 ? turn(0) : settle(0)));
 
+  // The upper edge of the box stays with the finger: it has the way from the mini player to the top.
+  const travel = Math.max(1, layout.miniTop);
+  // A finger stops the player on its way at once, and has it from there.
+  const grab = () => {
+    'worklet';
+    if (!under(open.get()) || open.get() === openGoal.get()) return;
+    cancelAnimation(open);
+    openCaught.set(true);
+  };
+  const take = () => {
+    'worklet';
+    openCaught.set(false);
+    openHand.set(open.get());
+  };
   const pull = (e: { changeY: number }) => {
     'worklet';
-    open.set(Math.min(1, Math.max(0, open.get() - e.changeY / Math.max(1, height))));
+    openHand.set(openHand.get() - e.changeY / travel);
+    open.set(Math.min(1, Math.max(0, openHand.get())));
   };
   const letGo = (e: { velocityY: number }) => {
     'worklet';
-    const flick = Math.abs(e.velocityY) > tuning.flick;
-    settle(flick ? (e.velocityY < 0 ? 1 : 0) : open.get() > 0.5 ? 1 : 0, -e.velocityY / Math.max(1, height));
+    const velocity = -e.velocityY / travel;
+    settle(endOf(open.get(), velocity, tuning.flick / travel), velocity);
+  };
+  const drop = () => {
+    'worklet';
+    if (openCaught.get()) settle(openGoal.get());
   };
 
   // Directional offsets keep downward pull on mini player and upward pull on cover page from stealing unintended drags.
-  const up = usePanGesture({ activeOffsetY: -10, failOffsetY: 10, failOffsetX: [-14, 14], onUpdate: pull, onDeactivate: letGo });
+  const up = usePanGesture({ activeOffsetY: -10, failOffsetY: 10, failOffsetX: [-14, 14], onBegin: grab, onActivate: take, onUpdate: pull, onDeactivate: letGo, onFinalize: drop });
   const down = usePanGesture({
-    activeOffsetY: 10,
-    failOffsetY: -10,
+    // On its way down it can be caught and pushed up again.
+    activeOffsetY: target === 1 ? [-10000, 10] : [-10, 10],
+    failOffsetY: target === 1 ? [-10, 10000] : [-10000, 10000],
     failOffsetX: [-14, 14],
-    enabled: target === 1 && side === 0,
+    enabled: (target === 1 || visible) && side === 0,
+    onBegin: grab,
+    onActivate: take,
     onUpdate: pull,
     onDeactivate: letGo,
+    onFinalize: drop,
   });
   const swipe = usePanGesture({
     // `pointerEvents` does not hold it back: it would take every sideways swipe from the pages below.
     enabled: target === 1,
     activeOffsetX: [-12, 12],
     failOffsetY: [-14, 14],
+    onBegin: () => {
+      'worklet';
+      if (!under(page.get())) return;
+      cancelAnimation(page);
+      pageCaught.set(true);
+    },
+    onActivate: () => {
+      'worklet';
+      pageCaught.set(false);
+      pageHand.set(page.get());
+    },
     onUpdate: (e) => {
       'worklet';
-      page.set(Math.min(1, Math.max(0, page.get() - e.changeX / Math.max(1, width))));
+      pageHand.set(pageHand.get() - e.changeX / Math.max(1, width));
+      page.set(soft(pageHand.get(), 0, 1, tuning.give));
     },
     onDeactivate: (e) => {
       'worklet';
-      const flick = Math.abs(e.velocityX) > tuning.flick;
-      turn(flick ? (e.velocityX < 0 ? 1 : 0) : page.get() > 0.5 ? 1 : 0, -e.velocityX / Math.max(1, width));
+      const w = Math.max(1, width);
+      const velocity = -e.velocityX / w;
+      turn(endOf(page.get(), velocity, tuning.flick / w), velocity);
+    },
+    onFinalize: () => {
+      'worklet';
+      if (pageCaught.get()) turn(pageGoal.get());
     },
   });
   const tapCover = useTapGesture({
@@ -234,38 +307,85 @@ function LoadedPlayer({
     },
   });
 
-  const layout = useMemo(() => computePlayerLayout(size, insets), [size, insets]);
   const { cover, inset, free, coverTop, metaTop, seekTop, miniTop, stage } = layout;
 
   const unwind = useAnimatedProps(() => ({
     turn: through(open.get(), tuning.turn) * (1 - through(page.get(), tuning.turnAway)),
   }));
   const flat = useAnimatedStyle(() => ({
-    opacity: open.get() === 0 ? 0 : Math.min(1, (1 - mix(open.get(), page.get(), drawn.get())) / 0.3),
+    opacity: Math.min(1, (1 - mix(open.get(), page.get(), drawn.get())) / 0.3),
     transform: place(layout, cover, open.get(), page.get()),
     borderRadius: (tuning.coverRadius * cover) / between(MINI_COVER, cover, SONG_COVER, open.get(), page.get()),
   }));
+  // As small as in the mini player the large picture would flicker: there it is the small one.
+  // The small one stays behind it as the rim while it shrinks.
+  const large = useAnimatedStyle(() => {
+    const part = through(open.get(), tuning.shrink) * (1 - through(page.get(), tuning.shrinkAway));
+    const [x, y] = tuning.glass;
+    return {
+      opacity: interpolate(open.get(), [0.005, 0.03], [0, 1], Extrapolation.CLAMP),
+      transform: [{ scaleX: 1 + (x - 1) * part }, { scaleY: 1 + (y - 1) * part }],
+    };
+  });
   const solid = useAnimatedStyle(() => ({
     opacity: mix(open.get(), page.get(), drawn.get()),
-    transform: place(layout, stage, open.get(), page.get()),
+    transform: [{ translateY: raised(layout.cover, open.get(), page.get()) }, ...place(layout, stage, open.get(), page.get())],
   }));
-  const sheet = useAnimatedStyle(() => ({
-    transform: [{ translateY: (1 - open.get()) * height }],
-    borderTopLeftRadius: open.get() < 1 ? 28 : 0,
-    borderTopRightRadius: open.get() < 1 ? 28 : 0,
-  }));
+  // The box grows on all sides without a new layout in every frame: two views as large as the screen, of
+  // which the outer one cuts off what is above the box and the inner one what is below. Being narrower is
+  // a scale. What they hold is moved back, and so stands still. Every corner is round and equally so, also
+  // those out of sight: only then the GPU cuts them out without a mask of the whole screen.
+  const upper = useAnimatedStyle(() => {
+    const at = open.get();
+    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
+    return {
+      borderRadius: at < 1 ? (MINI_RADIUS + (tuning.box.corner - MINI_RADIUS) * at) / scale : 0,
+      transform: [{ translateY: (1 - at) * miniTop }, { scale }],
+    };
+  });
+  const lower = useAnimatedStyle(() => {
+    const at = open.get();
+    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
+    return {
+      borderRadius: at < 1 ? (MINI_RADIUS + (tuning.box.corner - MINI_RADIUS) * at) / scale : 0,
+      transform: [{ translateY: (MINI + (height - MINI) * at) / scale - height }],
+    };
+  });
+  const still = useAnimatedStyle(() => {
+    const at = open.get();
+    const scale = 1 - ((1 - at) * 2 * MINI_SIDE) / width;
+    return {
+      transform: [{ translateY: height - (MINI + (height - MINI) * at + (1 - at) * miniTop) / scale }, { scale: 1 / scale }],
+    };
+  });
+  const shadow = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), [0, 0.06], [1, 0], Extrapolation.CLAMP) }));
+  const dark = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), tuning.box.dark, [0, 1], Extrapolation.CLAMP) }));
   const shade = useAnimatedStyle(() => ({ opacity: open.get() * 0.7 }));
   const first = useAnimatedStyle(() => ({
-    opacity: arrive(open.get()) * interpolate(page.get(), [0, 0.6], [1, 0], Extrapolation.CLAMP),
-    transform: [{ translateX: -page.get() * width }, { translateY: (1 - open.get()) * height }],
+    opacity: interpolate(page.get(), [0, 0.6], [1, 0], Extrapolation.CLAMP),
+    transform: [{ translateX: -page.get() * width }],
   }));
   const second = useAnimatedStyle(() => ({
-    opacity: arrive(open.get()) * interpolate(page.get(), [0.3, 0.9], [0, 1], Extrapolation.CLAMP),
-    transform: [{ translateX: (1 - page.get()) * width }, { translateY: (1 - open.get()) * height }],
+    opacity: interpolate(open.get(), tuning.box.appear, [0, 1], Extrapolation.CLAMP) * interpolate(page.get(), [0.3, 0.9], [0, 1], Extrapolation.CLAMP),
+    transform: [{ translateX: (1 - page.get()) * width }, { translateY: (1 - open.get()) * miniTop }],
   }));
-  const hidden = useAnimatedStyle(() => ({ opacity: open.get() > 0 ? 0 : 1 }));
+  // The buttons are the system's own in the mini player, and stand up to a pixel beside those that fly. Changed
+  // at once that would show as a jerk; so one fades into the other in the last bit of the way.
+  const buttons = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), [0, tuning.box.hand], [1, 0], Extrapolation.CLAMP) }));
 
+  // One of each for everything that flies.
+  const leaving = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), [0, tuning.box.hand / 2, ...tuning.box.turn], [0, 1, 1, 0], Extrapolation.CLAMP) }));
+  const staying = useAnimatedStyle(() => ({
+    opacity: interpolate(open.get(), tuning.box.turn, [1, 0], Extrapolation.CLAMP) * Math.max(0, 1 - Math.abs(shift.get()) / GONE),
+  }));
+  const arriving = useAnimatedStyle(() => ({ opacity: interpolate(open.get(), tuning.box.turn, [0, 1], Extrapolation.CLAMP) }));
+  const opening = useMemo(
+    () => ({ open, flights: computeFlights(size, layout), leaving, staying, arriving, shift }),
+    [open, size, layout, leaving, staying, arriving, shift],
+  );
   const outerGestures = useMemo(() => [swipe, down], [swipe, down]);
+  /** While it closes, only what is still there of it can be touched. */
+  const reach = target === 1 ? 'auto' : near ? 'box-none' : 'none';
   const activeNow = visible && !settingsOpen;
   const openPlayer = useCallback(() => settle(1), [settle]);
   const collapsePlayer = useCallback(() => settle(0), [settle]);
@@ -278,94 +398,115 @@ function LoadedPlayer({
   return (
     <>
       <StatusBar style={(target === 1 && !settingsOpen) || theme.dark ? 'light' : 'dark'} />
-      {(!keyboardOpen || target === 1) && (
-        <MiniPlayer
-          player={player}
-          track={track}
-          miniTop={miniTop}
-          width={width}
-          visible={!visible && !keyboardOpen}
-          gesture={up}
-          coverStyle={hidden}
-          onOpen={openPlayer}
-        />
-      )}
-
+      {!keyboardOpen && <MiniShadow miniTop={miniTop} style={shadow} />}
       <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: '#000' }, shade]} />
       <GestureDetector gesture={swipe}>
-        <View style={StyleSheet.absoluteFill} pointerEvents={target === 1 ? 'auto' : 'none'}>
+        {/* With the keyboard the mini player is gone, and what this holds of it. */}
+        <View style={[StyleSheet.absoluteFill, keyboardOpen && target === 0 && { opacity: 0 }]} pointerEvents={reach}>
           <GestureDetector gesture={down}>
-            <View style={StyleSheet.absoluteFill}>
-              <Animated.View style={[StyleSheet.absoluteFill, { backgroundColor: '#1c1d21', overflow: 'hidden' }, sheet]}>
-                <Backdrop style={StyleSheet.absoluteFill} url={track.coverUrl} active={activeNow && motion} />
-              </Animated.View>
+            <View style={StyleSheet.absoluteFill} pointerEvents={reach}>
+              <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.clip, styles.top, upper]}>
+                <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.clip, styles.top, lower]}>
+                  <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, styles.top, still]}>
+                    {/* Never see-through: it is the box of the mini player as well. */}
+                    <View style={[StyleSheet.absoluteFill, { backgroundColor: groundOf(theme) }]} />
+                    <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { backgroundColor: '#1c1d21' }, dark]}>
+                      <Backdrop style={StyleSheet.absoluteFill} url={track.coverUrl} active={activeNow && motion} />
+                    </Animated.View>
 
-              <Animated.View pointerEvents="none" style={[styles.flight, { width: cover, height: cover, overflow: 'hidden' }, flat]}>
-                <Image cachePolicy="memory-disk" style={StyleSheet.absoluteFill} source={coverAt(track.coverUrl, MINI_COVER)} />
-                <Image cachePolicy="memory-disk" style={StyleSheet.absoluteFill} source={coverAt(track.coverUrl, cover)} />
-              </Animated.View>
-              <Animated.View pointerEvents="none" style={[styles.flight, { width: stage, height: stage }, solid]}>
-                {effects && (
-                  <FlyingCrystal
-                    style={StyleSheet.absoluteFill}
-                    url={track.coverUrl}
-                    playing={motion && player.state === 'PLAYING'}
-                    active={activeNow && sides.cover}
-                    upright={!motion}
-                    animatedProps={unwind}
-                    onReady={() => {
-                      drawn.set(withTiming(1, { duration: 180 }));
-                    }}
-                  />
-                )}
-              </Animated.View>
+                    <Animated.View pointerEvents="none" style={[styles.flight, { width: cover, height: cover, overflow: 'hidden' }, flat]}>
+                      <Image cachePolicy="memory-disk" style={StyleSheet.absoluteFill} source={coverAt(track.coverUrl, MINI_COVER)} />
+                      <Animated.View style={[StyleSheet.absoluteFill, large]}>
+                        <Image cachePolicy="memory-disk" style={StyleSheet.absoluteFill} source={coverAt(track.coverUrl, cover)} />
+                      </Animated.View>
+                    </Animated.View>
+                    <Animated.View pointerEvents="none" style={[styles.flight, { width: stage, height: stage }, solid]}>
+                      {effects && (
+                        <FlyingCrystal
+                          style={StyleSheet.absoluteFill}
+                          url={track.coverUrl}
+                          playing={motion && player.state === 'PLAYING'}
+                          active={activeNow && sides.cover}
+                          upright={!motion}
+                          animatedProps={unwind}
+                          onReady={() => {
+                            drawn.set(withTiming(1, { duration: 180 }));
+                          }}
+                        />
+                      )}
+                    </Animated.View>
 
-              {/* Scope tap-to-lyrics strictly to the visual cover box instead of the 1.67x overscan crystal stage. */}
-              <GestureDetector gesture={tapCover}>
-                <View
-                  pointerEvents={target === 1 && side === 0 ? 'auto' : 'none'}
-                  style={{ position: 'absolute', left: inset, top: coverTop, width: cover, height: cover }}
-                />
-              </GestureDetector>
+                    {/* Scope tap-to-lyrics strictly to the visual cover box instead of the 1.67x overscan crystal stage. */}
+                    <GestureDetector gesture={tapCover}>
+                      <View
+                        pointerEvents={target === 1 && side === 0 ? 'auto' : 'none'}
+                        style={{ position: 'absolute', left: inset, top: coverTop, width: cover, height: cover }}
+                      />
+                    </GestureDetector>
 
-              <Animated.View pointerEvents="box-none" style={[StyleSheet.absoluteFill, first]}>
-                <PlayerCoverPane
-                  player={player}
-                  track={track}
-                  insetTop={insets.top}
-                  inset={inset}
-                  cover={cover}
-                  metaTop={metaTop}
-                  seekTop={seekTop}
-                  freeButtons={free * tuning.room.buttons}
-                  visible={activeNow && sides.cover}
-                  motion={motion}
-                  outerGestures={outerGestures}
-                  onCollapse={collapsePlayer}
-                  onComments={openComments}
-                />
-              </Animated.View>
+                    <Animated.View pointerEvents={target === 1 ? 'box-none' : 'none'} style={[StyleSheet.absoluteFill, first]}>
+                      <PlayerCoverPane
+                        player={player}
+                        track={track}
+                        insetTop={insets.top}
+                        inset={inset}
+                        cover={cover}
+                        metaTop={metaTop}
+                        seekTop={seekTop}
+                        freeButtons={free * tuning.room.buttons}
+                        visible={activeNow && sides.cover}
+                        motion={motion}
+                        open={target === 1}
+                        outerGestures={outerGestures}
+                        opening={opening}
+                        onCollapse={collapsePlayer}
+                        onComments={openComments}
+                      />
+                    </Animated.View>
 
-              <Animated.View pointerEvents={side === 1 ? 'auto' : 'none'} style={[StyleSheet.absoluteFill, { paddingTop: insets.top }, second]}>
-                <LyricsPane
-                  player={player}
-                  track={track}
-                  active={activeNow && sides.lyrics}
-                  comments={comments || mute}
-                  bottom={insets.bottom}
-                  keyboardOpen={keyboardOpen}
-                  keyboardInset={keyboardInset}
-                  onCover={showCover}
-                />
+                    <Animated.View pointerEvents={target === 1 && side === 1 ? 'auto' : 'none'} style={[StyleSheet.absoluteFill, { paddingTop: insets.top }, second]}>
+                      <LyricsPane
+                        player={player}
+                        track={track}
+                        active={activeNow && sides.lyrics}
+                        comments={comments || mute}
+                        bottom={insets.bottom}
+                        keyboardOpen={keyboardOpen}
+                        keyboardInset={keyboardInset}
+                        onCover={showCover}
+                      />
+                    </Animated.View>
+                  </Animated.View>
+                </Animated.View>
               </Animated.View>
             </View>
           </GestureDetector>
         </View>
       </GestureDetector>
+
+      {/* On top. The finger that pulls the player open started on it: to take its touches before that is lifted would end the pull. */}
+      {(!keyboardOpen || target === 1) && (
+        <View style={StyleSheet.absoluteFill} pointerEvents={target === 1 ? 'none' : 'box-none'}>
+          <MiniPlayer
+            player={player}
+            track={track}
+            miniTop={miniTop}
+            width={width}
+            visible={!visible && !keyboardOpen}
+            gesture={up}
+            shiftX={shift}
+            buttonsStyle={buttons}
+            pressable={!near}
+            onOpen={openPlayer}
+          />
+        </View>
+      )}
     </>
   );
 }
 
 const styles = StyleSheet.create({
+  clip: { overflow: 'hidden' },
+  top: { transformOrigin: 'center top' },
   flight: { position: 'absolute', left: 0, top: 0 },
 });

@@ -5,9 +5,11 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.text.format.Formatter
+import android.view.HapticFeedbackConstants
 import androidx.compose.ui.graphics.Color
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -75,6 +77,21 @@ class MonoModule : Module() {
 
     private val context: Context get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
 
+    /** Android's own feedback, which follows the user's settings and what the motor can do. */
+    private fun haptic(kind: String) {
+        val sdk = Build.VERSION.SDK_INT
+        val constant = when (kind) {
+            "tick" -> if (sdk >= 34) HapticFeedbackConstants.SEGMENT_TICK else HapticFeedbackConstants.CLOCK_TICK
+            "snap" -> if (sdk >= 34) HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE else HapticFeedbackConstants.CLOCK_TICK
+            "lift" -> if (sdk >= 34) HapticFeedbackConstants.DRAG_START else HapticFeedbackConstants.LONG_PRESS
+            "drop" -> if (sdk >= 30) HapticFeedbackConstants.GESTURE_END else HapticFeedbackConstants.CLOCK_TICK
+            "confirm" -> if (sdk >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY
+            else -> return
+        }
+        val view = appContext.currentActivity?.window?.decorView ?: return
+        view.post { view.performHapticFeedback(constant) }
+    }
+
     override fun definition() = ModuleDefinition {
         Name("Mono")
         Events("state", "message")
@@ -97,6 +114,8 @@ class MonoModule : Module() {
         // As text, since Expo's own conversion refuses the nulls inside of records.
         Function("call") { name: String, args: String -> call(name, fromJson(JSONArray(args)) as List<*>) }
         Function("coverUrl") { url: String, px: Int -> coverUrl(url, px.toUInt()) }
+
+        Function("haptic") { kind: String -> haptic(kind) }
 
         // Asked for before the first frame, so that the app never starts in the wrong colors.
         Function("look") { look() }

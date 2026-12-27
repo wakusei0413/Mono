@@ -2,15 +2,15 @@ import { startTransition, useCallback, useEffect, useLayoutEffect, useRef, useSt
 import { StyleSheet, useWindowDimensions, View } from 'react-native';
 import { GestureDetector, usePanGesture } from 'react-native-gesture-handler';
 import Animated, {
-  Easing,
   useAnimatedReaction,
   useAnimatedStyle,
   useSharedValue,
-  withTiming,
+  withSpring,
   type SharedValue,
 } from 'react-native-reanimated';
 import { scheduleOnRN, scheduleOnUI } from 'react-native-worklets';
-import { tuning } from '../tuning';
+import { swift, tuning } from '../tuning';
+import { project, soft } from '../utils/fluid';
 import { whenIdle } from '../utils/idle';
 import { landing, nextToMake } from '../utils/tabs';
 
@@ -165,13 +165,13 @@ export function useSwipeTabs({
   useEffect(() => () => clearTimeout(timer.current), []);
 
   const go = useCallback(
-    (next: number) => {
+    (next: number, velocity = 0) => {
       'worklet';
       goal.set(next);
       scheduleOnRN(make, next);
       scheduleOnRN(choose, next);
       pos.set(
-        withTiming(next, { duration: 210, easing: Easing.out(Easing.cubic) }, (finished) => {
+        withSpring(next, swift(velocity), (finished) => {
           // Otherwise the finger or another tap has taken over.
           if (!finished) return;
           guest.set(NONE);
@@ -296,13 +296,16 @@ export function useSwipeTabs({
         scheduleOnRN(make, target);
       }
       // Past the first and the last it only gives a little.
-      pos.set(next < 0 ? next / 4 : next > last ? last + (next - last) / 4 : next);
+      pos.set(soft(next, 0, last, tuning.give));
     },
     onDeactivate: (e) => {
       'worklet';
       if (!moving.get()) return;
       const flick = Math.abs(e.velocityX) > tuning.flick ? -Math.sign(e.velocityX) : 0;
-      go(landing(pos.get(), goal.get(), Math.sign(grip.get() - e.translationX), flick, count));
+      const velocity = -e.velocityX / width;
+      // Where it would come to rest, a tab further at the most.
+      const rest = Math.max(goal.get() - 1, Math.min(goal.get() + 1, pos.get() + project(velocity)));
+      go(landing(rest, goal.get(), Math.sign(grip.get() - e.translationX), flick, count), velocity);
     },
     onFinalize: () => {
       'worklet';

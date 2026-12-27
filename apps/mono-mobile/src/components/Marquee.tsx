@@ -26,7 +26,12 @@ export function Marquee({ text, style, running }: { text: string; style: StylePr
   useEffect(() => {
     cancelAnimation(x);
     x.set(0);
+  }, [text, x]);
+
+  useEffect(() => {
     if (!long || !running) return;
+    cancelAnimation(x);
+    x.set(0);
     const duration = Math.max(800, span * 28);
     x.set(
       withRepeat(
@@ -38,9 +43,9 @@ export function Marquee({ text, style, running }: { text: string; style: StylePr
         false,
       ),
     );
+    // Back to its start in sight of the user.
     return () => {
-      cancelAnimation(x);
-      x.set(0);
+      x.set(withTiming(0, { duration: 200 }));
     };
   }, [long, running, span, text, x]);
 
@@ -68,11 +73,12 @@ export function Marquee({ text, style, running }: { text: string; style: StylePr
         </Text>
       </ScrollView>
       <Animated.View style={[styles.row, slide]}>
-        <Text numberOfLines={1} style={style}>
+        {/* As wide as it is: what does not fit is cut off by the edge, and glides in whole. */}
+        <Text numberOfLines={1} style={[style, long && { width: Math.ceil(width) }]}>
           {text}
         </Text>
         {long && (
-          <Text numberOfLines={1} style={[style, styles.copy]} importantForAccessibility="no">
+          <Text numberOfLines={1} style={[style, styles.copy, { width: Math.ceil(width) }]} importantForAccessibility="no">
             {text}
           </Text>
         )}

@@ -20,11 +20,16 @@ export function Press({
   label,
   style,
   outer,
+  hitSlop,
+  depth = tuning.press,
   children,
 }: {
   onPress: () => void;
   label?: string;
   style?: StyleProp<ViewStyle>;
+  hitSlop?: number;
+  /** Its scale under the finger. */
+  depth?: number;
   /** Of the place it takes, like `flex`. */
   outer?: ViewStyle;
   children: ReactNode;
@@ -37,11 +42,12 @@ export function Press({
       accessibilityRole="button"
       accessibilityLabel={label}
       style={outer}
+      hitSlop={hitSlop}
       onPressIn={() => {
-        scale.set(withTiming(tuning.press, { duration: 80 }));
+        scale.set(withTiming(depth, { duration: 80 }));
       }}
       onPressOut={() => {
-        scale.set(withSpring(1, { mass: 1, stiffness: 420, damping: 18 }));
+        scale.set(withSpring(1, tuning.release));
       }}
     >
       <Animated.View style={[styles.center, style, motion]}>{children}</Animated.View>

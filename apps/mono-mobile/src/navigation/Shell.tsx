@@ -1,7 +1,9 @@
 import { startTransition, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { StyleSheet, useWindowDimensions, View } from 'react-native';
-import Animated, { FadeInDown, FadeOut, useAnimatedStyle, useSharedValue, withDelay, withTiming } from 'react-native-reanimated';
+import { GestureDetector, usePanGesture } from 'react-native-gesture-handler';
+import Animated, { FadeInDown, FadeOutDown, useAnimatedStyle, useSharedValue, withDelay, withSpring, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { scheduleOnRN } from 'react-native-worklets';
 import { NavBar, SnackCard, type OwnIcon } from '../components/Primitives';
 import { ChartsScreen, HomeScreen } from '../features/home';
 import { LibraryScreen, MineScreen } from '../features/library';
@@ -12,9 +14,10 @@ import { pageMotion } from '../hooks/useOwnTouch';
 import { t } from '../i18n';
 import { Level, useBack } from '../store/backManager';
 import { core } from '../store/coreStore';
-import { nav, routeOf, useNavStore, type Entry, type Tab } from '../store/navStore';
+import { nav, routeOf, useNavStore, type Entry, type Snack, type Tab } from '../store/navStore';
 import { useTheme } from '../theme';
-import { tuning } from '../tuning';
+import { spring, tuning } from '../tuning';
+import { project, rubber } from '../utils/fluid';
 import { whenIdle } from '../utils/idle';
 
 const TABS: { tab: Tab; icon: OwnIcon; filled: OwnIcon; label: string }[] = [
@@ -187,16 +190,47 @@ export function Snackbar({ keyboardOpen = false, keyboardInset = 0 }: { keyboard
   if (!snack) return null;
   const bottom = keyboardOpen ? keyboardInset + 16 : insets.bottom + tuning.nav + tuning.mini + 16;
   return (
-    <Animated.View key={snack.key} entering={FadeInDown.duration(180)} exiting={FadeOut.duration(140)} style={[styles.snack, { bottom }]}>
-      <SnackCard
-        text={snack.text}
-        action={snack.action && (snack.action.label ?? t('undo'))}
-        onAction={() => {
-          nav.untell(snack.key);
-          snack.action?.run();
-        }}
-      />
+    <Animated.View key={snack.key} entering={FadeInDown.duration(180)} exiting={FadeOutDown.duration(160)} style={[styles.snack, { bottom }]}>
+      <Dismissable snack={snack} />
     </Animated.View>
+  );
+}
+
+/** Leaves the way it came when it is pushed down. */
+function Dismissable({ snack }: { snack: Snack }) {
+  const y = useSharedValue(0);
+  const { untell } = nav;
+  const push = usePanGesture({
+    activeOffsetY: [-8, 8],
+    failOffsetX: [-24, 24],
+    onUpdate: (e) => {
+      'worklet';
+      y.set(e.translationY > 0 ? e.translationY : rubber(e.translationY, 40));
+    },
+    onDeactivate: (e) => {
+      'worklet';
+      if (e.translationY + project(e.velocityY) > 48) {
+        y.set(withSpring(120, spring(e.velocityY)));
+        scheduleOnRN(untell, snack.key);
+      } else {
+        y.set(withSpring(0, spring(e.velocityY)));
+      }
+    },
+  });
+  const pushed = useAnimatedStyle(() => ({ transform: [{ translateY: y.get() }] }));
+  return (
+    <GestureDetector gesture={push}>
+      <Animated.View style={pushed}>
+        <SnackCard
+          text={snack.text}
+          action={snack.action && (snack.action.label ?? t('undo'))}
+          onAction={() => {
+            nav.untell(snack.key);
+            snack.action?.run();
+          }}
+        />
+      </Animated.View>
+    </GestureDetector>
   );
 }
 

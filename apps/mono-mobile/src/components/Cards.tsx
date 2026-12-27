@@ -1,11 +1,13 @@
 import { Image } from 'expo-image';
 import { memo, useCallback } from 'react';
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import Animated from 'react-native-reanimated';
 import { t } from '../i18n';
 import { coverAt } from '../native/module';
 import { prepareCoverForPage } from '../store/coreStore';
 import { nav } from '../store/navStore';
 import { useTheme } from '../theme';
+import { tuning } from '../tuning';
 import type { Card } from '../types/core';
 import { dots } from '../utils/format';
 import type { Pair } from '../utils/list';
@@ -77,6 +79,17 @@ export const CoverPair = memo(
   (a, b) => a.brandOf === b.brandOf && a.pair.length === b.pair.length && a.pair.every((card, at) => card === b.pair[at]),
 );
 
+// A tile under the finger, without a worklet of its own for every one of a wall. It waits a moment, as the
+// finger may only want to scroll.
+const DOWN = {
+  transform: [{ scale: tuning.pressTile }],
+  transitionProperty: 'transform',
+  transitionDuration: 110,
+  transitionDelay: 40,
+  transitionTimingFunction: 'ease-out',
+} as const;
+const UP = { ...DOWN, transform: [{ scale: 1 }], transitionDuration: 260, transitionDelay: 0 } as const;
+
 export const Tile = memo(function Tile({
   title,
   cover,
@@ -84,6 +97,7 @@ export const Tile = memo(function Tile({
   brand,
   stack,
   round,
+  blank,
   detail,
   fixedTitleHeight,
   width,
@@ -100,6 +114,8 @@ export const Tile = memo(function Tile({
   stack?: boolean;
   /** An artist: a round picture over centered text, as on the desktop. */
   round?: boolean;
+  /** Stands in for a missing cover. */
+  blank?: IconName;
   /** A second line; when provided the tile sizes to its text unless `fixedTitleHeight` is set. */
   detail?: string;
   fixedTitleHeight?: boolean;
@@ -118,42 +134,46 @@ export const Tile = memo(function Tile({
     </View>
   );
   return (
-    <Pressable onPressIn={onPressIn} onPress={onPress} onLongPress={onLongPress} style={({ pressed }) => [styles.tile, { width, opacity: pressed ? 0.7 : 1 }]}>
-      {stack && (
-        <View style={styles.stack}>
-          <View style={[styles.sheet, { width: width * 0.76, backgroundColor: `${theme.foreground}2e` }]} />
-          <View style={[styles.sheet, { width: width * 0.88, backgroundColor: `${theme.foreground}5c` }]} />
-        </View>
-      )}
-      <View style={round && styles.round}>
-        <View
-          style={[
-            styles.tileCover,
-            { width: size, height: size, borderRadius: round ? size / 2 : theme.coverRadius, backgroundColor: theme.surface },
-          ]}
-        >
-          {/* Some charts have no cover of their own. */}
-          {cover ? (
-            <Image {...appearing(coverAt(cover, size))} recyclingKey={cover} style={StyleSheet.absoluteFill} />
-          ) : (
-            <Icon name={round ? 'mic_vocal' : 'flame'} size={34} color={theme.accent} />
-          )}
-          {playCount && (
-            <View style={styles.count}>
-              <Icon name="play" size={9} color="#fff" />
-              <Text style={styles.countText}>{playCount}</Text>
+    <Pressable onPressIn={onPressIn} onPress={onPress} onLongPress={onLongPress}>
+      {({ pressed }) => (
+        <Animated.View style={[styles.tile, { width }, pressed ? DOWN : UP]}>
+          {stack && (
+            <View style={styles.stack}>
+              <View style={[styles.sheet, { width: width * 0.76, backgroundColor: `${theme.foreground}2e` }]} />
+              <View style={[styles.sheet, { width: width * 0.88, backgroundColor: `${theme.foreground}5c` }]} />
             </View>
           )}
-        </View>
-        {mark}
-      </View>
-      <Text numberOfLines={round ? 1 : 2} style={[styles.tileTitle, round && styles.centered, { color: theme.foreground, height: evenTitle ? 34 : undefined }]}>
-        {title}
-      </Text>
-      {!!detail && (
-        <Text numberOfLines={1} style={[styles.tileDetail, round && styles.centered, { color: theme.muted }]}>
-          {detail}
-        </Text>
+          <View style={round && styles.round}>
+            <View
+              style={[
+                styles.tileCover,
+                { width: size, height: size, borderRadius: round ? size / 2 : theme.coverRadius, backgroundColor: theme.surface },
+              ]}
+            >
+              {/* Some charts have no cover of their own. */}
+              {cover ? (
+                <Image {...appearing(coverAt(cover, size))} recyclingKey={cover} style={StyleSheet.absoluteFill} />
+              ) : (
+                <Icon name={blank ?? (round ? 'mic_vocal' : 'flame')} size={34} color={theme.accent} />
+              )}
+              {playCount && (
+                <View style={styles.count}>
+                  <Icon name="play" size={9} color="#fff" />
+                  <Text style={styles.countText}>{playCount}</Text>
+                </View>
+              )}
+            </View>
+            {mark}
+          </View>
+          <Text numberOfLines={round ? 1 : 2} style={[styles.tileTitle, round && styles.centered, { color: theme.foreground, height: evenTitle ? 34 : undefined }]}>
+            {title}
+          </Text>
+          {!!detail && (
+            <Text numberOfLines={1} style={[styles.tileDetail, round && styles.centered, { color: theme.muted }]}>
+              {detail}
+            </Text>
+          )}
+        </Animated.View>
       )}
     </Pressable>
   );
