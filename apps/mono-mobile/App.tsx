@@ -16,6 +16,9 @@ import { initCoreBridge, useMotion } from './src/store/coreStore';
 import { nav, useNavStore } from './src/store/navStore';
 import { ThemeProvider } from './src/theme';
 
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+if (process.env.EXPO_PUBLIC_TOUR) (require('./src/tour') as typeof import('./src/tour')).start();
+
 export default function App() {
   const [fullSize, setFullSize] = useState<{ width: number; height: number } | null>(null);
   const [viewportHeight, setViewportHeight] = useState(0);

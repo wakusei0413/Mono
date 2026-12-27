@@ -388,6 +388,10 @@ function LoadedPlayer({
   const reach = target === 1 ? 'auto' : near ? 'box-none' : 'none';
   const activeNow = visible && !settingsOpen;
   const openPlayer = useCallback(() => settle(1), [settle]);
+  useEffect(() => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    if (process.env.EXPO_PUBLIC_TOUR) (require('../../tour') as typeof import('../../tour')).stops.openPlayer = openPlayer;
+  }, [openPlayer]);
   const collapsePlayer = useCallback(() => settle(0), [settle]);
   const showCover = useCallback(() => turn(0), [turn]);
   const openComments = useCallback(() => {

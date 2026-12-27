@@ -1,5 +1,5 @@
 import { startTransition, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { StyleSheet, useWindowDimensions, View } from 'react-native';
+import { Platform, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { GestureDetector, usePanGesture } from 'react-native-gesture-handler';
 import Animated, { FadeInDown, FadeOutDown, useAnimatedStyle, useSharedValue, withDelay, withSpring, withTiming } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -97,13 +97,16 @@ export function Shell({ keyboardOpen = false, keyboardInset = 0 }: { keyboardOpe
           pointerEvents="box-none"
           style={[styles.bottom, { zIndex: 2, height: insets.bottom + tuning.nav + tuning.mini + 8 }]}
         >
-          <View
-            pointerEvents="none"
-            style={[
-              StyleSheet.absoluteFill,
-              { experimental_backgroundImage: `linear-gradient(to bottom, ${theme.sheet}00, ${theme.sheet} 40%)` },
-            ]}
-          />
+          {/* Apple's bar is of glass, which shows what is below it. */}
+          {Platform.OS !== 'ios' && (
+            <View
+              pointerEvents="none"
+              style={[
+                StyleSheet.absoluteFill,
+                { experimental_backgroundImage: `linear-gradient(to bottom, ${theme.sheet}00, ${theme.sheet} 40%)` },
+              ]}
+            />
+          )}
           <NavBar
             style={[styles.nav, { bottom: insets.bottom }]}
             tabs={TABS}

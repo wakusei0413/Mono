@@ -14,6 +14,8 @@ on:
       - "apps/mono-mobile/scripts/ios-core.sh"
       - "apps/mono-mobile/app.json"
       - "apps/mono-mobile/package-lock.json"
+      - "apps/mono-mobile/src/tour.ts"
+      - "apps/mono-mobile/src/**/*.ios.ts*"
       - ".github/workflows/ios.yml"
   workflow_dispatch:
 
@@ -78,6 +80,7 @@ jobs:
       - name: Build the app
         run: |
           set -o pipefail
+          ${{ matrix.sdk == 'iphonesimulator' && 'echo EXPO_PUBLIC_TOUR=1 > .env.local' || 'true' }}
           xcodebuild -version
           xcodebuild -workspace ios/Mono.xcworkspace -scheme Mono -configuration ${{ matrix.configuration }} \
             -sdk ${{ matrix.sdk }} -destination 'generic/platform=${{ matrix.sdk == 'iphoneos' && 'iOS' || 'iOS Simulator' }}' \
@@ -102,10 +105,21 @@ jobs:
           xcrun simctl bootstatus "$device" -b
           xcrun simctl install "$device" build/Build/Products/Release-iphonesimulator/Mono.app
           xcrun simctl launch --console-pty --terminate-running-process "$device" com.mono.mobile.dev > out/console.log 2>&1 &
-          for at in 10 25 45; do
-            sleep 15
-            xcrun simctl io "$device" screenshot "out/after-$at.png" || true
+          # `src/tour.ts` says in the system's log where it is.
+          xcrun simctl spawn "$device" log stream --level debug --predicate 'process == "Mono" AND eventMessage CONTAINS "tour: "' > out/tour.log 2>&1 &
+          seen=0
+          for _ in $(seq 180); do
+            sleep 1
+            now=$(cat out/console.log out/tour.log | grep -oE "tour: [a-z-]+" | awk '!known[$0]++' | wc -l | tr -d ' ' || true)
+            if [ "$now" -gt "$seen" ]; then
+              seen=$now
+              name=$(cat out/console.log out/tour.log | grep -oE "tour: [a-z-]+" | awk '!known[$0]++' | tail -1 | cut -c7- || true)
+              sleep 4
+              xcrun simctl io "$device" screenshot "out/$(printf %02d "$seen")-$name.png" || true
+            fi
+            if [ "$name" = confirm ]; then break; fi
           done
+          [ "$seen" -gt 0 ] || xcrun simctl io "$device" screenshot out/no-tour.png
           xcrun simctl spawn "$device" launchctl list | grep com.mono.mobile.dev > out/running.txt || echo "not running" > out/running.txt
           cat out/running.txt
           cp ~/Library/Logs/DiagnosticReports/Mono* out/ 2>/dev/null || true

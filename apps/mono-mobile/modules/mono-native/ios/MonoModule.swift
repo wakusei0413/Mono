@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 
 /// The core for JavaScript, with the same names as `rn/MonoModule.kt`.
-/// Its views are not here yet: `src/native/parts.ios.tsx` stands in for them.
+/// Most of its views are not here yet: `src/native/parts.ios.tsx` stands in for them.
 public final class MonoModule: Module {
   private var picker: PluginPicker?
 
@@ -82,6 +82,14 @@ public final class MonoModule: Module {
       view.delegate = picker
       host.present(view, animated: true)
     }.runOnQueue(.main)
+
+    View(TabBarView.self) {
+      Events("onSelect")
+      Prop("tabs") { (view: TabBarView, tabs: [TabBarItem]) in view.show(tabs) }
+      Prop("selected") { (view: TabBarView, at: Int) in view.selected = at }
+      Prop("tint") { (view: TabBarView, tint: UIColor) in view.color(tint) }
+      Prop("dark") { (view: TabBarView, dark: Bool) in view.overrideUserInterfaceStyle = dark ? .dark : .light }
+    }
 
     OnAppEntersBackground { MonoPlayer.shared.core.save() }
     OnDestroy { MonoPlayer.shared.detach() }
