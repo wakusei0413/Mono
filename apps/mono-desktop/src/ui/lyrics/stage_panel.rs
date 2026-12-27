@@ -28,10 +28,13 @@ pub(super) struct StageRenderCtx<'a> {
     pub(super) show_translation: bool,
     pub(super) show_romaji: bool,
     pub(super) playhead_sec: f64,
+    pub(super) lyric_offset_ms: i64,
     pub(super) dt: f32,
     pub(super) dpi_scale: f32,
     pub(super) grid: PixelGrid,
     pub(super) stage_h: f32,
+    /// Top edge of the stage in the window.
+    pub(super) stage_top: f32,
     pub(super) right_col_w_f: f32,
     pub(super) vocal_max_w: f32,
     pub(super) base_font_sz: f32,
@@ -65,6 +68,18 @@ pub(super) fn render_lyrics_content(
             .text_color(ctx.ink.opacity(0.5))
             .child(t!("lyrics.loading"))
             .into_any_element(),
+        Load::Failed(_) => {
+            let state = ctx.state.clone();
+            div()
+                .id("lyrics-retry")
+                .text_color(ctx.ink.opacity(0.5))
+                .text_size(fs * 0.72)
+                .cursor_pointer()
+                .hover(|d| d.text_color(ctx.ink.opacity(0.8)))
+                .on_click(move |_, _, cx| state.update(cx, |s, cx| s.reload_lyrics(cx)))
+                .child(t!("lyrics.failed"))
+                .into_any_element()
+        }
         _ => div()
             .text_color(ctx.ink.opacity(0.5))
             .text_size(fs * 0.72)
@@ -154,7 +169,7 @@ fn build_line_hit_target(spec: LineHitSpec<'_>, cx: &Context<MonoApp>) -> AnyEle
     let i = spec.index;
     let view_hov = cx.entity().clone();
     let view_down = cx.entity().clone();
-    let view_up = cx.entity().clone();
+    let view_click = cx.entity().clone();
     let state_click = spec.state.clone();
     let at_ms = spec.at_ms;
 
@@ -190,14 +205,11 @@ fn build_line_hit_target(spec: LineHitSpec<'_>, cx: &Context<MonoApp>) -> AnyEle
                         cx.notify();
                     });
                 })
-                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                    view_up.update(cx, |this, cx| {
-                        this.lyrics_overlay.scroll.animator.set_pressed_line(None);
+                .on_click(move |_, _, cx| {
+                    view_click.update(cx, |this, cx| {
                         this.lyrics_overlay.scroll.animator.commit_line_seek(i);
                         cx.notify();
                     });
-                })
-                .on_click(move |_, _, cx| {
                     state_click.update(cx, |s, cx| s.seek(Duration::from_millis(at_ms), cx));
                 })
         })
@@ -274,6 +286,20 @@ fn render_lyrics_stage(
             .snap_y_layout_to_measured_heights(ctx.stage_h);
     }
 
+    // The pointer only reports moves of its own: forget a line that scrolled
+    // away under it.
+    if let Some(i) = app.lyrics_overlay.scroll.hovered_line {
+        let animator = &app.lyrics_overlay.scroll.animator;
+        let pointer = window.mouse_position().y.as_f32() - ctx.stage_top;
+        let under = animator.line_states.get(i).is_some_and(|st| {
+            let top = st.y_spring.value - animator.user_scroll_offset;
+            let height = (st.measured_height * st.scale_spring.value).max(24.0);
+            (top - 1.0..=top + height + 1.0).contains(&pointer)
+        });
+        if !under {
+            app.lyrics_overlay.scroll.hovered_line = None;
+        }
+    }
     app.lyrics_overlay.scroll.animator.hovered_line = app.lyrics_overlay.scroll.hovered_line;
     app.lyrics_overlay.scroll.animator.step(
         &prep,
@@ -283,7 +309,7 @@ fn render_lyrics_stage(
         ctx.reduce_motion,
     );
 
-    let user_scrolling = app.lyrics_overlay.scroll.animator.is_user_scrolling();
+    let user_scrolling = app.lyrics_overlay.scroll.animator.is_user_scrolling() || !prep.synced;
     let anchor_idx = app.lyrics_overlay.scroll.animator.anchor_idx();
     let t_sweep = ctx.playhead_sec + SWEEP_HEADSTART_SEC;
     let scroll_off = app.lyrics_overlay.scroll.animator.user_scroll_offset;
@@ -382,9 +408,11 @@ fn render_lyrics_stage(
             inactive_base_alpha
         };
         let line_vis_alpha = reveal_opacity_mul * edge_fade;
-        let clickable = edge_fade >= LYRIC_HIT_MIN_EDGE_FADE;
+        let clickable = prep.synced && edge_fade >= LYRIC_HIT_MIN_EDGE_FADE;
         let combined_scale = st.scale_spring.value * st.press_spring.value;
-        let at_ms = (line.start_sec * 1000.0).round() as u64;
+        // The song is at this place when the line is shown as sung.
+        let at_ms =
+            ((line.start_sec * 1000.0).round() as u64).saturating_add_signed(-ctx.lyric_offset_ms);
         let pivot_x = if is_right { ctx.vocal_max_w } else { 0.0 };
         // Anchor vertical scale to the line top (0.0) so scaled height `total_h * scale`
         // matches `rel_y_scratch` 1:1 with zero vertical drift or uneven gaps!
@@ -577,11 +605,26 @@ fn render_lyrics_stage(
     }
 
     let view_wheel = cx.entity().clone();
+    // A pressed line may have moved from under the pointer by the time it is let go.
+    let let_go = cx.listener(|this: &mut MonoApp, _: &MouseUpEvent, _, cx| {
+        if this.lyrics_overlay.scroll.animator.pressed_line.is_some() {
+            this.lyrics_overlay.scroll.animator.set_pressed_line(None);
+            cx.notify();
+        }
+    });
+    let let_go = std::rc::Rc::new(let_go);
+    let let_go_outside = let_go.clone();
     div()
         .id("lyrics-stage")
         .relative()
         .size_full()
         .overflow_hidden()
+        .on_mouse_up(MouseButton::Left, move |e, window, cx| {
+            let_go(e, window, cx)
+        })
+        .on_mouse_up_out(MouseButton::Left, move |e, window, cx| {
+            let_go_outside(e, window, cx)
+        })
         .on_scroll(move |event, _window, cx| {
             let dy = event.delta.pixel_delta(px(22.)).y.as_f32();
             if dy.abs() > 0.01 {

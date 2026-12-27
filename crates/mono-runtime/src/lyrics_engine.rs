@@ -43,6 +43,10 @@ pub const BG_VOCALS_TOP_SPACING: f32 = 15.0;
 pub const INTERLUDE_MIN_SEC: f64 = 7.0;
 pub const INTERLUDE_HEIGHT: f32 = 40.0;
 pub const LINE_SPACING_IPAD: f32 = 42.0;
+/// The playhead may step back this far without anybody having sought.
+const PLAYHEAD_JITTER_SEC: f64 = 0.30;
+/// A line without a known end is sung until the next one, unless that is later than this.
+const LINE_MAX_SPAN_SEC: f64 = 10.0;
 
 /// Whether there is anything to show besides "instrumental, please enjoy".
 pub fn has_lyric_content<'a>(mut lines: impl Iterator<Item = &'a str>) -> bool {
@@ -77,6 +81,24 @@ pub fn is_cjk_char(ch: char) -> bool {
         || (0xF900..=0xFAFF).contains(&u)
         || (0xFF65..=0xFF9F).contains(&u)
         || (0x20000..=0x2FA1F).contains(&u)
+}
+
+/// Scripts written without spaces between words, other than [`is_cjk_char`]:
+/// Thai, Lao, Tibetan, Burmese and Khmer.
+#[inline]
+fn is_unspaced_char(ch: char) -> bool {
+    matches!(ch as u32, 0x0E00..=0x109F | 0x1780..=0x17FF)
+}
+
+/// How long singing `text` takes at an easy pace.
+fn estimated_line_sec(text: &str) -> f64 {
+    let dense = |c: &char| is_cjk_char(*c) || is_unspaced_char(*c);
+    let chars = text.chars().filter(dense).count();
+    let words = text
+        .split(|c: char| c.is_whitespace() || dense(&c))
+        .filter(|w| !w.is_empty())
+        .count();
+    (chars as f64 * 0.45 + words as f64 * 0.5).clamp(4.0, 8.0)
 }
 
 #[inline]
@@ -551,7 +573,10 @@ pub fn build_word_cjk_units(words: &[LyricWord], full_text: &str) -> Vec<LyricCh
             let next = &raw_spans[group_end + 1];
             if cur.has_trailing_ws
                 || next.text.starts_with(char::is_whitespace)
-                || next.text.chars().any(is_cjk_char)
+                || next
+                    .text
+                    .chars()
+                    .any(|c| is_cjk_char(c) || is_unspaced_char(c))
                 || cur.u16_start + cur.u16_len != next.u16_start
             {
                 break;
@@ -687,6 +712,8 @@ impl PreparedLine {
 pub struct PreparedLyrics {
     pub content_hash: u64,
     pub lines: Vec<PreparedLine>,
+    /// Without timing the lyrics are only text to scroll through.
+    pub synced: bool,
 }
 
 impl PreparedLyrics {
@@ -709,11 +736,41 @@ impl PreparedLyrics {
 
     pub fn from_core(lyrics: &Lyrics) -> Self {
         let content_hash = Self::core_content_hash(lyrics);
-        let lines: Vec<PreparedLine> = lyrics.lines.iter().map(PreparedLine::from_core).collect();
+        let mut lines: Vec<PreparedLine> =
+            lyrics.lines.iter().map(PreparedLine::from_core).collect();
+        resolve_open_ends(&mut lines, lyrics);
         Self {
             content_hash,
             lines,
+            synced: lyrics.is_synced(),
         }
+    }
+}
+
+/// LRC only says when a line starts. It lasts until the next one starts, or for
+/// about as long as its text takes when that is after an instrumental break.
+fn resolve_open_ends(lines: &mut [PreparedLine], lyrics: &Lyrics) {
+    let mut next_start: Option<f64> = None;
+    for i in (0..lines.len()).rev() {
+        let start = lines[i].start_sec;
+        if let Some(later) = lines.get(i + 1)
+            && later.start_sec > start
+        {
+            next_start = Some(later.start_sec);
+        }
+        let core = &lyrics.lines[i];
+        if core.duration_ms > 0 || !core.words.is_empty() {
+            continue;
+        }
+        let end = match next_start {
+            Some(next) if next - start <= LINE_MAX_SPAN_SEC => next,
+            Some(_) => start + estimated_line_sec(&core.text),
+            // The last line stays until the song is over.
+            None => start + 3600.0,
+        };
+        let line = &mut lines[i];
+        line.main_end_sec = end;
+        line.vocal_end_sec = line.bg_range.map_or(end, |(_, bg_end)| end.max(bg_end));
     }
 }
 
@@ -755,7 +812,7 @@ impl LineAnimState {
     pub fn clamped_word_time(&self, candidate_t: f64) -> f64 {
         if self.max_word_t >= 0.0
             && candidate_t < self.max_word_t
-            && (self.max_word_t - candidate_t) < 0.80
+            && (self.max_word_t - candidate_t) < PLAYHEAD_JITTER_SEC
         {
             self.max_word_t
         } else {
@@ -884,12 +941,26 @@ impl LyricsAnimator {
     }
 
     pub fn on_user_wheel(&mut self, delta_px: f32, animate: bool) {
-        self.user_scroll_target = (self.user_scroll_target - delta_px).clamp(-12_000.0, 12_000.0);
+        self.user_scroll_target -= delta_px;
+        self.clamp_user_scroll();
         if !animate {
             self.user_scroll_offset = self.user_scroll_target;
             self.user_scroll_vel = 0.0;
         }
         self.user_scroll_until = Some(Instant::now() + Duration::from_millis(3200));
+    }
+
+    /// Neither the first nor the last line can leave the place of the sung one.
+    fn clamp_user_scroll(&mut self) {
+        if !self.layout_initialized {
+            return;
+        }
+        let rest = self.stack.anchor_y(self.last_viewport_h);
+        if let (Some(first), Some(last)) = (self.line_states.first(), self.line_states.last()) {
+            let top = (first.pending_target_y - rest).min(0.0);
+            let bottom = (last.pending_target_y - rest).max(0.0);
+            self.user_scroll_target = self.user_scroll_target.clamp(top, bottom);
+        }
     }
 
     pub fn set_pressed_line(&mut self, idx: Option<usize>) {
@@ -1022,7 +1093,9 @@ impl LyricsAnimator {
             return;
         }
 
-        if self.last_playhead_sec >= 0.0 && playhead_sec + 0.80 < self.last_playhead_sec {
+        if self.last_playhead_sec >= 0.0
+            && playhead_sec + PLAYHEAD_JITTER_SEC < self.last_playhead_sec
+        {
             for st in &mut self.line_states {
                 st.max_word_t = -1.0;
             }
@@ -1039,12 +1112,11 @@ impl LyricsAnimator {
         let is_hitch = dt_clean > Spring1D::HITCH_DT_THRESHOLD_SEC || reduce_motion;
 
         // Smooth 2nd-order manual scroll + critically damped return spring.
-        if let Some(until) = self.user_scroll_until {
-            if Instant::now() >= until {
-                self.user_scroll_until = None;
-                self.user_scroll_target = 0.0;
-            }
-        } else {
+        // Without timing there is no sung line to return to.
+        if self.user_scroll_until.is_some_and(|t| Instant::now() >= t) {
+            self.user_scroll_until = None;
+        }
+        if self.user_scroll_until.is_none() && lyrics.synced {
             self.user_scroll_target = 0.0;
         }
         {
@@ -1105,7 +1177,9 @@ impl LyricsAnimator {
         } else {
             first_start - 0.55
         };
-        if first_start >= INTERLUDE_MIN_SEC && line_playhead_sec < intro_exit {
+        if !lyrics.synced {
+            // Nothing is sung at a known time.
+        } else if first_start >= INTERLUDE_MIN_SEC && line_playhead_sec < intro_exit {
             interlude_vis = true;
             interlude_after = None;
             let span = intro_exit.max(0.1);
@@ -1176,7 +1250,12 @@ impl LyricsAnimator {
         // 2. Select up to 2 simultaneous active lines (duets / trailing x-bg).
         let mut active_1: Option<usize> = None;
         let mut active_2: Option<usize> = None;
-        for (i, line) in lyrics.lines.iter().enumerate() {
+        let timed = if lyrics.synced {
+            lyrics.lines.as_slice()
+        } else {
+            &[]
+        };
+        for (i, line) in timed.iter().enumerate() {
             let line_start = line.vocal_start_sec;
             if t_line < line_start {
                 if line.start_sec > t_line + 10.0 {
@@ -1217,7 +1296,7 @@ impl LyricsAnimator {
             }
         }
 
-        if active_1.is_none() && !interlude_vis {
+        if active_1.is_none() && !interlude_vis && lyrics.synced {
             if t_line < first_start {
                 active_1 = Some(0);
             } else {
@@ -1228,8 +1307,16 @@ impl LyricsAnimator {
                     let next_start = lyrics.lines[k + 1].vocal_start_sec;
                     if t_line >= prev_end && t_line < next_start {
                         let gap = next_start - prev_end;
-                        if gap < INTERLUDE_MIN_SEC || line_playhead_sec >= next_start - 0.45 {
+                        if gap >= INTERLUDE_MIN_SEC {
+                            if line_playhead_sec >= next_start - 0.45 {
+                                active_1 = Some(k + 1);
+                            }
+                        } else if lyrics.lines[k + 1].has_word_sync {
                             active_1 = Some(k + 1);
+                        } else {
+                            // Without words to wait for, the next line would light
+                            // up before it is sung.
+                            active_1 = Some(k);
                         }
                         break;
                     }
@@ -1238,7 +1325,9 @@ impl LyricsAnimator {
         }
 
         // 3. Anchor line index at ~24% of viewport height.
-        let anchor_idx = if interlude_vis {
+        let anchor_idx = if !lyrics.synced {
+            0
+        } else if interlude_vis {
             match interlude_after {
                 None => 0,
                 Some(i) => (i + 1).min(lyrics.lines.len() - 1),
@@ -1278,7 +1367,7 @@ impl LyricsAnimator {
 
         let dyn_line_spacing = self.stack.spacing(viewport_h);
 
-        let user_scrolling = self.user_scroll_until.is_some();
+        let user_scrolling = self.user_scroll_until.is_some() || !lyrics.synced;
 
         self.rel_y_scratch.clear();
         self.rel_y_scratch.reserve(lyrics.lines.len());
@@ -1506,6 +1595,72 @@ mod tests {
         assert!(!anim.interlude.visible);
         assert_eq!(anim.anchor_idx(), 1);
         assert!(anim.line_states[2].stagger_delay_rem > 0.0);
+    }
+
+    /// The lit lines at `t` seconds.
+    fn lit(prep: &PreparedLyrics, t: f64) -> (Option<usize>, Option<usize>) {
+        let mut anim = LyricsAnimator::default();
+        anim.bind("t", prep);
+        anim.step(prep, t, 720.0, 1.0 / 60.0, false);
+        (anim.primary_active_idx, anim.secondary_active_idx)
+    }
+
+    #[test]
+    fn a_line_without_an_end_is_lit_until_the_next_starts() {
+        let lyrics = Lyrics::from_lrc(
+            "[00:01.00]one\n[00:06.00]two\n[00:08.00]\n[00:12.00]three\n[00:40.00]four",
+            None,
+        );
+        let prep = PreparedLyrics::from_core(&lyrics);
+        assert_eq!(lit(&prep, 5.5), (Some(0), None));
+        assert_eq!(lit(&prep, 7.0), (Some(1), None));
+        // A short pause keeps the line, as nothing else is sung.
+        assert_eq!(lit(&prep, 10.0), (Some(1), None));
+        assert_eq!(lit(&prep, 12.0), (Some(2), None));
+        // A long one is a break.
+        assert_eq!(lit(&prep, 25.0), (None, None));
+        assert_eq!(lit(&prep, 200.0), (Some(3), None));
+    }
+
+    #[test]
+    fn text_without_timing_stays_where_the_reader_put_it() {
+        let prep = PreparedLyrics::from_core(&Lyrics::from_plain(&"line\n".repeat(30)));
+        let mut anim = LyricsAnimator::default();
+        anim.bind("t", &prep);
+        anim.step(&prep, 50.0, 720.0, 1.0 / 60.0, false);
+        assert_eq!(anim.primary_active_idx, None);
+        assert_eq!(anim.anchor_idx(), 0);
+        assert!(!anim.interlude.visible);
+        anim.on_user_wheel(-300.0, false);
+        anim.user_scroll_until = Some(Instant::now());
+        for _ in 0..200 {
+            anim.step(&prep, 60.0, 720.0, 1.0 / 60.0, false);
+        }
+        assert_eq!(anim.user_scroll_offset, 300.0);
+        // Neither end can be lost.
+        anim.on_user_wheel(1e6, false);
+        assert_eq!(anim.user_scroll_offset, 0.0);
+        anim.on_user_wheel(-1e6, false);
+        let last = anim.line_states.last().unwrap().pending_target_y;
+        assert!((last - anim.user_scroll_offset - anim.stack.anchor_y(720.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_small_step_back_resets_the_sweep() {
+        let lyrics = Lyrics::from_yrc("[1000,4000](1000,2000,0)Hello (3000,2000,0)world", None);
+        let prep = PreparedLyrics::from_core(&lyrics);
+        let mut anim = LyricsAnimator::default();
+        anim.bind("t", &prep);
+        anim.step(&prep, 3.0, 720.0, 1.0 / 60.0, false);
+        assert_eq!(anim.line_states[0].clamped_word_time(2.9), 3.1);
+        anim.step(&prep, 2.5, 720.0, 1.0 / 60.0, false);
+        assert!((anim.line_states[0].max_word_t - 2.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn thai_syllables_are_not_one_long_word() {
+        let lyrics = Lyrics::from_yrc("[0,900](0,300,0)ความ(300,300,0)รัก(600,300,0)นี้", None);
+        assert_eq!(PreparedLyrics::from_core(&lyrics).lines[0].units.len(), 3);
     }
 
     #[test]

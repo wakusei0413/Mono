@@ -12,6 +12,31 @@ use super::matching::{pick_lyric_fallback, pick_strict_lyric_match};
 use super::{AppState, LYRICS_CACHE_TTL_MS, Load};
 
 impl AppState {
+    /// Another track (or none): what is still on its way for the last one is dropped.
+    pub(super) fn reset_lyrics(&mut self, lyrics: Load<Arc<Lyrics>>) {
+        self.playback.track_token += 1;
+        self.chorus_ms.clear();
+        self.lyrics = lyrics;
+    }
+
+    /// Try again after the lyrics of the current track failed to load.
+    pub fn reload_lyrics(&mut self, cx: &mut Events) {
+        if !matches!(self.lyrics, Load::Failed(_)) {
+            return;
+        }
+        let Some(track) = self.queue.current().cloned() else {
+            return;
+        };
+        self.lyrics = Load::Loading;
+        self.load_lyrics(&track, cx);
+        cx.notify();
+    }
+
+    /// Whether lyrics are on screen that a failed or empty answer must not replace.
+    fn shows_lyrics(&self) -> bool {
+        self.lyrics.ready().is_some_and(|l| !l.is_empty())
+    }
+
     fn set_lyrics(&mut self, lyrics: Lyrics) {
         self.chorus_ms = chorus_starts(&lyrics);
         self.lyrics = Load::Ready(Arc::new(lyrics));
@@ -60,15 +85,15 @@ impl AppState {
         let Some(track) = self.queue.current().cloned() else {
             return;
         };
-        let token = self.playback.play_token;
-        self.lyrics = Load::Loading;
-        self.lyric_offset_ms = self.db.load_lyric_offset(&track.key);
-        self.load_track_social(token, &track, cx);
-        self.load_track_aux(token, &track, cx);
+        self.reset_lyrics(Load::Loading);
+        self.load_track_social(&track, cx);
+        self.load_track_aux(&track, cx);
     }
 
-    pub(super) fn load_track_aux(&mut self, token: u64, track: &Track, cx: &mut Events) {
+    pub(super) fn load_track_aux(&mut self, track: &Track, cx: &mut Events) {
         self.lyric_offset_ms = self.db.load_lyric_offset(&track.key);
+        self.load_lyrics(track, cx);
+        let token = self.playback.track_token;
         let Some(p) = self.provider(track.key.provider) else {
             return;
         };
@@ -80,26 +105,27 @@ impl AppState {
                 cx,
                 async move { p_q.track_qualities(&id).await },
                 move |this, res, _| {
-                    if this.playback.play_token == token {
+                    if this.playback.track_token == token {
                         this.track_qualities = res.ok();
                     }
                 },
             );
         }
-        {
-            let id = track.id().to_string();
-            let p_ch = p.clone();
-            self.io(
-                cx,
-                async move { p_ch.chapters(&id).await },
-                move |this, res, cx| {
-                    if this.playback.play_token == token {
-                        this.chapters = res.unwrap_or_default();
-                        cx.notify();
-                    }
-                },
-            );
-        }
+        let id = track.id().to_string();
+        self.io(
+            cx,
+            async move { p.chapters(&id).await },
+            move |this, res, cx| {
+                if this.playback.track_token == token {
+                    this.chapters = res.unwrap_or_default();
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    fn load_lyrics(&mut self, track: &Track, cx: &mut Events) {
+        let token = self.playback.track_token;
         if track.key.provider != ProviderId::LOCAL
             && let Some(cached) = self.db.load_lyrics(track.key.provider, track.id())
             && !cached.lyrics.is_empty()
@@ -110,10 +136,13 @@ impl AppState {
                 return;
             }
         }
-        if !caps.has(Capability::Lyrics) {
+        let provider = self
+            .provider(track.key.provider)
+            .filter(|p| p.capabilities().has(Capability::Lyrics));
+        let Some(p) = provider else {
             self.load_fallback_lyrics(token, track.clone(), cx);
             return;
-        }
+        };
         let id = track.id().to_string();
         let platform = track.key.provider.platform();
         let track_for_upgrade = track.clone();
@@ -121,13 +150,16 @@ impl AppState {
             cx,
             async move { p.lyrics(&id).await },
             move |this, res, cx| {
-                if this.playback.play_token != token {
+                if this.playback.track_token != token {
                     return;
                 }
                 match res {
                     Ok(l) => {
                         if l.is_empty() && platform.is_some_and(|p| p.borrows_lyrics) {
                             this.load_fallback_lyrics(token, track_for_upgrade, cx);
+                            return;
+                        }
+                        if l.is_empty() && this.shows_lyrics() {
                             return;
                         }
                         if !l.is_empty() && track_for_upgrade.key.provider != ProviderId::LOCAL {
@@ -148,12 +180,12 @@ impl AppState {
                     Err(e) if is_unsupported(&e) => {
                         if platform.is_some_and(|p| p.borrows_lyrics) {
                             this.load_fallback_lyrics(token, track_for_upgrade, cx);
-                        } else {
+                        } else if !this.shows_lyrics() {
                             this.set_lyrics(Lyrics::default());
                         }
                     }
                     Err(e) => {
-                        if !matches!(this.lyrics, Load::Ready(_)) {
+                        if !this.shows_lyrics() {
                             this.lyrics = Load::Failed(e.to_string());
                         }
                     }
@@ -172,7 +204,9 @@ impl AppState {
             .filter(|p| p.capabilities().has(Capability::Lyrics))
             .collect();
         if candidates.is_empty() {
-            self.set_lyrics(Lyrics::default());
+            if !self.shows_lyrics() {
+                self.set_lyrics(Lyrics::default());
+            }
             return;
         }
         let query = match track.artists.first() {
@@ -184,9 +218,14 @@ impl AppState {
         self.io(
             cx,
             async move {
+                let mut failed = None;
                 for provider in candidates {
-                    let Ok(page) = provider.search(&query, SearchKind::Tracks, 0, 8).await else {
-                        continue;
+                    let page = match provider.search(&query, SearchKind::Tracks, 0, 8).await {
+                        Ok(page) => page,
+                        Err(e) => {
+                            failed = Some(e);
+                            continue;
+                        }
                     };
                     let SearchResults::Tracks(found) = page.results else {
                         continue;
@@ -194,23 +233,31 @@ impl AppState {
                     let Some(best) = pick_lyric_fallback(&track, &found) else {
                         continue;
                     };
-                    if let Ok(l) = provider.lyrics(best.id()).await
-                        && !l.lines.is_empty()
-                    {
-                        return Ok(l);
+                    match provider.lyrics(best.id()).await {
+                        Ok(l) if !l.is_empty() => return Ok(l),
+                        Ok(_) => {}
+                        Err(e) => failed = Some(e),
                     }
                 }
-                Ok(Lyrics::default())
+                // Nobody has them, unless somebody could not be asked.
+                failed.map_or_else(|| Ok(Lyrics::default()), Err)
             },
             move |this, res, cx| {
-                if this.playback.play_token != token {
+                if this.playback.track_token != token {
                     return;
                 }
-                let lyrics = res.unwrap_or_default();
-                if !lyrics.is_empty() && track_provider != ProviderId::LOCAL {
-                    let _ = this.db.save_lyrics(track_provider, &track_id, &lyrics);
+                match res {
+                    Ok(lyrics) if !lyrics.is_empty() => {
+                        if track_provider != ProviderId::LOCAL {
+                            let _ = this.db.save_lyrics(track_provider, &track_id, &lyrics);
+                        }
+                        this.set_lyrics(lyrics);
+                    }
+                    // Older lyrics from the cache are better than none.
+                    _ if this.shows_lyrics() => {}
+                    Ok(none) => this.set_lyrics(none),
+                    Err(e) => this.lyrics = Load::Failed(e.to_string()),
                 }
-                this.set_lyrics(lyrics);
                 cx.notify();
             },
         );
@@ -266,11 +313,19 @@ impl AppState {
                     let Ok(mut upgraded) = provider.lyrics(best.id()).await else {
                         continue;
                     };
-                    if !upgraded.has_word_timing() {
+                    // Timed lines are already better than text without any timing.
+                    if !upgraded.has_word_timing()
+                        && (fallback_lyrics.is_synced() || !upgraded.is_synced())
+                    {
                         continue;
                     }
                     // Sanity check: line count should be in the same ballpark as the original.
                     if upgraded.lines.len() * 3 < fallback_lyrics.lines.len() {
+                        continue;
+                    }
+                    // The track's own lyrics know when this recording is sung.
+                    if !upgraded.align_to(&fallback_lyrics) {
+                        log::debug!("word-by-word lyrics belong to another recording");
                         continue;
                     }
                     upgraded.fill_missing_translations(&fallback_lyrics);
@@ -279,14 +334,11 @@ impl AppState {
                 Ok(None)
             },
             move |this, res, cx| {
-                if this.playback.play_token != token {
+                if this.playback.track_token != token {
                     return;
                 }
                 if let Ok(Some(upgraded)) = res {
-                    log::debug!(
-                        "upgraded lyrics to word-by-word ({} lines)",
-                        upgraded.lines.len()
-                    );
+                    log::debug!("upgraded lyrics ({} lines)", upgraded.lines.len());
                     if track_provider != ProviderId::LOCAL {
                         let _ = this.db.save_lyrics(track_provider, &track_id, &upgraded);
                     }
@@ -306,6 +358,9 @@ fn lyrics_lenders() -> impl Iterator<Item = ProviderId> {
 
 // Prefer explicit labels, then find repeated three-line phrases.
 fn chorus_starts(lyrics: &Lyrics) -> Vec<u64> {
+    if !lyrics.is_synced() {
+        return Vec::new();
+    }
     let mut labels = Vec::new();
     let mut lines = Vec::new();
     for line in &lyrics.lines {

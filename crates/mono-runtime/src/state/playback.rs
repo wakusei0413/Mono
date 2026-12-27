@@ -576,7 +576,7 @@ impl AppState {
         self.playback.position_updated_at_ms = 0;
         self.playback.expired_position_ms = None;
         self.status = Status::default();
-        self.lyrics = Load::Idle;
+        self.reset_lyrics(Load::Idle);
         self.chapters.clear();
     }
 
@@ -953,7 +953,7 @@ impl AppState {
             self.playback.stream_refreshed = false;
             self.current_takeover = None;
             self.playback.bypass_local_takeover = None;
-            self.lyrics = Load::Loading;
+            self.reset_lyrics(Load::Loading);
             self.chapters.clear();
             if self.now_tab == NowTab::Chapters {
                 self.now_tab = NowTab::Lyrics;
@@ -962,7 +962,7 @@ impl AppState {
             self.track_qualities = None;
             self.record_recent(&track);
             self.comment_view = CommentView::Hot;
-            self.load_track_social(token, &track, cx);
+            self.load_track_social(&track, cx);
             self.save_playback_queue();
         } else {
             self.save_playback();
@@ -983,7 +983,7 @@ impl AppState {
             if self.headless {
                 self.lyrics = Load::Idle;
             } else if kind == LoadKind::Fresh {
-                self.load_track_aux(token, &track, cx);
+                self.load_track_aux(&track, cx);
             }
             return;
         }
@@ -1004,7 +1004,7 @@ impl AppState {
             self.current_takeover = Some(takeover);
             self.load_into_engine(&track, local_source, start_at, autoplay, kind, None, cx);
             if kind == LoadKind::Fresh {
-                self.load_track_aux(token, &track, cx);
+                self.load_track_aux(&track, cx);
             }
             return;
         }
@@ -1036,7 +1036,7 @@ impl AppState {
             };
             self.load_into_engine(&track, info, start_at, autoplay, kind, None, cx);
             if kind == LoadKind::Fresh {
-                self.load_track_aux(token, &track, cx);
+                self.load_track_aux(&track, cx);
             }
             return;
         }
@@ -1058,7 +1058,7 @@ impl AppState {
             let ck = (!pre.source.trial).then_some(pre.cache_key);
             self.load_into_engine(&track, pre.source, start_at, autoplay, kind, ck, cx);
             if kind == LoadKind::Fresh {
-                self.load_track_aux(token, &track, cx);
+                self.load_track_aux(&track, cx);
             }
             return;
         }
@@ -1131,7 +1131,7 @@ impl AppState {
         );
 
         if kind == LoadKind::Fresh {
-            self.load_track_aux(token, &track, cx);
+            self.load_track_aux(&track, cx);
         }
     }
 
@@ -1536,7 +1536,6 @@ impl AppState {
             self.current_substitute = None;
             self.playback.current_substitute_track = None;
             self.playback.play_token += 1;
-            let token = self.playback.play_token;
             self.playback.loaded_generation = Some(next_gen);
             self.playback.stream_refreshed = false;
             self.stream_quality = queued.source.quality;
@@ -1545,7 +1544,7 @@ impl AppState {
             self.playback.bypass_local_takeover = None;
             self.playback.prefetched = None;
             self.playback.prefetching = None;
-            self.lyrics = Load::Loading;
+            self.reset_lyrics(Load::Loading);
             self.chapters.clear();
             if self.now_tab == NowTab::Chapters {
                 self.now_tab = NowTab::Lyrics;
@@ -1553,8 +1552,8 @@ impl AppState {
             self.track_qualities = None;
             self.comment_view = CommentView::Hot;
             self.record_recent(&queued.track);
-            self.load_track_social(token, &queued.track, cx);
-            self.load_track_aux(token, &queued.track, cx);
+            self.load_track_social(&queued.track, cx);
+            self.load_track_aux(&queued.track, cx);
             let s = self.backend().status();
             let prev_dev = self.status.output_device.clone();
             self.status = s;

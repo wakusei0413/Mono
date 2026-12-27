@@ -9,16 +9,16 @@ use anyhow::{Result, bail};
 use mono_audio::{AudioCache, LoadRequest, PlaybackBackend, PlaybackEvent, PlaybackState, Status};
 use mono_core::db::SavedPosition;
 use mono_core::{
-    Album, BackendKind, Capabilities, CommentPage, Database, MusicProvider, PlayQueue,
-    PlaybackRoute, Playlist, ProviderCapabilities, ProviderId, Quality, SearchKind, SearchPage,
-    StreamSource, Track, TrackKey, now_ms,
+    Album, BackendKind, Capabilities, Capability, CommentPage, Database, Lyrics, MusicProvider,
+    PlayQueue, PlaybackRoute, Playlist, ProviderCapabilities, ProviderId, Quality, SearchKind,
+    SearchPage, StreamSource, Track, TrackKey, now_ms,
 };
 use mono_provider_local::LocalProvider;
 
 use super::stores::{ChartStore, PageStore, PlaybackRuntime, SearchStore, SessionHousekeeping};
 use super::{
     Account, AppEvent, AppState, ArtistTab, CommentView, Events, Load, NowTab, PlaylistTab, Route,
-    Settings, SleepTimer, sanitize_speed, sanitize_volume,
+    Settings, SleepTimer, sanitize_speed, sanitize_volume, types::LoadKind,
 };
 use crate::progress::{RESUME_WINDOW_MS, reached_end};
 
@@ -433,6 +433,8 @@ struct FlakyProvider {
     trial: bool,
     streams: AtomicUsize,
     comments: AtomicUsize,
+    /// Empty = the platform can't be reached.
+    lyrics: Mutex<Vec<&'static str>>,
 }
 
 #[async_trait::async_trait]
@@ -444,7 +446,13 @@ impl MusicProvider for FlakyProvider {
         ProviderCapabilities {
             requires_login: false,
             login_methods: &[],
-            features: Capabilities::NONE,
+            features: Capabilities::of(&[Capability::Lyrics]),
+        }
+    }
+    async fn lyrics(&self, _: &str) -> Result<Lyrics> {
+        match self.lyrics.lock().unwrap().pop() {
+            Some(lrc) => Ok(Lyrics::from_lrc(lrc, None)),
+            None => bail!("offline"),
         }
     }
     async fn search(&self, _: &str, _: SearchKind, _: u32, _: u32) -> Result<SearchPage> {
@@ -475,6 +483,7 @@ fn flaky_state(trial: bool) -> (AppState, Arc<FlakyProvider>, std::sync::mpsc::R
         trial,
         streams: AtomicUsize::new(0),
         comments: AtomicUsize::new(0),
+        lyrics: Mutex::default(),
     });
     state.accounts.insert(
         ProviderId::from_static("netease"),
@@ -538,4 +547,47 @@ fn failed_comment_page_is_not_requested_every_redraw() {
     }
     assert!(state.pending.borrow().is_empty());
     assert_eq!(provider.comments.load(Ordering::SeqCst), 1);
+}
+
+/// Finish everything on its way.
+fn settle(state: &mut AppState, done: &std::sync::mpsc::Receiver<()>) {
+    while !state.pending.borrow().is_empty() {
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.pump(None, &mut Events::default());
+    }
+}
+
+#[test]
+fn lyrics_on_their_way_survive_resuming_the_same_track() {
+    let (mut state, provider, done) = flaky_state(false);
+    provider.lyrics.lock().unwrap().push("[00:01.00]a");
+    let mut cx = Events::default();
+    state.restore_track_metadata(&mut cx);
+    // Pressing play loads the track again before the lyrics have arrived.
+    state.load_current(Duration::ZERO, true, LoadKind::Resume, &mut cx);
+    settle(&mut state, &done);
+    assert_eq!(state.lyrics.ready().unwrap().lines.len(), 1);
+
+    // Those of the track before are not shown on the next one.
+    provider.lyrics.lock().unwrap().push("[00:01.00]late");
+    state.queue.replace(vec![sample_track("t3", 120_000)], 0);
+    state.restore_track_metadata(&mut cx);
+    state.stop_playback();
+    settle(&mut state, &done);
+    assert!(matches!(state.lyrics, Load::Idle));
+}
+
+#[test]
+fn failed_lyrics_say_so_and_can_be_loaded_again() {
+    let (mut state, provider, done) = flaky_state(false);
+    let mut cx = Events::default();
+    state.restore_track_metadata(&mut cx);
+    settle(&mut state, &done);
+    assert!(matches!(state.lyrics, Load::Failed(_)));
+
+    provider.lyrics.lock().unwrap().push("[00:01.00]a");
+    state.reload_lyrics(&mut cx);
+    assert!(matches!(state.lyrics, Load::Loading));
+    settle(&mut state, &done);
+    assert!(!state.lyrics.ready().unwrap().is_empty());
 }

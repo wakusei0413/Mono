@@ -514,9 +514,21 @@ impl LyricsStage {
             })
             .unwrap_or_default();
 
+        let unit_at = |byte: usize| {
+            unit_byte_ranges
+                .iter()
+                .position(|&(s, e)| byte >= s && byte < e)
+        };
+        // Text outside the words, such as the `(` before a background vocal, is
+        // drawn with the word before it, or the first one.
+        let nearest_unit = |byte: usize| {
+            unit_byte_ranges
+                .iter()
+                .rposition(|&(s, _)| s <= byte)
+                .or((!unit_byte_ranges.is_empty()).then_some(0))
+        };
         let mut glyphs = Vec::new();
         let mut max_bottom = line_height_px;
-        let mut prev_unit: Option<usize> = None;
 
         for run in buf.layout_runs() {
             let line_top = run.line_top;
@@ -532,13 +544,6 @@ impl LyricsStage {
                     continue;
                 };
                 if img.placement.width == 0 || img.placement.height == 0 {
-                    let byte_idx = g.start;
-                    if let Some(u_idx) = unit_byte_ranges
-                        .iter()
-                        .position(|&(s, e)| byte_idx >= s && byte_idx < e)
-                    {
-                        prev_unit = Some(u_idx);
-                    }
                     continue;
                 }
                 let alpha = match img.content {
@@ -558,15 +563,9 @@ impl LyricsStage {
                     alpha,
                 };
                 let (unit_idx, is_ws) = if units.is_some() {
-                    let byte_idx = g.start;
-                    if let Some(u_idx) = unit_byte_ranges
-                        .iter()
-                        .position(|&(s, e)| byte_idx >= s && byte_idx < e)
-                    {
-                        prev_unit = Some(u_idx);
-                        (Some(u_idx), false)
-                    } else {
-                        (prev_unit, true)
+                    match unit_at(g.start) {
+                        Some(unit) => (Some(unit), false),
+                        None => (nearest_unit(g.start), true),
                     }
                 } else {
                     (None, false)

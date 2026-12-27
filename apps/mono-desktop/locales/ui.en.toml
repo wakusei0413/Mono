@@ -97,6 +97,7 @@ hide = "Hide (Ctrl+L)"
 tab = "Lyrics"
 toggle_translation = "TR"
 toggle_romaji = "RO"
+failed = "Couldn’t load the lyrics. Click to try again."
 
 [chapters]
 tab = "Chapters"

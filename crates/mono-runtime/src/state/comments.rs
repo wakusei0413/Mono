@@ -10,11 +10,13 @@ use rust_i18n::t;
 use super::{AppEvent, AppState, COMMENTS_RETRY, Load, NowTab};
 
 impl AppState {
-    pub(super) fn load_track_social(&mut self, token: u64, track: &Track, cx: &mut Events) {
+    pub(super) fn load_track_social(&mut self, track: &Track, cx: &mut Events) {
+        let token = self.playback.track_token;
+        self.like_count = None;
         let Some(p) = self.provider(track.key.provider) else {
+            self.comments = Load::Idle;
             return;
         };
-        self.like_count = None;
         self.housekeeping.comments_retry_at = None;
         let caps = p.capabilities();
         if caps.has(Capability::LikeCount) {
@@ -24,7 +26,7 @@ impl AppState {
                 cx,
                 async move { p2.track_like_count(&id).await },
                 move |this, res, _| {
-                    if this.playback.play_token == token {
+                    if this.playback.track_token == token {
                         this.like_count = res.ok().map(|(_, desc)| desc);
                     }
                 },
@@ -43,7 +45,7 @@ impl AppState {
             cx,
             async move { p.comments(&id, 0, 30).await },
             move |this, res, _| {
-                if this.playback.play_token == token {
+                if this.playback.track_token == token {
                     this.comments = match res {
                         Ok(page) => Load::Ready(page),
                         Err(e) => Load::Failed(e.to_string()),
@@ -73,14 +75,14 @@ impl AppState {
         };
         self.comments_loading_more = true;
         let offset = page.comments.len() as u32;
-        let token = self.playback.play_token;
+        let token = self.playback.track_token;
         let id = track.id().to_string();
         self.io(
             cx,
             async move { p.comments(&id, offset, 30).await },
             move |this, res, cx| {
                 this.comments_loading_more = false;
-                if this.playback.play_token != token {
+                if this.playback.track_token != token {
                     return;
                 }
                 match (res, &mut this.comments) {
@@ -198,14 +200,14 @@ impl AppState {
         let Some(p) = self.provider(track.key.provider) else {
             return false;
         };
-        let token = self.playback.play_token;
+        let token = self.playback.track_token;
         let id = track.id().to_string();
         self.io(
             cx,
             async move { p.post_comment(&id, &content).await },
             move |this, res, cx| match res {
                 Ok(comment) => {
-                    if this.playback.play_token == token
+                    if this.playback.track_token == token
                         && let Load::Ready(page) = &mut this.comments
                     {
                         page.comments.insert(0, comment);
