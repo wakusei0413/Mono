@@ -31,10 +31,12 @@ import { Sheet, useClose, useSheetGestures, useSheetList } from '../../component
 import { useOwnTouch } from '../../hooks/useOwnTouch';
 import { t } from '../../i18n';
 import { core, useCoreStore } from '../../store/coreStore';
+import { feel } from '../../native/haptics';
 import { nav } from '../../store/navStore';
-import { useTheme } from '../../theme';
+import { LIFT, useTheme } from '../../theme';
 import type { Track } from '../../types/core';
-import { tuning } from '../../tuning';
+import { swift, tuning } from '../../tuning';
+import { soft } from '../../utils/fluid';
 
 const ROW = 56;
 const EDGE_ZONE = 64;
@@ -158,7 +160,11 @@ function QueueList() {
       top.set(nextOffset);
       const nextY = y.get() + delta;
       y.set(nextY);
-      to.set(Math.min(count.get() - 1, Math.max(0, from.get() + Math.round(nextY / ROW))));
+      const place = Math.min(count.get() - 1, Math.max(0, from.get() + Math.round(nextY / ROW)));
+      if (place !== to.get()) {
+        to.set(place);
+        scheduleOnRN(feel, 'tick');
+      }
       scrollTo(scrollRef, 0, nextOffset, false);
     }
   }, false);
@@ -308,27 +314,34 @@ const QueueRow = memo(function QueueRow({ track, at, current }: { track: Track; 
       dragStartScrollY.set(listScrollY.get());
       dragEdge.set(0);
       scheduleOnRN(setAutoScroll, true);
+      scheduleOnRN(feel, 'lift');
     },
     onUpdate: (e) => {
       'worklet';
       const scrollDelta = listScrollY.get() - dragStartScrollY.get();
       const offsetY = e.translationY + scrollDelta;
-      y.set(offsetY);
-      to.set(Math.min(count.get() - 1, Math.max(0, at + Math.round(offsetY / ROW))));
+      // Past the first and the last place it only gives a little.
+      y.set(soft(offsetY, -at * ROW, (count.get() - 1 - at) * ROW, ROW));
+      const place = Math.min(count.get() - 1, Math.max(0, at + Math.round(offsetY / ROW)));
+      if (place !== to.get()) {
+        to.set(place);
+        scheduleOnRN(feel, 'tick');
+      }
       const rowScreenY = at * ROW + offsetY - listScrollY.get();
       if (rowScreenY < EDGE_ZONE) dragEdge.set(-1);
       else if (rowScreenY + ROW > listHeight.get() - EDGE_ZONE) dragEdge.set(1);
       else dragEdge.set(0);
     },
-    onDeactivate: () => {
+    onDeactivate: (e) => {
       'worklet';
       dragEdge.set(0);
       scheduleOnRN(setAutoScroll, false);
       if (from.get() !== at) return;
       const target = to.get();
+      scheduleOnRN(feel, 'drop');
       // Row lives inside scrolling content, so slot `target` is always `(target - at) * ROW`.
       y.set(
-        withTiming((target - at) * ROW, { duration: 120 }, () => {
+        withSpring((target - at) * ROW, swift(e.velocityY), () => {
           if (target === at) {
             from.set(-1);
             to.set(-1);
@@ -349,11 +362,11 @@ const QueueRow = memo(function QueueRow({ track, at, current }: { track: Track; 
   const handlePlay = useCallback(() => core.playQueueIndex(at), [at]);
   const handleRemove = useCallback(() => core.removeFromQueue(at), [at]);
   const gripGesture = useSimultaneousGestures(ownTouch, pan);
-  const lifted = useAnimatedStyle(() => ({ opacity: from.get() === at ? 1 : 0 }));
+  const lifted = useAnimatedStyle(() => ({ opacity: withTiming(from.get() === at ? 1 : 0, { duration: 120 }) }));
   return (
     <Pressable style={styles.row} android_ripple={theme.ripple} onPress={handlePlay}>
       {current && <View pointerEvents="none" style={[styles.playingBg, { backgroundColor: theme.playingBg }]} />}
-      <Animated.View style={[styles.lifted, { backgroundColor: theme.surface }, lifted]} />
+      <Animated.View style={[styles.lifted, { backgroundColor: theme.surface, boxShadow: LIFT }, lifted]} />
       <GestureDetector gesture={gripGesture}>
         <Animated.View accessibilityLabel={t('reorder')} style={styles.grip}>
           <Icon name="grip" size={18} color={theme.muted} />

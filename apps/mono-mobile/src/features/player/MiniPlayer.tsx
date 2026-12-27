@@ -1,41 +1,72 @@
-import { memo, useCallback, useEffect } from 'react';
+import { memo, useCallback, useEffect, useRef } from 'react';
 import { PixelRatio, Pressable, StyleSheet, Text, View } from 'react-native';
 import { GestureDetector, usePanGesture, useSimultaneousGestures, type PanGesture } from 'react-native-gesture-handler';
 import Animated, {
   useAnimatedStyle,
   useSharedValue,
+  withSequence,
   withSpring,
+  withTiming,
   type AnimatedStyle,
+  type SharedValue,
 } from 'react-native-reanimated';
 import { scheduleOnRN } from 'react-native-worklets';
-import { Cover, Icon, IconButton, PlayButton } from '../../components/Primitives';
+import { Icon, IconButton, PlayButton } from '../../components/Primitives';
 import { t } from '../../i18n';
+import { feel } from '../../native/haptics';
 import { core } from '../../store/coreStore';
 import { useTheme, type Theme } from '../../theme';
 import type { Player, Track } from '../../types/core';
-import { tuning } from '../../tuning';
+import { spring, tuning } from '../../tuning';
+import { rubber } from '../../utils/fluid';
 import { isActive, positionOf, progressStep } from '../../utils/playback';
-import { MINI, MINI_COVER } from './layout';
+import { MINI, MINI_COVER, MINI_RADIUS, MINI_SIDE, NAMES } from './layout';
+
+/** So far the finger goes to change the song, and so far away its name is gone. */
+const SKIP = 56;
+export const GONE = 90;
+/** A song that has not changed by then comes back (ms). */
+const SAME_AFTER = 320;
+
+/** Its ground, from which the player opens. */
+export const groundOf = (theme: Theme) => (theme.dark ? theme.surface : theme.canvas);
 
 const look = (theme: Theme) => ({
-  backgroundColor: theme.dark ? theme.surface : theme.canvas,
+  backgroundColor: groundOf(theme),
   borderColor: theme.hairline,
   boxShadow: '0 4px 18px rgba(0,0,0,0.14)',
 });
+
+/** What is around the box while it is closed: its shadow, and its edge as a ring outside of it. */
+export function MiniShadow({ miniTop, style }: { miniTop: number; style: AnimatedStyle<{ opacity: number }> }) {
+  const theme = useTheme();
+  const { hairlineWidth } = StyleSheet;
+  return (
+    <Animated.View
+      pointerEvents="none"
+      style={[
+        styles.mini,
+        styles.bare,
+        { top: miniTop, boxShadow: `0 0 0 ${hairlineWidth}px ${theme.hairline}, 0 4px 18px rgba(0,0,0,0.14)` },
+        style,
+      ]}
+    />
+  );
+}
 
 /** Keeps the place of the mini player while there is no song, as on the desktop. */
 export function EmptyMiniPlayer({ miniTop }: { miniTop: number }) {
   const theme = useTheme();
   return (
-    <View accessible accessibilityLabel={`${t('nothing_playing')}, ${t('choose_track')}`} style={[styles.mini, look(theme), { top: miniTop }]}>
+    <View accessible accessibilityLabel={`${t('nothing_playing')}, ${t('choose_track')}`} style={[styles.mini, styles.row, look(theme), { top: miniTop }]}>
       <View style={[styles.empty, { backgroundColor: `${theme.foreground}14` }]}>
         <Icon name="disc_3" size={21} color={theme.muted} />
       </View>
       <View style={styles.names}>
-        <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 15, fontWeight: '500' }}>
+        <Text numberOfLines={1} style={{ color: theme.foreground, ...styles.title }}>
           {t('nothing_playing')}
         </Text>
-        <Text numberOfLines={1} style={{ color: theme.muted, fontSize: 12.5 }}>
+        <Text numberOfLines={1} style={{ color: theme.muted, ...styles.artist }}>
           {t('choose_track')}
         </Text>
       </View>
@@ -43,6 +74,10 @@ export function EmptyMiniPlayer({ miniTop }: { miniTop: number }) {
   );
 }
 
+/**
+ * The buttons and the touches. The box, the cover and the names below them are those of the page, which
+ * shrinks to them: a box of its own would show as a second edge on the way, and handing over as a jerk.
+ */
 export const MiniPlayer = memo(function MiniPlayer({
   player,
   track,
@@ -50,7 +85,9 @@ export const MiniPlayer = memo(function MiniPlayer({
   width,
   visible,
   gesture,
-  coverStyle,
+  shiftX,
+  buttonsStyle,
+  pressable,
   onOpen,
 }: {
   player: Player;
@@ -59,68 +96,98 @@ export const MiniPlayer = memo(function MiniPlayer({
   width: number;
   visible: boolean;
   gesture: PanGesture;
-  coverStyle: AnimatedStyle<{ opacity: number }>;
+  /** Where the names are while a finger changes the song. */
+  shiftX: SharedValue<number>;
+  buttonsStyle: AnimatedStyle<{ opacity: number }>;
+  /** Not while its buttons are out of sight. */
+  pressable: boolean;
   onOpen: () => void;
 }) {
   const theme = useTheme();
-  const shiftX = useSharedValue(0);
-  const skipTrack = useCallback((dir: 1 | -1) => {
-    if (dir > 0) core.next();
-    else core.previous();
-  }, []);
+  /** The finger's way from where it took the name, and whether letting go changes the song. */
+  const hand = useSharedValue(0);
+  const armed = useSharedValue(false);
+  const sent = useSharedValue(false);
+  /** The side the next name comes from, until it is there. */
+  const due = useRef<1 | 0 | -1>(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const arrive = useCallback(() => {
+    clearTimeout(timer.current);
+    if (due.current === 0) return;
+    const side = due.current * GONE;
+    due.current = 0;
+    shiftX.set(withSequence(withTiming(side, { duration: 0 }), withSpring(0, spring())));
+  }, [shiftX]);
+
+  const skipTrack = useCallback(
+    (dir: 1 | -1) => {
+      due.current = dir;
+      clearTimeout(timer.current);
+      timer.current = setTimeout(arrive, SAME_AFTER);
+      if (dir > 0) core.next();
+      else core.previous();
+    },
+    [arrive],
+  );
+
+  const trackKey = `${track.provider}:${track.id}`;
+  useEffect(() => arrive(), [trackKey, arrive]);
+  useEffect(() => () => clearTimeout(timer.current), []);
 
   const swipeTrack = usePanGesture({
     activeOffsetX: [-24, 24],
     failOffsetY: [-10, 10],
+    onActivate: () => {
+      'worklet';
+      hand.set(0);
+      armed.set(false);
+      sent.set(false);
+    },
     onUpdate: (e) => {
       'worklet';
-      shiftX.set(Math.max(-44, Math.min(44, e.translationX * 0.45)));
+      hand.set(hand.get() + e.changeX);
+      shiftX.set(rubber(hand.get(), 120));
+      const far = Math.abs(hand.get()) > SKIP;
+      if (far !== armed.get()) {
+        armed.set(far);
+        if (far) scheduleOnRN(feel, 'snap');
+      }
     },
     onDeactivate: (e) => {
       'worklet';
-      if (Math.abs(e.translationX) > 56 || Math.abs(e.velocityX) > tuning.flick) {
-        scheduleOnRN(skipTrack, e.translationX < 0 ? 1 : -1);
-      }
-      shiftX.set(withSpring(0, tuning.snap));
+      const side = Math.sign(hand.get());
+      // A flick back takes it back.
+      const go = Math.abs(e.velocityX) > tuning.flick ? Math.sign(e.velocityX) === side : armed.get();
+      if (!go || side === 0) return;
+      sent.set(true);
+      shiftX.set(withSpring(side * GONE, spring(e.velocityX)));
+      scheduleOnRN(skipTrack, side < 0 ? 1 : -1);
     },
     onFinalize: () => {
       'worklet';
-      shiftX.set(withSpring(0, tuning.snap));
+      if (!sent.get() && shiftX.get() !== 0) shiftX.set(withSpring(0, tuning.snap));
+      sent.set(false);
     },
   });
 
   const combined = useSimultaneousGestures(gesture, swipeTrack);
-  const namesStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: shiftX.get() }],
-  }));
 
   return (
     <GestureDetector gesture={combined}>
-      <Pressable
-        onPress={onOpen}
-        android_ripple={theme.ripple}
-        accessibilityLabel={t('open_player')}
-        style={[
-          styles.mini,
-          look(theme),
-          { top: miniTop },
-        ]}
-      >
-        <Animated.View style={coverStyle}>
-          <Cover url={track.coverUrl} size={MINI_COVER} radius={tuning.coverRadius} />
+      {/* Around the button: its corners cut off the ripple as well. */}
+      <View style={[styles.mini, styles.bare, { top: miniTop }]}>
+        <Animated.View pointerEvents={pressable ? 'auto' : 'none'} style={[styles.inside, buttonsStyle]}>
+          <Pressable onPress={onOpen} android_ripple={theme.ripple} accessibilityLabel={t('open_player')} style={styles.row}>
+            <View style={styles.names} />
+            <View style={styles.buttons}>
+              <PlayButton active={isActive(player)} size={41} icon={21} color={theme.foreground} background={`${theme.foreground}14`} />
+              <IconButton name="next" label={t('next')} onPress={() => core.next()} color={theme.foreground} />
+            </View>
+            <MiniProgress player={player} width={width - 16} color={theme.accent} visible={visible} />
+          </Pressable>
         </Animated.View>
-        <Animated.View style={[styles.names, namesStyle]}>
-          <Text numberOfLines={1} style={{ color: theme.foreground, fontSize: 15, fontWeight: '500' }}>
-            {track.name}
-          </Text>
-          <Text numberOfLines={1} style={{ color: theme.muted, fontSize: 12.5 }}>
-            {track.artists}
-          </Text>
-        </Animated.View>
-        <PlayButton active={isActive(player)} size={41} icon={21} color={theme.foreground} background={`${theme.foreground}14`} />
-        <IconButton name="next" label={t('next')} onPress={() => core.next()} color={theme.foreground} />
-        <MiniProgress player={player} width={width - 16} color={theme.accent} visible={visible} />
-      </Pressable>
+      </View>
     </GestureDetector>
   );
 });
@@ -152,19 +219,20 @@ function MiniProgress({ player, width, color, visible }: { player: Player; width
 const styles = StyleSheet.create({
   mini: {
     position: 'absolute',
-    left: 8,
-    right: 8,
+    left: MINI_SIDE,
+    right: MINI_SIDE,
     height: MINI,
-    borderRadius: 20,
+    borderRadius: MINI_RADIUS,
     borderWidth: StyleSheet.hairlineWidth,
-    paddingLeft: 8,
-    paddingRight: 4,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
     overflow: 'hidden',
   },
-  names: { flex: 1, gap: 1 },
+  inside: { flex: 1 },
+  bare: { borderWidth: 0 },
+  row: { flex: 1, paddingLeft: 8, paddingRight: 4, flexDirection: 'row', alignItems: 'center', gap: 12 },
+  names: { flex: 1, gap: NAMES.mini.gap },
+  title: { fontSize: NAMES.mini.title, lineHeight: NAMES.mini.titleLine, fontWeight: '600' },
+  artist: { fontSize: NAMES.mini.artist, lineHeight: NAMES.mini.artistLine },
+  buttons: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   empty: { width: MINI_COVER, height: MINI_COVER, borderRadius: tuning.coverRadius, alignItems: 'center', justifyContent: 'center' },
   progress: { position: 'absolute', left: 0, bottom: 0, height: 2, transformOrigin: 'left center' },
 });

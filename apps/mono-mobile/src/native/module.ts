@@ -112,6 +112,8 @@ declare class MonoNative extends NativeModule<{
   look(): Look;
   /** Draws the head of a page that is about to open; not in older apps. */
   prepare?(url: string, round: boolean, crystalDp: number | null): void;
+  /** A short vibration, see `haptics.ts`; not in older apps. */
+  haptic?(kind: string): void;
   setAppearance(name: Appearance): void;
   setWallpaperColors(on: boolean): void;
   eqPresets(): { id: string; name: string }[];

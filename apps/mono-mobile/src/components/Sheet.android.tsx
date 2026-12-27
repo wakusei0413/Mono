@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, useWindowDimensions, View, type StyleProp, type ViewStyle } from 'react-native';
 import { GestureDetector, useNativeGesture, usePanGesture, type NativeGesture, type PanGesture } from 'react-native-gesture-handler';
-import Animated, { useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withSpring, type SharedValue } from 'react-native-reanimated';
+import Animated, { cancelAnimation, useAnimatedScrollHandler, useAnimatedStyle, useSharedValue, withSpring, type SharedValue } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { scheduleOnRN } from 'react-native-worklets';
 import { t } from '../i18n';
@@ -10,6 +10,7 @@ import { Level, useBack } from '../store/backManager';
 import { nav } from '../store/navStore';
 import { useTheme } from '../theme';
 import { spring, tuning } from '../tuning';
+import { endOf, under } from '../utils/fluid';
 import { svgOf, type OwnIcon } from './Icon';
 import { IconButton } from './Primitives';
 
@@ -51,6 +52,8 @@ export function Sheet({
   const top = useSharedValue(0);
   const pulled = useSharedValue(0);
   const closing = useSharedValue(false);
+  /** Stopped on its way by a finger that has not moved it yet. */
+  const caught = useSharedValue(false);
   const opened = useRef(false);
   const finishedRef = useRef(false);
 
@@ -63,7 +66,7 @@ export function Sheet({
   const settle = useCallback(
     (to: number, velocity = 0) => {
       'worklet';
-      if (to === 0) closing.set(true);
+      closing.set(to === 0);
       shown.set(
         withSpring(to, spring(velocity), (finished) => {
           if (finished && to === 0) scheduleOnRN(finishClose);
@@ -86,9 +89,26 @@ export function Sheet({
 
   const scroll = useNativeGesture();
   const pan = usePanGesture({
-    activeOffsetY: 8,
+    // Upwards as well: one that is leaving can be caught and pushed back.
+    activeOffsetY: [-8, 8],
     failOffsetX: [-24, 24],
     simultaneousWith: scroll,
+    onBegin: () => {
+      'worklet';
+      if (tall.get() <= 0 || !under(shown.get())) return;
+      cancelAnimation(shown);
+      caught.set(true);
+    },
+    onActivate: () => {
+      'worklet';
+      // From where it is, also in the middle of its way.
+      const out = shown.get();
+      if (closing.get() && !under(out)) return;
+      caught.set(false);
+      pulled.set(Math.max(0, (1 - out) * tall.get()));
+      if (closing.get()) closing.set(false);
+      cancelAnimation(shown);
+    },
     onUpdate: (e) => {
       'worklet';
       if (closing.get()) return;
@@ -104,15 +124,22 @@ export function Sheet({
         return;
       }
       const h = tall.get();
-      const currentPulled = pulled.get();
       pulled.set(0);
       if (h <= 0) return;
-      const away = Math.abs(e.velocityY) > tuning.flick ? e.velocityY > 0 : currentPulled > h * 0.4;
-      settle(away ? 0 : 1, -e.velocityY / h);
+      const velocity = -e.velocityY / h;
+      settle(endOf(shown.get(), velocity, tuning.flick / h), velocity);
     },
     onFinalize: () => {
       'worklet';
-      if (!closing.get() && pulled.get() !== 0) pulled.set(0);
+      if (caught.get()) {
+        caught.set(false);
+        settle(closing.get() ? 0 : 1);
+        return;
+      }
+      if (closing.get() || pulled.get() === 0) return;
+      // Taken away from the finger.
+      pulled.set(0);
+      settle(1);
     },
   });
 

@@ -1,23 +1,29 @@
-import { memo, useEffect, useMemo, type ReactNode } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { memo, useEffect, useMemo } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Actions, brandIcon, Cover, Icon, SectionTitle, Segment, Segments, TextButton, type IconName } from '../../components/Primitives';
+import { Tile } from '../../components/Cards';
+import { Actions, brandIcon, Cover, Icon, Press, SectionTitle, Segment, Segments, TextButton, type IconName } from '../../components/Primitives';
 import { BAR, barStyle, LargeTitle, TopBar, useCollapse } from '../../components/TopBar';
 import { useRefreshControl } from '../../hooks/useRefresh';
 import { t } from '../../i18n';
 import { openSignIn } from '../../native/module';
-import { useCoreStore, useSource } from '../../store/coreStore';
+import { prepareCoverForPage, useCoreStore, useSource } from '../../store/coreStore';
 import { nav, subscribeTabReselect } from '../../store/navStore';
 import { useTheme } from '../../theme';
+import { tuning } from '../../tuning';
 import { HYBRID, LOCAL, type Account, type Library } from '../../types/core';
 import { dots } from '../../utils/format';
-import { showAccounts, showPlatforms } from '../accounts';
+import { showPlatforms } from '../accounts';
 import { chooseFolders } from './FoldersSheet';
 
 const EMPTY_ACCOUNTS: Account[] = [];
 const EMPTY_LIBRARIES: Record<string, Library> = {};
 
-/** Personal hub: profile card, quick entries, 2×2 library grid, accounts, and settings. */
+const GAP = 12;
+/** So many liked lists share the width; more of them run off the edge of the screen. */
+const ABREAST = 3;
+
+/** Personal hub: who is signed in, the liked songs of every platform, the library in numbers, and what is on this phone. */
 export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number }) {
   const theme = useTheme();
   const { top } = useSafeAreaInsets();
@@ -33,10 +39,8 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
   const signedIn = useMemo(() => accounts.filter(({ user }) => user), [accounts]);
   const signedInProviders = useMemo(() => signedIn.map(({ provider }) => provider), [signedIn]);
   const primary = signedIn[0] ?? source ?? accounts[0];
-  const multipleSignedIn = signedIn.length > 1;
-  const localLiked = libraries[LOCAL]?.liked;
   const ready = !!local?.folders.length;
-  const showBrands = signedInProviders.length > 1 || !!localLiked?.trackCount;
+  const { width } = useWindowDimensions();
   const settingsAction = useMemo(() => [{ icon: 'settings_2' as const, label: t('settings') }], []);
 
   const counts = useMemo(() => {
@@ -50,129 +54,100 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
   }, [signedInProviders, libraries]);
 
   const countText = (songs?: number) => (songs === undefined ? undefined : t('track_count', songs));
-  const summarySubtitle = multipleSignedIn ? dots(...signedIn.map(({ name }) => name)) : undefined;
-
-  const openProfile = () => {
-    if (accounts.length > 1 || !primary?.user) showPlatforms();
-    else if (primary.profiles.length) showAccounts(primary.provider);
-    else openSignIn(primary.provider);
-  };
+  const platforms = dots(...signedIn.map(({ name }) => name));
+  const liked = useMemo(
+    () => [
+      ...signedIn.map(({ provider, name }) => ({ provider, name, card: libraries[provider]?.liked })),
+      ...(libraries[LOCAL]?.liked?.trackCount ? [{ provider: LOCAL, name: t('local_music'), card: libraries[LOCAL].liked }] : []),
+    ],
+    [signedIn, libraries],
+  );
+  const likedWidth = liked.length > ABREAST ? 124 : (width - 32 - GAP * (ABREAST - 1)) / ABREAST;
 
   return (
     <View style={styles.screen}>
       <Scroll refreshControl={refresh} contentContainerStyle={{ paddingBottom: bottom }}>
         <LargeTitle />
-        <View style={[styles.profileCard, { backgroundColor: theme.surface }]}>
-          <Pressable onPress={openProfile} android_ripple={theme.ripple} style={styles.profileInner}>
-            <Cover url={primary?.user?.avatarUrl} size={52} radius={26} />
-            <View style={styles.profileText}>
-              <Text numberOfLines={1} style={[styles.nickname, { color: theme.foreground }]}>
-                {primary?.user?.nickname ?? t('not_signed_in')}
+        <Press onPress={showPlatforms} label={t('account')} depth={tuning.pressWide} style={styles.profile}>
+          <Cover url={primary?.user?.avatarUrl} size={60} radius={30} />
+          <View style={styles.profileText}>
+            <Text numberOfLines={1} style={[styles.nickname, { color: theme.foreground }]}>
+              {primary?.user?.nickname ?? t('not_signed_in')}
+            </Text>
+            {!!platforms && (
+              <Text numberOfLines={1} style={[styles.profileSub, { color: theme.muted }]}>
+                {platforms}
               </Text>
-              {summarySubtitle && (
-                <Text numberOfLines={1} style={[styles.profileSub, { color: theme.muted }]}>
-                  {summarySubtitle}
-                </Text>
-              )}
-            </View>
-            {primary && (!primary.user || primary.expired) ? (
-              <TextButton text={t('sign_in')} onPress={() => openSignIn(primary.provider)} />
-            ) : (
-              <Icon name="chevron_right" size={18} color={theme.muted} />
             )}
-          </Pressable>
+          </View>
+          {primary && (!primary.user || primary.expired) ? (
+            <TextButton text={t('sign_in')} onPress={() => openSignIn(primary.provider)} />
+          ) : (
+            <Icon name="chevron_right" size={18} color={theme.muted} />
+          )}
+        </Press>
+
+        {liked.length > 1 && (
+          <>
+            <View style={styles.section}>
+              <SectionTitle text={t('liked')} />
+            </View>
+            <ScrollView
+              horizontal
+              nestedScrollEnabled
+              scrollEnabled={liked.length > ABREAST}
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.liked}
+            >
+              {liked.map(({ provider, name, card }) => (
+                <Tile
+                  key={provider}
+                  width={likedWidth}
+                  title={name}
+                  detail={countText(card?.trackCount) ?? ''}
+                  cover={card?.coverUrl ?? null}
+                  blank="heart_filled"
+                  brand={brandIcon(provider)}
+                  onPressIn={() => prepareCoverForPage(card?.coverUrl)}
+                  onPress={() => nav.open({ type: 'Liked', provider })}
+                />
+              ))}
+            </ScrollView>
+          </>
+        )}
+
+        <View style={styles.section}>
+          <SectionTitle text={t('library')} />
+        </View>
+        <View style={[styles.counts, { backgroundColor: theme.surface }]}>
+          <Count label={t('created')} count={counts.created} tab={0} />
+          <Count label={t('collected_tab')} count={counts.collected} tab={1} />
+          <Count label={t('albums')} count={counts.albums} tab={2} />
+          <Count label={t('artists')} count={counts.artists} tab={3} />
         </View>
 
-        <Segments style={styles.shortcuts}>
-          {signedInProviders.map((provider) => (
+        <Segments style={styles.entries}>
+          {liked.length === 1 && (
             <EntryRow
-              key={provider}
               icon="heart_filled"
               color={theme.heart}
               text={t('liked')}
-              brand={showBrands ? brandIcon(provider) : undefined}
-              detail={countText(libraries[provider]?.liked?.trackCount)}
-              onPress={() => nav.open({ type: 'Liked', provider })}
+              detail={countText(liked[0].card?.trackCount)}
+              onPress={() => nav.open({ type: 'Liked', provider: liked[0].provider })}
             />
-          ))}
+          )}
+          <EntryRow icon="clock" text={t('recent')} onPress={() => nav.open({ type: 'Recent' })} />
           {local && (
             <EntryRow
               icon="smartphone"
-              color={theme.accent}
               text={t('local_music')}
               detail={local.scanning ? t('local_scanning') : ready ? countText(local.trackCount) : t('local_hint')}
               onPress={() => (ready ? nav.open(local.all) : chooseFolders())}
             />
           )}
-          {!!localLiked?.trackCount && (
-            <EntryRow
-              icon="heart_filled"
-              color={theme.heart}
-              text={t('liked')}
-              brand={showBrands ? brandIcon(LOCAL) : undefined}
-              detail={countText(localLiked.trackCount)}
-              onPress={() => nav.open({ type: 'Liked', provider: LOCAL })}
-            />
-          )}
           {ready && local && (
-            <EntryRow
-              icon="folder"
-              color={theme.foreground}
-              text={t('music_folders')}
-              detail={t('folder_count', local.folders.length)}
-              onPress={chooseFolders}
-            />
+            <EntryRow icon="folder" text={t('music_folders')} detail={t('folder_count', local.folders.length)} onPress={chooseFolders} />
           )}
-          <EntryRow icon="clock" color={theme.foreground} text={t('recent')} onPress={() => nav.open({ type: 'Recent' })} />
-        </Segments>
-
-        <View style={styles.section}>
-          <SectionTitle text={t('library')} />
-        </View>
-        <View style={styles.grid}>
-          <View style={styles.gridRow}>
-            <LibraryTile
-              icon="list_music"
-              color={theme.accent}
-              label={t('created')}
-              count={counts.created}
-              onPress={() => nav.openLibraryTab(0)}
-            />
-            <LibraryTile
-              icon="bookmark"
-              color={theme.foreground}
-              label={t('collected_tab')}
-              count={counts.collected}
-              onPress={() => nav.openLibraryTab(1)}
-            />
-          </View>
-          <View style={styles.gridRow}>
-            <LibraryTile
-              icon="disc_3"
-              color={theme.foreground}
-              label={t('albums')}
-              count={counts.albums}
-              onPress={() => nav.openLibraryTab(2)}
-            />
-            <LibraryTile
-              icon="mic_vocal"
-              color={theme.foreground}
-              label={t('artists')}
-              count={counts.artists}
-              onPress={() => nav.openLibraryTab(3)}
-            />
-          </View>
-        </View>
-
-        <Segments style={styles.footerGroup}>
-          <EntryRow
-            icon="users"
-            color={theme.foreground}
-            text={t('account')}
-            detail={signedIn.length > 0 ? t('account_count', signedIn.length) : t('not_signed_in')}
-            onPress={showPlatforms}
-          />
-          <EntryRow icon="settings_2" color={theme.foreground} text={t('settings')} onPress={() => nav.settings(true)} />
         </Segments>
       </Scroll>
       <View pointerEvents="box-none" style={barStyle}>
@@ -184,73 +159,38 @@ export const MineScreen = memo(function MineScreen({ bottom }: { bottom: number 
   );
 });
 
-function LibraryTile({
-  icon,
-  color,
-  label,
-  count,
-  onPress,
-}: {
-  icon: IconName;
-  color: string;
-  label: string;
-  count: number;
-  onPress: () => void;
-}) {
+/** How much there is of one kind; opens it in the library. */
+function Count({ label, count, tab }: { label: string; count: number; tab: number }) {
   const theme = useTheme();
   return (
-    <View style={[styles.tileOuter, { backgroundColor: theme.surface }]}>
-      <Pressable onPress={onPress} android_ripple={theme.ripple} style={styles.tileInner}>
-        <View style={styles.tileTop}>
-          <Badge icon={icon} color={color} size={36} />
-          <Text style={[styles.tileCount, { color: count > 0 ? theme.foreground : theme.muted }]}>{count}</Text>
-        </View>
-        <Text numberOfLines={1} style={[styles.tileLabel, { color: theme.foreground }]}>
-          {label}
-        </Text>
-      </Pressable>
-    </View>
+    <Pressable
+      onPress={() => nav.openLibraryTab(tab)}
+      android_ripple={theme.ripple}
+      accessibilityRole="button"
+      accessibilityLabel={`${label} ${count}`}
+      style={styles.count}
+    >
+      <Text numberOfLines={1} style={[styles.number, { color: count > 0 ? theme.foreground : theme.muted }]}>
+        {count}
+      </Text>
+      <Text numberOfLines={1} style={[styles.label, { color: theme.muted }]}>
+        {label}
+      </Text>
+    </Pressable>
   );
 }
 
-function Badge({ icon, color, size }: { icon: IconName; color: string; size: number }) {
-  return (
-    <View style={[styles.badge, { width: size, height: size, borderRadius: size / 2, backgroundColor: `${color}24` }]}>
-      <Icon name={icon} size={size * 0.48} color={color} />
-    </View>
-  );
-}
-
-function EntryRow({
-  icon,
-  color,
-  text,
-  detail,
-  brand,
-  onPress,
-}: {
-  icon: IconName;
-  color: string;
-  text: string;
-  detail?: ReactNode;
-  brand?: IconName;
-  onPress: () => void;
-}) {
+function EntryRow({ icon, color, text, detail, onPress }: { icon: IconName; color?: string; text: string; detail?: string; onPress: () => void }) {
   const theme = useTheme();
   return (
     <Segment onPress={onPress}>
-      <View style={styles.badgeWrap}>
-        <Badge icon={icon} color={color} size={42} />
-      </View>
-      <View style={styles.entryBody}>
-        <Text style={[styles.entryTitle, { color: theme.foreground }]}>{text}</Text>
-        {(brand || detail) && (
-          <View style={styles.detailRow}>
-            {brand && <Icon name={brand} size={12} color={theme.muted} />}
-            <Text style={[styles.detailText, { color: theme.muted }]}>{detail}</Text>
-          </View>
-        )}
-      </View>
+      <Icon name={icon} size={21} color={color ?? theme.foreground} />
+      <Text numberOfLines={1} style={[styles.entryTitle, { color: theme.foreground }]}>
+        {text}
+      </Text>
+      <Text numberOfLines={1} style={[styles.detail, { color: theme.muted }]}>
+        {detail}
+      </Text>
       <Icon name="chevron_right" size={18} color={theme.muted} />
     </Segment>
   );
@@ -258,25 +198,17 @@ function EntryRow({
 
 const styles = StyleSheet.create({
   screen: { flex: 1 },
-  profileCard: { marginHorizontal: 16, marginBottom: 12, borderRadius: 22, overflow: 'hidden' },
-  profileInner: { flexDirection: 'row', alignItems: 'center', gap: 14, padding: 14 },
-  profileText: { flex: 1, gap: 2 },
-  nickname: { fontSize: 19, fontWeight: '700' },
+  profile: { flexDirection: 'row', gap: 16, paddingLeft: 20, paddingRight: 24, paddingVertical: 6 },
+  profileText: { flex: 1, gap: 3 },
+  nickname: { fontSize: 21, fontWeight: '700' },
   profileSub: { fontSize: 13 },
-  shortcuts: { marginBottom: 6 },
-  section: { paddingHorizontal: 16, marginTop: 10, marginBottom: 8 },
-  grid: { paddingHorizontal: 16, gap: 10 },
-  gridRow: { flexDirection: 'row', gap: 10 },
-  tileOuter: { flex: 1, borderRadius: 18, overflow: 'hidden' },
-  tileInner: { padding: 14, gap: 10 },
-  tileTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  tileCount: { fontSize: 20, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  tileLabel: { fontSize: 15, fontWeight: '600' },
-  footerGroup: { marginTop: 14 },
-  badge: { alignItems: 'center', justifyContent: 'center' },
-  badgeWrap: { marginLeft: -8, marginRight: 12 },
-  entryBody: { flex: 1 },
-  entryTitle: { fontSize: 16 },
-  detailRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  detailText: { fontSize: 13 },
+  section: { paddingHorizontal: 16, marginTop: 18, marginBottom: 12 },
+  liked: { paddingHorizontal: 16, gap: GAP },
+  counts: { flexDirection: 'row', marginHorizontal: 16, borderRadius: 20, overflow: 'hidden' },
+  count: { flex: 1, alignItems: 'center', gap: 2, paddingVertical: 14 },
+  number: { fontSize: 20, fontWeight: '700', fontVariant: ['tabular-nums'] },
+  label: { fontSize: 13 },
+  entries: { marginTop: 16 },
+  entryTitle: { marginLeft: 16, marginRight: 12, fontSize: 16 },
+  detail: { flex: 1, marginRight: 6, fontSize: 13, textAlign: 'right' },
 });
