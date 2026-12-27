@@ -358,6 +358,7 @@ forward! {
     delete_local_playlist(id: String);
     adjust_lyric_offset(delta_ms: i64);
     reset_lyric_offset();
+    reload_lyrics();
     toggle_lyric_translation();
     toggle_lyric_romaji();
     load_more_home();

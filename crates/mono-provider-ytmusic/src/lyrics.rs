@@ -9,34 +9,14 @@ use serde_json::{Value, json};
 use crate::innertube::InnerTube;
 use crate::parse::runs_text;
 
-fn has_timestamps(l: &Lyrics) -> bool {
-    l.lines.iter().any(|line| line.time_ms > 0)
-}
-
-fn plain_to_lyrics(text: &str) -> Lyrics {
-    let lines = text
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| LyricLine {
-            time_ms: 0,
-            duration_ms: 0,
-            text: s.to_string(),
-            words: Vec::new(),
-            translation: None,
-            romaji: None,
-            is_duet_secondary: false,
-            bg_text: None,
-            bg_words: Vec::new(),
-        })
-        .collect();
-    Lyrics { lines }
-}
+/// How far the length of a recording on LRCLIB may be off for its timing to fit.
+/// LRCLIB itself allows two seconds; ours are rounded down.
+const MAX_LENGTH_DRIFT_SECS: i64 = 3;
 
 pub async fn fetch_lyrics(it: &InnerTube, track_id: &str, meta: Option<&Track>) -> Result<Lyrics> {
     let ytm = fetch_ytm_lyrics(it, track_id).await.ok().flatten();
     if let Some(ref l) = ytm
-        && has_timestamps(l)
+        && l.is_synced()
     {
         return Ok(l.clone());
     }
@@ -44,7 +24,7 @@ pub async fn fetch_lyrics(it: &InnerTube, track_id: &str, meta: Option<&Track>) 
     // Try LRCLIB for synced lyrics if we know the track title/artist.
     if let Some(track) = meta
         && let Some(lrc) = fetch_lrclib(&it.http, track).await
-        && (has_timestamps(&lrc) || ytm.as_ref().is_none_or(|y| y.is_empty()))
+        && (lrc.is_synced() || ytm.as_ref().is_none_or(|y| y.is_empty()))
     {
         return Ok(lrc);
     }
@@ -109,7 +89,7 @@ async fn fetch_ytm_lyrics(it: &InnerTube, track_id: &str) -> Result<Option<Lyric
     // 2. Plain text lyrics (`musicDescriptionShelfRenderer`).
     if let Some(shelf) = find_key(&v, "musicDescriptionShelfRenderer") {
         let text = runs_text(&shelf["description"]);
-        let l = plain_to_lyrics(&text);
+        let l = Lyrics::from_plain(&text);
         if !l.is_empty() {
             return Ok(Some(l));
         }
@@ -176,24 +156,36 @@ async fn fetch_lrclib(http: &Http, track: &Track) -> Option<Lyrics> {
     let items = arr.as_array()?;
     let dur_secs = (track.duration_ms / 1000) as i64;
 
-    let best = items
+    lyrics_from_lrclib_search(items, dur_secs)
+}
+
+/// The timing of another recording (live, extended) would not fit, but its words do.
+fn lyrics_from_lrclib_search(items: &[Value], dur_secs: i64) -> Option<Lyrics> {
+    let drift = |item: &Value| {
+        let d = item["duration"].as_f64().unwrap_or(0.0) as i64;
+        if dur_secs > 0 {
+            (d - dur_secs).abs()
+        } else {
+            0
+        }
+    };
+    let synced = items
         .iter()
         .filter(|item| {
             item["syncedLyrics"]
                 .as_str()
                 .is_some_and(|s| !s.trim().is_empty())
         })
-        .min_by_key(|item| {
-            let d = item["duration"].as_f64().unwrap_or(0.0) as i64;
-            if dur_secs > 0 {
-                (d - dur_secs).abs()
-            } else {
-                0
-            }
-        })
-        .or_else(|| items.first())?;
-
-    lyrics_from_lrclib_entry(best)
+        .filter(|item| drift(item) <= MAX_LENGTH_DRIFT_SECS)
+        .min_by_key(|item| drift(item));
+    if let Some(item) = synced {
+        return lyrics_from_lrclib_entry(item);
+    }
+    let plain = items
+        .iter()
+        .filter_map(|item| item["plainLyrics"].as_str())
+        .find(|s| !s.trim().is_empty())?;
+    Some(Lyrics::from_plain(plain)).filter(|l| !l.is_empty())
 }
 
 fn lyrics_from_lrclib_entry(v: &Value) -> Option<Lyrics> {
@@ -204,7 +196,7 @@ fn lyrics_from_lrclib_entry(v: &Value) -> Option<Lyrics> {
         }
     }
     if let Some(plain) = v["plainLyrics"].as_str().filter(|s| !s.trim().is_empty()) {
-        let l = plain_to_lyrics(plain);
+        let l = Lyrics::from_plain(plain);
         if !l.is_empty() {
             return Some(l);
         }
@@ -234,5 +226,23 @@ fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
             None
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timing_of_another_recording_is_not_used() {
+        let items = [
+            json!({"duration": 300.0, "syncedLyrics": "[00:01.00]live", "plainLyrics": "live"}),
+            json!({"duration": 201.9, "syncedLyrics": "[00:02.00]studio"}),
+        ];
+        let l = lyrics_from_lrclib_search(&items, 200).unwrap();
+        assert_eq!(l.lines[0].text, "studio");
+        let l = lyrics_from_lrclib_search(&items, 250).unwrap();
+        assert_eq!(l.lines[0].text, "live");
+        assert!(!l.is_synced());
     }
 }

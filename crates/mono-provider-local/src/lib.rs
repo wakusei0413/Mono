@@ -1143,6 +1143,7 @@ impl MusicProvider for LocalProvider {
                 return Ok(parsed);
             }
         }
+        let mut plain = embedded_lyrics;
         // 2. Sidecar .lrc file (bounded to 16 MiB, read outside RwLock).
         if let Some(lrc_path) = &sidecar_lrc
             && let Some(bytes) = read_bounded_bytes(lrc_path, 16 * 1024 * 1024)
@@ -1152,12 +1153,17 @@ impl MusicProvider for LocalProvider {
             if !parsed.is_empty() {
                 return Ok(parsed);
             }
+            plain.get_or_insert(text);
         }
         // 3. Cached online-matched lyrics.
         if let Some((lrc, tlyric)) = enriched_lrc {
-            return Ok(Lyrics::from_lrc(&lrc, tlyric.as_deref()));
+            let parsed = Lyrics::from_lrc(&lrc, tlyric.as_deref());
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
         }
-        Ok(Lyrics::default())
+        // 4. Text without timing, which many tags have.
+        Ok(plain.map_or_else(Lyrics::default, |text| Lyrics::from_plain(&text)))
     }
 
     async fn liked_track_ids(&self, _user_id: &str) -> Result<Vec<String>> {

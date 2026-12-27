@@ -103,13 +103,74 @@ pub struct Lyrics {
 
 impl Lyrics {
     /// Build lyrics from an LRC body and an optional LRC translation.
+    ///
+    /// Understands `[offset:]`, word timing (`<mm:ss.xx>` or `[mm:ss.xx]` inside
+    /// a line) and stamps without text, which end the line before them. Without
+    /// a separate translation, lines that share a stamp are the original
+    /// followed by its translation (and romaji).
     pub fn from_lrc(lrc: &str, translation: Option<&str>) -> Self {
-        let mut lines: Vec<LyricLine> = parse_lrc(lrc)
-            .into_iter()
-            .map(|(time_ms, text)| LyricLine {
-                time_ms,
+        let entries = parse_lrc(lrc);
+        let mut lines: Vec<LyricLine> = Vec::with_capacity(entries.len());
+        for (i, entry) in entries.iter().enumerate() {
+            if entry.text.is_empty() {
+                continue;
+            }
+            let next = entries[i + 1..].iter().find(|e| e.time_ms > entry.time_ms);
+            let mut words = entry.words.clone();
+            if let Some(last) = words.last_mut()
+                && last.duration_ms == 0
+            {
+                // Nothing says when the last word ends.
+                let guess = (last.text.chars().count() as u64 * 250).clamp(300, 2000);
+                let room = next.map_or(guess, |n| n.time_ms.saturating_sub(last.time_ms));
+                last.duration_ms = guess.min(room);
+            }
+            let duration_ms = if let Some(last) = words.last() {
+                last.time_ms
+                    .saturating_add(last.duration_ms)
+                    .saturating_sub(entry.time_ms)
+            } else {
+                let end = next.filter(|n| {
+                    !entries[i + 1..]
+                        .iter()
+                        .any(|e| e.time_ms == n.time_ms && !e.text.is_empty())
+                });
+                end.map(|e| e.time_ms - entry.time_ms)
+                    .filter(|&d| d >= MIN_LRC_LINE_MS)
+                    .unwrap_or(0)
+            };
+            lines.push(LyricLine {
+                time_ms: entry.time_ms,
+                duration_ms,
+                text: entry.text.clone(),
+                words,
+                translation: None,
+                romaji: None,
+                is_duet_secondary: false,
+                bg_text: None,
+                bg_words: Vec::new(),
+            });
+        }
+
+        match translation {
+            Some(tr) => merge_translations(&mut lines, &parse_aux_lines(tr), 10),
+            None => merge_same_stamp_lines(&mut lines),
+        }
+
+        Self { lines }
+    }
+
+    /// Lyrics without any timing: every line at 0, see [`Lyrics::is_synced`].
+    pub fn from_plain(text: &str) -> Self {
+        let lines = text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !is_metadata_tag(l))
+            .map(|l| LyricLine {
+                time_ms: 0,
                 duration_ms: 0,
-                text,
+                text: l.to_string(),
                 words: Vec::new(),
                 translation: None,
                 romaji: None,
@@ -118,11 +179,6 @@ impl Lyrics {
                 bg_words: Vec::new(),
             })
             .collect();
-
-        if let Some(tr) = translation {
-            merge_translations(&mut lines, &parse_aux_lines(tr), 10);
-        }
-
         Self { lines }
     }
 
@@ -186,9 +242,14 @@ impl Lyrics {
     pub fn from_qrc(qrc: &str, translation: Option<&str>) -> Self {
         let content = extract_qrc_xml_content(qrc).unwrap_or_else(|| qrc.to_string());
         let mut lines = Vec::new();
+        let mut offset = 0i64;
         for raw in content.lines() {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(ms) = parse_offset_tag(trimmed) {
+                offset = ms;
                 continue;
             }
             let Some(rest) = trimmed.strip_prefix('[') else {
@@ -226,6 +287,7 @@ impl Lyrics {
             // Some songs return plain LRC inside the QRC XML wrapper.
             return Self::from_lrc(&content, translation);
         }
+        shift_lines(&mut lines, -offset);
         lines.sort_by_key(|l| l.time_ms);
 
         if let Some(tr) = translation {
@@ -251,6 +313,74 @@ impl Lyrics {
 
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
+    }
+
+    /// Whether the lines say when they are sung. Plain text does not.
+    pub fn is_synced(&self) -> bool {
+        self.lines
+            .iter()
+            .any(|l| l.time_ms > 0 || l.duration_ms > 0 || !l.words.is_empty())
+    }
+
+    /// Fit these lyrics, found on another platform, to the recording that
+    /// `reference` belongs to: a constant difference (another intro) is
+    /// corrected. Returns `false` when they are sung at other times.
+    pub fn align_to(&mut self, reference: &Lyrics) -> bool {
+        if !reference.is_synced() {
+            return true;
+        }
+        let norm = |text: &str| -> String {
+            text.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect()
+        };
+        let mut known: std::collections::HashMap<String, Vec<u64>> = Default::default();
+        for line in &reference.lines {
+            known
+                .entry(norm(&line.text))
+                .or_default()
+                .push(line.time_ms);
+        }
+        known.remove("");
+        let mut shifts: Vec<i64> = self
+            .lines
+            .iter()
+            .filter_map(|line| {
+                known
+                    .get(&norm(&line.text))?
+                    .iter()
+                    .map(|&t| t as i64 - line.time_ms as i64)
+                    .min_by_key(|d| d.abs())
+            })
+            .collect();
+        let shorter = self.lines.len().min(reference.lines.len());
+        if shifts.len() < 3 || shifts.len() * 4 < shorter {
+            // Written differently (traditional characters, other line breaks):
+            // most lines still have to begin together.
+            let together = self
+                .lines
+                .iter()
+                .filter(|l| {
+                    let i = reference.lines.partition_point(|r| r.time_ms < l.time_ms);
+                    reference.lines[i.saturating_sub(1)..(i + 1).min(reference.lines.len())]
+                        .iter()
+                        .any(|r| r.time_ms.abs_diff(l.time_ms) <= 600)
+                })
+                .count();
+            return together * 2 >= self.lines.len();
+        }
+        shifts.sort_unstable();
+        let shift = shifts[shifts.len() / 2];
+        let agreeing = shifts.iter().filter(|s| (*s - shift).abs() <= 700).count();
+        if shift.abs() > 30_000 || agreeing * 10 < shifts.len() * 7 {
+            return false;
+        }
+        // Platforms differ by a few hundred milliseconds in what they call the start.
+        if shift.abs() > 500 {
+            shift_lines(&mut self.lines, shift);
+        }
+        true
     }
 
     /// Whether any line carries word-by-word timing spans (YRC / QRC).
@@ -327,9 +457,9 @@ fn parse_aux_lines(raw: &str) -> Vec<(u64, String)> {
 
     let lrc: Vec<(u64, String)> = parse_lrc(&content)
         .into_iter()
-        .filter_map(|(ms, text)| {
-            let cleaned = strip_inline_word_timings(&text);
-            (!cleaned.is_empty()).then_some((ms, cleaned))
+        .filter_map(|e| {
+            let cleaned = strip_inline_word_timings(&e.text);
+            (!cleaned.is_empty()).then_some((e.time_ms, cleaned))
         })
         .collect();
     if !lrc.is_empty() {
@@ -437,35 +567,107 @@ fn is_strict_word_timing_tag(inner: &str) -> bool {
     }
 }
 
-fn merge_romaji(lines: &mut [LyricLine], rm: &[(u64, String)], max_drift_ms: u64) {
-    if rm.is_empty() || lines.is_empty() {
-        return;
+/// A line whose end stamp follows sooner is only separated from the next one.
+const MIN_LRC_LINE_MS: u64 = 1000;
+
+/// For every line the text from `aux` that belongs to it: the closest within
+/// `max_drift_ms`, and no text for two lines.
+fn pair_by_time<'a>(
+    lines: &[LyricLine],
+    aux: &'a [(u64, String)],
+    max_drift_ms: u64,
+) -> Vec<Option<&'a str>> {
+    let mut pairs = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        for (j, (ms, _)) in aux.iter().enumerate() {
+            let drift = ms.abs_diff(line.time_ms);
+            if drift <= max_drift_ms {
+                pairs.push((drift, i, j));
+            }
+        }
     }
-    for line in lines.iter_mut() {
-        if let Some((_, r)) = rm
-            .iter()
-            .filter(|(ms, _)| ms.abs_diff(line.time_ms) <= max_drift_ms)
-            .min_by_key(|(ms, _)| ms.abs_diff(line.time_ms))
-            && !is_placeholder_translation(r, &line.text)
-        {
-            line.romaji = Some(r.trim().to_string());
+    pairs.sort_unstable();
+    let mut out = vec![None; lines.len()];
+    let mut taken = vec![false; aux.len()];
+    for (_, i, j) in pairs {
+        if out[i].is_none() && !taken[j] {
+            out[i] = Some(aux[j].1.trim());
+            taken[j] = true;
+        }
+    }
+    out
+}
+
+fn merge_romaji(lines: &mut [LyricLine], rm: &[(u64, String)], max_drift_ms: u64) {
+    let found = pair_by_time(lines, rm, max_drift_ms);
+    for (line, text) in lines.iter_mut().zip(found) {
+        if let Some(r) = text.filter(|r| !is_placeholder_translation(r, &line.text)) {
+            line.romaji = Some(r.to_string());
         }
     }
 }
 
 fn merge_translations(lines: &mut [LyricLine], tr: &[(u64, String)], max_drift_ms: u64) {
-    if tr.is_empty() || lines.is_empty() {
+    let found = pair_by_time(lines, tr, max_drift_ms);
+    for (line, text) in lines.iter_mut().zip(found) {
+        if let Some(t) = text.filter(|t| !is_placeholder_translation(t, &line.text)) {
+            line.translation = Some(t.to_string());
+        }
+    }
+}
+
+/// Files with translations repeat the stamp for them. Credits, which often all
+/// stand at the start, stay lines of their own, and so do the few lines two
+/// voices begin together.
+fn merge_same_stamp_lines(lines: &mut Vec<LyricLine>) {
+    let groups: Vec<&[LyricLine]> = lines.chunk_by(|a, b| a.time_ms == b.time_ms).collect();
+    let bilingual = |g: &[LyricLine]| g[0].time_ms > 0 && matches!(g.len(), 2 | 3);
+    let count = groups.iter().filter(|g| bilingual(g)).count();
+    if count < 2 || count * 3 < groups.len() {
         return;
     }
-    for line in lines.iter_mut() {
-        // Pick the closest translation timestamp within `max_drift_ms`.
-        if let Some((_, t)) = tr
-            .iter()
-            .filter(|(ms, _)| ms.abs_diff(line.time_ms) <= max_drift_ms)
-            .min_by_key(|(ms, _)| ms.abs_diff(line.time_ms))
-            && !is_placeholder_translation(t, &line.text)
-        {
-            line.translation = Some(t.trim().to_string());
+    let latin = |t: &str| {
+        t.chars().any(|c| c.is_ascii_alphabetic())
+            && !t.chars().any(|c| c.is_alphabetic() && c as u32 >= 0x0370)
+    };
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        if !bilingual(group) {
+            out.extend_from_slice(group);
+            continue;
+        }
+        // Romaji stands above the original in some files with three lines.
+        let first_is_romaji = group.len() == 3 && latin(&group[0].text) && !latin(&group[1].text);
+        let main_idx = usize::from(first_is_romaji);
+        let mut main = group[main_idx].clone();
+        for (i, other) in group.iter().enumerate() {
+            if i == main_idx || is_placeholder_translation(&other.text, &main.text) {
+                continue;
+            }
+            let romaji = latin(&other.text) && !latin(&main.text) && group.len() == 3;
+            let slot = if romaji {
+                &mut main.romaji
+            } else {
+                &mut main.translation
+            };
+            if slot.is_none() {
+                *slot = Some(other.text.clone());
+            }
+        }
+        out.push(main);
+    }
+    *lines = out;
+}
+
+/// Move everything by `ms`, not before the start of the song.
+fn shift_lines(lines: &mut [LyricLine], ms: i64) {
+    if ms == 0 {
+        return;
+    }
+    for line in lines {
+        line.time_ms = line.time_ms.saturating_add_signed(ms);
+        for word in line.words.iter_mut().chain(&mut line.bg_words) {
+            word.time_ms = word.time_ms.saturating_add_signed(ms);
         }
     }
 }
@@ -627,12 +829,43 @@ fn unescape_xml(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// `[key:value]` as a whole line, such as `[ar:...]`.
+fn is_metadata_tag(line: &str) -> bool {
+    line.strip_prefix('[')
+        .and_then(|l| l.strip_suffix(']'))
+        .and_then(|l| l.split_once(':'))
+        .is_some_and(|(key, _)| !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+/// `[offset:±ms]`: a positive value shows the lyrics earlier.
+fn parse_offset_tag(line: &str) -> Option<i64> {
+    let (key, value) = line.strip_prefix('[')?.split_once(']')?.0.split_once(':')?;
+    if !key.trim().eq_ignore_ascii_case("offset") {
+        return None;
+    }
+    let ms: i64 = value.trim().parse().ok()?;
+    (ms.unsigned_abs() <= 600_000).then_some(ms)
+}
+
+struct LrcEntry {
+    time_ms: u64,
+    /// Empty when the stamp only ends the line before it.
+    text: String,
+    /// The last word has no duration when its end is unknown.
+    words: Vec<LyricWord>,
+}
+
 /// Parse `[mm:ss.xx]text` lines. Multiple timestamps per line are supported.
 /// Metadata tags (`[ar:...]`) and JSON lines (NetEase credits) are skipped.
-fn parse_lrc(src: &str) -> Vec<(u64, String)> {
-    let mut out = Vec::new();
-    for raw in src.lines() {
+fn parse_lrc(src: &str) -> Vec<LrcEntry> {
+    let mut out: Vec<LrcEntry> = Vec::new();
+    let mut offset = 0i64;
+    for raw in src.trim_start_matches('\u{feff}').lines() {
         let mut rest = raw.trim();
+        if let Some(ms) = parse_offset_tag(rest) {
+            offset = ms;
+            continue;
+        }
         let mut stamps = Vec::new();
         while let Some(stripped) = rest.strip_prefix('[') {
             let Some(end) = stripped.find(']') else { break };
@@ -642,16 +875,104 @@ fn parse_lrc(src: &str) -> Vec<(u64, String)> {
             }
             rest = &stripped[end + 1..];
         }
-        let text = rest.trim();
-        if stamps.is_empty() || text.is_empty() {
+        let Some(&first) = stamps.first() else {
             continue;
-        }
+        };
+        let (text, words) = parse_lrc_words(rest, first);
         for ms in stamps {
-            out.push((ms, text.to_string()));
+            // A repeated line sings its words at the same pace.
+            let mut words = words.clone();
+            for word in &mut words {
+                word.time_ms = word.time_ms.saturating_sub(first).saturating_add(ms);
+            }
+            out.push(LrcEntry {
+                time_ms: ms,
+                text: text.clone(),
+                words,
+            });
         }
     }
-    out.sort_by_key(|(ms, _)| *ms);
+    if offset != 0 {
+        for entry in &mut out {
+            entry.time_ms = entry.time_ms.saturating_add_signed(-offset);
+            for word in &mut entry.words {
+                word.time_ms = word.time_ms.saturating_add_signed(-offset);
+            }
+        }
+    }
+    out.sort_by_key(|e| e.time_ms);
     out
+}
+
+/// Split the text of a line at its word stamps, each of which starts a word and
+/// ends the one before. Text without stamps has no words.
+fn parse_lrc_words(body: &str, line_start: u64) -> (String, Vec<LyricWord>) {
+    let mut parts: Vec<(u64, &str)> = Vec::new();
+    let mut start = line_start;
+    let mut from = 0usize;
+    let mut i = 0usize;
+    while let Some(rel) = body[i..].find(['<', '[']) {
+        let open = i + rel;
+        let close = if body.as_bytes()[open] == b'<' {
+            '>'
+        } else {
+            ']'
+        };
+        let stamp = body[open + 1..].find(close).and_then(|len| {
+            let tag = &body[open + 1..open + 1 + len];
+            // `[3:16]` in a text is no stamp.
+            let ms = tag.contains('.').then(|| parse_stamp(tag))??;
+            Some((ms, open + len + 2))
+        });
+        let Some((ms, after)) = stamp else {
+            i = open + 1;
+            continue;
+        };
+        parts.push((start, &body[from..open]));
+        start = ms;
+        from = after;
+        i = after;
+    }
+    if parts.is_empty() {
+        return (body.trim().to_string(), Vec::new());
+    }
+    let ended = body[from..].trim().is_empty();
+    let end = start;
+    if !ended {
+        parts.push((start, &body[from..]));
+    }
+
+    let mut words: Vec<LyricWord> = Vec::new();
+    for (i, &(time_ms, part)) in parts.iter().enumerate() {
+        // Both `<t>word <t>` and `<t> word <t>` are common.
+        let spaced = words.last().is_none_or(|w| w.text.ends_with(' '));
+        let text = if spaced { part.trim_start() } else { part };
+        if text.trim().is_empty() {
+            if !text.is_empty()
+                && let Some(last) = words.last_mut()
+            {
+                last.text.push(' ');
+            }
+            continue;
+        }
+        let until = parts.get(i + 1).map(|p| p.0).or(ended.then_some(end));
+        words.push(LyricWord {
+            time_ms,
+            // Never 0, which means unknown.
+            duration_ms: until.map_or(0, |u| u.saturating_sub(time_ms).max(1)),
+            text: text.to_string(),
+            is_explicit_emphasis: false,
+        });
+    }
+    if let Some(last) = words.last_mut() {
+        last.text.truncate(last.text.trim_end().len());
+    }
+    let text = words.iter().map(|w| w.text.as_str()).collect();
+    // One stamp before the whole text is no word timing.
+    if matches!(words.as_slice(), [only] if only.duration_ms == 0) {
+        words.clear();
+    }
+    (text, words)
 }
 
 fn parse_stamp(tag: &str) -> Option<u64> {
@@ -682,7 +1003,9 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
     // Extract body section if present, else parse full document.
     let body = extract_tag_inner(xml, "body").unwrap_or(xml);
     let mut lines = Vec::new();
-    let mut primary_agent: Option<String> = None;
+    let groups = parse_ttml_group_agents(xml);
+    // The singer before and whether they stand on the right.
+    let mut singer: Option<(&str, bool)> = None;
     let mut pos = 0usize;
 
     while let Some((_p_start, p_attrs, p_inner, p_end)) = next_element(body, pos, "p") {
@@ -700,21 +1023,18 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
             continue;
         }
 
-        let is_duet_secondary = match agent {
-            Some(ag) if !ag.trim().is_empty() => {
-                let ag = ag.trim();
-                let is_explicit_v2 =
-                    matches!(ag, "v2" | "v1000" | "voice2" | "agent2") || ag.ends_with("2");
-                if primary_agent.is_none() && !is_explicit_v2 {
-                    primary_agent = Some(ag.to_string());
-                    false
-                } else if primary_agent.as_deref() == Some(ag) {
-                    false
-                } else {
-                    is_explicit_v2 || primary_agent.is_some()
-                }
-            }
-            _ => false,
+        // Like Apple Music: every other singer changes the side, and what all
+        // sing together stands on the left.
+        let agent = agent
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .unwrap_or("v1");
+        let is_duet_secondary = if groups.contains(&agent) {
+            false
+        } else {
+            let right = singer.is_some_and(|(last, right)| right != (last != agent));
+            singer = Some((agent, right));
+            right
         };
 
         let time_ms = line_begin
@@ -762,6 +1082,22 @@ fn parse_ttml(xml: &str) -> Vec<LyricLine> {
     }
 
     lines
+}
+
+/// Ids of the `<ttm:agent>`s that are several people.
+fn parse_ttml_group_agents(xml: &str) -> Vec<&str> {
+    let mut groups = vec!["v1000"];
+    let head = extract_tag_inner(xml, "head").unwrap_or_default();
+    let mut pos = 0usize;
+    while let Some((_, attrs, _, end)) = next_element(head, pos, "agent") {
+        pos = end;
+        if xml_attr(attrs, "type") == Some("group")
+            && let Some(id) = xml_attr(attrs, "xml:id")
+        {
+            groups.push(id);
+        }
+    }
+    groups
 }
 
 fn has_ttml_emphasis(attrs: &str) -> bool {
@@ -1476,6 +1812,134 @@ mod tests {
         assert_eq!(l.lines[2].duration_ms, 2_050);
         assert_eq!(l.lines[2].text, "Plain line");
         assert!(l.lines[2].words.is_empty());
+    }
+
+    #[test]
+    fn lrc_offset_shows_lyrics_earlier() {
+        let l = Lyrics::from_lrc("\u{feff}[00:02.00]a\n[offset:+500]\n[00:03.00]b", None);
+        assert_eq!(l.lines[0].time_ms, 1500);
+        assert_eq!(l.lines[1].time_ms, 2500);
+        let q = Lyrics::from_qrc("[offset:-200]\n[1000,500]a(1000,500)", None);
+        assert_eq!(
+            (q.lines[0].time_ms, q.lines[0].words[0].time_ms),
+            (1200, 1200)
+        );
+    }
+
+    #[test]
+    fn stamp_without_text_ends_the_line_before() {
+        let l = Lyrics::from_lrc("[00:10.00]a\n[00:14.00]\n[00:30.00]b\n[00:35.00]c", None);
+        assert_eq!(l.lines.len(), 3);
+        assert_eq!(l.lines[0].duration_ms, 4000);
+        assert_eq!(l.lines[1].duration_ms, 0);
+    }
+
+    #[test]
+    fn enhanced_lrc_becomes_words() {
+        for src in [
+            "[00:12.00]<00:12.00>Hello <00:12.50>world<00:13.20>",
+            "[00:12.00] <00:12.00> Hello <00:12.50> world <00:13.20>",
+            "[00:12.00]Hello [00:12.50]world[00:13.20]",
+        ] {
+            let l = Lyrics::from_lrc(src, None);
+            let line = &l.lines[0];
+            assert_eq!(line.text, "Hello world", "{src}");
+            assert_eq!(line.words.len(), 2);
+            assert_eq!(line.words[0].duration_ms, 500);
+            assert_eq!(line.words[1].time_ms, 12_500);
+            assert_eq!(line.words[1].duration_ms, 700);
+            assert_eq!(line.duration_ms, 1200);
+        }
+        // Without an end the last word stops before the next line.
+        let l = Lyrics::from_lrc("[00:01.00]a <00:01.50>long\n[00:01.90]b", None);
+        assert_eq!(l.lines[0].words[1].duration_ms, 400);
+        // Neither of these is word timing.
+        let l = Lyrics::from_lrc("[00:01.00]<00:01.00>John [3:16] <3\n[00:02.00]b", None);
+        assert_eq!(l.lines[0].text, "John [3:16] <3");
+        assert!(!l.has_word_timing());
+    }
+
+    #[test]
+    fn lines_with_one_stamp_are_original_and_translation() {
+        let l = Lyrics::from_lrc(
+            "[00:00.00]Title\n[00:00.00]Artist\n[00:01.00]Hello\n[00:01.00]你好\n[00:03.00]World\n[00:03.00]世界",
+            None,
+        );
+        assert_eq!(l.lines.len(), 4);
+        assert_eq!(l.lines[2].text, "Hello");
+        assert_eq!(l.lines[2].translation.as_deref(), Some("你好"));
+        let l = Lyrics::from_lrc(
+            "[00:01.00]kaze\n[00:01.00]風が\n[00:01.00]风\n[00:03.00]sora\n[00:03.00]空を\n[00:03.00]天空",
+            None,
+        );
+        assert_eq!(l.lines.len(), 2);
+        assert_eq!(l.lines[0].text, "風が");
+        assert_eq!(l.lines[0].romaji.as_deref(), Some("kaze"));
+        assert_eq!(l.lines[1].translation.as_deref(), Some("天空"));
+        // Two voices that begin together once are no translation.
+        let l = Lyrics::from_lrc("[00:01.00]a\n[00:01.00]b\n[00:02.00]c\n[00:03.00]d", None);
+        assert_eq!(l.lines.len(), 4);
+    }
+
+    #[test]
+    fn a_translation_belongs_to_one_line() {
+        let yrc = "[1000,300](1000,300,0)Hey\n[1300,900](1300,900,0)You";
+        let l = Lyrics::from_yrc(yrc, Some("[00:01.30]你"));
+        assert_eq!(l.lines[0].translation, None);
+        assert_eq!(l.lines[1].translation.as_deref(), Some("你"));
+    }
+
+    #[test]
+    fn plain_text_is_not_synced() {
+        let l = Lyrics::from_plain("[ti:x]\nOne\n\nTwo");
+        assert_eq!(l.lines.len(), 2);
+        assert!(!l.is_synced());
+        assert!(Lyrics::from_lrc("[00:01.00]a", None).is_synced());
+    }
+
+    #[test]
+    fn borrowed_lyrics_are_fitted_or_refused() {
+        let at = |shift: u64, texts: &[&str]| {
+            let lrc: String = texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| format!("[00:{:02}.00]{t}\n", i as u64 * 4 + 1 + shift))
+                .collect();
+            Lyrics::from_lrc(&lrc, None)
+        };
+        let texts = ["One!", "Two", "Three", "Two", "Four"];
+        let reference = at(0, &texts);
+        let mut late = at(3, &["one", "two", "three", "two", "four"]);
+        assert!(late.align_to(&reference));
+        assert_eq!(late.lines[0].time_ms, 1000);
+
+        let mut other = Lyrics::from_lrc(
+            "[00:01.00]one\n[00:09.00]two\n[00:22.00]three\n[00:40.00]four",
+            None,
+        );
+        assert!(!other.align_to(&reference));
+
+        // Other characters, same times.
+        assert!(at(0, &["一", "二", "三", "四", "五"]).align_to(&reference));
+        assert!(!at(2, &["一", "二", "三", "四", "五"]).align_to(&reference));
+        assert!(at(9, &texts).align_to(&Lyrics::from_plain("One\nTwo")));
+    }
+
+    #[test]
+    fn singers_take_sides_and_groups_stand_left() {
+        let line = |agent: &str| format!("<p begin=\"1s\" end=\"2s\" ttm:agent=\"{agent}\">x</p>");
+        let ttml = format!(
+            "<tt><head><metadata><ttm:agent type=\"person\" xml:id=\"v1\"/><ttm:agent type=\"person\" xml:id=\"v2\"/><ttm:agent type=\"group\" xml:id=\"v3\"/></metadata></head><body>{}</body></tt>",
+            ["v1", "v1", "v2", "v3", "v2", "v1000", "v1"]
+                .map(line)
+                .concat()
+        );
+        let sides: Vec<bool> = Lyrics::from_ttml(&ttml)
+            .lines
+            .iter()
+            .map(|l| l.is_duet_secondary)
+            .collect();
+        assert_eq!(sides, [false, false, true, false, true, false, false]);
     }
 
     #[test]

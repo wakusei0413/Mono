@@ -402,6 +402,11 @@ impl MonoCore {
         self.run(move |s, cx| s.app.adjust_lyric_offset(delta_ms, cx));
     }
 
+    /// Again, after the lyrics failed to load.
+    pub fn reload_lyrics(&self) {
+        self.run(|s, cx| s.app.reload_lyrics(cx));
+    }
+
     pub fn toggle_translation(&self) {
         self.run(|s, cx| s.app.toggle_lyric_translation(cx));
     }

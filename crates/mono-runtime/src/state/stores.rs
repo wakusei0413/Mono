@@ -53,6 +53,10 @@ pub(super) struct PlaybackRuntime {
     pub(super) track_positions: HashMap<TrackKey, SavedPosition>,
     /// Bumped on every new track so stale async results are dropped.
     pub(super) play_token: u64,
+    /// Invalidates lyrics, comments and the like when the track changes. Unlike
+    /// `play_token` it survives loading the same track again (resume, expired
+    /// address, other quality), which keeps what is already on its way.
+    pub(super) track_token: u64,
     /// Player generation belonging to `play_token`.
     pub(super) loaded_generation: Option<u64>,
     /// Consecutive tracks that failed to resolve; stops auto-skip loops.
@@ -89,6 +93,7 @@ impl PlaybackRuntime {
             queue_dirty,
             track_positions,
             play_token: 0,
+            track_token: 0,
             loaded_generation: None,
             failures: 0,
             autoplay_route: None,
