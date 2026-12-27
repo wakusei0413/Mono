@@ -37,7 +37,8 @@ export function useOwnTouch(outer: (PanGesture | NativeGesture)[]) {
     minDistance: 100000,
     onBegin: () => {
       'worklet';
-      tags.forEach((tag) => GestureStateManager.fail(tag));
+      // No callback in here: React Compiler moves it out of the worklet, and calling it ends the app.
+      for (const tag of tags) GestureStateManager.fail(tag);
     },
   });
 }
